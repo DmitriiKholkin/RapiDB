@@ -307,11 +307,15 @@ export function scanSqlForCap(
         } else index++;
       }
       if (!closed) fail("Unterminated SQL quote. Close the quote and retry.");
-    } else if (/[A-Za-z_\u0080-\uffff]/.test(char)) {
+    } else if (
+      /[A-Za-z_\u0080-\uffff]/.test(char) ||
+      (dialect === "mssql" && char === "#")
+    ) {
       index++;
       while (
         index < sql.length &&
-        /[A-Za-z0-9_$\u0080-\uffff]/.test(sql[index])
+        (/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[index]) ||
+          ((dialect === "mssql" || dialect === "oracle") && sql[index] === "#"))
       )
         index++;
       kind = "word";

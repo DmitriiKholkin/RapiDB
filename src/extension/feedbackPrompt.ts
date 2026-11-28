@@ -7,7 +7,7 @@ export const LAST_SEEN_VERSION_STATE_KEY = "rapidb.lastSeenVersion";
 export const FEEDBACK_PROMPT_DISABLED_STATE_KEY =
   "rapidb.feedbackPromptDisabled";
 export const FEEDBACK_PROMPT_DISABLED_SETTING = "feedbackPrompt.disabled";
-export const FEEDBACK_REVIEW_STORE_SETTING = "feedbackPrompt.reviewStore";
+const OBSOLETE_REVIEW_STORE_SETTING = "feedbackPrompt.reviewStore";
 
 const EXTENSION_ID = "DmitriiKholkin.rapidb";
 const MARKETPLACE_REVIEW_URL = `https://marketplace.visualstudio.com/items?itemName=${EXTENSION_ID}&ssr=false#review-details`;
@@ -84,6 +84,20 @@ async function persistOptOut(context: vscode.ExtensionContext): Promise<void> {
   ]);
 }
 
+export async function removeObsoleteReviewStoreSetting(): Promise<void> {
+  const configuration = vscode.workspace.getConfiguration("rapidb");
+  if (
+    configuration.inspect(OBSOLETE_REVIEW_STORE_SETTING)?.globalValue !==
+    undefined
+  ) {
+    await configuration.update(
+      OBSOLETE_REVIEW_STORE_SETTING,
+      undefined,
+      vscode.ConfigurationTarget.Global,
+    );
+  }
+}
+
 export async function maybeShowFeedbackPrompt(
   context: vscode.ExtensionContext,
 ): Promise<void> {
@@ -139,13 +153,7 @@ export async function maybeShowFeedbackPrompt(
   );
 
   if (choice === LEAVE_REVIEW) {
-    const configuredStore = vscode.workspace
-      .getConfiguration("rapidb")
-      .get<string>(FEEDBACK_REVIEW_STORE_SETTING, "auto");
-    const store =
-      configuredStore === "marketplace" || configuredStore === "openVsx"
-        ? configuredStore
-        : detectExtensionStore(vscode.env.uriScheme);
+    const store = detectExtensionStore(vscode.env.uriScheme);
     await vscode.env.openExternal(vscode.Uri.parse(getReviewUrl(store)));
   } else if (choice === REPORT_BUG) {
     await vscode.env.openExternal(

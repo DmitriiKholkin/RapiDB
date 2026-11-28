@@ -349,7 +349,7 @@ export async function buildProfile(
             "SELECT COL_NAME(fkc.parent_object_id, fkc.parent_column_id) AS col FROM sys.foreign_key_columns fkc JOIN sys.tables t ON t.object_id = fkc.parent_object_id JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = 'rapidb_test' AND t.name = 'child_records'",
           nativeRoutines:
             "SELECT COUNT(*) AS n FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE s.name = 'rapidb_test' AND o.type IN ('P','FN','IF','TF')",
-          runQuery: false,
+          runQuery: true,
           writes: MSSQL_WRITES,
           missingTableName: "password_letmein_missing_table",
           wrongPortProfile: wrongPort(exposed),
@@ -388,7 +388,7 @@ export async function buildProfile(
             "SELECT cc.column_name AS col FROM user_constraints c JOIN user_cons_columns cc ON c.constraint_name = cc.constraint_name WHERE c.constraint_type = 'R' AND c.table_name = 'CHILD_RECORDS'",
           nativeRoutines:
             "SELECT COUNT(*) AS n FROM user_objects WHERE object_type IN ('FUNCTION','PROCEDURE')",
-          runQuery: false,
+          runQuery: true,
           writes: ORACLE_WRITES,
           missingTableName: "PASSWORD_LETMEIN_MISSING_TABLE",
           wrongPortProfile: wrongPort(exposed),
@@ -609,17 +609,18 @@ function dataOf(reply: McpToolReply): Record<string, unknown> {
 /** What each engine offers MCP; a cell that does not apply is skipped, not passed. */
 const CAPABILITIES: Record<
   SqlEngineId,
-  { runQuery: boolean; sleep: boolean; wrongPort: boolean }
+  { sleep: boolean; wrongPort: boolean }
 > = {
-  postgres: { runQuery: true, sleep: true, wrongPort: true },
-  mysql: { runQuery: true, sleep: true, wrongPort: true },
-  mssql: { runQuery: false, sleep: false, wrongPort: true },
-  oracle: { runQuery: false, sleep: false, wrongPort: true },
-  sqlite: { runQuery: true, sleep: false, wrongPort: false },
+  postgres: { sleep: true, wrongPort: true },
+  mysql: { sleep: true, wrongPort: true },
+  mssql: { sleep: false, wrongPort: true },
+  oracle: { sleep: false, wrongPort: true },
+  sqlite: { sleep: false, wrongPort: false },
 };
 
 export function registerMcpSqlMatrix(engine: SqlEngineId): void {
   const caps = CAPABILITIES[engine];
+  const singleSelect = engine === "mssql" || engine === "oracle";
   const cell = (
     applies: boolean,
     title: string,
@@ -1382,9 +1383,9 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
     }
 
     cell(
-      caps.runQuery,
+      !singleSelect,
       "returns row bounds: default and cap for run_query, marked as truncated",
-      "run_query is refused on this engine",
+      "single-SELECT engines check row bounds with their own SQL",
       async () => {
         const sql = requireFn(profile.bigRows, "bigRows")(250);
         const truth = await native.rows(sql);
@@ -1446,37 +1447,32 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       });
     }
 
-    cell(
-      caps.runQuery,
-      "runs a read-only aggregate and reports the same numbers as the catalog",
-      "run_query is refused on this engine",
-      async () => {
-        const sql = `SELECT COUNT(*) AS n, COUNT(${col("parent_id")}) AS parents FROM ${qualified("child_records")}`;
-        const truth = await native.rows(sql);
-        const reply = await stack.call("run_query", {
-          connectionId: id(),
-          query: sql,
-        });
-        expect(reply.isError).toBe(false);
-        expect(mcpRows(reply)).toEqual(rowsOf(nativeColumnsOf(truth), truth));
+    it("runs read-only aggregates and joins and returns the native results", async () => {
+      const sql = `SELECT COUNT(*) AS n, COUNT(${col("parent_id")}) AS parents FROM ${qualified("child_records")}`;
+      const truth = await native.rows(sql);
+      const reply = await stack.call("run_query", {
+        connectionId: id(),
+        query: sql,
+      });
+      expect(reply.isError).toBe(false);
+      expect(mcpRows(reply)).toEqual(rowsOf(nativeColumnsOf(truth), truth));
 
-        const joined = `SELECT p.${col("code")}, COUNT(c.${col("id")}) AS children FROM ${qualified("parent_records")} p LEFT JOIN ${qualified("child_records")} c ON c.${col("parent_id")} = p.${col("id")} GROUP BY p.${col("code")} ORDER BY p.${col("code")}`;
-        const joinedTruth = await native.rows(joined);
-        const joinedReply = await stack.call("run_query", {
-          connectionId: id(),
-          query: joined,
-        });
-        expect(joinedReply.isError).toBe(false);
-        expect(mcpRows(joinedReply)).toEqual(
-          rowsOf(nativeColumnsOf(joinedTruth), joinedTruth),
-        );
-      },
-    );
+      const joined = `SELECT p.${col("code")}, COUNT(c.${col("id")}) AS children FROM ${qualified("parent_records")} p LEFT JOIN ${qualified("child_records")} c ON c.${col("parent_id")} = p.${col("id")} GROUP BY p.${col("code")} ORDER BY p.${col("code")}`;
+      const joinedTruth = await native.rows(joined);
+      const joinedReply = await stack.call("run_query", {
+        connectionId: id(),
+        query: joined,
+      });
+      expect(joinedReply.isError).toBe(false);
+      expect(mcpRows(joinedReply)).toEqual(
+        rowsOf(nativeColumnsOf(joinedTruth), joinedTruth),
+      );
+    });
 
     cell(
-      caps.runQuery,
+      !singleSelect,
       "marks a cell longer than the cell limit as cut, with its full length",
-      "run_query is refused on this engine",
+      "this engine has no big-cell query fixture",
       async () => {
         const truth = await native.rows(requireFn(profile.bigCell, "bigCell"));
         const full = String(truth[0].big);
@@ -1732,7 +1728,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           );
           expect(dataOf(narrow).truncated).toBe(false);
 
-          if (caps.runQuery) {
+          if (!singleSelect) {
             const sql = (offset: number) =>
               `SELECT * FROM ${table} ORDER BY ${col("id")} ASC LIMIT ${total} OFFSET ${offset}`;
             const queried: Array<Array<string | null>> = [];
@@ -1799,32 +1795,39 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       );
     });
 
-    cell(
-      !caps.runQuery,
-      "refuses run_query before any connection is made",
-      "run_query is offered on this engine",
-      async () => {
+    if (singleSelect) {
+      it("limits one CTE query and refuses scripts before opening a connection", async () => {
         const fresh = await startMcpStack([profile.exposed]);
         try {
-          const reply = await fresh.call("run_query", {
+          const statement =
+            engine === "oracle" ? "SELECT 1 FROM dual" : "SELECT 1";
+          const refused = await fresh.call("run_query", {
             connectionId: profile.exposed.id,
-            query: "SELECT 1",
+            query: `${statement}; ${statement}`,
           });
-          expect(reply.isError).toBe(true);
-          expect(String(reply.data.error)).toMatch(
-            /run_query is not available.*MCP.*read_table/,
+          expect(refused.isError).toBe(true);
+          expect(String(refused.data.error)).toContain(
+            "only one supported SELECT",
           );
           expect(fresh.manager.isConnected(profile.exposed.id)).toBe(false);
+          const reply = await fresh.call("run_query", {
+            connectionId: profile.exposed.id,
+            query: `WITH rows_cte (item_id) AS (SELECT ${col("id")} FROM ${qualified("pagination_rows")}) SELECT item_id FROM rows_cte ORDER BY item_id`,
+            maxRows: 2,
+          });
+          expect(reply.isError, reply.text).toBe(false);
+          expect(mcpRows(reply)).toEqual([["1"], ["2"]]);
+          expect(reply.data.truncated).toBe(true);
         } finally {
           await fresh.dispose();
         }
-      },
-    );
+      });
+    }
 
     cell(
-      caps.runQuery,
+      !singleSelect,
       "says that a script stopped part-way and does not echo the name it failed on",
-      "run_query is refused on this engine",
+      "read scripts are refused on this engine",
       async () => {
         const scripts = [
           requireFn(
@@ -1861,7 +1864,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       },
     );
 
-    if (caps.runQuery) {
+    if (!singleSelect) {
       it("shares maxRows across results and distinguishes starved sets from empty sets", async () => {
         const reply = await stack.call("run_query", {
           connectionId: id(),
@@ -1889,9 +1892,9 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
     }
 
     cell(
-      caps.runQuery,
+      !singleSelect,
       "returns the database's own text, verbatim, for a syntax error, an unknown table and an unknown column",
-      "run_query is refused on this engine",
+      "syntax errors can be refused by the restricted SELECT grammar",
       async () => {
         const cases = [
           "SELECT * FROM WHERE 1 = 1",
@@ -1914,23 +1917,18 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       },
     );
 
-    cell(
-      caps.runQuery,
-      "refuses a statement whose first word is not a read before the database sees it",
-      "run_query is refused on this engine",
-      async () => {
-        const connectedBefore = stack.manager.isConnected(id());
-        const reply = await stack.call("run_query", {
-          connectionId: id(),
-          query: "SELEC 1",
-        });
-        expect(reply.isError).toBe(true);
-        // RapiDB's own refusal, not the database's: the native client reports a
-        // syntax error for the same text, which MCP does not forward.
-        expect(String(dataOf(reply).error)).toMatch(/^\[RapiDB\] /);
-        expect(stack.manager.isConnected(id())).toBe(connectedBefore);
-      },
-    );
+    it("refuses a statement whose first word is not a read before the database sees it", async () => {
+      const connectedBefore = stack.manager.isConnected(id());
+      const reply = await stack.call("run_query", {
+        connectionId: id(),
+        query: "SELEC 1",
+      });
+      expect(reply.isError).toBe(true);
+      // RapiDB's own refusal, not the database's: the native client reports a
+      // syntax error for the same text, which MCP does not forward.
+      expect(String(dataOf(reply).error)).toMatch(/^\[RapiDB\] /);
+      expect(stack.manager.isConnected(id())).toBe(connectedBefore);
+    });
 
     cell(
       caps.wrongPort,
@@ -2574,8 +2572,10 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
       expect(reply.isError).toBe(true);
       expect(reply.data).toEqual({
         error:
-          engine === "mssql" || engine === "oracle"
-            ? `execute_write runs only writes, and this statement only reads. Read data with read_table (run_query is not available for ${engine === "mssql" ? "SQL Server" : "Oracle"} in MCP). Nothing ran.`
+          engine === "oracle"
+            ? expect.stringContaining(
+                "Use run_query for an Oracle SELECT with column references",
+              )
             : "execute_write runs only writes, and this statement only reads: run it with run_query (or read rows with read_table). Nothing ran.",
       });
       expect(asked).toEqual([]);

@@ -3148,8 +3148,14 @@ describe("QueryPanelController", () => {
     { type: "pg", queryText: "DELETE FROM accounts", blocked: true },
     { type: "pg", queryText: "SELECT 1", blocked: false },
     { type: "mysql", queryText: "SELECT 1", blocked: false },
-    { type: "mssql", queryText: "SELECT 1", blocked: true },
-    { type: "oracle", queryText: "SELECT 1 FROM dual", blocked: true },
+    { type: "mssql", queryText: "SELECT 1", blocked: false },
+    { type: "oracle", queryText: "SELECT 1 FROM dual", blocked: false },
+    { type: "mssql", queryText: "SELECT 1 INTO other_table", blocked: true },
+    {
+      type: "oracle",
+      queryText: "SELECT * FROM accounts FOR UPDATE",
+      blocked: true,
+    },
   ])("rechecks $type read-only policy after connecting ($queryText)", async ({
     type,
     queryText,
@@ -3381,10 +3387,8 @@ describe("QueryPanelController", () => {
         type: "queryResult",
         payload: expect.objectContaining({
           error:
-            type === "oracle"
-              ? expect.stringContaining(
-                  "Read-only Oracle query editor execution is blocked",
-                )
+            type === "oracle" || type === "mssql"
+              ? expect.stringContaining("allow only one supported SELECT")
               : "[RapiDB] Read-only SQL connections allow only read-only queries.",
         }),
       }),
@@ -3458,7 +3462,7 @@ describe("QueryPanelController", () => {
         type: "queryResult",
         payload: expect.objectContaining({
           error: expect.stringContaining(
-            "Read-only Oracle query editor execution is blocked",
+            "Read-only Oracle connections allow only one supported SELECT",
           ),
           connectionId: "oracle",
           operationId: "oracle-audit",
@@ -3472,24 +3476,34 @@ describe("QueryPanelController", () => {
     }
   });
 
-  it("rejects readonly MSSQL queries without database-enforced permissions", async () => {
-    const query = vi.fn();
+  it.each([
+    ["mssql", "SELECT 1"],
+    ["oracle", "SELECT 1 FROM dual"],
+  ])("runs one %s read in read-only mode", async (type, queryText) => {
+    const query = vi.fn(async () => ({
+      columns: ["N"],
+      rows: [{ __col_0: 1 }],
+      rowCount: 1,
+      executionTimeMs: 1,
+    }));
     const connectionManager = {
       getConnection: vi.fn(() => ({
-        id: "mssql-readonly",
-        name: "Readonly SQL Server",
-        type: "mssql",
+        id: "sql-readonly",
+        name: "Readonly SQL",
+        type,
         readOnly: true,
       })),
       getDriverCapabilities: vi.fn(() => ({
-        readOnlyQueryGuard: () => ({ allowed: true as const }),
+        boundedQueryResults: true,
       })),
+      getQueryRowLimit: vi.fn(() => 100),
+      addToHistory: vi.fn(async () => undefined),
       isConnected: vi.fn(() => true),
       getDriver: vi.fn(() => ({ query })),
     };
     const view = {
-      getActiveConnectionId: vi.fn(() => "mssql-readonly"),
-      getInitialConnectionId: vi.fn(() => "mssql-readonly"),
+      getActiveConnectionId: vi.fn(() => "sql-readonly"),
+      getInitialConnectionId: vi.fn(() => "sql-readonly"),
       getLastQueryResult: vi.fn(() => null),
       postMessage: vi.fn(),
       setActiveConnectionId: vi.fn(),
@@ -3506,17 +3520,15 @@ describe("QueryPanelController", () => {
 
     await controller.handleMessage({
       type: "executeQuery",
-      payload: { queryText: "select 1" },
+      payload: { queryText },
     });
 
-    expect(query).not.toHaveBeenCalled();
-    expect(view.postMessage).toHaveBeenCalledWith({
-      type: "queryResult",
-      payload: expect.objectContaining({
-        error:
-          "[RapiDB] Read-only MSSQL queries require database-enforced read permissions; client-side SQL classification is not sufficient.",
-      }),
-    });
+    expect(query).toHaveBeenCalledExactlyOnceWith(
+      queryText,
+      undefined,
+      expect.objectContaining({ readOnly: true }),
+    );
+    expect(view.setLastQueryResult).toHaveBeenCalledOnce();
   });
 
   it("posts a query error instead of silently returning when the driver is unavailable", async () => {

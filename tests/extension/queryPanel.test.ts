@@ -1721,13 +1721,12 @@ describe("QueryPanel", () => {
         targetSessionKey: key,
         queryText: text,
       });
-      expect(query).toHaveBeenCalledOnce();
-      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
-        type: "queryResult",
-        payload: expect.objectContaining({
-          error: expect.stringContaining("database-enforced read permissions"),
-        }),
-      });
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenLastCalledWith(
+        text,
+        undefined,
+        expect.objectContaining({ readOnly: true, database }),
+      );
     }
 
     connectionManager.getConnection.mockReturnValue({
@@ -1735,7 +1734,7 @@ describe("QueryPanel", () => {
       type: "mysql",
     });
     await execute(primary.id);
-    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledTimes(type === "mssql" ? 2 : 1);
     expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
       type: "queryResult",
       payload: expect.objectContaining({

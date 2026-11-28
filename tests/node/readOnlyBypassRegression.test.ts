@@ -561,8 +561,8 @@ describe("readOnly bypass regressions (stage 1)", () => {
     "SELECT '序列.NEXTVAL' AS example FROM dual",
     "SELECT 1 /* 序列.NEXTVAL */ FROM dual",
     'SELECT "序列.NEXTVAL" FROM items',
-  ])("fails closed even for apparently harmless Oracle SQL: %s", (sql) => {
-    expect(sqlReadOnlyQueryGuard(sql, "plsql").allowed).toBe(false);
+  ])("allows Oracle reads without confusing text or column names with sequence advances: %s", (sql) => {
+    expect(sqlReadOnlyQueryGuard(sql, "plsql").allowed).toBe(true);
   });
 
   it("denies encoded PostgreSQL mutating function names", () => {
@@ -598,7 +598,7 @@ describe("readOnly bypass regressions (stage 1)", () => {
     expect(guard("SELECT a#b FROM t").allowed).toBe(true);
     expect(guard("SELECT * INTO #t FROM x").allowed).toBe(false);
     expect(guard("SELECT a#delete FROM t").allowed).toBe(true);
-    expect(guard("SELECT x#pg_advisory_lock(1) FROM #t").allowed).toBe(true);
+    expect(guard("SELECT x#pg_advisory_lock(1) FROM #t").allowed).toBe(false);
     expect(pgGuard()("SELECT a#1; DELETE FROM t").allowed).toBe(false);
     expect(pgGuard()("SELECT x#pg_advisory_lock(1) FROM #t").allowed).toBe(
       false,

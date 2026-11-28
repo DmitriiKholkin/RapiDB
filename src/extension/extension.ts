@@ -19,7 +19,10 @@ import {
 import type { ExplorerSchemaScope } from "./connectionManager";
 import { ConnectionManager } from "./connectionManager";
 import { allowSQLiteDevelopmentRuntime } from "./dbDrivers/sqliteRuntime";
-import { maybeShowFeedbackPrompt } from "./feedbackPrompt";
+import {
+  maybeShowFeedbackPrompt,
+  removeObsoleteReviewStoreSetting,
+} from "./feedbackPrompt";
 import { McpService } from "./mcp/mcpService";
 import { setMcpWriteConfirmation } from "./mcp/mcpWriteConfirmation";
 import { createMcpWriteDialog } from "./mcp/mcpWriteDialog";
@@ -119,6 +122,9 @@ function activateOnce(context: vscode.ExtensionContext): void {
 
   logger.info("Extension activated");
 
+  void removeObsoleteReviewStoreSetting().catch((e) =>
+    logger.warn(`Obsolete feedback setting cleanup failed: ${String(e)}`),
+  );
   void maybeShowFeedbackPrompt(context).catch((e) =>
     logger.warn(`Feedback prompt failed: ${String(e)}`),
   );

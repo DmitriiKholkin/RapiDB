@@ -6,14 +6,10 @@ import {
   boundQueryToRowLimit,
   getQueryExecutionBlockReason,
   isQueryExecutionReadOnly,
-  MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE,
   MYSQL_EXECUTABLE_COMMENT_MESSAGE,
   preflightQuery,
 } from "../../src/extension/utils/queryPreflight";
-import {
-  createSqlReadOnlyQueryGuard,
-  ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE,
-} from "../../src/extension/utils/readOnlyGuards";
+import { createSqlReadOnlyQueryGuard } from "../../src/extension/utils/readOnlyGuards";
 
 function manager(
   connection: Partial<ConnectionConfig> & { type: ConnectionConfig["type"] },
@@ -78,26 +74,26 @@ describe("query pre-flight", () => {
       );
     });
 
-    it("blocks MSSQL and Oracle entirely when read-only", () => {
+    it.each([
+      ["mssql", "SELECT 1"],
+      ["oracle", "SELECT 1 FROM dual"],
+    ] as const)("accepts one supported SELECT in read-only %s", (type, sql) => {
+      const readOnly = manager({ type, readOnly: true });
+      expect(getQueryExecutionBlockReason(readOnly, "c", sql)).toBeUndefined();
       expect(
-        getQueryExecutionBlockReason(
-          manager({ type: "mssql", readOnly: true }),
-          "c",
-          "SELECT 1",
-        ),
-      ).toBe(MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE);
-      expect(
-        getQueryExecutionBlockReason(
-          manager({ type: "oracle", readOnly: true }),
-          "c",
-          "SELECT 1 FROM dual",
-        ),
-      ).toBe(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
+        getQueryExecutionBlockReason(readOnly, "c", `${sql}; ${sql}`),
+      ).toContain("allow only one supported SELECT");
     });
 
     it("gives a forced read-only query the protection of a read-only connection", () => {
       const force = { forceReadOnly: true };
-      for (const type of ["pg", "mysql", "sqlite"] as const) {
+      for (const type of [
+        "pg",
+        "mysql",
+        "sqlite",
+        "mssql",
+        "oracle",
+      ] as const) {
         const regular = manager({ type, readOnly: false });
         const readOnly = manager({ type, readOnly: true });
         for (const query of [
@@ -112,22 +108,6 @@ describe("query pre-flight", () => {
           ).toBe(getQueryExecutionBlockReason(readOnly, "c", query));
         }
       }
-      expect(
-        getQueryExecutionBlockReason(
-          manager({ type: "mssql" }),
-          "c",
-          "SELECT 1",
-          force,
-        ),
-      ).toBe(MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE);
-      expect(
-        getQueryExecutionBlockReason(
-          manager({ type: "oracle" }),
-          "c",
-          "SELECT 1 FROM dual",
-          force,
-        ),
-      ).toBe(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
     });
 
     it("uses the guard a driver publishes instead of the SQL one", () => {

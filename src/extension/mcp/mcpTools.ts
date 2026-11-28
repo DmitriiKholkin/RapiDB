@@ -77,6 +77,7 @@ import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import { splitMySQLScript } from "../utils/mysqlScriptSplit";
+import { oracleReadHasReferences } from "../utils/oracleReadBinding";
 import { mayQueryChangeSchema, preflightQuery } from "../utils/queryPreflight";
 import {
   type FormattedQueryResultSet,
@@ -87,8 +88,8 @@ import {
   describeUnclassifiableSql,
   mayControlTransactions,
   mayRunSchemaChangingCode,
-  sqlReadOnlyQueryGuard,
 } from "../utils/readOnlyGuards";
+import { singleReadOnlySelect } from "../utils/singleReadOnlySelect";
 import { sqliteRuntimeInstallNeedsConsent } from "../utils/sqliteInstaller";
 import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
 import {
@@ -545,10 +546,6 @@ const WRITE_DATABASE_ERROR_CHARS = 1000;
 const WRITE_LEFT_OPEN =
   "The script left a transaction open: RapiDB ended the session, and the database rolled that transaction back.";
 
-// Engines whose run_query MCP does not offer.
-const NO_RUN_QUERY_ENGINES: Partial<Record<ConnectionConfig["type"], string>> =
-  { mssql: "SQL Server", oracle: "Oracle" };
-
 // The rules run_query applies to a query, on every connection.
 const RUN_QUERY_PREFLIGHT = {
   forceReadOnly: true,
@@ -557,9 +554,7 @@ const RUN_QUERY_PREFLIGHT = {
   refuseRedisKeys: true,
 } as const;
 
-// The dialect that tells a SQL engine's pure reads apart (see
-// pureReadRefusal). Oracle's guard refuses everything: the generic one
-// classifies its statements instead.
+// The dialect used to describe unreadable text and to tell pure SQL reads apart.
 const PURE_READ_SQL_DIALECTS: Partial<
   Record<ConnectionConfig["type"], QueryEditorSqlDialect>
 > = {
@@ -567,7 +562,7 @@ const PURE_READ_SQL_DIALECTS: Partial<
   mysql: "mysql",
   sqlite: "sqlite",
   mssql: "transactsql",
-  oracle: "sql",
+  oracle: "plsql",
 };
 
 // The read-only guards word their refusals for read-only connections. On a
@@ -581,9 +576,8 @@ function describeRunQueryRefusal(reason: string): string {
   return `[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only ${match[2]}${match[1] === "SQL" ? "" : ` on ${match[1]}`}.`;
 }
 
-function writeCheckBeforeRetry(engine: ConnectionConfig["type"]): string {
-  return `Check what took effect (with ${NO_RUN_QUERY_ENGINES[engine] ? "read_table" : "read_table or run_query"}) before any retry, and do not send the script again as it is.`;
-}
+const WRITE_CHECK_BEFORE_RETRY =
+  "Check what took effect (with read_table or run_query) before any retry, and do not send the script again as it is.";
 
 // Why the outcome of a write that was sent is open, as far as it is known.
 function writeOutcomeUnknown(
@@ -1381,9 +1375,7 @@ export class McpToolService {
               connected: this.connectionManager.isConnected(connection.id),
               // What the other tools will take on it; execute_write still
               // checks for itself.
-              runQuery:
-                NO_RUN_QUERY_ENGINES[connection.type] === undefined &&
-                !isAnonymousSQLiteDatabase(connection),
+              runQuery: !isAnonymousSQLiteDatabase(connection),
               writes:
                 this.connectionManager.isConnectionWritableByMcp?.(
                   connection,
@@ -2253,12 +2245,7 @@ export class McpToolService {
     return this.run("run_query", input.connectionId, signal, async (call) => {
       const { connectionId, query } = input;
       const connection = this.requireConnection(connectionId);
-      if (connection.type === "mssql" || connection.type === "oracle") {
-        const engine = connection.type === "mssql" ? "SQL Server" : "Oracle";
-        throw new McpToolError(
-          `[RapiDB] run_query is not available for ${engine} in MCP.${READ_TABLE_HINT}`,
-        );
-      }
+      const connectionType = connection.type;
       const rowLimit = clampInteger(
         input.maxRows,
         this.limits.defaultRows,
@@ -2266,7 +2253,7 @@ export class McpToolService {
         this.limits.maxRows,
       );
       if (input.database !== undefined) {
-        if (connection.type !== "pg") {
+        if (connectionType !== "pg") {
           throw new McpToolError(
             '"database" can only be selected for PostgreSQL connections. Qualify object names in the query instead.',
           );
@@ -2280,7 +2267,7 @@ export class McpToolService {
       this.preflight(connection, query, rowLimit);
       const session = await this.acquire(connectionId, call);
       const current = this.requireConnection(connectionId);
-      if (current.type !== connection.type) {
+      if (current.type !== connectionType) {
         throw new McpToolError(SESSION_CHANGED_MESSAGE);
       }
       if (input.database !== undefined) {
@@ -3035,7 +3022,7 @@ export class McpToolService {
             : { affectedRows: count };
       const failedPartWay = formatted.error !== undefined;
       const outcome = report?.status ?? (failedPartWay ? "partial" : "applied");
-      const checkFirst = writeCheckBeforeRetry(connection.type);
+      const checkFirst = WRITE_CHECK_BEFORE_RETRY;
       const error = report
         ? report.summary
         : failedPartWay
@@ -3220,7 +3207,17 @@ export class McpToolService {
     statement: string,
   ): string | undefined {
     const dialect = PURE_READ_SQL_DIALECTS[connection.type];
-    if (dialect && callsSqlRoutine(statement, dialect)) return undefined;
+    // The SQL Server and Oracle SELECT grammar itself only accepts common
+    // built-ins. A separate call heuristic would mistake CTE column lists
+    // for function calls.
+    if (
+      dialect &&
+      dialect !== "transactsql" &&
+      dialect !== "plsql" &&
+      callsSqlRoutine(statement, dialect)
+    ) {
+      return undefined;
+    }
     // What execute_write sends: a bare TableName + Key is a DeleteItem here.
     if (
       connection.type === "dynamodb" &&
@@ -3230,19 +3227,6 @@ export class McpToolService {
       )
     ) {
       return undefined;
-    }
-    const noRunQuery = NO_RUN_QUERY_ENGINES[connection.type];
-    if (noRunQuery) {
-      // No run_query here, and its pre-flight refuses these engines as a
-      // whole: their statements are classified by the SQL guard itself.
-      if (
-        // An Oracle sequence's NEXTVAL advances it.
-        (connection.type === "oracle" && /\bnextval\b/i.test(statement)) ||
-        !sqlReadOnlyQueryGuard(statement, dialect).allowed
-      ) {
-        return undefined;
-      }
-      return `execute_write runs only writes, and this statement only reads. Read data with read_table (run_query is not available for ${noRunQuery} in MCP). Nothing ran.`;
     }
     // Before a connection, a driver's own guard is known from its type.
     if (
@@ -3261,6 +3245,19 @@ export class McpToolService {
       { ...RUN_QUERY_PREFLIGHT, refuseRedisKeys: false },
     );
     if (!readOnly.ok) return undefined;
+    // Don't tell the user this only reads before Oracle's column check:
+    // the same syntax can mean an argumentless routine. Keep it off the
+    // write path; callers intending a routine can write its call explicitly.
+    if (connection.type === "oracle") {
+      const read = singleReadOnlySelect(statement, "oracle");
+      if (
+        "sql" in read &&
+        read.oracle &&
+        oracleReadHasReferences(read.oracle.query)
+      ) {
+        return "Use run_query for an Oracle SELECT with column references; it checks the referenced columns before execution. To run a routine that may write, use an explicit call. Nothing ran.";
+      }
+    }
     const preflight = preflightQuery(
       this.connectionManager,
       connection.id,

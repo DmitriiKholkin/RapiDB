@@ -1102,6 +1102,19 @@ describe("McpToolService", () => {
         ],
       },
       {
+        type: "mssql",
+        read: "SELECT 1",
+        writes: ["SELECT 1; SELECT 2", "SELECT 1 INTO new_table"],
+      },
+      {
+        type: "oracle",
+        read: "SELECT 1 FROM dual",
+        writes: [
+          "SELECT 1 FROM dual; SELECT 2 FROM dual",
+          "SELECT * FROM users FOR UPDATE",
+        ],
+      },
+      {
         type: "mongodb",
         read: "db.users.find({})",
         writes: ["db.users.deleteMany({})", "db.users.insertOne({ a: 1 })"],
@@ -1174,7 +1187,7 @@ describe("McpToolService", () => {
     it.each([
       "mssql",
       "oracle",
-    ] as const)("%s refuses every query and points to read_table", async (type) => {
+    ] as const)("%s keeps run_query available even when the app connection is read-only", async (type) => {
       for (const readOnly of [false, true]) {
         const harness = createHarness([connection(type, { readOnly })]);
 
@@ -1183,10 +1196,8 @@ describe("McpToolService", () => {
           query: type === "oracle" ? "SELECT 1 FROM dual" : "SELECT 1",
         });
 
-        expect(outcome.isError).toBe(true);
-        expect(parse(outcome).error).toContain("read_table");
-        expect(harness.driver.query).not.toHaveBeenCalled();
-        expect(harness.manager.getDriverForQuery).not.toHaveBeenCalled();
+        expect(outcome.isError).toBe(false);
+        expect(lastQueryCall(harness).options.readOnly).toBe(true);
       }
     });
 

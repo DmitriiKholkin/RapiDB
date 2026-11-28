@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as mssql from "mssql";
 import { normalizeConnectionTlsConfig } from "../../shared/connectionConfig";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
@@ -16,6 +17,10 @@ import {
 } from "../driverRuntimeConfig";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
+import {
+  type MssqlReadSource,
+  singleReadOnlySelect,
+} from "../utils/singleReadOnlySelect";
 import { scanSqlForCap } from "../utils/sqlStatementScan";
 import {
   BaseDBDriver,
@@ -2477,6 +2482,160 @@ export class MSSQLDriver extends BaseDBDriver {
       };
     });
   }
+  private async pinReadOnlySources(
+    session: MssqlQuerySession,
+    sql: string,
+    sources: readonly MssqlReadSource[],
+  ): Promise<string> {
+    const refusal = () =>
+      markRequestRefusal(
+        new Error(
+          "[RapiDB] SQL Server read-only queries require lockable base tables whose column types can be verified and do not include CLR types. Views, synonyms and other sources that cannot be pinned are not supported. Nothing ran.",
+        ),
+      );
+    const quote = (parts: readonly string[]) =>
+      parts.map((part) => `[${escapeMssqlId(part)}]`).join(".");
+    const cteResolution = new Map<string, boolean>();
+    const resolvesToCte = async (source: MssqlReadSource) => {
+      if (!source.visibleCtes?.length) return false;
+      const key = JSON.stringify([source.name, source.visibleCtes]);
+      const cached = cteResolution.get(key);
+      if (cached !== undefined) return cached;
+      // SQL Server, not JS case folding (or an assumed catalog collation),
+      // resolves CTE names. Describe a generated query with only identifier
+      // names and a fresh marker. No user expressions are sent or evaluated.
+      const marker = `rapidb_${randomUUID().replaceAll("-", "")}`;
+      const ctes = source.visibleCtes
+        .map((name) => `${quote([name])} AS (SELECT 1 AS ${quote([marker])})`)
+        .join(", ");
+      const probe = `WITH ${ctes} SELECT * FROM ${quote(source.name)}`;
+      const request = session
+        .request()
+        .input("probe", mssql.NVarChar(mssql.MAX), probe);
+      const result = await session.execute(request, (tracked) =>
+        tracked.query<{ name: string | null; errorNumber: number | null }>(`
+          SELECT name, error_number AS errorNumber
+          FROM sys.dm_exec_describe_first_result_set(@probe, NULL, 0)
+        `),
+      );
+      const columns = result.recordset;
+      if (
+        !columns?.length ||
+        columns.some(({ errorNumber }) => errorNumber !== null)
+      )
+        throw refusal();
+      const isCte = columns.length === 1 && columns[0].name === marker;
+      cteResolution.set(key, isCte);
+      return isCte;
+    };
+    interface SourceMetadata {
+      objectId: number;
+      databaseName: string;
+      schemaName: string;
+      tableName: string;
+      columnCount: number | string;
+      unverified: number | null;
+      is_memory_optimized?: boolean | number | null;
+      is_external?: boolean | number | null;
+    }
+    const isAbsentOrOff = (flag: boolean | number | null | undefined) =>
+      flag === undefined || flag === false || flag === 0;
+    const resolve = async (name: readonly string[]) => {
+      if (name.at(-1)?.startsWith("#")) throw refusal();
+      const database = name.length === 3 ? name[0] : null;
+      const catalog = database === null ? "sys" : `${quote([database])}.sys`;
+      const request = session
+        .request()
+        .input("source", mssql.NVarChar, quote(name))
+        .input("database", mssql.NVarChar, database);
+      // sys.tables has version-specific flags. Read the single catalog
+      // row's available fields rather than naming optional columns in SQL:
+      // SQL Server binds those names before it can evaluate any condition.
+      const result = await session.execute(request, (tracked) =>
+        tracked.query<SourceMetadata>(`
+          SELECT t.*, t.object_id AS objectId,
+                 CASE WHEN @database IS NULL THEN DB_NAME()
+                      ELSE DB_NAME(DB_ID(@database)) END AS databaseName,
+                 s.name AS schemaName, t.name AS tableName,
+                 types.columnCount, types.unverified
+          FROM ${catalog}.tables t
+          JOIN ${catalog}.schemas s ON s.schema_id = t.schema_id
+          CROSS APPLY (
+            SELECT COUNT_BIG(c.column_id) AS columnCount,
+                   MAX(CASE WHEN c.system_type_id IS NULL OR c.system_type_id = 240
+                              OR ty.is_assembly_type IS NULL OR ty.is_assembly_type = 1
+                            THEN 1 ELSE 0 END) AS unverified
+            FROM ${catalog}.columns c
+            LEFT JOIN ${catalog}.types ty ON ty.user_type_id = c.user_type_id
+            WHERE c.object_id = t.object_id
+          ) types
+          WHERE t.object_id = OBJECT_ID(@source, N'U')
+            AND t.is_ms_shipped = 0
+        `),
+      );
+      const table = result.recordset?.[0];
+      if (
+        !table?.databaseName ||
+        !table.schemaName ||
+        !table.tableName ||
+        !Number.isInteger(table.objectId) ||
+        !isAbsentOrOff(table.is_memory_optimized) ||
+        !isAbsentOrOff(table.is_external)
+      ) {
+        throw refusal();
+      }
+      return table;
+    };
+
+    const replacements = new Map<string, string>();
+    const locked = new Map<string, number>();
+    let offset = 0;
+    let pinnedSql = "";
+    for (const source of [...sources].sort((a, b) => a.start - b.start)) {
+      if (await resolvesToCte(source)) continue;
+      const originalName = quote(source.name);
+      let canonical = replacements.get(originalName);
+      if (!canonical) {
+        const table = await resolve(source.name);
+        const qualified = [
+          table.databaseName,
+          table.schemaName,
+          table.tableName,
+        ];
+        canonical = quote(qualified);
+        const lockedId = locked.get(canonical);
+        if (lockedId === undefined) {
+          // A shared table lock held to rollback is incompatible with the
+          // schema modification lock SQL Server needs for DDL. Probe a row,
+          // not a constant-false SELECT (which needn't access the table).
+          // Disallow substitution by an indexed view.
+          await session.execute(session.request(), (request) =>
+            request.batch(
+              `DECLARE @rapidb_touch int; SELECT TOP (1) @rapidb_touch = 1 FROM ${canonical} WITH (TABLOCK, HOLDLOCK) OPTION (EXPAND VIEWS);`,
+            ),
+          );
+          if (!session.hasOpenTransaction()) throw refusal();
+          const verified = await resolve(qualified);
+          if (
+            verified.objectId !== table.objectId ||
+            !(Number(verified.columnCount) > 0) ||
+            verified.unverified !== 0
+          )
+            throw refusal();
+          locked.set(canonical, table.objectId);
+        } else if (lockedId !== table.objectId) {
+          throw refusal();
+        }
+        replacements.set(originalName, canonical);
+      }
+      // Fully qualify the verified table so an unqualified source cannot
+      // resolve to a new name in the caller's default schema at execution.
+      pinnedSql += sql.slice(offset, source.start) + canonical;
+      offset = source.end;
+    }
+    return pinnedSql + sql.slice(offset);
+  }
+
   async query(
     sql: string,
     params?: unknown[],
@@ -2489,7 +2648,13 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     const hardCap = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
-    const batches = parseMssqlBatches(sql);
+    const read = operationContext?.readOnly
+      ? singleReadOnlySelect(sql, "mssql")
+      : undefined;
+    if (read && "reason" in read) throw new Error(read.reason);
+    const batches = read
+      ? [{ sql: read.sql, repeatCount: 1 }]
+      : parseMssqlBatches(sql);
     if (batches.length === 0) {
       return {
         columns: [],
@@ -2530,6 +2695,22 @@ export class MSSQLDriver extends BaseDBDriver {
               "[RapiDB] SQL Server did not enter the pinned database. The query was not executed.",
             );
           }
+        }
+        const lockedRead = read?.mssqlSources;
+        if (lockedRead) {
+          await session.execute(session.request(), (request) =>
+            request.batch("BEGIN TRANSACTION;"),
+          );
+          if (!session.hasOpenTransaction()) {
+            throw new Error(
+              "[RapiDB] SQL Server read-only locking transaction did not start. Nothing ran.",
+            );
+          }
+          batches[0].sql = await this.pinReadOnlySources(
+            session,
+            batches[0].sql,
+            lockedRead,
+          );
         }
         let lastResult: QueryResult = {
           columns: [],
@@ -2693,6 +2874,11 @@ export class MSSQLDriver extends BaseDBDriver {
           }
         } finally {
           stopWatchingRollback();
+        }
+        if (lockedRead && session.hasOpenTransaction()) {
+          await session.execute(session.request(), (request) =>
+            request.batch("ROLLBACK TRANSACTION;"),
+          );
         }
         if (work && !lastResult.error && session.hasOpenTransaction()) {
           // Rolled back when the session is reset: a failed reset reports

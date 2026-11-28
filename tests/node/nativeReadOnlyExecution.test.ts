@@ -1,3 +1,4 @@
+import oracledb from "oracledb";
 import { describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
@@ -97,14 +98,32 @@ describe("database-native read-only query execution", () => {
     ]);
   });
 
-  it("rejects Oracle editor reads before leasing a session instead of relying on rollback", async () => {
-    const execute = vi.fn();
+  it.each([
+    "read",
+    "setup error",
+    "query error",
+  ] as const)("handles an Oracle read on its leased transaction: %s", async (testCase) => {
+    const lifecycle: string[] = [];
+    const execute = vi.fn(async (sql: string) => {
+      if (sql.startsWith("ALTER SESSION")) return {};
+      lifecycle.push(sql);
+      if (testCase === "setup error" && sql === "SET TRANSACTION READ ONLY")
+        throw new Error("read-only setup failed");
+      if (testCase === "query error" && sql.startsWith("select"))
+        throw new Error("query failed");
+      return {};
+    });
     const connection = {
       callTimeout: 0,
       execute,
-      rollback: vi.fn(async () => undefined),
+      getStatementInfo: async () => ({}),
+      rollback: vi.fn(async () => {
+        lifecycle.push("rollback");
+      }),
       commit: vi.fn(async () => undefined),
-      close: vi.fn(async () => undefined),
+      close: vi.fn(async () => {
+        lifecycle.push("close");
+      }),
     };
     const driver = new OracleDriver({
       id: "oracle-readonly-native",
@@ -125,12 +144,232 @@ describe("database-native read-only query execution", () => {
         requestToken: 3,
         readOnly: true,
       }),
-    ).rejects.toThrow("Read-only Oracle query editor execution is blocked");
-
+    ).rejects.toThrow("allow only one supported SELECT");
     expect(getConnection).not.toHaveBeenCalled();
-    expect(execute).not.toHaveBeenCalled();
-    expect(connection.rollback).not.toHaveBeenCalled();
+
+    const query = driver.query(
+      "select 1 from dual; -- trailing comment",
+      undefined,
+      {
+        readOnly: true,
+      },
+    );
+    if (testCase === "read") await query;
+    else
+      await expect(query).rejects.toThrow(
+        testCase === "setup error" ? "read-only setup failed" : "query failed",
+      );
+    expect(lifecycle).toEqual([
+      "SET TRANSACTION READ ONLY",
+      ...(testCase === "setup error" ? [] : ["select 1 from dual"]),
+      "rollback",
+      "close",
+    ]);
     expect(connection.commit).not.toHaveBeenCalled();
-    expect(connection.close).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledWith({ drop: true });
+  });
+
+  it("never describes or executes the user's Oracle SQL when column binding fails", async () => {
+    const getStatementInfo = vi.fn(async (sql: string) => {
+      const field = /SELECT ("R[0-9a-z]+"\."missing") FROM/.exec(sql)?.[1];
+      if (field)
+        throw Object.assign(
+          new Error(`ORA-00904: ${field}: invalid identifier`),
+          { errorNum: 904 },
+        );
+      return { metaData: [{ name: "ID", dbType: oracledb.DB_TYPE_NUMBER }] };
+    });
+    const connection = {
+      execute: vi.fn(async (_sql: string) => ({})),
+      getStatementInfo,
+      rollback: vi.fn(async () => undefined),
+      commit: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const driver = new OracleDriver({
+      id: "oracle-readonly-native",
+      name: "Oracle",
+      type: "oracle",
+      host: "localhost",
+      serviceName: "xe",
+    } as ConnectionConfig);
+    (driver as unknown as { pool: unknown }).pool = {
+      getConnection: async () => connection,
+    };
+    await expect(
+      driver.query('SELECT "missing" FROM app.items', undefined, {
+        readOnly: true,
+      }),
+    ).rejects.toThrow("requires expressions to reference unambiguous columns");
+    expect(getStatementInfo.mock.calls).toEqual([
+      ['SELECT * FROM "APP"."ITEMS" WHERE 1 = 0'],
+      [
+        expect.stringMatching(
+          /^SELECT ("R[0-9a-z]+")\."missing" FROM "APP"\."ITEMS" \1 WHERE 1 = 0$/,
+        ),
+      ],
+    ]);
+    expect(
+      connection.execute.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => !sql.startsWith("ALTER SESSION")),
+    ).toEqual(["SET TRANSACTION READ ONLY"]);
+    expect(connection.rollback).toHaveBeenCalledOnce();
+    expect(connection.commit).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledWith({ drop: true });
+  });
+
+  it("falls back to parse-only Oracle shape metadata without fetching an unrelated object column", async () => {
+    const shape = 'SELECT * FROM "APP"."ITEMS" WHERE 1 = 0';
+    const getStatementInfo = vi.fn(async (sql: string) => {
+      if (sql === shape)
+        throw new TypeError(
+          "options.connection._getDbObjectClass is not a function",
+        );
+      return {};
+    });
+    const connection = {
+      getStatementInfo,
+      execute: vi.fn(async (sql: string, _bindings?: unknown) => {
+        if (sql.includes("DBMS_SQL.DESCRIBE_COLUMNS3"))
+          return {
+            outBinds: {
+              columns: JSON.stringify([
+                { name: "ID", type: 2 },
+                { name: "OBJECT_VALUE", type: 109 },
+              ]),
+            },
+          };
+        return {};
+      }),
+      rollback: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const driver = new OracleDriver({
+      id: "oracle",
+      name: "Oracle",
+      type: "oracle",
+    });
+    (driver as unknown as { pool: unknown }).pool = {
+      getConnection: async () => connection,
+    };
+    await driver.query("SELECT i.id FROM app.items i", undefined, {
+      readOnly: true,
+    });
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.stringContaining("DBMS_SQL.DESCRIBE_COLUMNS3"),
+      expect.objectContaining({
+        sql_text: expect.objectContaining({ val: shape }),
+      }),
+    );
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^SELECT ("R[0-9a-z]+")\."ID" FROM app\.items +\1$/,
+      ),
+      [],
+      expect.objectContaining({ autoCommit: false }),
+    );
+    expect(connection.rollback).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    false,
+    true,
+  ])("does not dispatch an Oracle SELECT cancelled during describe (describe rejects: %s)", async (describeRejects) => {
+    const controller = new AbortController();
+    const cancelled = new Error("request stopped");
+    const connection = {
+      execute: vi.fn(async (_sql: string) => ({})),
+      getStatementInfo: vi.fn(async () => {
+        controller.abort(cancelled);
+        if (describeRejects)
+          throw new TypeError("_getDbObjectClass describe failed");
+        return {};
+      }),
+      break: vi.fn(async () => undefined),
+      rollback: vi.fn(async () => undefined),
+      commit: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const driver = new OracleDriver({
+      id: "oracle-readonly-native",
+      name: "Oracle",
+      type: "oracle",
+    } as ConnectionConfig);
+    (driver as unknown as { pool: unknown }).pool = {
+      getConnection: async () => connection,
+    };
+    await expect(
+      driver.query("SELECT 1 FROM dual", undefined, {
+        readOnly: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toBe(cancelled);
+    expect(connection.getStatementInfo).toHaveBeenCalledExactlyOnceWith(
+      "SELECT 1 FROM dual",
+    );
+    expect(
+      connection.execute.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => !sql.startsWith("ALTER SESSION")),
+    ).toEqual(["SET TRANSACTION READ ONLY"]);
+    expect(connection.break).toHaveBeenCalledOnce();
+    expect(connection.rollback).toHaveBeenCalledOnce();
+    expect(connection.commit).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledWith({ drop: true });
+  });
+
+  it.each([
+    "setup",
+    "shape",
+    "describe",
+  ] as const)("does not dispatch a pending Oracle SELECT when the deadline passes during %s, even without an abort", async (stage) => {
+    let now = 100;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const controller = new AbortController();
+    const connection = {
+      execute: vi.fn(async (sql: string) => {
+        if (stage === "setup" && sql === "SET TRANSACTION READ ONLY") now = 101;
+        return {};
+      }),
+      getStatementInfo: vi.fn(async (sql: string) => {
+        if (stage === "shape" || !sql.includes("WHERE 1 = 0")) now = 101;
+        return { metaData: [{ name: "ID", dbType: oracledb.DB_TYPE_NUMBER }] };
+      }),
+      rollback: vi.fn(async () => undefined),
+      commit: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const driver = new OracleDriver({
+      id: "oracle",
+      name: "Oracle",
+      type: "oracle",
+    });
+    (driver as unknown as { pool: unknown }).pool = {
+      getConnection: async () => connection,
+    };
+    try {
+      await expect(
+        driver.query("SELECT i.id FROM app.items i", undefined, {
+          readOnly: true,
+          deadline: 101,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("Oracle query deadline exceeded");
+      expect(controller.signal.aborted).toBe(false);
+      expect(connection.getStatementInfo).toHaveBeenCalledTimes(
+        stage === "setup" ? 0 : stage === "shape" ? 1 : 2,
+      );
+      expect(
+        connection.execute.mock.calls
+          .map(([sql]) => sql)
+          .filter((sql) => !sql.startsWith("ALTER SESSION")),
+      ).toEqual(["SET TRANSACTION READ ONLY"]);
+      expect(connection.rollback).toHaveBeenCalledOnce();
+      expect(connection.commit).not.toHaveBeenCalled();
+      expect(connection.close).toHaveBeenCalledWith({ drop: true });
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

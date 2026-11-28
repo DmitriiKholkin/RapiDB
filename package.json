@@ -833,17 +833,6 @@
           "description": "Disable requests for reviews and bug reports. Synced through Settings Sync when enabled; an observed opt-out is also remembered locally.",
           "scope": "application"
         },
-        "rapidb.feedbackPrompt.reviewStore": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "marketplace",
-            "openVsx"
-          ],
-          "default": "auto",
-          "description": "Store to open for reviews. Auto uses Marketplace for VS Code and Open VSX for other editors; override this for a custom gallery.",
-          "scope": "application"
-        },
         "rapidb.mcp.enabled": {
           "type": "boolean",
           "default": false,

@@ -11,8 +11,6 @@ import {
 import { applyHardCapToSqlQuery } from "./sqlHardCap";
 import { hasExecutableMysqlComment } from "./sqlStatementScan";
 
-export const MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE =
-  "[RapiDB] Read-only MSSQL queries require database-enforced read permissions; client-side SQL classification is not sufficient.";
 export const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
   "[RapiDB] MySQL/MariaDB executable comments are blocked because the server executes their contents. Remove the `/*!...*/` or `/*M!...*/` wrapper and run the intended statement explicitly.";
 
@@ -139,12 +137,6 @@ export function getQueryExecutionBlockReason(
     } catch {
       return "The Redis query could not be parsed.";
     }
-  }
-  if (
-    connection?.type === "mssql" &&
-    isQueryExecutionReadOnly(connectionManager, connectionId, options)
-  ) {
-    return MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE;
   }
   const fileAccessDialect =
     options.refuseServerFileAccess === true && connection

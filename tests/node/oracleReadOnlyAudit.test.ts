@@ -9,19 +9,15 @@ import {
 } from "../../src/extension/utils/readOnlyGuards";
 
 const reason =
-  "[RapiDB] Read-only Oracle query editor execution is blocked: autonomous transactions can commit writes even inside SET TRANSACTION READ ONLY. Use database-enforced read-only permissions with a regular connection to run queries.";
+  "[RapiDB] Read-only Oracle connections allow only one supported SELECT (including CTEs, joins and common built-in functions).";
 
 describe("Oracle read-only autonomous transaction boundary", () => {
   it.each([
     "SELECT audit_touch() FROM dual",
     'SELECT "APP"."AUDIT_TOUCH"() FROM dual',
-    "SELECT * FROM audit_view",
-    "SELECT * FROM seemingly_plain_table",
-    "SELECT 1 FROM dual",
-    "WITH src AS (SELECT 1 FROM dual) SELECT * FROM src",
     "SELECT seq.NEXTVAL FROM dual",
     "BEGIN audit_touch; END;",
-  ])("fails closed instead of classifying arbitrary Oracle SQL: %s", (sql) => {
+  ])("refuses direct calls, sequence advances and blocks: %s", (sql) => {
     expect(sqlReadOnlyQueryGuard(sql, "plsql")).toEqual({
       allowed: false,
       reason,
@@ -40,7 +36,7 @@ describe("Oracle read-only autonomous transaction boundary", () => {
       decideReadOnlyQueryExecution(
         manager as never,
         "oracle",
-        "SELECT 1 FROM dual",
+        "SELECT audit_touch() FROM dual",
       ),
     ).toEqual({ allowed: false, reason });
     expect(
@@ -52,18 +48,21 @@ describe("Oracle read-only autonomous transaction boundary", () => {
     ).toEqual({ allowed: true });
   });
 
-  it("publishes the fail-closed contract in Oracle driver capabilities", () => {
+  it("allows ordinary reads without claiming to know what objects do", () => {
     const driver = new OracleDriver({
       id: "oracle",
       name: "Oracle",
       type: "oracle",
     });
-    expect(
-      driver.getCapabilities().readOnlyQueryGuard?.("SELECT 1 FROM dual"),
-    ).toEqual({
-      allowed: false,
-      reason,
-    });
+    for (const sql of [
+      "SELECT 1 FROM dual",
+      "SELECT * FROM audit_view",
+      "WITH src AS (SELECT 1 FROM dual) SELECT * FROM src",
+    ]) {
+      expect(driver.getCapabilities().readOnlyQueryGuard?.(sql)).toEqual({
+        allowed: true,
+      });
+    }
   });
 
   it.each([

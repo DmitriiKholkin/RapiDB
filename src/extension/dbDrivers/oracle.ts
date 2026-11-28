@@ -14,7 +14,12 @@ import {
   isRawNumberToken,
   parseJsonPreservingRawNumbers,
 } from "../utils/jsonCanonical";
-import { ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE } from "../utils/readOnlyGuards";
+import {
+  bindOracleRead,
+  OracleReadBindingError,
+  quoteOracleReadName,
+} from "../utils/oracleReadBinding";
+import { singleReadOnlySelect } from "../utils/singleReadOnlySelect";
 import {
   oracleAlternativeQuoteEnd,
   type SqlCapToken,
@@ -1582,8 +1587,60 @@ const ORACLE_FILTER_DENYLIST = new Set([
 ]);
 interface OracleQueryOperation {
   requestToken?: number;
+  signal?: AbortSignal;
+  deadline?: number;
   connection?: oracledb.Connection;
   cancelled: boolean;
+}
+
+function checkOracleQueryOperation(operation: OracleQueryOperation): void {
+  operation.signal?.throwIfAborted();
+  if (operation.cancelled) throw new Error("Oracle query cancelled.");
+  if (operation.deadline !== undefined && Date.now() >= operation.deadline)
+    throw new Error("Oracle query deadline exceeded.");
+}
+
+interface OracleSelectDescription {
+  statementType?: number;
+  metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
+}
+
+// Unknown types fail closed. In particular, an Oracle named object type can
+// invoke its MAP or ORDER method implicitly in an otherwise ordinary SELECT.
+const ORACLE_READ_SCALAR_TYPES = new Set<oracledb.DbType>([
+  oracledb.DB_TYPE_CHAR,
+  oracledb.DB_TYPE_NCHAR,
+  oracledb.DB_TYPE_VARCHAR,
+  oracledb.DB_TYPE_NVARCHAR,
+  oracledb.DB_TYPE_NUMBER,
+  oracledb.DB_TYPE_BINARY_FLOAT,
+  oracledb.DB_TYPE_BINARY_DOUBLE,
+  oracledb.DB_TYPE_BOOLEAN,
+  oracledb.DB_TYPE_DATE,
+  oracledb.DB_TYPE_TIMESTAMP,
+  oracledb.DB_TYPE_TIMESTAMP_TZ,
+  oracledb.DB_TYPE_TIMESTAMP_LTZ,
+  oracledb.DB_TYPE_INTERVAL_DS,
+  oracledb.DB_TYPE_INTERVAL_YM,
+  oracledb.DB_TYPE_RAW,
+  oracledb.DB_TYPE_LONG,
+  oracledb.DB_TYPE_LONG_NVARCHAR,
+  oracledb.DB_TYPE_LONG_RAW,
+  oracledb.DB_TYPE_ROWID,
+  oracledb.DB_TYPE_UROWID,
+  oracledb.DB_TYPE_CLOB,
+  oracledb.DB_TYPE_NCLOB,
+  oracledb.DB_TYPE_BLOB,
+]);
+
+function oracleReadColumn({
+  name,
+  dbType,
+}: NonNullable<OracleSelectDescription["metaData"]>[number]) {
+  return {
+    name,
+    safeScalar: dbType !== undefined && ORACLE_READ_SCALAR_TYPES.has(dbType),
+  };
 }
 export class OracleDriver extends BaseDBDriver {
   override getCapabilities() {
@@ -1752,7 +1809,13 @@ export class OracleDriver extends BaseDBDriver {
     return ORACLE_ENTITY_MANIFEST;
   }
 
-  private async getConnection(): Promise<oracledb.Connection> {
+  private async getConnection(
+    operation?: OracleQueryOperation,
+  ): Promise<oracledb.Connection> {
+    const check = () => {
+      if (operation) checkOracleQueryOperation(operation);
+    };
+    check();
     const metadata = getMetadataContext();
     if (!this.pool) {
       throw new Error("[RapiDB] Oracle connection pool is not initialized.");
@@ -1776,16 +1839,29 @@ export class OracleDriver extends BaseDBDriver {
         },
       });
     }
-    connection.callTimeout = this.getDbOperationTimeoutMs();
+    if (operation) operation.connection = connection;
     try {
-      await connection.execute(
-        "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'",
-      );
-      await connection.execute(
-        "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
-      );
-    } catch {}
-    return connection;
+      check();
+      connection.callTimeout = this.getDbOperationTimeoutMs();
+      try {
+        await connection.execute(
+          "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'",
+        );
+        check();
+        await connection.execute(
+          "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
+        );
+      } catch {
+        // Ignore unsupported formatting, but not an expired operation.
+        check();
+      }
+      check();
+      return connection;
+    } catch (error) {
+      if (operation) operation.connection = undefined;
+      await connection.close({ drop: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   private async readStructuredConstraintKinds(
@@ -2854,12 +2930,16 @@ export class OracleDriver extends BaseDBDriver {
       return `-- Sequence DDL unavailable for "${schema}"."${sequenceName}": ${oracleErrorMessage(error)}`;
     }
   }
-  private async _consumeLob(lob: unknown): Promise<string | Buffer | null> {
+  private async _consumeLob(
+    lob: unknown,
+    checkCancellation?: () => void,
+  ): Promise<string | Buffer | null> {
     if (!lob) return null;
     if (!isOracleLobLike(lob)) {
       return typeof lob === "string" || Buffer.isBuffer(lob) ? lob : null;
     }
     try {
+      checkCancellation?.();
       if (typeof lob.getData === "function") {
         const data = await lob.getData();
         return data;
@@ -3119,20 +3199,89 @@ export class OracleDriver extends BaseDBDriver {
       await conn.close();
     }
   }
+
+  private async prepareReadOnlySelect(
+    conn: oracledb.Connection,
+    sql: string,
+    plan: NonNullable<
+      Extract<
+        ReturnType<typeof singleReadOnlySelect>,
+        { sql: string }
+      >["oracle"]
+    >,
+    operation: OracleQueryOperation,
+  ): ReturnType<typeof bindOracleRead> {
+    const check = () => checkOracleQueryOperation(operation);
+    try {
+      return await bindOracleRead(
+        sql,
+        plan.range,
+        plan.query,
+        async (table) => {
+          // Prepare only a RapiDB-generated shape query. Do not describe the
+          // user's SELECT until its expressions have been bound to columns.
+          const source = table.map(quoteOracleReadName).join(".");
+          const info = await this.describeSelect(
+            conn,
+            `SELECT * FROM ${source} WHERE 1 = 0`,
+            check,
+          );
+          if (!info.metaData?.length) throw new OracleReadBindingError();
+          return info.metaData.map(oracleReadColumn);
+        },
+        async (table, column, correlation) => {
+          const source = table.map(quoteOracleReadName).join(".");
+          const alias = quoteOracleReadName(correlation);
+          const field = quoteOracleReadName(column);
+          try {
+            // Describe a single generated reference, never the caller's
+            // expression. Unlike *, this also sees invisible columns.
+            const info = await this.describeSelect(
+              conn,
+              `SELECT ${alias}.${field} FROM ${source} ${alias} WHERE 1 = 0`,
+              check,
+            );
+            if (info.metaData?.length === 1 && info.metaData[0].name === column)
+              return oracleReadColumn(info.metaData[0]);
+            throw new OracleReadBindingError();
+          } catch (error) {
+            check();
+            if (
+              error instanceof Error &&
+              (error as oracledb.DBError).errorNum === 904 &&
+              error.message.includes(`${alias}.${field}`)
+            ) {
+              return undefined;
+            }
+            // Failure to rule out a column isn't proof of absence.
+            throw error;
+          }
+        },
+      );
+    } catch (error) {
+      if (error instanceof OracleReadBindingError)
+        throw markRequestRefusal(error);
+      throw error;
+    }
+  }
+
   async query(
     sql: string,
     params?: unknown[],
     operationContext?: QueryExecutionOptions,
   ): Promise<QueryResult> {
-    if (operationContext?.readOnly) {
-      throw new Error(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
-    }
+    const read = operationContext?.readOnly
+      ? singleReadOnlySelect(sql, "oracle")
+      : undefined;
+    if (read && "reason" in read) throw new Error(read.reason);
     const signal = operationContext?.signal;
     signal?.throwIfAborted();
     const limit = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
     const operation: OracleQueryOperation = {
       requestToken: operationContext?.requestToken,
+      signal,
+      deadline: operationContext?.deadline,
       cancelled: false,
     };
     const abort = () => {
@@ -3167,18 +3316,33 @@ export class OracleDriver extends BaseDBDriver {
     // SAVEPOINT, COMMIT, ROLLBACK) and leaves it open: RapiDB commits it.
     let controlsTransactions = false;
     try {
-      conn = await this.getConnection();
-      operation.connection = conn;
-      signal?.throwIfAborted();
+      conn = await this.getConnection(operation);
+      checkOracleQueryOperation(operation);
+      let preparedRead: Awaited<ReturnType<typeof bindOracleRead>> | undefined;
+      if (read) {
+        if (!read.oracle) throw new OracleReadBindingError();
+        // The same leased connection performs the describe, execution and
+        // fetch. Do not send the user's SQL if the transaction setup fails.
+        await conn.execute("SET TRANSACTION READ ONLY", [], {
+          autoCommit: false,
+        });
+        checkOracleQueryOperation(operation);
+        preparedRead = await this.prepareReadOnlySelect(
+          conn,
+          sql,
+          read.oracle,
+          operation,
+        );
+      }
       const statements =
-        params && params.length > 0 ? [sql] : splitOracleStatements(sql.trim());
+        preparedRead !== undefined
+          ? [preparedRead.sql]
+          : params && params.length > 0
+            ? [sql]
+            : splitOracleStatements(sql.trim());
       statementCount = statements.length;
       for (const stmt of statements) {
-        signal?.throwIfAborted();
-        if (operation.cancelled) {
-          throw new Error("Oracle query cancelled before execution completed.");
-        }
-        dispatched = true;
+        checkOracleQueryOperation(operation);
         let head: string | undefined;
         try {
           head = scanSqlForCap(stmt, "oracle")[0]?.text.toUpperCase();
@@ -3206,6 +3370,10 @@ export class OracleDriver extends BaseDBDriver {
           limit,
           operation,
           budget,
+          () => {
+            dispatched = true;
+          },
+          preparedRead?.displayNames,
         );
         completedStatements++;
         if (operationContext?.ownSession) {
@@ -3229,11 +3397,9 @@ export class OracleDriver extends BaseDBDriver {
           resultSets.push({ ...set, id: `result-${resultSets.length + 1}` });
         }
       }
-      signal?.throwIfAborted();
-      if (operation.cancelled) {
-        throw new Error("Oracle query cancelled before commit.");
-      }
-      await conn.commit();
+      checkOracleQueryOperation(operation);
+      if (read) await conn.rollback();
+      else await conn.commit();
       const committedOpenTransaction =
         operationContext?.ownSession === true &&
         controlsTransactions &&
@@ -3390,9 +3556,10 @@ export class OracleDriver extends BaseDBDriver {
     } finally {
       signal?.removeEventListener("abort", abort);
       this.activeQueryOperations.delete(operation);
-      const closing = changesOracleSessionState(sql)
-        ? conn?.close({ drop: true })
-        : conn?.close();
+      const closing =
+        read || changesOracleSessionState(sql)
+          ? conn?.close({ drop: true })
+          : conn?.close();
       await closing?.catch((error: unknown) => {
         if (!failed) throw error;
       });
@@ -3422,78 +3589,111 @@ export class OracleDriver extends BaseDBDriver {
     }
     return undefined;
   }
-  private async _buildTemporalQueryProjection(
+  /**
+   * Describe only a known SELECT. Thin mode can fail trying to materialize
+   * object-type metadata; the parse-only fallback needs only names and types.
+   */
+  private async describeSelect(
     conn: oracledb.Connection,
     sql: string,
-  ): Promise<OracleTemporalQueryProjection | undefined> {
-    const candidateKeyword = oracleSelectCandidateKeyword(sql);
-    if (!candidateKeyword) return undefined;
-
+    checkCancellation?: () => void,
+  ): Promise<OracleSelectDescription> {
+    checkCancellation?.();
     try {
-      let statementInfo: {
-        statementType?: number;
-        metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
-      };
-      try {
-        statementInfo = await conn.getStatementInfo(sql);
-      } catch (error) {
-        if (
-          !(error instanceof TypeError) ||
-          !error.message.includes("_getDbObjectClass")
-        )
-          throw error;
-        const result = await conn.execute<{ columns: oracledb.Lob }>(
-          `
+      const info = await conn.getStatementInfo(sql);
+      checkCancellation?.();
+      return info;
+    } catch (error) {
+      checkCancellation?.();
+      if (
+        !(error instanceof TypeError) ||
+        !error.message.includes("_getDbObjectClass")
+      )
+        throw error;
+    }
+    const result = await conn.execute<{ columns: oracledb.Lob }>(
+      `
 DECLARE
   cursor_id INTEGER;
   column_count INTEGER;
-  descriptors DBMS_SQL.DESC_TAB3;
-  entries JSON_ARRAY_T := JSON_ARRAY_T();
-  entry JSON_OBJECT_T;
+  descriptors SYS.DBMS_SQL.DESC_TAB3;
+  entries SYS.JSON_ARRAY_T := SYS.JSON_ARRAY_T();
+  entry SYS.JSON_OBJECT_T;
 BEGIN
-  cursor_id := DBMS_SQL.OPEN_CURSOR;
-  DBMS_SQL.PARSE(cursor_id, :sql_text, DBMS_SQL.NATIVE);
-  DBMS_SQL.DESCRIBE_COLUMNS3(cursor_id, column_count, descriptors);
+  cursor_id := SYS.DBMS_SQL.OPEN_CURSOR;
+  SYS.DBMS_SQL.PARSE(cursor_id, :sql_text, SYS.DBMS_SQL.NATIVE);
+  SYS.DBMS_SQL.DESCRIBE_COLUMNS3(cursor_id, column_count, descriptors);
   FOR i IN 1..column_count LOOP
-    entry := JSON_OBJECT_T();
+    entry := SYS.JSON_OBJECT_T();
     entry.put('name', descriptors(i).col_name);
     entry.put('type', descriptors(i).col_type);
     entries.append(entry);
   END LOOP;
   :columns := entries.to_clob();
-  DBMS_SQL.CLOSE_CURSOR(cursor_id);
+  SYS.DBMS_SQL.CLOSE_CURSOR(cursor_id);
 EXCEPTION WHEN OTHERS THEN
-  IF DBMS_SQL.IS_OPEN(cursor_id) THEN DBMS_SQL.CLOSE_CURSOR(cursor_id); END IF;
+  IF SYS.DBMS_SQL.IS_OPEN(cursor_id) THEN SYS.DBMS_SQL.CLOSE_CURSOR(cursor_id); END IF;
   RAISE;
 END;`,
-          {
-            sql_text: { dir: oracledb.BIND_IN, type: oracledb.CLOB, val: sql },
-            columns: { dir: oracledb.BIND_OUT, type: oracledb.CLOB },
-          },
-        );
-        const text = await this._consumeLob(result.outBinds?.columns);
-        if (typeof text !== "string") return undefined;
-        const described = JSON.parse(text) as Array<{
-          name: string;
-          type: number;
-        }>;
-        const types = new Map<number, oracledb.DbType>([
-          [12, oracledb.DB_TYPE_DATE],
-          [180, oracledb.DB_TYPE_TIMESTAMP],
-          [181, oracledb.DB_TYPE_TIMESTAMP_TZ],
-          [231, oracledb.DB_TYPE_TIMESTAMP_LTZ],
-          [109, oracledb.DB_TYPE_OBJECT],
-          [112, oracledb.DB_TYPE_CLOB],
-          [113, oracledb.DB_TYPE_BLOB],
-        ]);
-        statementInfo = {
-          statementType: oracledb.STMT_TYPE_SELECT,
-          metaData: described.map((column) => ({
-            name: column.name,
-            dbType: types.get(column.type),
-          })) as oracledb.Metadata<unknown>[],
-        };
-      }
+      {
+        sql_text: { dir: oracledb.BIND_IN, type: oracledb.CLOB, val: sql },
+        columns: { dir: oracledb.BIND_OUT, type: oracledb.CLOB },
+      },
+    );
+    const text = await this._consumeLob(
+      result.outBinds?.columns,
+      checkCancellation,
+    );
+    checkCancellation?.();
+    if (typeof text !== "string") return {};
+    const described = JSON.parse(text) as Array<{ name: string; type: number }>;
+    // DESCRIBE_COLUMNS3 returns Oracle's SQL type codes, not the driver's
+    // DbType IDs. Keep scalar types available even if one sibling column
+    // needed the object metadata fallback.
+    const types = new Map<number, oracledb.DbType>([
+      [1, oracledb.DB_TYPE_VARCHAR],
+      [2, oracledb.DB_TYPE_NUMBER],
+      [8, oracledb.DB_TYPE_LONG],
+      [11, oracledb.DB_TYPE_ROWID],
+      [12, oracledb.DB_TYPE_DATE],
+      [23, oracledb.DB_TYPE_RAW],
+      [24, oracledb.DB_TYPE_LONG_RAW],
+      [96, oracledb.DB_TYPE_CHAR],
+      [100, oracledb.DB_TYPE_BINARY_FLOAT],
+      [101, oracledb.DB_TYPE_BINARY_DOUBLE],
+      [180, oracledb.DB_TYPE_TIMESTAMP],
+      [181, oracledb.DB_TYPE_TIMESTAMP_TZ],
+      [182, oracledb.DB_TYPE_INTERVAL_YM],
+      [183, oracledb.DB_TYPE_INTERVAL_DS],
+      [208, oracledb.DB_TYPE_UROWID],
+      [231, oracledb.DB_TYPE_TIMESTAMP_LTZ],
+      [109, oracledb.DB_TYPE_OBJECT],
+      [112, oracledb.DB_TYPE_CLOB],
+      [113, oracledb.DB_TYPE_BLOB],
+    ]);
+    return {
+      statementType: oracledb.STMT_TYPE_SELECT,
+      metaData: described.map(({ name, type }) => ({
+        name,
+        dbType: types.get(type),
+      })),
+    };
+  }
+
+  private async _buildTemporalQueryProjection(
+    conn: oracledb.Connection,
+    sql: string,
+    checkCancellation?: () => void,
+  ): Promise<OracleTemporalQueryProjection | undefined> {
+    const candidateKeyword = oracleSelectCandidateKeyword(sql);
+    if (!candidateKeyword) return undefined;
+
+    try {
+      const statementInfo = await this.describeSelect(
+        conn,
+        sql,
+        checkCancellation,
+      );
       const columns = statementInfo.metaData ?? [];
       if (
         (statementInfo.statementType !== oracledb.STMT_TYPE_SELECT &&
@@ -3552,7 +3752,7 @@ END;`,
         const value = `${outerAlias}."${column.name.replace(/"/g, '""')}"`;
         const flagIndex = selectList.length;
         selectList.push(
-          `CASE WHEN ${value} IS NOT NULL AND DBMS_LOB.GETLENGTH(${value}) = 0 THEN 1 END AS "__RAPIDB_Q_COL_${flagIndex}"`,
+          `CASE WHEN ${value} IS NOT NULL AND SYS.DBMS_LOB.GETLENGTH(${value}) = 0 THEN 1 END AS "__RAPIDB_Q_COL_${flagIndex}"`,
         );
         emptyLobFlags.set(index, {
           flagIndex,
@@ -3565,7 +3765,11 @@ END;`,
         `FROM (${sql}\n) ${innerAlias}) ${outerAlias} ` +
         `ORDER BY ${outerAlias}.${rowOrderAlias}`;
 
-      const projectedInfo = await conn.getStatementInfo(projectedSql);
+      const projectedInfo = await this.describeSelect(
+        conn,
+        projectedSql,
+        checkCancellation,
+      );
       const projectedColumns = projectedInfo.metaData ?? [];
       if (
         projectedInfo.statementType !== oracledb.STMT_TYPE_SELECT ||
@@ -3584,6 +3788,7 @@ END;`,
         emptyLobFlags,
       };
     } catch {
+      checkCancellation?.();
       return undefined;
     }
   }
@@ -3599,7 +3804,11 @@ END;`,
       columns: ORACLE_MAX_RETAINED_RESULT_COLUMNS,
       sets: ORACLE_MAX_RETAINED_RESULT_SETS,
     },
+    onDispatch?: () => void,
+    displayNames?: readonly (string | undefined)[],
   ): Promise<QueryResult> {
+    const checkCancellation = () => checkOracleQueryOperation(operation);
+    checkCancellation();
     let finalSql = sql;
     let binds: unknown[] = [];
     if (params && params.length > 0) {
@@ -3610,6 +3819,7 @@ END;`,
     const temporalProjection = await this._buildTemporalQueryProjection(
       conn,
       finalSql,
+      checkCancellation,
     );
     const columnNames = new WeakMap<object, string>();
     const options: oracledb.ExecuteOptions = {
@@ -3627,6 +3837,8 @@ END;`,
         return this._fetchTypeHandler(metadata);
       },
     };
+    checkCancellation();
+    onDispatch?.();
     const res = await conn.execute(
       temporalProjection?.sql ?? finalSql,
       binds,
@@ -3652,6 +3864,7 @@ END;`,
     let resultSetsTruncated = false;
     let closeError: unknown;
     try {
+      checkCancellation();
       for (const cursor of cursors) {
         const lobProjection =
           temporalProjection &&
@@ -3673,11 +3886,9 @@ END;`,
           retain ? budget.rows : 0,
         );
         while (true) {
-          if (operation.cancelled)
-            throw new Error("Oracle query cancelled during fetch.");
+          checkCancellation();
           const batch = await cursor.getRows(100);
-          if (operation.cancelled)
-            throw new Error("Oracle query cancelled during fetch.");
+          checkCancellation();
           if (batch.length === 0) break;
           for (const row of batch) {
             if (collected.rows.length < collected.limit) {
@@ -3702,7 +3913,13 @@ END;`,
         resultSets.push({
           id: `result-${resultSets.length + 1}`,
           columns: metadata.map(
-            (column) => columnNames.get(column) ?? column.name,
+            (column, index) =>
+              (cursor === res.resultSet &&
+              displayNames?.length === metadata.length
+                ? displayNames[index]
+                : undefined) ??
+              columnNames.get(column) ??
+              column.name,
           ),
           columnMeta: metadata.map((column) =>
             temporalProjection?.datetimeColumns.has(column.name)
@@ -3724,6 +3941,7 @@ END;`,
       }
     }
     if (closeError) throw closeError;
+    checkCancellation();
     if (isOracleCompilationWarning(res.warning)) {
       await this._assertCompiledWithoutErrors(
         conn,

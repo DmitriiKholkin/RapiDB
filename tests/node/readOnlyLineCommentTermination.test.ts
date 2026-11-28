@@ -72,17 +72,23 @@ describe("read-only line comment termination", () => {
   });
 
   it("keeps CRLF-terminated comments readable for every dialect", () => {
-    for (const dialect of [
-      "mysql",
-      "sqlite",
-      "postgresql",
-      "transactsql",
-      "sql",
-    ] as const) {
+    for (const dialect of ["mysql", "sqlite", "postgresql", "sql"] as const) {
       expect(
         sqlReadOnlyQueryGuard("SELECT 1 -- note\r\nSELECT 2", dialect),
       ).toEqual({ allowed: true });
     }
+  });
+
+  it.each([
+    "transactsql",
+    "plsql",
+  ] as const)("keeps CRLF comments readable without allowing extra %s statements", (dialect) => {
+    expect(
+      sqlReadOnlyQueryGuard("SELECT 1 -- note\r\nFROM t", dialect),
+    ).toEqual({ allowed: true });
+    expect(
+      sqlReadOnlyQueryGuard("SELECT 1 -- note\r\nSELECT 2", dialect).allowed,
+    ).toBe(false);
   });
 
   it("rejects generic SQL comment forms whose meaning depends on the backend", () => {

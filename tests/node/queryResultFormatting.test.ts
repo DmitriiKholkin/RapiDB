@@ -399,6 +399,41 @@ describe("formatQueryResult", () => {
     ]);
   });
 
+  it("qualifies the system package in Oracle empty LOB projections", async () => {
+    const driver = new OracleDriver({
+      id: "oracle-lob",
+      name: "Oracle",
+      type: "oracle",
+    });
+    const connection = {
+      getStatementInfo: vi
+        .fn()
+        .mockResolvedValueOnce({
+          statementType: oracledb.STMT_TYPE_SELECT,
+          metaData: [{ name: "DOC", dbType: oracledb.DB_TYPE_CLOB }],
+        })
+        .mockResolvedValueOnce({
+          statementType: oracledb.STMT_TYPE_SELECT,
+          metaData: [
+            { name: "__RAPIDB_Q_COL_0" },
+            { name: "__RAPIDB_Q_COL_1" },
+          ],
+        }),
+    };
+    const projection = await (
+      driver as unknown as {
+        _buildTemporalQueryProjection(
+          connection: unknown,
+          sql: string,
+        ): Promise<{ sql: string } | undefined>;
+      }
+    )._buildTemporalQueryProjection(connection, "SELECT doc FROM t");
+    expect(projection?.sql).toContain("SYS.DBMS_LOB.GETLENGTH(");
+    expect(connection.getStatementInfo).toHaveBeenLastCalledWith(
+      projection?.sql,
+    );
+  });
+
   it("keeps datetime-looking text verbatim outside temporal columns", () => {
     const formatted = formatQueryResult(
       {

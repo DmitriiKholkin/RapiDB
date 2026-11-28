@@ -562,7 +562,7 @@ describe("ConnectionFormView", () => {
   it.each([
     "SQL Server",
     "Oracle",
-  ])("explains the read-only %s editor exception without disabling browsing", async (databaseType) => {
+  ])("explains the read-only %s editor safeguard using the existing toggle", async (databaseType) => {
     const user = userEvent.setup();
     render(<ConnectionFormView existing={null} />);
 
@@ -573,23 +573,10 @@ describe("ConnectionFormView", () => {
     const toggle = screen.getByRole("switch", {
       name: /open connection as read-only/i,
     });
-    const hint = screen.getByText(
-      /blocks table edits and query editor execution/i,
-    );
+    const hint = screen.getByText(/allows one supported SELECT at a time/i);
     expect(toggle.getAttribute("aria-describedby")).toBe(
       hint.getAttribute("id"),
     );
-    expect(hint.textContent).toContain(
-      `query editor execution for ${databaseType}`,
-    );
-    expect(hint.textContent).toContain(
-      "Table data and schema browsing remain available",
-    );
-    expect(hint.textContent).toContain(
-      "database-enforced read-only permissions",
-    );
-    expect(hint.textContent).toContain("restrictions on executable routines");
-    expect(hint.textContent).toContain("with a regular connection");
     expect(hint.textContent).toContain("does not replace database permissions");
     expect(hint.textContent).toContain(
       "may have side effects even during reads",
@@ -597,7 +584,11 @@ describe("ConnectionFormView", () => {
     expect(hint.textContent).not.toContain("Only read queries can be executed");
     if (databaseType === "Oracle") {
       expect(hint.textContent).toContain(
-        "Autonomous transactions can commit writes despite SET TRANSACTION READ ONLY and caller rollback",
+        "Autonomous transactions can still commit writes",
+      );
+    } else {
+      expect(hint.textContent).toContain(
+        "SQL Server does not enforce a read-only transaction",
       );
     }
 
@@ -628,15 +619,15 @@ describe("ConnectionFormView", () => {
     render(<ConnectionFormView existing={null} />);
     await user.click(screen.getByRole("button", { name: /oracle/i }));
     expect(
-      screen.getByText(/Autonomous transactions can commit writes/i),
+      screen.getByText(/Autonomous transactions can still commit writes/i),
     ).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: /postgresql/i }));
     expect(
-      screen.queryByText(/Autonomous transactions can commit writes/i),
+      screen.queryByText(/Autonomous transactions can still commit writes/i),
     ).toBeNull();
     expect(
-      screen.queryByText(/blocks table edits and query editor execution/i),
+      screen.queryByText(/allows one supported SELECT at a time/i),
     ).toBeNull();
     expect(
       screen.getByText(/limits query editor execution to read operations/i),

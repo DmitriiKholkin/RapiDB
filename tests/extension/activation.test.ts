@@ -77,6 +77,7 @@ describe("extension activation", () => {
     vscodeState = vscodeMock.state;
     vscodeState.getConfiguration.mockReturnValue({
       get: vi.fn((_section: string, fallback?: unknown) => fallback),
+      inspect: vi.fn(),
       update: vi.fn(),
     });
     vi.doMock("vscode", () => vscodeMock.module);
@@ -303,6 +304,38 @@ describe("extension activation", () => {
     await vi.waitFor(() =>
       expect(vscodeState.showInformationMessage).toHaveBeenCalledOnce(),
     );
+  });
+
+  it.each([
+    { globalValue: "openVsx", removed: true },
+    { globalValue: null, removed: true },
+    { workspaceValue: "openVsx", removed: false },
+    { removed: false },
+  ])("cleans up only an obsolete user review store setting: %j", async ({
+    removed,
+    ...values
+  }) => {
+    const extension = await import("../../src/extension/extension");
+    const update = vi.fn();
+    vscodeState.getConfiguration.mockReturnValue({
+      get: vi.fn((_section: string, fallback?: unknown) => fallback),
+      inspect: vi.fn((key: string) =>
+        key === "feedbackPrompt.reviewStore" ? values : undefined,
+      ),
+      update,
+    });
+
+    extension.activate({ subscriptions: [] } as never);
+
+    if (removed) {
+      expect(update).toHaveBeenCalledExactlyOnceWith(
+        "feedbackPrompt.reviewStore",
+        undefined,
+        1,
+      );
+    } else {
+      expect(update).not.toHaveBeenCalled();
+    }
   });
 
   it("logs feedback persistence errors without breaking activation", async () => {

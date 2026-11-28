@@ -209,11 +209,10 @@ describe("readonly query guards", () => {
     );
 
     expect(mssqlGuard("select 1")).toEqual({ allowed: true });
-    expect(mssqlGuard("values (1), (2)")).toEqual({ allowed: true });
+    expect(mssqlGuard("values (1), (2)").allowed).toBe(false);
     expect(mssqlGuard("exec sp_help users")).toEqual({
       allowed: false,
-      reason:
-        "[RapiDB] Read-only SQL connections allow only read-only queries.",
+      reason: expect.stringContaining("Read-only SQL Server connections"),
     });
 
     const oracleDriver = new OracleDriver({
@@ -231,29 +230,33 @@ describe("readonly query guards", () => {
     );
 
     for (const sql of [
-      "select 1 from dual",
       "select audit_touch() from dual",
       "select orders_seq.NEXTVAL from dual",
       "select app.orders_seq.nextval from dual",
       'select "app" . "orders seq" /* gap */ . "NEXTVAL" from dual',
       "select app /* owner */ . orders_seq . /* sequence */ NEXTVAL from dual",
       "select nextval, orders_seq_nextval, orders_seq.nextvalue from dual",
-      "select 'orders_seq.NEXTVAL' from dual",
-      "select q'[orders_seq.NEXTVAL]' from dual",
-      "select 1 from dual /* orders_seq.NEXTVAL */",
-      'select "NEXTVAL" from dual',
       'select "orders_seq"."nextval" from dual',
-      "select q'[an apostrophe's; DELETE FROM t]' as example from dual",
       "select q'[unterminated",
-      "with src as (select 1 from dual) select * from src",
       "explain plan for select 1 from dual",
     ]) {
       expect(oracleGuard(sql), sql).toEqual({
         allowed: false,
         reason: expect.stringContaining(
-          "Read-only Oracle query editor execution is blocked",
+          "Read-only Oracle connections allow only one supported SELECT",
         ),
       });
+    }
+    for (const sql of [
+      "select 1 from dual",
+      "with src as (select 1 from dual) select * from src",
+      "select 'orders_seq.NEXTVAL' from dual",
+      "select q'[orders_seq.NEXTVAL]' from dual",
+      "select 1 from dual /* orders_seq.NEXTVAL */",
+      'select "NEXTVAL" from dual',
+      "select q'[an apostrophe's; DELETE FROM t]' as example from dual",
+    ]) {
+      expect(oracleGuard(sql), sql).toEqual({ allowed: true });
     }
   });
 

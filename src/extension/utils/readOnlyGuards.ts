@@ -6,6 +6,7 @@ import type {
   ReadOnlyQueryGuard,
 } from "../dbDrivers/types";
 import { splitMySQLScript } from "./mysqlScriptSplit";
+import { singleReadOnlySelect } from "./singleReadOnlySelect";
 import { splitSQLiteScript } from "./sqliteScriptSplit";
 import {
   hasPostgresDollarQuoteTag,
@@ -20,9 +21,6 @@ const ALLOWED_READ_ONLY_QUERY: ReadOnlyQueryDecision = { allowed: true };
 
 const SQL_READ_ONLY_QUERY_REASON =
   "[RapiDB] Read-only SQL connections allow only read-only queries.";
-
-export const ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE =
-  "[RapiDB] Read-only Oracle query editor execution is blocked: autonomous transactions can commit writes even inside SET TRANSACTION READ ONLY. Use database-enforced read-only permissions with a regular connection to run queries.";
 
 const EXECUTABLE_MYSQL_COMMENT_SENTINEL =
   "\u0000__rapidb-executable-comment__\u0000";
@@ -692,9 +690,12 @@ export function decideReadOnlyQueryExecution(
     return allowReadOnlyQuery();
   }
 
-  if (connectionManager.getConnection?.(connectionId)?.type === "oracle") {
-    return denyReadOnlyQuery(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
-  }
+  const type = connectionManager.getConnection?.(connectionId)?.type;
+  if (type === "mssql" || type === "oracle")
+    return sqlReadOnlyQueryGuard(
+      queryText,
+      type === "mssql" ? "transactsql" : "plsql",
+    );
 
   return resolveReadOnlyQueryGuard(connectionManager, connectionId)(queryText);
 }
@@ -703,8 +704,14 @@ export function sqlReadOnlyQueryGuard(
   queryText: string,
   dialect: QueryEditorSqlDialect = "sql",
 ): ReadOnlyQueryDecision {
-  if (dialect === "plsql") {
-    return denyReadOnlyQuery(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
+  if (dialect === "transactsql" || dialect === "plsql") {
+    const result = singleReadOnlySelect(
+      queryText,
+      dialect === "transactsql" ? "mssql" : "oracle",
+    );
+    return "reason" in result
+      ? denyReadOnlyQuery(result.reason)
+      : allowReadOnlyQuery();
   }
   const statements = readOnlyClassifiedStatements(queryText, dialect);
   if (

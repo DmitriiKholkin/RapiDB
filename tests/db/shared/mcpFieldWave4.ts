@@ -1,6 +1,7 @@
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { StoredConnectionConfig } from "../../../src/extension/connectionManagerModels";
+import { MSSQLDriver } from "../../../src/extension/dbDrivers/mssql";
 import { setMcpWriteConfirmation } from "../../../src/extension/mcp/mcpWriteConfirmation";
 import { createProjectTempDir } from "../../runtime/tempDirectories";
 import type { NativeSql, SqlEngineId } from "./mcpNativeSql";
@@ -26,8 +27,11 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
     let stack: McpStack;
     let writable: StoredConnectionConfig;
     let readOnly: StoredConnectionConfig;
+    let appReadOnly: StoredConnectionConfig;
     const tables = WRITE_TABLES[engine];
     const probe = () => profile.qualified("mcp_m_probe");
+    const invisibleProbe = () => profile.qualified("mcp_m_invisible");
+    const objectProbe = () => profile.qualified("mcp_m_object");
     const read = (args: Record<string, unknown>, id = writable.id) =>
       stack.call("read_table", {
         connectionId: id,
@@ -62,9 +66,28 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
         name: `Wave4 read ${engine}`,
         mcpAccess: "readOnly",
       };
+      appReadOnly = {
+        ...writable,
+        id: `${profile.exposed.id}-m-app-readonly`,
+        readOnly: true,
+      };
       await native.exec(tables.drop(probe()));
       await native.exec(tables.create(probe()));
-      stack = await startMcpStack([writable, readOnly]);
+      if (engine === "oracle") {
+        await native.exec(tables.drop(invisibleProbe()));
+        await native.exec(
+          `CREATE TABLE ${invisibleProbe()} (visible_id NUMBER, id NUMBER INVISIBLE)`,
+        );
+        await native.exec(
+          `INSERT INTO ${invisibleProbe()} (visible_id, id) VALUES (10, 42)`,
+        );
+        await native.exec(tables.drop(objectProbe()));
+        await native.exec(
+          `CREATE TABLE ${objectProbe()} (id NUMBER(10,0), shape MDSYS.SDO_GEOMETRY)`,
+        );
+        await native.exec(`INSERT INTO ${objectProbe()} (id) VALUES (17)`);
+      }
+      stack = await startMcpStack([writable, readOnly, appReadOnly]);
       setMcpWriteConfirmation(async () => true);
     }, 300_000);
 
@@ -72,6 +95,12 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
       setMcpWriteConfirmation(undefined);
       await stack?.dispose();
       if (native) {
+        if (engine === "oracle") {
+          await native
+            .exec(tables.drop(invisibleProbe()))
+            .catch(() => undefined);
+          await native.exec(tables.drop(objectProbe())).catch(() => undefined);
+        }
         await native.exec(tables.drop(probe())).catch(() => undefined);
         await native.close();
       }
@@ -125,9 +154,7 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
     it("refuses a read that calls only built-in functions, and points to the read tools on a connection without writes too (findings 4 and 15)", async () => {
       const statement = BUILT_IN_READ[engine];
       const pointer =
-        engine === "mssql" || engine === "oracle"
-          ? `Read data with read_table (run_query is not available for ${engine === "mssql" ? "SQL Server" : "Oracle"} in MCP). Nothing ran.`
-          : "run it with run_query (or read rows with read_table). Nothing ran.";
+        "run it with run_query (or read rows with read_table). Nothing ran.";
       const refused = await write(statement);
       expect(refused.data.error).toContain(
         "execute_write runs only writes, and this statement only reads",
@@ -137,13 +164,13 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
 
       const noWrites = await write(statement, readOnly.id);
       expect(noWrites.data.error).toBe(
-        `Connection "${readOnly.name}" is not enabled for MCP writes. This statement only reads${engine === "mssql" || engine === "oracle" ? ". " : ": "}${pointer}`,
+        `Connection "${readOnly.name}" is not enabled for MCP writes. This statement only reads: ${pointer}`,
       );
     });
 
     it("lists whether run_query and writes are available (description gaps)", async () => {
       const listed = await stack.call("list_connections");
-      const runQuery = engine !== "mssql" && engine !== "oracle";
+      const runQuery = true;
       expect(listed.data.connections).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -156,9 +183,276 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
             runQuery,
             writes: false,
           }),
+          expect.objectContaining({
+            id: appReadOnly.id,
+            runQuery,
+            writes: false,
+          }),
         ]),
       );
     });
+
+    if (engine === "mssql" || engine === "oracle") {
+      it("keeps run_query read-only in all access modes and refuses writes on app read-only profiles", async () => {
+        for (const config of [writable, readOnly, appReadOnly]) {
+          const result = await stack.call("run_query", {
+            connectionId: config.id,
+            query: `SELECT COUNT(*) FROM ${profile.qualified("fixture_rows")}`,
+          });
+          expect(result.isError, result.text).toBe(false);
+          const refused = await stack.call("run_query", {
+            connectionId: config.id,
+            query: `DELETE FROM ${probe()}`,
+          });
+          expect(refused.data.error).toContain("only");
+        }
+        const refused = await write(`DELETE FROM ${probe()}`, appReadOnly.id);
+        expect(refused.data.error).toContain("is not enabled for MCP writes");
+        expect(refused.data).not.toHaveProperty("outcome");
+      });
+    }
+
+    if (engine === "mssql") {
+      it("lets SQL Server resolve differently cased CTEs before qualifying physical tables", async () => {
+        const name = "mcp_m_cte_case";
+        const table = `[dbo].[${name}]`;
+        const query = `WITH ${name} AS (SELECT 17 AS id) SELECT id FROM [MCP_M_CTE_CASE]`;
+        for (const withCollision of [false, true]) {
+          if (withCollision) {
+            await native.exec(`CREATE TABLE ${table} (id INT)`);
+            await native.exec(`INSERT INTO ${table} VALUES (99)`);
+          }
+          try {
+            expect(await native.rows(query)).toEqual([{ id: 17 }]);
+            const read = await stack.call("run_query", {
+              connectionId: readOnly.id,
+              query,
+            });
+            expect(read.isError, read.text).toBe(false);
+            expect(read.data.rows).toEqual([[17]]);
+            if (withCollision) {
+              const explicit = await stack.call("run_query", {
+                connectionId: readOnly.id,
+                query: `WITH ${name} AS (SELECT 17 AS id) SELECT id FROM ${table}`,
+              });
+              expect(explicit.isError, explicit.text).toBe(false);
+              expect(explicit.data.rows).toEqual([[99]]);
+            }
+          } finally {
+            if (withCollision) await native.exec(`DROP TABLE ${table}`);
+          }
+        }
+      });
+
+      it("keeps a table pinned against concurrent DDL from verification until the read finishes", async () => {
+        const table = profile.qualified("mcp_m_locked");
+        await native.exec(tables.drop(table));
+        await native.exec(`CREATE TABLE ${table} (id INT)`);
+        type Pin = (
+          session: unknown,
+          sql: string,
+          sources: unknown,
+        ) => Promise<string>;
+        const driver = MSSQLDriver.prototype as unknown as {
+          pinReadOnlySources: Pin;
+        };
+        const pin = driver.pinReadOnlySources;
+        const alter = `ALTER TABLE ${table} ADD another_id INT`;
+        let concurrentError: string | null | undefined;
+        const spy = vi
+          .spyOn(driver, "pinReadOnlySources")
+          .mockImplementationOnce(async function (
+            this: MSSQLDriver,
+            session,
+            sql,
+            sources,
+          ) {
+            const pinned = await pin.call(this, session, sql, sources);
+            concurrentError = await native.tryExec(`
+              SET LOCK_TIMEOUT 100;
+              BEGIN TRY
+                ${alter};
+                SET LOCK_TIMEOUT -1;
+              END TRY
+              BEGIN CATCH
+                SET LOCK_TIMEOUT -1;
+                THROW;
+              END CATCH;
+            `);
+            return pinned;
+          });
+        try {
+          const read = await stack.call("run_query", {
+            connectionId: readOnly.id,
+            query: `SELECT id FROM ${table}`,
+          });
+          expect(read.isError, read.text).toBe(false);
+          expect(concurrentError).toMatch(/lock request time out/i);
+          // The table was empty: the lock probe still held a table lock.
+          await native.exec(alter);
+        } finally {
+          spy.mockRestore();
+          await native.exec(tables.drop(table));
+        }
+      });
+
+      it("refuses CLR-typed sources even when the read uses unqualified columns", async () => {
+        const table = profile.qualified("mcp_m_clr");
+        await native.exec(tables.drop(table));
+        await native.exec(`CREATE TABLE ${table} (id INT, shape geometry)`);
+        try {
+          await native.exec(`INSERT INTO ${table} (id) VALUES (17)`);
+          for (const query of [
+            `SELECT t.id FROM ${table} t`,
+            `SELECT id FROM ${table}`,
+          ]) {
+            const refused = await stack.call("run_query", {
+              connectionId: readOnly.id,
+              query,
+            });
+            expect(refused.isError).toBe(true);
+            expect(refused.data.error).toContain(
+              "column types can be verified",
+            );
+          }
+          const allowed = await stack.call("run_query", {
+            connectionId: readOnly.id,
+            query: `SELECT id FROM ${profile.qualified("fixture_rows")} WHERE id = 1`,
+          });
+          expect(allowed.isError, allowed.text).toBe(false);
+          expect(allowed.data.rows).toEqual([[1]]);
+        } finally {
+          await native.exec(tables.drop(table));
+        }
+      });
+    }
+
+    if (engine === "oracle") {
+      it("reads and sorts binary floating-point literals with a real output alias", async () => {
+        const reply = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query: `
+            WITH inputs (id) AS (
+              SELECT 1 FROM dual UNION ALL SELECT 2 FROM dual
+            )
+            SELECT id * 1d + 2F AS weight FROM inputs ORDER BY weight DESC
+          `,
+        });
+        expect(reply.isError, reply.text).toBe(false);
+        expect(reply.data.columns).toEqual(["WEIGHT"]);
+        expect(reply.data.rows).toEqual([["4"], ["3"]]);
+      });
+
+      it("keeps native top-N sort order when a source has a column named EXPR_1", async () => {
+        const query = `
+          WITH input (expr_1, price) AS (
+            SELECT 1, 10 FROM dual UNION ALL SELECT 2, 2 FROM dual
+          )
+          SELECT price * 2 FROM input ORDER BY expr_1 FETCH FIRST 1 ROW ONLY
+        `;
+        expect(Object.values((await native.rows(query))[0] ?? {})).toEqual([
+          20,
+        ]);
+        const reply = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query,
+        });
+        expect(reply.isError, reply.text).toBe(false);
+        expect(reply.data.rows).toEqual([["20"]]);
+        expect(reply.data.columns).toEqual(["price * 2"]);
+        const repeated = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query,
+        });
+        expect(repeated.data.columns).toEqual(reply.data.columns);
+      });
+
+      it("honors an invisible inner column, and falls back only when the name is absent", async () => {
+        const query = `
+          SELECT o.id, (SELECT id FROM ${invisibleProbe()} i) AS inner_id,
+                 (SELECT id FROM dual) AS outer_id
+          FROM ${profile.qualified("fixture_rows")} o WHERE o.id = 1
+        `;
+        expect(await native.rows(query)).toEqual([
+          { id: 1, inner_id: 42, outer_id: 1 },
+        ]);
+        const reply = await vi.waitFor(
+          async () => {
+            const result = await stack.call("run_query", {
+              connectionId: readOnly.id,
+              query,
+            });
+            // The read-only SCN can initially predate the test table's DDL.
+            // Retry only that known fixture race, with a fresh transaction.
+            if (String(result.data.error).startsWith("ORA-01466:"))
+              throw new Error(result.text);
+            return result;
+          },
+          { timeout: 8_000, interval: 250 },
+        );
+        expect(reply.isError, reply.text).toBe(false);
+        expect(reply.data.rows).toEqual([[1, 42, 1]]);
+        const wildcard = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query: `SELECT s.* FROM ${invisibleProbe()} s ORDER BY visible_id`,
+        });
+        expect(wildcard.isError, wildcard.text).toBe(false);
+        expect(wildcard.data.rows).toEqual([["10"]]);
+      }, 15_000);
+
+      it("allows actual columns but refuses an existing parameterless routine as a column expression", async () => {
+        // This seeded routine only calculates a total. No mutation or
+        // autonomous transaction is needed to exercise Oracle name resolution.
+        const actual = await native.rows(
+          `SELECT ${profile.qualified("fixture_total_amount")} AS total FROM dual`,
+        );
+        expect(actual).toEqual([
+          expect.objectContaining({ total: expect.anything() }),
+        ]);
+        const reply = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query: `SELECT ${profile.qualified("fixture_total_amount")} AS total FROM dual`,
+        });
+        expect(reply.isError).toBe(true);
+        expect(reply.data.error).toContain(
+          "requires expressions to reference unambiguous columns",
+        );
+        const read = await stack.call("run_query", {
+          connectionId: readOnly.id,
+          query: `SELECT f.id, f.amount FROM ${profile.qualified("fixture_rows")} f ORDER BY f.id FETCH FIRST 1 ROW ONLY`,
+        });
+        expect(read.isError, read.text).toBe(false);
+        expect(read.data.rowCount).toBe(1);
+      });
+
+      it("reads a scalar from an Oracle source that also has an object column", async () => {
+        const reply = await vi.waitFor(
+          async () => {
+            const result = await stack.call("run_query", {
+              connectionId: readOnly.id,
+              query: `SELECT t.id FROM ${objectProbe()} t WHERE t.id = 17`,
+            });
+            if (String(result.data.error).startsWith("ORA-01466:"))
+              throw new Error(result.text);
+            return result;
+          },
+          { timeout: 8_000, interval: 250 },
+        );
+        expect(reply.isError, reply.text).toBe(false);
+        expect(reply.data.rows).toEqual([[17]]);
+        for (const query of [
+          `SELECT id FROM ${objectProbe()} ORDER BY shape`,
+          `SELECT * FROM ${objectProbe()}`,
+        ]) {
+          const refused = await stack.call("run_query", {
+            connectionId: readOnly.id,
+            query,
+          });
+          expect(refused.isError).toBe(true);
+          expect(refused.data.error).toContain("object or unverified types");
+        }
+      }, 15_000);
+    }
 
     if (engine === "postgres" || engine === "mysql" || engine === "sqlite") {
       it("says why run_query text could not be classified, instead of calling it a write (finding 5)", async () => {

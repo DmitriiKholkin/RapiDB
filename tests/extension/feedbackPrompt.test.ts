@@ -184,6 +184,10 @@ describe("feedback prompt", () => {
       "vscode-insiders",
       "https://marketplace.visualstudio.com/items?itemName=DmitriiKholkin.rapidb&ssr=false#review-details",
     ],
+    [
+      "vscode-exploration",
+      "https://marketplace.visualstudio.com/items?itemName=DmitriiKholkin.rapidb&ssr=false#review-details",
+    ],
     ["cursor", "https://open-vsx.org/extension/DmitriiKholkin/rapidb/reviews"],
     [
       "vscodium",
@@ -346,34 +350,18 @@ describe("feedback prompt", () => {
     expect(showInformationMessage).not.toHaveBeenCalled();
   });
 
-  it("allows overriding auto-detection for a custom gallery", async () => {
-    const { maybeShowFeedbackPrompt, LAST_SEEN_VERSION_STATE_KEY } =
-      await loadModule();
-    settings.set("feedbackPrompt.reviewStore", "marketplace");
-    uriScheme = "custom-editor";
-    showInformationMessage.mockResolvedValue("Leave a Review");
-    const { context } = createContext("0.2.0", {
-      [LAST_SEEN_VERSION_STATE_KEY]: "0.1.17",
-    });
-    await maybeShowFeedbackPrompt(context as never);
-    expect(String(openExternal.mock.calls[0][0])).toContain(
-      "marketplace.visualstudio.com",
-    );
-  });
-
-  it("declares feedback settings as user-only and syncable", () => {
+  it("declares the feedback opt-out as user-only and syncable", () => {
     const manifest = JSON.parse(
       readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
     );
     const properties = manifest.contributes.configuration.properties;
-    for (const key of ["disabled", "reviewStore"]) {
-      expect(properties[`rapidb.feedbackPrompt.${key}`].scope).toBe(
-        "application",
-      );
-      expect(properties[`rapidb.feedbackPrompt.${key}`].ignoreSync).not.toBe(
-        true,
-      );
-    }
+    expect(properties["rapidb.feedbackPrompt.disabled"].scope).toBe(
+      "application",
+    );
+    expect(properties["rapidb.feedbackPrompt.disabled"].ignoreSync).not.toBe(
+      true,
+    );
+    expect(properties["rapidb.feedbackPrompt.reviewStore"]).toBeUndefined();
     expect(properties["rapidb.feedbackPrompt.lastShownAt"]).toBeUndefined();
   });
 });

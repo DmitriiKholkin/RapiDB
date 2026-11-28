@@ -810,9 +810,9 @@ export function ConnectionFormView({
       : "Required. Paste the SHA256 fingerprint reported by OpenSSH.";
   const readOnlyHint =
     (type === "oracle"
-      ? "Blocks table edits and query editor execution for Oracle. Table data and schema browsing remain available. Autonomous transactions can commit writes despite SET TRANSACTION READ ONLY and caller rollback. To run queries, use database-enforced read-only permissions, including restrictions on executable routines, with a regular connection."
+      ? "Blocks table edits. The query editor allows one supported SELECT at a time and runs it in a read-only transaction. Autonomous transactions can still commit writes."
       : type === "mssql"
-        ? "Blocks table edits and query editor execution for SQL Server. Table data and schema browsing remain available. To run queries, use database-enforced read-only permissions, including restrictions on executable routines, with a regular connection."
+        ? "Blocks table edits. The query editor allows one supported SELECT at a time. SQL Server does not enforce a read-only transaction for these queries."
         : "Blocks table edits and limits query editor execution to read operations. Table data and schema browsing remain available.") +
     " This application safeguard does not replace database permissions; database-defined views, policies, and routines may have side effects even during reads.";
   const standardTlsModeHint =

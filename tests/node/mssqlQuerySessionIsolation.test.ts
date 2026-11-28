@@ -134,6 +134,133 @@ describe("MSSQL query session isolation", () => {
     expect(connection.close).toHaveBeenCalledBefore(pool.release);
   });
 
+  it.each<{
+    verifiedId: number;
+    columnCount: number;
+    unverified: number | null;
+    allowed: boolean;
+    flags?: { is_memory_optimized?: boolean; is_external?: boolean };
+  }>([
+    { verifiedId: 42, columnCount: 2, unverified: 0, allowed: true },
+    {
+      verifiedId: 42,
+      columnCount: 2,
+      unverified: 0,
+      allowed: true,
+      flags: { is_memory_optimized: false },
+    },
+    {
+      verifiedId: 42,
+      columnCount: 2,
+      unverified: 0,
+      allowed: true,
+      flags: { is_memory_optimized: false, is_external: false },
+    },
+    {
+      verifiedId: 42,
+      columnCount: 2,
+      unverified: 0,
+      allowed: false,
+      flags: { is_memory_optimized: true },
+    },
+    {
+      verifiedId: 42,
+      columnCount: 2,
+      unverified: 0,
+      allowed: false,
+      flags: { is_external: true },
+    },
+    { verifiedId: 42, columnCount: 2, unverified: 1, allowed: false },
+    { verifiedId: 42, columnCount: 0, unverified: null, allowed: false },
+    { verifiedId: 99, columnCount: 2, unverified: 0, allowed: false },
+  ])("only dispatches read-only SQL on the verified session: %j", async ({
+    verifiedId,
+    columnCount,
+    unverified,
+    allowed,
+    flags,
+  }) => {
+    const [begin, lookup, lock, shape, user, rollback] = Array.from(
+      { length: 6 },
+      () => new MockMssqlRequest(),
+    );
+    const { driver, pool, connection } = harness([
+      begin,
+      lookup,
+      lock,
+      shape,
+      user,
+      rollback,
+    ]);
+    begin.batch.mockImplementationOnce(async () => {
+      connection.inTransaction = true;
+      return { recordsets: [], recordset: [], rowsAffected: [], output: {} };
+    });
+    const table = {
+      objectId: 42,
+      databaseName: "app",
+      schemaName: "schema",
+      tableName: "a]b",
+      columnCount: 2,
+      unverified: 0,
+    };
+    lookup.execute.mockResolvedValue({
+      recordsets: [[table]],
+      recordset: [table],
+      rowsAffected: [],
+      output: {},
+    });
+    shape.execute.mockImplementation(async (_sql, physical) => {
+      expect(physical).toBe(connection);
+      expect(physical.inTransaction).toBe(true);
+      const recordset = [
+        { ...table, ...flags, objectId: verifiedId, columnCount, unverified },
+      ];
+      return {
+        recordsets: [recordset],
+        recordset,
+        rowsAffected: [],
+        output: {},
+      };
+    });
+    rollback.batch.mockImplementationOnce(async () => {
+      connection.inTransaction = false;
+      return { recordsets: [], recordset: [], rowsAffected: [], output: {} };
+    });
+    const read = "SELECT id FROM [a]]b]";
+    if (allowed) {
+      await driver.query(read, undefined, { readOnly: true });
+      expect(user.execute).toHaveBeenCalledExactlyOnceWith(
+        "SELECT id FROM [app].[schema].[a]]b]",
+        connection,
+      );
+      expect(user.execute).toHaveBeenCalledBefore(rollback.batch);
+      expect(rollback.batch).toHaveBeenCalledWith("ROLLBACK TRANSACTION;");
+    } else {
+      await expect(
+        driver.query(read, undefined, { readOnly: true }),
+      ).rejects.toThrow("column types can be verified");
+      expect(user.execute).not.toHaveBeenCalled();
+    }
+    expect(lookup.parameters.source).toBe("[a]]b]");
+    expect(shape.parameters.source).toBe("[app].[schema].[a]]b]");
+    expect(begin.batch).toHaveBeenCalledBefore(lookup.query);
+    expect(lock.batch).toHaveBeenCalledWith(
+      expect.stringContaining("WITH (TABLOCK, HOLDLOCK)"),
+    );
+    expect(lock.batch).toHaveBeenCalledBefore(shape.query);
+    expect(shape.query).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("system_type_id = 240"),
+    );
+    for (const request of [lookup, shape]) {
+      const catalogSql = request.query.mock.calls[0]?.[0];
+      expect(catalogSql).toContain("SELECT t.*");
+      expect(catalogSql).not.toMatch(/\bis_(?:external|memory_optimized)\b/);
+    }
+    expect(pool.acquire).toHaveBeenCalledOnce();
+    expect(connection.reset).toHaveBeenCalledBefore(pool.release);
+  });
+
   it("preserves prior all-omitted metadata when a later GO batch fails", async () => {
     const requests = Array.from({ length: 3 }, () => new MockMssqlRequest());
     const { driver, pool } = harness(requests);

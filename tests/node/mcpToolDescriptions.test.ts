@@ -322,9 +322,7 @@ describe("MCP tool descriptions", () => {
     const description = tools.get("run_query")?.description ?? "";
     expect(description).toContain("scanner refuses recognized direct writes");
     expect(description).toContain("use a least-privilege database role");
-    expect(description).toContain(
-      "Not available on SQL Server, Oracle or in-memory SQLite",
-    );
+    expect(description).toContain("Not available on in-memory SQLite");
     expect(description).toContain("maxRows is shared across all result sets");
     expect(description).toContain(
       "Empty or unreadable text is refused with the reason.",
@@ -449,7 +447,7 @@ describe("MCP tool descriptions", () => {
   it("says in list_connections which engines have run_query and which connections take writes", async () => {
     const tools = await listRegisteredTools();
     expect(tools.get("list_connections")?.description).toContain(
-      "runQuery (whether run_query is available: not on SQL Server, Oracle or in-memory SQLite) and writes (whether execute_write may run on it; it still checks for itself)",
+      "runQuery (whether run_query is available: not on in-memory SQLite) and writes (whether execute_write may run on it; it still checks for itself)",
     );
   });
 
