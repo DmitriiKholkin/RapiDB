@@ -1,6 +1,13 @@
+import * as mssql from "mssql";
+import oracledb from "oracledb";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ConnectionManager } from "../../../src/extension/connectionManager";
+import { isRequestRefusal } from "../../../src/extension/dbDrivers/requestRefusal";
 import type { IDBDriver } from "../../../src/extension/dbDrivers/types";
+import {
+  buildWhere,
+  validateFilterExpressions,
+} from "../../../src/extension/table/filterSql";
 import {
   applyChangesTransactional,
   executeAtomicSqlApplyPlan,
@@ -16,6 +23,7 @@ import {
   fixtureTableName,
   rowsFromQuery,
 } from "../../support/liveDbHarness";
+import { NATIVE_TARGETS } from "./mcpNativeSql";
 
 function caseInsensitiveValue(
   row: Record<string, unknown> | undefined,
@@ -322,6 +330,863 @@ export function registerTableServiceIntegrationTests(
 
       expect(fallbackPage.totalCount).toBe(6);
       expect(fallbackPage.rows).toHaveLength(5);
+    });
+
+    if (engineId === "oracle" || engineId === "mssql") {
+      it("ignores blank temporal list entries and handles backend filter limits", async () => {
+        const { driver } = harness;
+        const oracle = engineId === "oracle";
+        const table = `RAPIDB_FILTER_${Date.now().toString(36).toUpperCase()}`;
+        const scope = [
+          connectionId,
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        ] as const;
+        const target = driver.qualifiedTableName(
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        );
+        const nativeName = (name: string) =>
+          oracle ? name.toUpperCase() : name;
+        const queryPage = (
+          filters: Parameters<TableReadService["getPage"]>[6],
+        ) => readService.getPage(...scope, 1, 20, filters);
+        const filter = (name: string, value: string) => ({
+          column: nativeName(name),
+          operator: "in" as const,
+          value,
+        });
+        const refusal = (message: RegExp) => (error: unknown) =>
+          isRequestRefusal(error) && message.test(error.message);
+        await driver.query(
+          `CREATE TABLE ${target} (id INT PRIMARY KEY, d ${oracle ? "TIMESTAMP" : "datetime"}, label ${oracle ? "VARCHAR2(20)" : "varchar(20)"})`,
+        );
+        try {
+          const dates = oracle
+            ? [
+                "TIMESTAMP '2024-01-01 00:00:00'",
+                "TIMESTAMP '1900-01-01 00:00:00'",
+              ]
+            : ["'2024-01-01T00:00:00'", "'1900-01-01T00:00:00'"];
+          await driver.query(
+            `INSERT INTO ${target} VALUES (1, ${dates[0]}, 'x')`,
+          );
+          await driver.query(
+            `INSERT INTO ${target} VALUES (2, ${dates[1]}, 'y')`,
+          );
+          await driver.query(`INSERT INTO ${target} VALUES (3, NULL, NULL)`);
+          expect(
+            (await queryPage([filter("d", "2024-01-01 00:00:00,, ")])).rows.map(
+              (row) => Number(caseInsensitiveValue(row, "id")),
+            ),
+          ).toEqual([1]);
+          await expect(queryPage([filter("d", ", ,")])).rejects.toSatisfy(
+            refusal(/expects a filter value/),
+          );
+          const list = (size: number) =>
+            Array<string>(size).fill("x").join(",");
+          const supported = oracle ? 1000 : 2096;
+          expect(
+            (await queryPage([filter("label", list(supported))])).rows,
+          ).toHaveLength(1);
+          if (oracle) {
+            const bigList = filter("label", `${list(1000)},y`);
+            expect((await queryPage([bigList])).rows).toHaveLength(2);
+            expect(
+              (
+                await queryPage([bigList, filter("d", "1900-01-01 00:00:00")])
+              ).rows.map((row) => Number(caseInsensitiveValue(row, "id"))),
+            ).toEqual([2]);
+          } else {
+            await expect(
+              queryPage([filter("label", list(2101))]),
+            ).rejects.toSatisfy(refusal(/SQL Server.*2,100/));
+            // Individually valid lists; combined binds plus paging exceed the RPC budget.
+            await expect(
+              queryPage([
+                filter("label", list(1049)),
+                filter("label", list(1048)),
+              ]),
+            ).rejects.toSatisfy(refusal(/2,100/));
+          }
+        } finally {
+          await driver.query(`DROP TABLE ${target}`);
+        }
+      });
+    }
+
+    if (engineId === "oracle") {
+      it("excludes NULL for BLOB and spatial not equal, and lists LONG's null operators", async () => {
+        const { driver } = harness;
+        const table = `RAPIDB_LOB_${Date.now().toString(36).toUpperCase()}`;
+        const target = driver.qualifiedTableName(
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        );
+        const scope = [
+          connectionId,
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        ] as const;
+        await driver.query(
+          `CREATE TABLE ${target} (id INT PRIMARY KEY, bytes BLOB, geom MDSYS.SDO_GEOMETRY, legacy LONG)`,
+        );
+        try {
+          for (const [id, byte, point] of [
+            [1, "01", 1],
+            [2, "02", 2],
+          ] as const) {
+            await driver.query(
+              `INSERT INTO ${target} (id, bytes, geom) VALUES (${id}, TO_BLOB(HEXTORAW('${byte}')), MDSYS.SDO_GEOMETRY(2001, NULL, MDSYS.SDO_POINT_TYPE(${point}, ${point}, NULL), NULL, NULL))`,
+            );
+          }
+          await driver.query(`INSERT INTO ${target} (id) VALUES (3)`);
+          const wkt = (
+            await driver.query(
+              `SELECT SDO_UTIL.TO_WKTGEOMETRY(geom) FROM ${target} WHERE id = 1`,
+            )
+          ).rows[0].__col_0;
+          expect(wkt).toEqual(expect.stringMatching(/POINT/i));
+          for (const [column, value] of [
+            ["BYTES", "0x01"],
+            ["GEOM", String(wkt)],
+          ]) {
+            const filter = async (operator: "eq" | "neq") =>
+              (
+                await readService.getPage(...scope, 1, 20, [
+                  { column, operator, value },
+                ])
+              ).rows.map((row) => Number(caseInsensitiveValue(row, "id")));
+            expect(await filter("eq"), column).toEqual([1]);
+            expect(await filter("neq"), column).toEqual([2]);
+          }
+          const columns = await readService.getColumns(...scope);
+          expect(() =>
+            validateFilterExpressions(
+              [{ column: "LEGACY", operator: "eq", value: "x" }],
+              columns,
+              { listAllowedOperators: true },
+            ),
+          ).toThrow(/Allowed operators: is_null, is_not_null/);
+        } finally {
+          await driver.query(`DROP TABLE ${target}`);
+        }
+      });
+    }
+
+    it("filters text columns by exact value, not by substring", async () => {
+      const { driver } = harness;
+      const table = `RAPIDB_TEXTEQ_${Date.now().toString(36).toUpperCase()}`;
+      const target = driver.qualifiedTableName(
+        harness.databaseName,
+        harness.schemaName,
+        table,
+      );
+      const q = (name: string) => driver.quoteIdentifier(name);
+      const national =
+        engineId === "mssql"
+          ? "NVARCHAR(30)"
+          : engineId === "oracle"
+            ? "NVARCHAR2(30)"
+            : "VARCHAR(30)";
+      const n = engineId === "mssql" || engineId === "oracle" ? "N" : "";
+      await driver.query(
+        `CREATE TABLE ${target} (${q("id")} INT NOT NULL PRIMARY KEY, ${q("v")} VARCHAR(30), ${q("w")} ${national}, ${q("c")} CHAR(6))`,
+      );
+      try {
+        const seed: Array<[number, string | null, string | null, string]> = [
+          [1, "100", "Привет", "100"],
+          [2, "1000", "привет", "1000"],
+          [3, "2100", "Прив", "2100"],
+          [4, " 100", null, " 100"],
+          [5, "a%_*'b", "x", "x"],
+          [6, null, "y", "y"],
+        ];
+        const literal = (value: string | null, prefix = "") =>
+          value === null ? "NULL" : `${prefix}'${value.replace(/'/g, "''")}'`;
+        for (const [id, v, w, c] of seed) {
+          await driver.query(
+            `INSERT INTO ${target} (${q("id")}, ${q("v")}, ${q("w")}, ${q("c")}) VALUES (${id}, ${literal(v)}, ${literal(w, n)}, ${literal(c)})`,
+          );
+        }
+        const columns = await readService.getColumns(
+          connectionId,
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        );
+        for (const name of ["v", "w", "c"]) {
+          expect(
+            columns.find((column) => column.name.toLowerCase() === name)
+              ?.filterOperators,
+            name,
+          ).toEqual(["like", "eq", "neq", "in", "is_null", "is_not_null"]);
+        }
+        const ids = async (
+          column: string,
+          operator: "eq" | "neq" | "in" | "like",
+          value: string,
+        ) => {
+          const page = await readService.getPage(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+            1,
+            50,
+            [{ column, operator, value }],
+            { column: "id", direction: "asc" },
+          );
+          return page.rows.map((row) =>
+            Number(caseInsensitiveValue(row, "id")),
+          );
+        };
+        expect(await ids("v", "eq", "100")).toEqual([1]);
+        expect(await ids("v", "like", "100")).toEqual([1, 2, 3, 4]);
+        expect(await ids("v", "eq", " 100")).toEqual([4]);
+        expect(await ids("v", "neq", "100")).toEqual([2, 3, 4, 5]);
+        expect(await ids("v", "in", "100, 2100, 99")).toEqual([1, 3]);
+        expect(await ids("v", "eq", "a%_*'b")).toEqual([5]);
+        expect(await ids("v", "eq", "a%")).toEqual([]);
+        expect(await ids("v", "eq", "1_0")).toEqual([]);
+        expect(await ids("v", "in", "%, _, *")).toEqual([]);
+        expect(await ids("c", "eq", "100")).toEqual([1]);
+        expect(await ids("c", "eq", " 100")).toEqual([4]);
+        expect(await ids("c", "in", "100, 2100")).toEqual([1, 3]);
+        // Case and trailing spaces follow the column's collation.
+        const ignoresCase = engineId === "mysql" || engineId === "mssql";
+        expect(await ids("w", "eq", "Привет")).toEqual(
+          ignoresCase ? [1, 2] : [1],
+        );
+        expect(await ids("w", "neq", "Привет")).toEqual(
+          ignoresCase ? [3, 5, 6] : [2, 3, 5, 6],
+        );
+        expect(await ids("v", "eq", "100 ")).toEqual(
+          engineId === "mssql" ? [1] : [],
+        );
+        // A stored empty value (NULL on Oracle, which keeps no empty string):
+        // an empty entry of an in list is dropped, it does not select it.
+        await driver.query(
+          `INSERT INTO ${target} (${q("id")}, ${q("v")}, ${q("w")}, ${q("c")}) VALUES (7, '', ${n}'z', 'z')`,
+        );
+        expect(await ids("v", "in", "100,,2100,")).toEqual([1, 3]);
+        expect(await ids("v", "in", ",100, ,")).toEqual([1]);
+        // Named on purpose (MCP), an empty Equals selects the empty value.
+        expect(await ids("v", "eq", "")).toEqual(
+          engineId === "oracle" ? [] : [7],
+        );
+        expect(await ids("v", "neq", "")).toEqual([1, 2, 3, 4, 5]);
+      } finally {
+        await driver.query(`DROP TABLE ${target}`);
+      }
+    });
+
+    it.runIf(["postgres", "mysql", "sqlite"].includes(engineId))(
+      "keeps exact text filters on the bare column so its index can be used",
+      async () => {
+        const { driver } = harness;
+        const table = `rapidb_textix_${Date.now().toString(36)}`;
+        const target = driver.qualifiedTableName(
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        );
+        const q = (name: string) => driver.quoteIdentifier(name);
+        await driver.query(
+          `CREATE TABLE ${target} (${q("id")} INT NOT NULL PRIMARY KEY, ${q("v")} VARCHAR(30))`,
+        );
+        try {
+          await driver.query(
+            `CREATE INDEX ${q(`${table}_v`)} ON ${engineId === "sqlite" ? q(table) : target} (${q("v")})`,
+          );
+          if (engineId === "postgres") {
+            await driver.query(
+              `INSERT INTO ${target} SELECT g, 'r' || g FROM generate_series(1, 5000) g`,
+            );
+            await driver.query(`ANALYZE ${target}`);
+          } else if (engineId === "mysql") {
+            await driver.query(
+              `INSERT INTO ${target} WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 900) SELECT g, CONCAT('r', g) FROM s`,
+            );
+            await driver.query(`ANALYZE TABLE ${target}`);
+          }
+          const columns = await readService.getColumns(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          );
+          for (const filter of [
+            { column: "v", operator: "eq", value: "r100" },
+            { column: "v", operator: "in", value: "r100, r200" },
+          ] as const) {
+            const { clause, params } = buildWhere(driver, [filter], columns);
+            const plan = await driver.query(
+              `${engineId === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN"} SELECT * FROM ${target} ${clause}`,
+              params,
+            );
+            if (engineId === "mysql") {
+              // The index MySQL chose, not one it only considered.
+              const [row] = rowsFromQuery(plan);
+              expect(row?.key, filter.operator).toBe(`${table}_v`);
+              expect(["ref", "range", "const"], filter.operator).toContain(
+                row?.type,
+              );
+            } else {
+              expect(JSON.stringify(plan.rows), filter.operator).toContain(
+                `${table}_v`,
+              );
+            }
+          }
+        } finally {
+          await driver.query(`DROP TABLE ${target}`);
+        }
+      },
+    );
+
+    it.runIf(engineId === "mssql" || engineId === "oracle")(
+      "has the plan of an exact text filter seek the column's index",
+      async () => {
+        const { driver } = harness;
+        const table = `rapidb_textplan_${Date.now().toString(36)}`;
+        const index = `${table}_ix`;
+        const target = driver.qualifiedTableName(
+          harness.databaseName,
+          harness.schemaName,
+          table,
+        );
+        const q = (name: string) => driver.quoteIdentifier(name);
+        const cleanup: string[] = [];
+        const filters = [
+          { column: "v", operator: "eq", value: "needle-12345" },
+          { column: "v", operator: "in", value: "needle-12345,needle-12346" },
+        ] as const;
+        try {
+          await driver.query(
+            `CREATE TABLE ${target} (${q("id")} INT PRIMARY KEY, ${q("v")} ${engineId === "oracle" ? "VARCHAR2(100)" : "VARCHAR(100) COLLATE SQL_Latin1_General_CP1_CI_AS"} NOT NULL)`,
+          );
+          cleanup.unshift(`DROP TABLE ${target}`);
+          if (engineId === "mssql") {
+            await driver.query(
+              `WITH g AS (SELECT TOP(16384) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) n FROM sys.all_objects a CROSS JOIN sys.all_objects b) INSERT INTO ${target} SELECT n, CONCAT('needle-', n) FROM g`,
+            );
+            await driver.query(
+              `CREATE INDEX ${q(index)} ON ${target} (${q("v")})`,
+            );
+          } else {
+            await driver.query(
+              `INSERT INTO ${target} SELECT LEVEL, 'needle-' || LEVEL FROM DUAL CONNECT BY LEVEL <= 16384`,
+            );
+            await driver.query(
+              `CREATE INDEX ${q(harness.schemaName)}.${q(index)} ON ${target} (${q("v")})`,
+            );
+            await driver.query(
+              `BEGIN DBMS_STATS.GATHER_TABLE_STATS('${harness.schemaName}', '"${table}"', cascade => TRUE); END;`,
+            );
+          }
+          const columns = await readService.getColumns(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          );
+          if (engineId === "mssql") {
+            const native = NATIVE_TARGETS.mssql;
+            const client = await new mssql.ConnectionPool({
+              server: native.host,
+              port: native.port,
+              user: native.user,
+              password: native.password,
+              database: native.database,
+              options: { encrypt: true, trustServerCertificate: true },
+            }).connect();
+            try {
+              for (const filter of filters) {
+                const { clause, params } = buildWhere(
+                  driver,
+                  [filter],
+                  columns,
+                );
+                const request = client.request();
+                params.forEach((param, i) => {
+                  request.input(`p${i}`, mssql.NVarChar, param);
+                });
+                let i = 0;
+                // STATISTICS XML is set and cleared in this batch only.
+                const result = await request.query(
+                  `SET STATISTICS XML ON; SELECT * FROM ${target} ${clause.replace(/\?/g, () => `@p${i++}`)}; SET STATISTICS XML OFF;`,
+                );
+                const plan = (result.recordsets as unknown as unknown[][])
+                  .flat()
+                  .flatMap((row) => Object.values(row as object))
+                  .filter(
+                    (value): value is string =>
+                      typeof value === "string" &&
+                      value.includes("<ShowPlanXML"),
+                  )
+                  .join("\n");
+                expect(result.recordset, filter.operator).toHaveLength(
+                  params.length,
+                );
+                // A seek on this index, not a scan that merely names it.
+                expect(plan, filter.operator).toMatch(
+                  new RegExp(
+                    `PhysicalOp="Index Seek"[^]*?Index="\\[${index}\\]"`,
+                  ),
+                );
+              }
+            } finally {
+              await client.close();
+            }
+          } else {
+            const native = NATIVE_TARGETS.oracle;
+            const client = await oracledb.getConnection({
+              user: native.user,
+              password: native.password,
+              connectString: native.connectString,
+            });
+            try {
+              for (const filter of filters) {
+                const { clause, params } = buildWhere(
+                  driver,
+                  [filter],
+                  columns,
+                );
+                const result = await client.execute(
+                  `SELECT * FROM ${target} ${clause}`,
+                  params as string[],
+                );
+                expect(result.rows, filter.operator).toHaveLength(
+                  params.length,
+                );
+                // PLAN_TABLE is a session-private temporary table.
+                const statementId = `${table}_${filter.operator}`;
+                await client.execute(
+                  `EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' INTO PLAN_TABLE FOR SELECT * FROM ${target} ${clause}`,
+                  params as string[],
+                );
+                const plan = await client.execute<[string, string, string]>(
+                  `SELECT operation, options, object_name FROM PLAN_TABLE WHERE statement_id = :1`,
+                  [statementId],
+                );
+                expect(
+                  (plan.rows ?? []).some(
+                    ([operation, options, object]) =>
+                      operation === "INDEX" &&
+                      /(?:RANGE|UNIQUE) SCAN/.test(options) &&
+                      object === index,
+                  ),
+                  JSON.stringify(plan.rows),
+                ).toBe(true);
+              }
+            } finally {
+              await client.close();
+            }
+          }
+        } finally {
+          for (const statement of cleanup) {
+            await driver.query(statement);
+          }
+        }
+      },
+    );
+
+    it("filters uuid, enum, citext, rowid and untyped columns by exact value", async (context) => {
+      const { driver } = harness;
+      const table = `RAPIDB_TYPEEQ_${Date.now().toString(36).toUpperCase()}`;
+      const target = driver.qualifiedTableName(
+        harness.databaseName,
+        harness.schemaName,
+        table,
+      );
+      const q = (name: string) => driver.quoteIdentifier(name);
+      const u1 = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+      const u2 = "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12";
+      // Each object registers its cleanup as soon as it exists; cleanup runs
+      // newest first, and every statement runs even if an earlier one fails.
+      const cleanup: string[] = [];
+      const cleanupFailures: unknown[] = [];
+      const create = async (statement: string, drop: string) => {
+        await driver.query(statement);
+        cleanup.unshift(drop);
+      };
+      const ids = async (
+        column: string,
+        operator: "eq" | "neq" | "in",
+        value: string,
+      ) =>
+        (
+          await readService.getPage(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+            1,
+            50,
+            [{ column, operator, value }],
+            { column: engineId === "oracle" ? "ID" : "id", direction: "asc" },
+          )
+        ).rows.map((row) => Number(caseInsensitiveValue(row, "id")));
+      const operatorsOf = async (name: string) =>
+        (
+          await readService.getColumns(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          )
+        ).find((column) => column.name.toLowerCase() === name)?.filterOperators;
+      const exact = ["like", "eq", "neq", "in", "is_null", "is_not_null"];
+      const isFilterError = (error: unknown) =>
+        Boolean(
+          driver
+            .getCapabilities?.()
+            ?.isTableFilterError?.(
+              error instanceof Error ? error.message : String(error),
+            ),
+        );
+      try {
+        if (engineId === "postgres") {
+          const enumType = `${q(harness.schemaName)}.${q(`${table}_mood`)}`;
+          const citextDomain = `${q(harness.schemaName)}.${q(`${table}_ci`)}`;
+          const citextSchema = `${table.toLowerCase()}_ext`;
+          // Only install, move and remove an extension this test owns.
+          const installed = await driver.query(
+            "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'citext'",
+          );
+          if (installed.rows.length > 0) {
+            context.skip(
+              "citext is already installed; this test moves its own extension between schemas",
+            );
+            return;
+          }
+          await create(
+            `CREATE SCHEMA ${q(citextSchema)}`,
+            `DROP SCHEMA ${q(citextSchema)}`,
+          );
+          await create(
+            `CREATE EXTENSION citext SCHEMA ${q(citextSchema)}`,
+            "DROP EXTENSION citext",
+          );
+          await create(
+            `CREATE DOMAIN ${citextDomain} AS ${q(citextSchema)}.citext`,
+            `DROP DOMAIN ${citextDomain}`,
+          );
+          await create(
+            `CREATE TYPE ${enumType} AS ENUM ('happy', 'sad', 'Happy')`,
+            `DROP TYPE ${enumType}`,
+          );
+          await create(
+            `CREATE TABLE ${target} (${q("id")} INT PRIMARY KEY, ${q("u")} UUID, ${q("m")} ${enumType}, ${q("ci")} ${q(citextSchema)}.citext, ${q("cd")} ${citextDomain})`,
+            `DROP TABLE ${target}`,
+          );
+          const described = await harness.driver.describeColumns(
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          );
+          const ci = described.find((column) => column.name === "ci");
+          expect(ci?.nativeType).toBe(`${citextSchema}.citext`);
+          expect(ci?.postgresCitextSchema).toBe(citextSchema);
+          expect(ci?.filterOperators).toEqual(exact);
+          // A domain over citext is citext to the catalog as well.
+          const cd = described.find((column) => column.name === "cd");
+          expect(cd).toMatchObject({
+            category: "text",
+            postgresCitextSchema: citextSchema,
+            filterOperators: exact,
+          });
+          await driver.query(
+            `INSERT INTO ${target} (${q("id")}, ${q("ci")}, ${q("cd")}) VALUES (100, 'Abc', 'Abc'), (101, 'x', 'x')`,
+          );
+          // Its = is not on search_path; citext's own = still ignores case.
+          for (const column of ["ci", "cd"]) {
+            expect(await ids(column, "eq", "ABC"), column).toEqual([100]);
+            expect(await ids(column, "neq", "aBC"), column).toEqual([101]);
+            expect(await ids(column, "in", "ABC,, X"), column).toEqual([
+              100, 101,
+            ]);
+          }
+          await driver.query(`DELETE FROM ${target}`);
+          await driver.query("ALTER EXTENSION citext SET SCHEMA public");
+          // Its operators moved with it: read the columns again, as a
+          // metadata refresh does after a schema change.
+          readService.clearForConnection(connectionId);
+          await driver.query(
+            `INSERT INTO ${target} (${q("id")}, ${q("u")}, ${q("m")}, ${q("ci")}) VALUES (1, '${u1}', 'happy', 'Abc'), (2, '${u2}', 'sad', 'abc '), (3, NULL, 'Happy', 'x'), (4, '${u1.toUpperCase()}', NULL, NULL)`,
+          );
+          for (const name of ["u", "m", "ci"]) {
+            expect(await operatorsOf(name), name).toEqual(exact);
+          }
+          expect(await ids("u", "eq", u1)).toEqual([1, 4]);
+          expect(await ids("u", "eq", ` {${u2}} `)).toEqual([2]);
+          expect(await ids("u", "neq", u1)).toEqual([2]);
+          expect(await ids("u", "in", `${u2}, ${u1}`)).toEqual([1, 2, 4]);
+          await expect(ids("u", "eq", "not-a-uuid")).rejects.toSatisfy(
+            (error: unknown) =>
+              isFilterError(error) &&
+              /invalid input syntax for type uuid/.test(String(error)),
+          );
+          expect(await ids("m", "eq", "happy")).toEqual([1]);
+          expect(await ids("m", "neq", "happy")).toEqual([2, 3]);
+          expect(await ids("m", "in", "Happy, sad")).toEqual([2, 3]);
+          await expect(ids("m", "eq", "angry")).rejects.toSatisfy(
+            (error: unknown) =>
+              isFilterError(error) &&
+              /invalid input value for enum/.test(String(error)),
+          );
+          expect(await ids("ci", "eq", "ABC")).toEqual([1]);
+          expect(await ids("ci", "eq", "ABC ")).toEqual([2]);
+          expect(await ids("ci", "neq", "abc")).toEqual([2, 3]);
+          expect(await ids("ci", "in", "ABC, X")).toEqual([1, 3]);
+          await driver.query(
+            `INSERT INTO ${target} (${q("id")}, ${q("u")}, ${q("m")}, ${q("ci")}) SELECT g, pg_catalog.md5(g::text)::uuid, 'sad', 'r' || g FROM generate_series(10, 5000) g`,
+          );
+          for (const name of ["u", "m", "ci"]) {
+            await driver.query(
+              `CREATE INDEX ${q(`${table}_${name}`)} ON ${target} (${q(name)})`,
+            );
+          }
+          await driver.query(`ANALYZE ${target}`);
+          const columns = await readService.getColumns(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          );
+          for (const filter of [
+            { column: "u", operator: "eq", value: u1 },
+            { column: "m", operator: "eq", value: "happy" },
+            { column: "ci", operator: "eq", value: "ABC" },
+          ] as const) {
+            const { clause, params } = buildWhere(driver, [filter], columns);
+            const plan = await driver.query(
+              `EXPLAIN SELECT * FROM ${target} ${clause}`,
+              params,
+            );
+            expect(JSON.stringify(plan.rows), filter.column).toContain(
+              `${table}_${filter.column}`,
+            );
+          }
+        } else if (engineId === "mssql") {
+          await create(
+            `CREATE TABLE ${target} (${q("id")} INT NOT NULL PRIMARY KEY, ${q("u")} UNIQUEIDENTIFIER)`,
+            `DROP TABLE ${target}`,
+          );
+          await driver.query(
+            `INSERT INTO ${target} VALUES (1, '${u1}'), (2, '${u2}'), (3, NULL)`,
+          );
+          expect(await operatorsOf("u")).toEqual(exact);
+          expect(await ids("u", "eq", u1.toUpperCase())).toEqual([1]);
+          expect(await ids("u", "eq", ` {${u2}} `)).toEqual([2]);
+          expect(await ids("u", "neq", u1)).toEqual([2]);
+          expect(await ids("u", "in", `${u1}, ${u2}`)).toEqual([1, 2]);
+          // SQL Server would convert the first 36 characters of a longer
+          // string: the whole value is checked before the query runs.
+          for (const operator of ["eq", "neq", "in"] as const) {
+            for (const value of ["not-a-uuid", `${u1}x`, `{${u1}`]) {
+              await expect(ids("u", operator, value)).rejects.toThrow(
+                /^\[RapiDB Filter\] Column u expects a uniqueidentifier/,
+              );
+            }
+          }
+          expect(await ids("u", "in", `${u1},, ${u2},`)).toEqual([1, 2]);
+        } else if (engineId === "mysql") {
+          await create(
+            `CREATE TABLE ${target} (${q("id")} INT NOT NULL PRIMARY KEY, ${q("e")} ENUM('ab', 'cd', 'x y', ' ab') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, ${q("s")} SET('a', 'b', ' a'), ${q("l")} ENUM('a', 'é') CHARACTER SET latin1)`,
+            `DROP TABLE ${target}`,
+          );
+          await driver.query(
+            `INSERT INTO ${target} VALUES (1, 'ab', 'a', 'a'), (2, 'cd', 'a,b', 'é'), (3, 'x y', '', NULL), (4, NULL, NULL, NULL), (5, ' ab', ' a', 'a')`,
+          );
+          expect(await operatorsOf("e")).toEqual(exact);
+          expect(await operatorsOf("s")).toEqual(exact);
+          expect(await ids("e", "eq", "ab")).toEqual([1]);
+          // As entered: a leading space is part of a member; a PAD SPACE
+          // collation ignores trailing ones, and _ci ignores case.
+          expect(await ids("e", "eq", "AB ")).toEqual([1]);
+          expect(await ids("e", "eq", " AB ")).toEqual([5]);
+          expect(await ids("e", "eq", "x y")).toEqual([3]);
+          expect(await ids("e", "neq", "ab")).toEqual([2, 3, 5]);
+          expect(await ids("e", "in", "cd, x y")).toEqual([2, 3]);
+          expect(await ids("e", "eq", "zz")).toEqual([]);
+          expect(await ids("s", "eq", "a,b")).toEqual([2]);
+          expect(await ids("s", "eq", " a")).toEqual([5]);
+          expect(await ids("s", "neq", "a")).toEqual([2, 3, 5]);
+          // An empty entry is dropped, so the empty set is not selected.
+          expect(await ids("s", "in", "a, , b")).toEqual([1]);
+          // A value latin1 cannot hold matches nothing, without an error.
+          expect(await ids("l", "eq", "é")).toEqual([2]);
+          expect(await ids("l", "eq", "ж")).toEqual([]);
+          expect(await ids("l", "in", "ж, a")).toEqual([1, 5]);
+          expect(await ids("l", "neq", "ж")).toEqual([1, 2, 5]);
+        } else if (engineId === "oracle") {
+          await create(
+            `CREATE TABLE ${target} (${q("ID")} NUMBER PRIMARY KEY, ${q("RID")} ROWID, ${q("UR")} UROWID)`,
+            `DROP TABLE ${target}`,
+          );
+          await driver.query(
+            `INSERT INTO ${target} (${q("ID")}) SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 3`,
+          );
+          await driver.query(
+            `UPDATE ${target} SET ${q("RID")} = ROWID, ${q("UR")} = ROWID WHERE ${q("ID")} < 3`,
+          );
+          const rowids = rowsFromQuery(
+            await driver.query(
+              `SELECT ROWIDTOCHAR(${q("RID")}) AS R FROM ${target} WHERE ${q("ID")} < 3 ORDER BY ${q("ID")}`,
+            ),
+          ).map((row) => String(caseInsensitiveValue(row, "R")));
+          expect(rowids).toHaveLength(2);
+          for (const name of ["rid", "ur"]) {
+            expect(await operatorsOf(name), name).toEqual(exact);
+          }
+          for (const column of ["RID", "UR"]) {
+            expect(await ids(column, "eq", ` ${rowids[0]} `)).toEqual([1]);
+            expect(await ids(column, "neq", rowids[0])).toEqual([2]);
+            expect(await ids(column, "in", rowids.join(", "))).toEqual([1, 2]);
+            for (const operator of ["eq", "neq", "in"] as const) {
+              await expect(
+                ids(column, operator, "not-a-rowid"),
+              ).rejects.toThrow(/^\[RapiDB Filter\] Column \S+ expects/);
+            }
+            expect(await ids(column, "eq", "00000001.0000.0001")).toEqual([]);
+          }
+          // Shaped like a rowid but not one Oracle can decode.
+          await expect(ids("RID", "eq", "/".repeat(18))).rejects.toSatisfy(
+            (error: unknown) =>
+              isFilterError(error) && /ORA-01410/.test(String(error)),
+          );
+          // An object type whose name reads like a scalar type (CHAR).
+          const label = `${table}_CHAR_LABEL`;
+          const lobs = `${table}_L`;
+          const lobTarget = driver.qualifiedTableName(
+            harness.databaseName,
+            harness.schemaName,
+            lobs,
+          );
+          await create(
+            `CREATE TYPE ${q(label)} AS OBJECT (V VARCHAR2(10))`,
+            `DROP TYPE ${q(label)}`,
+          );
+          await create(
+            `CREATE TABLE ${lobTarget} (${q("ID")} NUMBER PRIMARY KEY, ${q("C")} CLOB, ${q("N")} NCLOB, ${q("V")} VARCHAR2(10), ${q("O")} ${q(label)})`,
+            `DROP TABLE ${lobTarget}`,
+          );
+          await driver.query(
+            `INSERT ALL INTO ${lobTarget} VALUES (1, TO_CLOB('x'), TO_NCLOB('x'), 'x', ${q(label)}('x')) INTO ${lobTarget} VALUES (2, EMPTY_CLOB(), EMPTY_CLOB(), NULL, NULL) INTO ${lobTarget} VALUES (3, NULL, NULL, NULL, NULL) INTO ${lobTarget} VALUES (4, TO_CLOB('y'), TO_NCLOB('y'), '  ', NULL) SELECT 1 FROM DUAL`,
+          );
+          const lobIds = async (
+            column: string,
+            operator: "eq" | "neq" | "in",
+            value: string,
+          ) =>
+            (
+              await readService.getPage(
+                connectionId,
+                harness.databaseName,
+                harness.schemaName,
+                lobs,
+                1,
+                50,
+                [{ column, operator, value }],
+                { column: "ID", direction: "asc" },
+              )
+            ).rows.map((row) => Number(caseInsensitiveValue(row, "id")));
+          for (const column of ["C", "N"]) {
+            // Not equal leaves NULL out; an empty LOB is not NULL.
+            expect(await lobIds(column, "neq", "x"), column).toEqual([2, 4]);
+            expect(await lobIds(column, "eq", ""), column).toEqual([2]);
+            expect(await lobIds(column, "neq", ""), column).toEqual([1, 4]);
+          }
+          // Oracle keeps no empty string: an empty Equals matches nothing.
+          expect(await lobIds("V", "eq", "")).toEqual([]);
+          expect(await lobIds("V", "neq", "")).toEqual([1, 4]);
+          expect(await lobIds("V", "eq", "  ")).toEqual([4]);
+          const object = (
+            await readService.getColumns(
+              connectionId,
+              harness.databaseName,
+              harness.schemaName,
+              lobs,
+            )
+          ).find((column) => column.name === "O");
+          expect(object).toMatchObject({
+            category: "json",
+            filterOperators: ["like", "is_null", "is_not_null"],
+          });
+          await expect(lobIds("O", "eq", "x")).rejects.toThrow(
+            /does not support eq/,
+          );
+        } else {
+          await create(
+            `CREATE TABLE ${target} (${q("id")} INTEGER PRIMARY KEY, ${q("un")}, ${q("tx")} TEXT, ${q("u")} UUID)`,
+            `DROP TABLE ${target}`,
+          );
+          await driver.query(
+            `INSERT INTO ${target} VALUES (1, 5, 5, '${u1}'), (2, '5', '5', '${u2}'), (3, 5.0, 5.0, NULL), (4, 'x', 'x', NULL), (5, NULL, NULL, NULL), (6, 9007199254740993, 9007199254740993, NULL)`,
+          );
+          expect(await operatorsOf("un")).toEqual(exact);
+          expect(await operatorsOf("u")).toEqual(exact);
+          expect(await ids("un", "eq", "5")).toEqual([1, 2, 3]);
+          // The text "5" is not the text "5.0", and text never equals a number.
+          expect(await ids("un", "eq", "5.0")).toEqual([1, 3]);
+          expect(await ids("un", "eq", " 5")).toEqual([]);
+          expect(await ids("un", "neq", "5")).toEqual([4, 6]);
+          expect(await ids("un", "in", "x, 5")).toEqual([1, 2, 3, 4]);
+          expect(await ids("un", "eq", "9007199254740993")).toEqual([6]);
+          // The next double would be 9007199254740992: only the exact value.
+          expect(await ids("un", "eq", "9007199254740993.0")).toEqual([6]);
+          expect(await ids("un", "eq", "9007199254740992.5")).toEqual([]);
+          expect(await ids("tx", "eq", "5")).toEqual([1, 2]);
+          expect(await ids("tx", "eq", "5.0")).toEqual([3]);
+          expect(await ids("u", "eq", u1)).toEqual([1]);
+          expect(await ids("u", "neq", u1)).toEqual([2]);
+          expect(await ids("u", "eq", u1.slice(0, 8))).toEqual([]);
+          await driver.query(
+            `CREATE INDEX ${q(`${table}_un`)} ON ${q(table)} (${q("un")})`,
+          );
+          const columns = await readService.getColumns(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            table,
+          );
+          const { clause, params } = buildWhere(
+            driver,
+            [{ column: "un", operator: "eq", value: "5" }],
+            columns,
+          );
+          const plan = await driver.query(
+            `EXPLAIN QUERY PLAN SELECT * FROM ${target} ${clause}`,
+            params,
+          );
+          expect(JSON.stringify(plan.rows)).toContain(`${table}_un`);
+        }
+        if (engineId === "sqlite") {
+          await driver.query(
+            `INSERT INTO ${target} (${q("id")}, ${q("un")}, ${q("tx")}) VALUES (7, '', '')`,
+          );
+          // Empty entries are dropped, typed column or not.
+          expect(await ids("un", "in", "x,,5,")).toEqual([1, 2, 3, 4]);
+          expect(await ids("tx", "in", "x,,5,")).toEqual([1, 2, 4]);
+          expect(await ids("tx", "eq", "")).toEqual([7]);
+        }
+      } finally {
+        for (const statement of cleanup) {
+          try {
+            await driver.query(statement);
+          } catch (error) {
+            cleanupFailures.push(error);
+          }
+        }
+      }
+      if (cleanupFailures.length > 0) {
+        throw new AggregateError(cleanupFailures, "Cleanup failed");
+      }
     });
 
     it.runIf(engineId !== "sqlite")(

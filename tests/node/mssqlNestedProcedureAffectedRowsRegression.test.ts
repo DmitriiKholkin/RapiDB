@@ -278,13 +278,21 @@ describe("MSSQL nested procedure affected rows: installed SDK and TDS parser", (
     expect(completions).toEqual([
       {
         event: "doneInProc",
-        metadata: { curCmd: UPDATE, rowCount: 7, more: true },
+        metadata: { curCmd: UPDATE, rowCount: 7, more: true, sqlError: false },
       },
       {
         event: "doneProc",
-        metadata: { curCmd: EXEC, rowCount: undefined, more: true },
+        metadata: {
+          curCmd: EXEC,
+          rowCount: undefined,
+          more: true,
+          sqlError: false,
+        },
       },
-      { event: "done", metadata: { curCmd: UPDATE, rowCount: 5, more: false } },
+      {
+        event: "done",
+        metadata: { curCmd: UPDATE, rowCount: 5, more: false, sqlError: false },
+      },
     ]);
     expect(nativeEvents).toEqual([
       { event: "doneInProc", args: [7, true, []] },

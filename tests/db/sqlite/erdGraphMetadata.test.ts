@@ -72,6 +72,8 @@ describe("real SQLite ERD metadata", () => {
       kind: "primary_key",
       columns: ["id"],
       source: "derived",
+      // SQLite keeps no name for it: pk_shared is RapiDB's label.
+      generatedName: true,
     });
 
     const service = new ErdGraphService({

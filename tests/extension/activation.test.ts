@@ -33,6 +33,8 @@ const expectedCommands = [
   "rapidb.showConnectedOnly",
   "rapidb.showAllConnections",
   "rapidb.disconnectAll",
+  "rapidb.copyMcpConfig",
+  "rapidb.resetMcpToken",
 ];
 
 describe("extension activation", () => {
@@ -252,6 +254,26 @@ describe("extension activation", () => {
         showCollapseAll: true,
       }),
     );
+  });
+
+  it("registers the MCP write confirmation, and withdraws it on deactivation", async () => {
+    const extension = await import("../../src/extension/extension");
+    const { getMcpWriteConfirmation } = await import(
+      "../../src/extension/mcp/mcpWriteConfirmation"
+    );
+    const context = { subscriptions: [] as Array<{ dispose(): void }> };
+
+    extension.activate(context as never);
+
+    expect(getMcpWriteConfirmation()).toBeTypeOf("function");
+    expect(
+      vscodeState.registerTextDocumentContentProvider,
+    ).toHaveBeenCalledOnce();
+    expect(
+      vscodeState.registerTextDocumentContentProvider.mock.calls[0][0],
+    ).toBe("rapidb-mcp-statement");
+    await extension.deactivate();
+    expect(getMcpWriteConfirmation()).toBeUndefined();
   });
 
   it("registers commands without waiting for the feedback notification to close", async () => {

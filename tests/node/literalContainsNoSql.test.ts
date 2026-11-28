@@ -92,9 +92,12 @@ describe("H1 NoSQL active Contains routes", () => {
       readRows: vi.fn().mockResolvedValue(rows),
       ...(mode === "fallback"
         ? {
-            buildMongoFilterCriteria: () => {
-              throw new Error("untranslatable filter");
-            },
+            // No server criteria: the page filters in the extension.
+            planMongoTableRead: (localFilters: unknown) => ({
+              criteria: {},
+              localFilters,
+              requiresClientSideSort: false,
+            }),
           }
         : {}),
     });

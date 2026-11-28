@@ -1688,7 +1688,9 @@ describe("DynamoDBDriver native API", () => {
 
     await expect(
       driver.query(JSON.stringify(createTableRequest)),
-    ).rejects.toThrow(/does not support CreateTable requests/i);
+    ).rejects.toThrow(
+      /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/i,
+    );
     expect(clientSend).not.toHaveBeenCalled();
   });
 
@@ -1697,7 +1699,9 @@ describe("DynamoDBDriver native API", () => {
 
     await expect(
       driver.query(JSON.stringify({ CreateTable: { TableName: "Users" } })),
-    ).rejects.toThrow(/does not support CreateTable requests/i);
+    ).rejects.toThrow(
+      /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/i,
+    );
     expect(clientSend).not.toHaveBeenCalled();
   });
 
@@ -1997,7 +2001,39 @@ describe("DynamoDBDriver native API", () => {
     expect(batchGetResult.rowCount).toBe(2);
     expect(transactGetResult.rowCount).toBe(1);
     expect(batchWriteResult.affectedRows).toBe(1);
+    // What DynamoDB left unprocessed, by key, for the write's outcome.
+    expect(batchWriteResult.writeReport).toEqual({
+      status: "partial",
+      summary: expect.stringMatching(
+        /^DynamoDB did not process 1 of the 2 write request\(s\) in the replies it returned: they were not applied\./,
+      ),
+      counts: {
+        writeRequests: 2,
+        processedWriteRequests: 1,
+        unprocessedWriteRequests: 1,
+      },
+      statements: [
+        {
+          statement: 1,
+          status: "partial",
+          counts: {
+            writeRequests: 2,
+            processedWriteRequests: 1,
+            unprocessedWriteRequests: 1,
+          },
+        },
+      ],
+      unprocessed: [
+        {
+          statement: 1,
+          table: "users",
+          request: "DeleteRequest",
+          key: marshall({ tenant_id: "tenant-4", user_id: "user-4" }),
+        },
+      ],
+    });
     expect(transactWriteResult.affectedRows).toBe(2);
+    expect(transactWriteResult.writeReport).toBeUndefined();
     expect(
       [...batchGetResult.rows, ...transactGetResult.rows].flatMap((row) =>
         Object.values(row),
@@ -3920,6 +3956,54 @@ describe("DynamoDB driver review regressions", () => {
     const original = Buffer.from([0, 0xaa, 0xff]);
     const displayed = driver.formatOutputValue(original, payload);
     expect(driver.coerceInputValue(displayed, payload)).toEqual(original);
+  });
+
+  it("classifies all-unprocessed batch writes and retains known requests after a later error", async () => {
+    const { driver, clientSend } = createDriver();
+    const pending = {
+      PutRequest: { Item: marshall({ tenant_id: "t", user_id: "1" }) },
+    };
+    const first = JSON.stringify({ RequestItems: { users: [pending] } });
+    const later = JSON.stringify({
+      RequestItems: {
+        users: [
+          { PutRequest: { Item: marshall({ tenant_id: "t", user_id: "2" }) } },
+        ],
+      },
+    });
+    const counts = {
+      writeRequests: 1,
+      processedWriteRequests: 0,
+      unprocessedWriteRequests: 1,
+    };
+    clientSend
+      .mockResolvedValueOnce({ UnprocessedItems: { users: [pending] } })
+      .mockResolvedValueOnce({ UnprocessedItems: { users: [pending] } })
+      .mockRejectedValueOnce(new Error("socket hang up"));
+
+    expect((await driver.query(first)).writeReport).toMatchObject({
+      status: "failed",
+      counts,
+    });
+    const mixed = await driver.query([first, later, later].join("\n"));
+    expect(mixed.failedStatement).toEqual({ number: 2, of: 3 });
+    expect(mixed.writeReport).toMatchObject({
+      status: "unknown",
+      counts,
+      statements: [
+        { statement: 1, status: "failed", counts },
+        { statement: 2, status: "unknown" },
+      ],
+      unprocessed: [
+        {
+          statement: 1,
+          table: "users",
+          request: "PutRequest",
+          item: pending.PutRequest.Item,
+        },
+      ],
+    });
+    expect(commandInputs(clientSend, "BatchWriteItemCommand")).toHaveLength(3);
   });
 
   it("reports applied requests when a later write request fails", async () => {

@@ -109,6 +109,17 @@ class InsertRespServer {
         );
       case "STRLEN":
         return `:${row ? Buffer.byteLength(String(row.value)) : 0}\r\n`;
+      case "LLEN":
+        return `:${Array.isArray(row?.value) ? row.value.length : 0}\r\n`;
+      case "EVAL_RO":
+        // The fixture supports the bounded listpack fallback, not Lua reads.
+        return "-NOPERM this user has no permissions to run the 'eval_ro' command\r\n";
+      case "OBJECT":
+        return Array.isArray(this.rows.get(args[2])?.value)
+          ? bulk("listpack")
+          : "$-1\r\n";
+      case "MEMORY":
+        return this.rows.has(args[2]) ? ":128\r\n" : "$-1\r\n";
       case "LRANGE":
         return array(row?.value as string[]);
       case "TTL":
@@ -710,6 +721,7 @@ describe("Redis value storage types in grid editing", () => {
     await withTable(
       false,
       async (server, _context, session) => {
+        expect(getBodyCell("value", 1).textContent).toContain("member");
         fireEvent.doubleClick(getBodyCell("value", 1));
         expect(screen.getByText(/Structured array data in value/)).toBeTruthy();
         expect(
@@ -802,10 +814,10 @@ it.each([
           changesPossible: false,
           outcomeUnknown: false,
           conflictRows: [0],
-          error: expect.stringContaining(
+          error: expect.stringMatching(
             conflict === "changed"
-              ? "Redis value changed"
-              : "changed after they were loaded",
+              ? /Redis value (or type )?changed after the row was loaded/
+              : /changed after they were loaded/,
           ),
         }),
       );

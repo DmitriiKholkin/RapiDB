@@ -1,5 +1,15 @@
+import { markRequestRefusal } from "./requestRefusal";
+
 const MiB = 1024 * 1024;
 export const MONGO_TABLE_COLUMN_LIMIT = 1024;
+
+export function throwMongoTableColumnLimit(): never {
+  throw markRequestRefusal(
+    new Error(
+      `MongoDB Table Viewer supports at most ${MONGO_TABLE_COLUMN_LIMIT} distinct fields in a read. No partial result was returned. Use a projected query or a database-native export (run_query with a native find or aggregate).`,
+    ),
+  );
+}
 
 const limits = {
   "schema sample": { document: 2 * MiB, total: 4 * MiB },
@@ -56,12 +66,15 @@ export class MongoTableReadBudget {
         this.scope === "schema sample"
           ? ""
           : this.scope === "page" && bytes <= perDocument
-            ? " Try a smaller page."
+            ? " Use a smaller page size."
             : this.scope === "client-side filter or sort"
               ? " Try a server-side filter and sort."
               : "";
-      throw new Error(
-        `MongoDB Table Viewer stopped reading the ${this.scope}: ${reason}. No partial result was returned.${advice} Use a projected query or a database-native export for larger documents or results.`,
+      // RapiDB's own limits, no value of the data: shown to MCP clients.
+      throw markRequestRefusal(
+        new Error(
+          `MongoDB Table Viewer stopped reading the ${this.scope}: ${reason}. No partial result was returned.${advice} Use a projected query or a database-native export for larger documents or results.`,
+        ),
       );
     }
     return current + bytes;

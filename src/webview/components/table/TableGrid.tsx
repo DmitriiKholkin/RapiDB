@@ -1473,6 +1473,7 @@ function TableDataGrid({
                   initialMissing={startValue === undefined}
                   nullable={column.nullable}
                   category={editColumn.category}
+                  postgresEnum={editColumn.postgresEnum}
                   readOnly={
                     !canEditRows ||
                     !canEditColumn(column) ||
@@ -2394,6 +2395,7 @@ function DraftTableRow({
                     category={
                       resolveRedisValueEditColumn(columnDef, "string").category
                     }
+                    postgresEnum={columnDef.postgresEnum}
                     suppressPlaceholder
                     showDefaultButton
                     onSetDefault={() =>

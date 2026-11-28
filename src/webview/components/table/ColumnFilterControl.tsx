@@ -406,6 +406,29 @@ export function ColumnFilterControl({
             style={inputStyle}
           />
         </div>
+      ) : (scalarOperator === "eq" || scalarOperator === "neq") &&
+        (column.category === "text" || column.category === "enum") ? (
+        <textarea
+          aria-label={`${column.name} filter value`}
+          rows={1}
+          value={scalarValue}
+          onKeyDown={(event) => {
+            // Preserve Enter-to-apply; Shift+Enter inserts a line break.
+            if (event.key !== "Enter" || isImeComposing(event)) return;
+            event.stopPropagation();
+            if (event.shiftKey) return;
+            event.preventDefault();
+            onChange(
+              { operator: scalarOperator, value: event.currentTarget.value },
+              { applyImmediately: true },
+            );
+          }}
+          onChange={(event) =>
+            onChange({ operator: scalarOperator, value: event.target.value })
+          }
+          placeholder="filter"
+          style={{ ...inputStyle, resize: "none" }}
+        />
       ) : (
         <input
           aria-label={`${column.name} filter value`}

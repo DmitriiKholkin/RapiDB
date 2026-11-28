@@ -51,6 +51,10 @@ const vscodeMock = vi.hoisted(() => {
     createWebviewPanel,
     module: {
       ViewColumn: { One: 1 },
+      workspace: {
+        getConfiguration: vi.fn(),
+        workspaceFolders: undefined as { uri: { path: string } }[] | undefined,
+      },
       window: {
         createWebviewPanel,
         showWarningMessage: vi.fn(async () => "Save in Plaintext"),
@@ -3328,5 +3332,112 @@ describe("uniform secret storage choice", () => {
     expect(shellCall?.initialState?.existing?.useSecretStorage).toBe(expected);
     createdPanel()?.dispose();
     await expect(promise).resolves.toBeUndefined();
+  });
+});
+
+describe("ConnectionFormPanel MCP access availability", () => {
+  it.each([
+    ["fresh profile", {}, undefined, [], false, undefined],
+    ["edit", {}, undefined, [], true, true],
+    ["workspace override", { workspaceValue: [] }, undefined, [], false, true],
+    ["folder override", {}, [], [], false, true],
+    ["policy override", { policyValue: [] }, undefined, [], false, true],
+    [
+      "unknown effective list",
+      {},
+      undefined,
+      [{ id: "untrusted" }],
+      false,
+      true,
+    ],
+  ] as const)("uses the global save destination only on a default-only create form (%s)", async (_label, scopes, folderValue, effective, edit, unavailable) => {
+    const workspace = vscodeMock.module.workspace;
+    const uri = { path: "/workspace" };
+    workspace.workspaceFolders = [{ uri }];
+    workspace.getConfiguration.mockImplementation((_section, scope) => ({
+      inspect: () =>
+        scope === uri
+          ? { defaultValue: [], workspaceFolderValue: folderValue }
+          : { defaultValue: [], ...scopes },
+      get: () => effective,
+    }));
+    const promise = ConnectionFormPanel.show(
+      { secrets: { get: vi.fn().mockResolvedValue(undefined) } } as never,
+      { getConnectionsSource: () => "unknown" } as never,
+      edit ? { id: "existing", name: "Existing", type: "pg" } : undefined,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(vscodeMock.createWebviewPanel).toHaveBeenCalled(),
+      );
+      const state = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0]
+        .initialState as { mcpAccessUnavailable?: boolean };
+      expect(state.mcpAccessUnavailable).toBe(unavailable);
+    } finally {
+      vscodeMock.createWebviewPanel.mock.results.at(-1)?.value.dispose();
+      await promise;
+      workspace.workspaceFolders = undefined;
+      workspace.getConfiguration.mockReset();
+    }
+  });
+
+  it("serializes only known fields in the edit form's initial state", async () => {
+    const existing = {
+      id: "private-profile",
+      name: "Private",
+      type: "pg" as const,
+      extensionField: "private-profile-value",
+      tls: {
+        mode: "mutualTls" as const,
+        caFilePath: "/known/ca",
+        extensionField: "private-tls-value",
+      },
+    };
+    const pending = ConnectionFormPanel.show(
+      { secrets: { get: vi.fn().mockResolvedValue(undefined) } } as never,
+      {} as never,
+      existing,
+    );
+    await vi.waitFor(() =>
+      expect(vscodeMock.createWebviewPanel).toHaveBeenCalled(),
+    );
+    const shell = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0];
+    const serialized = JSON.stringify(shell?.initialState);
+    expect(serialized).toContain("/known/ca");
+    expect(serialized).not.toContain("extensionField");
+    expect(serialized).not.toContain("private-profile-value");
+    expect(serialized).not.toContain("private-tls-value");
+    vscodeMock.createWebviewPanel.mock.results.at(-1)?.value.dispose();
+    await pending;
+  });
+
+  it.each([
+    ["user", undefined],
+    ["workspace", true],
+    ["unknown", true],
+    // A manager that cannot say where connections are stored gets no toggle.
+    [undefined, true],
+  ] as const)("tells the form when connections come from %s settings", async (source, unavailable) => {
+    const context = {
+      secrets: { get: vi.fn().mockResolvedValue(undefined) },
+    };
+    const connectionManager = {
+      saveConnection: vi.fn(),
+      getConnection: vi.fn(),
+      testConnection: vi.fn(),
+      ...(source ? { getConnectionsSource: () => source } : {}),
+    };
+
+    const promise = ConnectionFormPanel.show(
+      context as never,
+      connectionManager as never,
+    );
+    await Promise.resolve();
+
+    const state = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0]
+      .initialState as { mcpAccessUnavailable?: boolean };
+    expect(state.mcpAccessUnavailable).toBe(unavailable);
+    vscodeMock.createWebviewPanel.mock.results.at(-1)?.value.dispose();
+    await promise;
   });
 });

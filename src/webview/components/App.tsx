@@ -69,7 +69,10 @@ export function App(): ReactElement {
     case "connection":
       return (
         <ErrorBoundary context="ConnectionFormView">
-          <ConnectionFormView existing={state.existing} />
+          <ConnectionFormView
+            existing={state.existing}
+            mcpAccessUnavailable={state.mcpAccessUnavailable}
+          />
         </ErrorBoundary>
       );
 

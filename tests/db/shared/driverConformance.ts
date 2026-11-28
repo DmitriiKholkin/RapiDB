@@ -380,11 +380,31 @@ export function registerLiveDriverConformanceTests(
           try {
             const source =
               engineId === "postgres"
-                ? "SELECT generate_series(1, 20); SELECT pg_sleep(3)"
+                ? "SELECT generate_series(1, 20); SET LOCAL statement_timeout = '100ms'; SELECT pg_sleep(3)"
                 : "WITH c(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) SELECT n FROM c; WAITFOR DELAY '00:00:03';";
-            await expect(
-              timed.query(source, undefined, { hardCap: 2, requestToken: 81 }),
-            ).rejects.toThrow(/timeout|timed out|cancel/i);
+            const outcome = timed.query(source, undefined, {
+              hardCap: 2,
+              requestToken: 81,
+            });
+            if (engineId === "postgres") {
+              await expect(outcome).rejects.toMatchObject({
+                code: "57014",
+                message: expect.stringMatching(/statement timeout/i),
+              });
+              // Force the other side of the original race, with prior rows
+              // but no server deadline to compete with pg's read deadline.
+              await expect(
+                timed.query(
+                  "SELECT generate_series(1, 20), repeat('x', 8192); SET LOCAL statement_timeout = 0; SELECT pg_sleep(3)",
+                  undefined,
+                  { hardCap: 2, requestToken: 82 },
+                ),
+              ).rejects.toMatchObject({ message: "Query read timeout" });
+            } else {
+              await expect(outcome).rejects.toThrow(
+                /timeout|timed out|cancel/i,
+              );
+            }
             expect(
               Number(
                 (

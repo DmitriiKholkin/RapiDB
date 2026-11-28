@@ -22,7 +22,10 @@ import { buildWhere } from "../table/filterSql";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import { splitMySQLScript } from "../utils/mysqlScriptSplit";
-import { isMysqlDashCommentStart } from "../utils/sqlStatementScan";
+import {
+  isMysqlDashCommentStart,
+  scanSqlForCap,
+} from "../utils/sqlStatementScan";
 import { BaseDBDriver, formatDatetimeForDisplay } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { closeDriverResource } from "./driverCleanup";
@@ -49,11 +52,19 @@ import {
   canonicalizeExactNumeric,
   numberToDecimalString,
 } from "./numericUtils";
-import { isServerReportedQueryError } from "./queryErrorOutcome";
+import {
+  isServerReportedQueryError,
+  markQueryNoEffect,
+  markQueryNotSent,
+  OpenTransactionRolledBackError,
+  withReportedQueryError,
+} from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
 import {
   buildSqlDeleteSnapshot,
   readSqlDeleteObservations,
 } from "./sqlDeleteSnapshot";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   DriverTimeoutError,
   type DriverTimeoutSettingsProvider,
@@ -1528,7 +1539,42 @@ interface MysqlQueryOperation {
   reject?: (error: Error) => void;
   requestToken?: number;
   connection?: PoolConnection;
+  /**
+   * What a write script's statements may have committed outside the
+   * transaction it ends in, as far as their OK packets show (see
+   * executeBoundedScript); unset where nothing tracked it.
+   */
+  earlierWork?: "none" | "some" | "possible";
 }
+
+// Statements that commit nothing on their own, outside a transaction they
+// end. A SET of autocommit can commit one, which the status bits show.
+const MYSQL_NON_COMMITTING_HEADS = /^(SET|USE|ROLLBACK|START|BEGIN)$/;
+// Errors MySQL raises before a statement does anything: it could not parse
+// it, or it names an object, column or privilege that is not there.
+const MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS = new Set([
+  1044, // ER_DBACCESS_DENIED_ERROR
+  1046, // ER_NO_DB_ERROR
+  1049, // ER_BAD_DB_ERROR
+  1050, // ER_TABLE_EXISTS_ERROR
+  1054, // ER_BAD_FIELD_ERROR
+  1060, // ER_DUP_FIELDNAME
+  1061, // ER_DUP_KEYNAME
+  1064, // ER_PARSE_ERROR
+  1091, // ER_CANT_DROP_FIELD_OR_KEY
+  1142, // ER_TABLEACCESS_DENIED_ERROR
+  1143, // ER_COLUMNACCESS_DENIED_ERROR
+  1146, // ER_NO_SUCH_TABLE
+  1305, // ER_SP_DOES_NOT_EXIST
+]);
+const MYSQL_ROLLED_BACK_DML =
+  "MySQL rolled the statement back, and nothing before it in this script committed. This holds for transactional tables (InnoDB); a non-transactional table (such as MyISAM) keeps the rows a statement wrote before its error.";
+const MYSQL_REFUSED_BEFORE_RUNNING =
+  "MySQL refused the statement before running it, and nothing before it in this script committed.";
+// MySQL 8 makes each DDL statement atomic: one that fails leaves the schema
+// and data as they were. MariaDB does not promise this for every statement.
+const MYSQL_ATOMIC_DDL =
+  "MySQL DDL statements are atomic, so the failing one changed nothing, and nothing before it in this script committed.";
 function isMysqlSelectRows(rawRows: unknown): rawRows is MysqlSelectRows {
   return (
     Array.isArray(rawRows) &&
@@ -2519,6 +2565,7 @@ export class MySQLDriver extends BaseDBDriver {
             params,
             hardCap,
             start,
+            operationContext?.ownSession === true,
           );
         },
       );
@@ -2580,6 +2627,7 @@ export class MySQLDriver extends BaseDBDriver {
     params: unknown[] | undefined,
     limit: number,
     start: number,
+    reportWriteProgress: boolean,
   ): Promise<QueryResult> {
     const capturedResultSets: MysqlCapturedResultSet[] = [];
     let retainedRowCount = 0;
@@ -2587,9 +2635,29 @@ export class MySQLDriver extends BaseDBDriver {
     let seenResultSetCount = 0;
     let resultSetsTruncated = false;
     let affectedRows = 0;
+    let committedRows = 0;
+    let committedWork = false;
+    let transactionWork = false;
+    let completedStatements = 0;
+    // Statements that report rows changed: their count is reported even at 0.
+    let countedDml = false;
+    // Whether anything before the current statement can have committed, and
+    // whether a transaction was open after the previous statement.
+    let mayHaveCommitted = false;
+    let wasInTransaction = false;
     const operation = [...this.activeQueryOperations].find(
       (entry) => entry.connection === connection,
     );
+    if (operation && reportWriteProgress) operation.earlierWork = "none";
+    const headOf = (sql: string): string | undefined => {
+      try {
+        return scanSqlForCap(sql, "mysql")[0]?.text.toUpperCase();
+      } catch {
+        // SQL modes can change the lexer rules. This estimate must never
+        // fail a statement that the server already completed.
+        return undefined;
+      }
+    };
 
     const createResult = (error?: unknown): QueryResult => {
       const resultSets: QueryResultSet[] = capturedResultSets.map(
@@ -2621,13 +2689,15 @@ export class MySQLDriver extends BaseDBDriver {
                 (total, resultSet) => total + resultSet.rowCount,
                 0,
               )
-            : affectedRows,
+            : error !== undefined && committedWork
+              ? committedRows
+              : affectedRows,
         executionTimeMs: Date.now() - start,
         ...(resultSets.length > 0 ? { resultSets } : {}),
         ...(resultSets.some((resultSet) => resultSet.truncated)
           ? { truncated: true }
           : { truncated: false }),
-        ...(resultSets.length === 0 && affectedRows > 0
+        ...(resultSets.length === 0 && (affectedRows > 0 || countedDml)
           ? { affectedRows }
           : {}),
         ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
@@ -2637,6 +2707,20 @@ export class MySQLDriver extends BaseDBDriver {
               ...(isServerReportedQueryError(error)
                 ? { serverReportedError: true }
                 : {}),
+              ...(committedWork
+                ? {
+                    affectedRows: committedRows,
+                    failedStatement: {
+                      number: completedStatements + 1,
+                      of: statements.length,
+                    },
+                    writeReport: {
+                      status: "partial" as const,
+                      summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. Earlier work was committed.`,
+                      counts: { completedStatements },
+                    },
+                  }
+                : {}),
             }
           : {}),
       };
@@ -2645,6 +2729,8 @@ export class MySQLDriver extends BaseDBDriver {
     for (const sql of statements) {
       if (operation?.cancelled) throw new Error("SQL query cancelled.");
       let activeResultSet: MysqlCapturedResultSet | undefined;
+      let finalStatus: number | undefined;
+      let statementRows = 0;
       try {
         await new Promise<void>((resolve, reject) => {
           const native =
@@ -2736,6 +2822,8 @@ export class MySQLDriver extends BaseDBDriver {
               }
             } else {
               affectedRows += row.affectedRows ?? 0;
+              statementRows += row.affectedRows ?? 0;
+              finalStatus = row.serverStatus;
             }
           };
           const onEnd = () => {
@@ -2759,11 +2847,86 @@ export class MySQLDriver extends BaseDBDriver {
       } catch (error) {
         if (
           isMysqlServerQueryError(error) &&
-          (capturedResultSets.length > 0 || resultSetsTruncated)
+          (committedWork ||
+            capturedResultSets.length > 0 ||
+            resultSetsTruncated)
         ) {
-          return createResult(error);
+          return withReportedQueryError(createResult(error), error);
+        }
+        if (
+          reportWriteProgress &&
+          !mayHaveCommitted &&
+          isServerReportedQueryError(error)
+        ) {
+          // Nothing before committed; the open transaction, if any, ends
+          // with the session. What of the failing statement itself remains?
+          const errno = Reflect.get(Object(error), "errno");
+          if (MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS.has(errno)) {
+            markQueryNoEffect(error, MYSQL_REFUSED_BEFORE_RUNNING);
+          } else if (
+            /^(INSERT|UPDATE|DELETE|REPLACE)$/.test(headOf(sql) ?? "")
+          ) {
+            markQueryNoEffect(error, MYSQL_ROLLED_BACK_DML);
+          } else if (
+            /^(CREATE|ALTER|DROP|RENAME|TRUNCATE)$/.test(headOf(sql) ?? "") &&
+            !isMariaDbConnection(connection.connection)
+          ) {
+            markQueryNoEffect(error, MYSQL_ATOMIC_DDL);
+          }
         }
         throw error;
+      }
+      completedStatements++;
+      const statementHead = headOf(sql);
+      if (
+        finalStatus !== undefined &&
+        /^(INSERT|UPDATE|DELETE|REPLACE)$/.test(statementHead ?? "")
+      ) {
+        countedDml = true;
+      }
+      if (reportWriteProgress) {
+        // Commits outside the transaction the script may end in: a statement
+        // run in autocommit mode, or one that ends an open transaction other
+        // than by ROLLBACK (COMMIT, DDL, a new START TRANSACTION, SET
+        // autocommit = 1). Without an OK packet the state is not known.
+        const nowInTransaction =
+          finalStatus === undefined ? undefined : (finalStatus & 0x0001) !== 0;
+        const head = statementHead ?? "";
+        if (head !== "ROLLBACK") {
+          mayHaveCommitted ||=
+            nowInTransaction === undefined
+              ? !/^(SET|USE)$/.test(head)
+              : (!nowInTransaction &&
+                  (wasInTransaction ||
+                    !MYSQL_NON_COMMITTING_HEADS.test(head))) ||
+                (/^(START|BEGIN)$/.test(head) && wasInTransaction);
+        }
+        wasInTransaction = nowInTransaction ?? true;
+      }
+      if (reportWriteProgress && finalStatus !== undefined) {
+        const head = statementHead;
+        const inTransaction = (finalStatus & 0x0001) !== 0;
+        const autocommit = (finalStatus & 0x0002) !== 0;
+        // Status comes from the completed command's OK packet, not from
+        // the pool's defaults (the script or server may turn autocommit off).
+        if (head === "ROLLBACK") transactionWork = false;
+        const writes =
+          (statementRows > 0 &&
+            /^(INSERT|UPDATE|DELETE|REPLACE|WITH)$/.test(head ?? "")) ||
+          /^(CREATE|ALTER|DROP|RENAME|TRUNCATE)$/.test(head ?? "");
+        if (inTransaction) transactionWork ||= writes;
+        if (!inTransaction && (autocommit || head === "COMMIT")) {
+          committedWork ||= writes || (head === "COMMIT" && transactionWork);
+          if (writes && autocommit) committedRows += statementRows;
+          transactionWork = false;
+        }
+      }
+      if (operation && reportWriteProgress) {
+        operation.earlierWork = committedWork
+          ? "some"
+          : mayHaveCommitted
+            ? "possible"
+            : "none";
       }
     }
     return createResult();
@@ -2845,7 +3008,11 @@ export class MySQLDriver extends BaseDBDriver {
       await this.waitForQueryConnectionSlot(queryOperation);
       this.activeQueryConnectionSlots += 1;
       slotAcquired = true;
-      connection = await this.requirePool().getConnection();
+      try {
+        connection = await this.requirePool().getConnection();
+      } catch (error) {
+        throw markQueryNotSent(error);
+      }
       queryOperation.connection = connection;
       if (queryOperation.cancelled) {
         connection.destroy();
@@ -2888,10 +3055,26 @@ export class MySQLDriver extends BaseDBDriver {
           );
         }
         if ((status.serverStatus & 1) !== 0) {
-          await cleanupQuery("ROLLBACK");
-          throw new Error(
-            "Unfinished MySQL transaction was rolled back. Execute BEGIN and COMMIT/ROLLBACK in the same script. Earlier commits and nontransactional changes are not undone.",
+          const rolledBack = await cleanupQuery("ROLLBACK");
+          const message =
+            "Unfinished MySQL transaction was rolled back. Execute BEGIN and COMMIT/ROLLBACK in the same script. Earlier commits and nontransactional changes are not undone.";
+          const warnings = Number(
+            (rolledBack as { warningStatus?: unknown } | undefined)
+              ?.warningStatus ?? Number.NaN,
           );
+          // MySQL warns (ER_WARNING_NOT_COMPLETE_ROLLBACK) when a rolled
+          // back transaction changed non-transactional tables.
+          if (
+            queryOperation.earlierWork !== undefined &&
+            isQueryResult(result) &&
+            !result.error &&
+            warnings === 0
+          ) {
+            throw new OpenTransactionRolledBackError(message, {
+              earlierWork: queryOperation.earlierWork,
+            });
+          }
+          throw new Error(message);
         }
       } catch (cleanupError) {
         if (
@@ -3069,7 +3252,8 @@ export class MySQLDriver extends BaseDBDriver {
       ? `ST_AsText(${sortExpression})`
       : sortExpression;
     let rowTieBreakers: string[] = [];
-    if (!columns.some((column) => column.isPrimaryKey)) {
+    let uniqueOrder = columns.some((column) => column.isPrimaryKey);
+    if (!uniqueOrder) {
       const columnsByName = new Map(
         columns.map((column) => [column.name, column]),
       );
@@ -3083,6 +3267,7 @@ export class MySQLDriver extends BaseDBDriver {
             (name) => columnsByName.get(name)?.nullable === false,
           ),
       );
+      uniqueOrder = uniqueKey !== undefined;
       rowTieBreakers = (
         uniqueKey
           ? uniqueKey.columns
@@ -3128,13 +3313,15 @@ export class MySQLDriver extends BaseDBDriver {
 
     let totalCount = 0;
     let countFailed = false;
+    let countError: string | undefined;
     if (!request.skipCount) {
       try {
         const countResult = await this.query(
           `SELECT COUNT(*) AS cnt FROM ${qualifiedTableName} ${whereClause}`,
           whereParams,
-          { signal },
+          { signal, ...(request.readOnly ? { readOnly: true } : {}) },
         );
+        if (countResult.error !== undefined) countError = countResult.error;
         const countRow = countResult.rows[0] as
           | Record<string, unknown>
           | undefined;
@@ -3148,6 +3335,7 @@ export class MySQLDriver extends BaseDBDriver {
       } catch {
         countFailed = true;
       }
+      if (countError !== undefined) throw new Error(countError);
     }
 
     signal.throwIfAborted();
@@ -3168,7 +3356,7 @@ export class MySQLDriver extends BaseDBDriver {
             ", ",
           )} FROM ${qualifiedTableName} ${whereClause} ${orderByClause} ${pagination.sql}`,
         [...whereParams, ...pagination.params],
-        { signal },
+        { signal, ...(request.readOnly ? { readOnly: true } : {}) },
       );
     const dataResult = await read(deleteSnapshot?.expressions).catch(
       (error: unknown) => {
@@ -3177,6 +3365,7 @@ export class MySQLDriver extends BaseDBDriver {
         return read();
       },
     );
+    if (dataResult.error !== undefined) throw new Error(dataResult.error);
 
     const fetchedRows = dataResult.rows.map((row) =>
       Object.fromEntries(
@@ -3228,6 +3417,8 @@ export class MySQLDriver extends BaseDBDriver {
           }
         : {}),
       totalCount,
+      ...(countFailed ? { totalCountIsLowerBound: true } : {}),
+      uniqueOrder,
       executionTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -4845,6 +5036,23 @@ export class MySQLDriver extends BaseDBDriver {
     value: string | [string, string] | undefined,
   ): string | [string, string] | undefined {
     if (!this.hasBooleanSemantics(column)) {
+      // TINYINT(1), the type BOOLEAN becomes, can hold other numbers too: it
+      // stays a number column, and true and false name 1 and 0 in it.
+      if (/^tinyint\(1\)/i.test(column.nativeType.trim())) {
+        const named = (part: string) =>
+          /^\s*true\s*$/i.test(part)
+            ? "1"
+            : /^\s*false\s*$/i.test(part)
+              ? "0"
+              : part;
+        value = Array.isArray(value)
+          ? [named(value[0]), named(value[1])]
+          : typeof value === "string"
+            ? operator === "in"
+              ? splitSqlFilterList(value).map(named).join(", ")
+              : named(value)
+            : value;
+      }
       return super.normalizeFilterValue(column, operator, value);
     }
     if (operator === "is_null" || operator === "is_not_null") {
@@ -4853,44 +5061,32 @@ export class MySQLDriver extends BaseDBDriver {
     if (value === undefined) {
       return undefined;
     }
-    if (operator === "between" && Array.isArray(value)) {
-      const normalizedStart = value[0].trim();
-      const normalizedEnd = value[1].trim();
-      if (
-        (normalizedStart !== "0" && normalizedStart !== "1") ||
-        (normalizedEnd !== "0" && normalizedEnd !== "1")
-      ) {
-        throw new Error(
-          `[RapiDB Filter] Column ${column.name} expects boolean filter values as 0 or 1.`,
+    // TINYINT(1) and BOOLEAN hold 0 or 1; true and false name them.
+    const bit = (part: string): string => {
+      const normalized = part.trim().toLowerCase();
+      const mapped =
+        normalized === "true" ? "1" : normalized === "false" ? "0" : normalized;
+      if (mapped !== "0" && mapped !== "1") {
+        throw markRequestRefusal(
+          new Error(
+            `[RapiDB Filter] Column ${column.name} expects boolean filter values as 0, 1, true or false.`,
+          ),
         );
       }
-      return [normalizedStart, normalizedEnd];
+      return mapped;
+    };
+    if (operator === "between" && Array.isArray(value)) {
+      return [bit(value[0]), bit(value[1])];
     }
     if (typeof value !== "string") {
       return value;
     }
-    const normalized = value.trim();
     if (operator === "in") {
-      const parts = normalized
-        .split(",")
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (
-        parts.length === 0 ||
-        parts.some((part) => part !== "0" && part !== "1")
-      ) {
-        throw new Error(
-          `[RapiDB Filter] Column ${column.name} expects boolean filter values as 0 or 1.`,
-        );
-      }
-      return parts.join(", ");
+      const parts = splitSqlFilterList(value.trim());
+      if (parts.length === 0) bit("");
+      return parts.map(bit).join(", ");
     }
-    if (normalized !== "0" && normalized !== "1") {
-      throw new Error(
-        `[RapiDB Filter] Column ${column.name} expects boolean filter values as 0 or 1.`,
-      );
-    }
-    return normalized;
+    return bit(value);
   }
   override checkPersistedEdit(
     column: ColumnTypeMeta,
@@ -4999,6 +5195,19 @@ export class MySQLDriver extends BaseDBDriver {
     value: string | [string, string] | undefined,
     _paramIndex: number,
   ): FilterConditionResult | null {
+    if (
+      column.filterable &&
+      this.hasBitSemantics(column) &&
+      operator === "in" &&
+      typeof value === "string" &&
+      splitSqlFilterList(value).length === 0
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] ${mysqlBitValidationMessage(column.name, column.nativeType)}`,
+        ),
+      );
+    }
     const preamble = this.createFilterConditionPreamble(
       column,
       operator,
@@ -5066,23 +5275,17 @@ export class MySQLDriver extends BaseDBDriver {
       const parseFilterValue = (raw: string): number | string => {
         const parsed = parseMysqlBitValue(raw, column.nativeType);
         if (!parsed) {
-          throw new Error(
-            `[RapiDB Filter] ${mysqlBitValidationMessage(column.name, column.nativeType)}`,
+          throw markRequestRefusal(
+            new Error(
+              `[RapiDB Filter] ${mysqlBitValidationMessage(column.name, column.nativeType)}`,
+            ),
           );
         }
         return parsed.parameter;
       };
       if (typeof val === "string") {
         if (operator === "in") {
-          const parts = val
-            .split(",")
-            .map((part) => part.trim())
-            .filter(Boolean);
-          if (parts.length === 0) {
-            throw new Error(
-              `[RapiDB Filter] ${mysqlBitValidationMessage(column.name, column.nativeType)}`,
-            );
-          }
+          const parts = splitSqlFilterList(val);
           return {
             sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
             params: parts.map(parseFilterValue),
@@ -5111,11 +5314,9 @@ export class MySQLDriver extends BaseDBDriver {
         };
       }
       if (typeof val === "string" && operator === "in") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map((part) => normalizeMysqlDateInput(part) ?? part);
+        const parts = splitSqlFilterList(val).map(
+          (part) => normalizeMysqlDateInput(part) ?? part,
+        );
         return {
           sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
           params: parts,
@@ -5140,10 +5341,7 @@ export class MySQLDriver extends BaseDBDriver {
         };
       }
       if (typeof val === "string" && operator === "in") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const parts = splitSqlFilterList(val);
         return {
           sql: `${col} IN (${parts.map(() => "CAST(? AS TIME(6))").join(", ")})`,
           params: parts,
@@ -5213,11 +5411,7 @@ export class MySQLDriver extends BaseDBDriver {
         };
       }
       if (typeof val === "string" && operator === "in") {
-        const allOperands = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map(operand);
+        const allOperands = splitSqlFilterList(val).map(operand);
         const operands = allOperands.filter(
           (part) => !part.beforeFirstTimestamp,
         );
@@ -5303,8 +5497,17 @@ export class MySQLDriver extends BaseDBDriver {
       }
       return { sql: `${col} BETWEEN ? AND ?`, params: [val[0], val[1]] };
     }
+    if (
+      (column.category === "text" || column.category === "enum") &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      // ENUM and SET compare as strings in the column's character set, so a
+      // value it cannot hold matches nothing instead of failing to compare.
+      return this.buildTextEqualityFilter(col, column, operator, val);
+    }
     if (operator === "in" && typeof val === "string") {
-      const parts = val.split(",").map((s) => s.trim());
+      const parts = splitSqlFilterList(val);
       if (column.category === "integer" || column.category === "decimal") {
         const operands = parts.map((part) =>
           this.exactNumericFilterOperand(column, part),
@@ -5320,8 +5523,10 @@ export class MySQLDriver extends BaseDBDriver {
       };
     }
     if (operator !== "like" && operator !== "ilike") {
-      throw new Error(
-        `[RapiDB Filter] Column ${column.name} does not support ${operator} filters for ${column.category} values.`,
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] Column ${column.name} does not support ${operator} filters for ${column.category} values.`,
+        ),
       );
     }
     const v = typeof val === "string" ? val : val[0];
@@ -5383,27 +5588,72 @@ export class MySQLDriver extends BaseDBDriver {
         : preserveColumnCollation
           ? col
           : `CAST(${col} AS CHAR)`;
+    return this.buildTextComparison(
+      leftExpression,
+      "LIKE",
+      pattern,
+      preserveColumnCollation ? column : undefined,
+      " ESCAPE '!'",
+    );
+  }
+  // The value travels as hex and is converted to the column's character set
+  // and collation, so the column is compared as stored and keeps its index.
+  // Where that character set cannot hold the value, nothing matches.
+  private buildTextComparison(
+    leftExpression: string,
+    sqlOperator: "LIKE" | "=",
+    value: string,
+    column?: ColumnTypeMeta,
+    suffix = "",
+  ): FilterConditionResult {
     const collation =
-      preserveColumnCollation && column?.characterSet && column.collation
+      column?.characterSet && column.collation
         ? mysqlFilterCollation(column.characterSet, column.collation)
         : null;
-    const convertedPattern = collation
+    const convertedValue = collation
       ? `CONVERT(CONVERT(UNHEX(?) USING utf8mb4) USING ${collation.characterSet})`
       : null;
     const rightExpression = collation
-      ? `${convertedPattern} COLLATE ${collation.collation}`
+      ? `${convertedValue} COLLATE ${collation.collation}`
       : "CAST(UNHEX(?) AS CHAR)";
-    const predicate = `${leftExpression} LIKE ${rightExpression} ESCAPE '!'`;
-    const encodedPattern = Buffer.from(pattern, "utf8").toString("hex");
+    const predicate = `${leftExpression} ${sqlOperator} ${rightExpression}${suffix}`;
+    const encodedValue = Buffer.from(value, "utf8").toString("hex");
     if (collation && collation.characterSet !== "utf8mb4") {
       return {
-        sql: `(${predicate} AND CAST(CONVERT(${convertedPattern} USING utf8mb4) AS BINARY) = UNHEX(?))`,
-        params: [encodedPattern, encodedPattern, encodedPattern],
+        sql: `(${predicate} AND CAST(CONVERT(${convertedValue} USING utf8mb4) AS BINARY) = UNHEX(?))`,
+        params: [encodedValue, encodedValue, encodedValue],
       };
     }
     return {
       sql: predicate,
-      params: [encodedPattern],
+      params: [encodedValue],
+    };
+  }
+  private buildTextEqualityFilter(
+    col: string,
+    column: ColumnTypeMeta,
+    operator: "eq" | "neq" | "in",
+    value: string,
+  ): FilterConditionResult {
+    const hasCollation = Boolean(
+      column.characterSet &&
+        column.collation &&
+        mysqlFilterCollation(column.characterSet, column.collation),
+    );
+    // ENUM and SET compare as strings without a cast on the column.
+    const left =
+      hasCollation || column.category === "enum" ? col : `CAST(${col} AS CHAR)`;
+    const values = operator === "in" ? splitSqlFilterList(value) : [value];
+    const matches = values.map((entry) =>
+      this.buildTextComparison(left, "=", entry, column),
+    );
+    const sql =
+      matches.length === 1
+        ? matches[0].sql
+        : `(${matches.map((match) => match.sql).join(" OR ")})`;
+    return {
+      sql: operator === "neq" ? `(${col} IS NOT NULL AND NOT (${sql}))` : sql,
+      params: matches.flatMap((match) => match.params),
     };
   }
   private isApproximateNumericType(nativeType: string): boolean {

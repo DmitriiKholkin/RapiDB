@@ -421,6 +421,10 @@ describe("describeTable schema metadata", () => {
     (driver as unknown as { db: { isOpen: boolean; all: typeof all } }).db = {
       isOpen: true,
       all,
+      get: vi.fn((sql: string) => {
+        expect(sql).toBe('PRAGMA "main".table_list("users")');
+        return { type: "table", wr: 0, strict: 0 };
+      }),
     } as never;
 
     const columns = await driver.describeTable("main", "main", "users");

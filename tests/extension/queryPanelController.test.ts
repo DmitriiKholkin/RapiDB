@@ -3636,6 +3636,54 @@ describe("QueryPanelController", () => {
     });
   });
 
+  it("ignores a schema load rejection after the panel and manager are disposed", async () => {
+    let rejectSchema!: (error: Error) => void;
+    const getSchemaAsync = vi.fn(
+      () =>
+        new Promise<never>((_resolve, reject) => {
+          rejectSchema = reject;
+        }),
+    );
+    const getQueryTargetSessionKey = vi.fn(() => "session");
+    const connectionManager = {
+      isConnected: vi.fn(() => true),
+      getSchemaAsync,
+      getQueryTargetSessionKey,
+    };
+    const view = {
+      getActiveConnectionId: vi.fn(() => "conn-1"),
+      getInitialConnectionId: vi.fn(() => "conn-1"),
+      getLastQueryResult: vi.fn(() => null),
+      postMessage: vi.fn(),
+      setActiveConnectionId: vi.fn(),
+      setLastQueryResult: vi.fn(),
+      syncTitle: vi.fn(),
+    };
+    const { QueryPanelController } = await import(
+      "../../src/extension/panels/queryPanelController"
+    );
+    const controller = new QueryPanelController(
+      connectionManager as never,
+      view,
+      undefined,
+      undefined,
+      { connectionId: "conn-1", sessionKey: "session" },
+    );
+    const pending = controller.handleMessage({
+      type: "getSchema",
+      payload: { connectionId: "conn-1" },
+    });
+    expect(getSchemaAsync).toHaveBeenCalledWith("conn-1");
+    await controller.dispose();
+    const disposed = new Error("ConnectionManager has been disposed");
+    getQueryTargetSessionKey.mockImplementation(() => {
+      throw disposed;
+    });
+    rejectSchema(disposed);
+    await expect(pending).resolves.toBeUndefined();
+    expect(view.postMessage).not.toHaveBeenCalled();
+  });
+
   it("does not execute or persist stale query after a newer request supersedes it", async () => {
     let connected = false;
     let connectAttempt = 0;

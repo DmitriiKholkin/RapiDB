@@ -7,6 +7,8 @@ import {
   REDIS_PAGED_COLLECTION_BYTES,
   REDIS_PAGED_COUNT,
   REDIS_PAGED_PREFLIGHT_BYTES,
+  REDIS_QUICKLIST_PREFLIGHT_BYTES,
+  REDIS_QUICKLIST_READ,
   RedisDriver,
 } from "../../src/extension/dbDrivers/redis";
 import {
@@ -80,35 +82,32 @@ function members(entry: Entry): Buffer[] {
   return raw.map((item) => (Buffer.isBuffer(item) ? item : Buffer.from(item)));
 }
 
+// The replies of REDIS_QUICKLIST_READ: members are summed in order and
+// returned only while the sum is within the limit.
+function quicklistReply(entries: Record<string, Entry>, key: string): unknown {
+  const entry = entries[key];
+  if (entry?.type !== "list") return null;
+  const all = members(entry);
+  if (all.length > maxValueEntries) return [all.length];
+  let bytes = 0;
+  for (const member of all) {
+    bytes += member.length;
+    if (bytes > REDIS_PAGED_COLLECTION_BYTES) return [all.length, bytes];
+  }
+  return [all.length, bytes, all];
+}
+
 // Emulates the commands of the paged collection fallback (Redis < 7,
-// non-compact encodings): byte preflight, encoding/config checks, and
-// cursor/window pages that hold at most COUNT entries per reply.
-function pagedCommand(
-  entries: Record<string, Entry>,
-  args: string[],
-  config: { listCompressDepth?: string } = {},
-): unknown {
+// non-compact encodings): byte preflight, encoding checks, and cursor/window
+// pages that hold at most COUNT entries per reply.
+function pagedCommand(entries: Record<string, Entry>, args: string[]): unknown {
   const [command, ...rest] = args;
-  const known = [
-    "OBJECT",
-    "CONFIG",
-    "MEMORY",
-    "LRANGE",
-    "HSCAN",
-    "SSCAN",
-    "ZSCAN",
-  ];
+  const known = ["OBJECT", "MEMORY", "LRANGE", "HSCAN", "SSCAN", "ZSCAN"];
   if (!known.includes(command)) return 1;
   const entry = entries[rest[0]];
   if (command === "OBJECT") {
     const target = entries[rest[1]];
     return target ? Buffer.from(target.encoding ?? "listpack") : null;
-  }
-  if (command === "CONFIG") {
-    return [
-      Buffer.from("list-compress-depth"),
-      Buffer.from(config.listCompressDepth ?? "0"),
-    ];
   }
   if (command === "MEMORY") {
     const target = entries[rest[1]];
@@ -190,6 +189,10 @@ function harness(
       ]: string[]): Promise<unknown> => {
         if (command !== "EVAL_RO") {
           return pagedCommand(entries, [command, script, count, key, type]);
+        }
+        if (script === REDIS_QUICKLIST_READ) {
+          expect(count).toBe("1");
+          return quicklistReply(entries, key);
         }
         expect(script).toBe(REDIS_OBSERVE_DELETE);
         expect(count).toBe("1");
@@ -335,8 +338,12 @@ describe("RedisDriver — oversized values", () => {
     // The paged fallback stops once the entry cap is crossed and shows a
     // marker instead of the prefix it has read.
     expect(values).toEqual({
-      "race:list": oversized("RedisValueTooLarge(list, 1024 entries)"),
-      "race:zset": oversized("RedisValueTooLarge(zset, 1024 entries)"),
+      "race:list": oversized(
+        `RedisValueTooLarge(list, more than ${maxValueEntries} entries)`,
+      ),
+      "race:zset": oversized(
+        `RedisValueTooLarge(zset, more than ${maxValueEntries} entries)`,
+      ),
       "race:stream": oversized(
         "RedisValueUnavailable(stream, no byte-bounded read)",
       ),
@@ -665,6 +672,36 @@ describe("RedisDriver — oversized values", () => {
     expect(client.lRange).not.toHaveBeenCalled();
   });
 
+  it("compares the type column ignoring case and surrounding spaces", async () => {
+    const { driver } = harness({
+      "big:hash": { type: "hash", value: { field: "value" } },
+      "big:list": { type: "list", value: ["value"] },
+      "big:string": { type: "string", value: "value" },
+    });
+    const keys = async (
+      filters: Parameters<RedisDriver["readTablePage"]>[0]["filters"],
+    ) => (await readPage(driver, { filters })).rows.map((row) => row.key);
+
+    expect(
+      await keys([{ column: "type", operator: "eq", value: " LIST " }]),
+    ).toEqual(["big:list"]);
+    expect(
+      await keys([{ column: "type", operator: "neq", value: "List" }]),
+    ).toEqual(["big:hash", "big:string"]);
+    expect(
+      await keys([{ column: "type", operator: "in", value: " Hash ,STRING" }]),
+    ).toEqual(["big:hash", "big:string"]);
+    expect(
+      await keys([
+        { column: "type", operator: "eq", value: "String " },
+        { column: "value", operator: "like", value: "val" },
+      ]),
+    ).toEqual(["big:string"]);
+    expect(
+      await keys([{ column: "type", operator: "like", value: "LIST" }]),
+    ).toEqual([]);
+  });
+
   it.each([
     {
       filters: [{ column: "value", operator: "like" as const, value: "a" }],
@@ -888,12 +925,10 @@ describe("RedisDriver — oversized values", () => {
 
     expect(chunkCount).toBeGreaterThan(1);
     expect(keys).toEqual(Object.keys(entries));
-    const describeReads = mode === "export-filtered-sorted" ? 200 : 0;
-    const metadataReads = mode === "export-filtered-sorted" ? 2 * 500 : 0;
-    expect(client.type).toHaveBeenCalledTimes(
-      500 + describeReads + metadataReads,
-    );
-    expect(client.get).toHaveBeenCalledTimes(500 + describeReads);
+    // Validating a filter on type reads no sample of the values.
+    const metadataReads = mode === "export-filtered-sorted" ? 500 : 0;
+    expect(client.type).toHaveBeenCalledTimes(500 + metadataReads);
+    expect(client.get).toHaveBeenCalledTimes(500);
   }, 30000);
 
   it("keeps one value column type across the chunks of a mixed page and exports CSV", async () => {
@@ -1151,16 +1186,30 @@ describe("RedisDriver — oversized values", () => {
   describe("paged collection fallback (Redis < 7 or non-compact encodings)", () => {
     const legacy = (
       entries: Record<string, Entry>,
-      config: { listCompressDepth?: string; deny?: string } = {},
+      config: {
+        deny?: string;
+        fail?: string;
+        quicklistReply?: unknown;
+      } = {},
     ) => {
       const sendCommand = vi.fn(async (args: string[]) => {
-        if (args[0] === "EVAL_RO") {
-          throw new ErrorReply("ERR unknown command 'EVAL_RO'");
-        }
         if (config.deny && args[0] === config.deny) {
           throw new ErrorReply(`NOPERM ${config.deny}`);
         }
-        return pagedCommand(entries, args, config);
+        if (config.fail && args[0] === config.fail) {
+          // A renamed or disabled command.
+          throw new ErrorReply(`ERR unknown command '${config.fail}'`);
+        }
+        if (args[0] === "EVAL_RO" || args[0] === "EVAL") {
+          // The compact read is unavailable; the quicklist script is not.
+          if (args[1] === REDIS_QUICKLIST_READ) {
+            return "quicklistReply" in config
+              ? config.quicklistReply
+              : quicklistReply(entries, args[3]);
+          }
+          throw new ErrorReply("ERR unknown command 'EVAL_RO'");
+        }
+        return pagedCommand(entries, args);
       });
       return harness(entries, { sendCommand });
     };
@@ -1173,7 +1222,7 @@ describe("RedisDriver — oversized values", () => {
           value: Object.fromEntries(many.map((m) => [m, `v-${m}`])),
           encoding: "hashtable",
         },
-        "c:list": { type: "list", value: many, encoding: "quicklist" },
+        "c:list": { type: "list", value: many, encoding: "linkedlist" },
         "c:set": { type: "set", value: many, encoding: "hashtable" },
         "c:zset": {
           type: "zset",
@@ -1240,6 +1289,45 @@ describe("RedisDriver — oversized values", () => {
       expect(client.zRangeWithScores).not.toHaveBeenCalled();
     });
 
+    it("deduplicates scan replies before counting size, separately bounding transfer and requests", async () => {
+      const member = Buffer.alloc(140 * 1024, 0x61);
+      for (const [last, size] of [
+        [2, member],
+        [8, member],
+        [1030, Buffer.from("a")],
+      ] as const) {
+        let pages = 0;
+        const { driver } = harness(
+          {
+            "big:set": {
+              type: "set",
+              value: ["unused"],
+              encoding: "hashtable",
+            },
+          },
+          {
+            sendCommand: vi.fn(async ([name]: string[]) => {
+              if (name === "MEMORY") return member.length;
+              if (name === "SSCAN")
+                return [
+                  Buffer.from(String(++pages === last ? 0 : pages)),
+                  [size],
+                ];
+              return null;
+            }),
+          },
+        );
+        const value = (await readPage(driver)).rows[0]?.value;
+        if (last === 2) expect(value).toBe(JSON.stringify([size.toString()]));
+        else
+          expect(value).toEqual(
+            oversized(
+              "RedisValueUnavailable(set, collection scan budget exhausted)",
+            ),
+          );
+      }
+    });
+
     it("transfers no members when the byte preflight is too large or unavailable", async () => {
       const entries: Record<string, Entry> = {
         "p:big": {
@@ -1284,28 +1372,243 @@ describe("RedisDriver — oversized values", () => {
       ).toBe(false);
     });
 
+    const quicklistCommands = (client: {
+      sendCommand: { mock: { calls: Array<[string[]]> } };
+    }) => client.sendCommand.mock.calls.map(([args]) => args[0]);
+
+    it("reads a quicklist whole in one bounded script, not page by page", async () => {
+      const items = Array.from({ length: 200 }, (_, i) => `item ${i}`);
+      const { driver, client } = legacy({
+        "q:list": { type: "list", value: items, encoding: "quicklist" },
+      });
+      const page = await readPage(driver, { observeNoSqlDelete: true });
+      expect(rowsByKey(page.rows)).toEqual({ "q:list": JSON.stringify(items) });
+      // Not an atomic compact read: no delete evidence.
+      expect(page.noSqlDeleteObservations).toEqual([null]);
+      expect(
+        client.sendCommand.mock.calls
+          .map(([args]) => args)
+          .filter((args) => args[1] !== REDIS_OBSERVE_DELETE),
+      ).toEqual([
+        ["OBJECT", "ENCODING", "q:list"],
+        ["MEMORY", "USAGE", "q:list", "SAMPLES", "0"],
+        ["EVAL_RO", REDIS_QUICKLIST_READ, "1", "q:list"],
+      ]);
+      expect(quicklistCommands(client)).not.toContain("LRANGE");
+      expect(quicklistCommands(client)).not.toContain("CONFIG");
+    });
+
+    it("sums the members of a quicklist before any is sent, whatever MEMORY USAGE says", async () => {
+      // Compressed nodes: MEMORY USAGE far below the member bytes.
+      const at = Array.from({ length: 4 }, () =>
+        "a".repeat(REDIS_PAGED_COLLECTION_BYTES / 4),
+      );
+      const over = [...at.slice(0, 3), `${at[3]}a`];
+      const huge = Array.from({ length: 50 }, () => "a".repeat(1024 * 1024));
+      const { driver, client } = legacy({
+        "q:at": {
+          type: "list",
+          value: at,
+          encoding: "quicklist",
+          allocation: 1,
+        },
+        "q:over": {
+          type: "list",
+          value: over,
+          encoding: "quicklist",
+          allocation: 1,
+        },
+        "q:huge": {
+          type: "list",
+          value: huge,
+          encoding: "quicklist",
+          allocation: REDIS_QUICKLIST_PREFLIGHT_BYTES,
+        },
+        "q:many": {
+          type: "list",
+          value: Array.from({ length: tooMany }, (_, i) => `${i}`),
+          encoding: "quicklist",
+          // Grew past the entry limit after the length probe.
+          size: 10,
+          allocation: 1,
+        },
+      });
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:at": JSON.stringify(at),
+        // The script stops at the limit: the value is larger than it.
+        "q:over": oversized(
+          `RedisValueTooLarge(list, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
+        ),
+        // Stopped at the first member: nothing of it was sent.
+        "q:huge": oversized(
+          `RedisValueTooLarge(list, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
+        ),
+        "q:many": oversized(`RedisValueTooLarge(list, ${tooMany} entries)`),
+      });
+      expect(quicklistCommands(client)).not.toContain("LRANGE");
+    });
+
     it.each([
-      [
-        "compression enabled",
-        { listCompressDepth: "1" },
-        "no byte-bounded read",
-      ],
-      [
-        "compression setting unreadable",
-        { deny: "CONFIG" },
-        "bounded read denied or unsupported",
-      ],
-    ])("does not trust MEMORY USAGE for a quicklist with %s", async (_label, config, reason) => {
+      ["denied", { deny: "EVAL_RO" }],
+      ["unknown (Redis before 7, or renamed)", { fail: "EVAL_RO" }],
+    ])("reads a quicklist with the same script through EVAL when EVAL_RO is %s", async (_label, config) => {
       const { driver, client } = legacy(
         { "q:list": { type: "list", value: ["a"], encoding: "quicklist" } },
         config,
       );
       expect(rowsByKey((await readPage(driver)).rows)).toEqual({
-        "q:list": oversized(`RedisValueUnavailable(list, ${reason})`),
+        "q:list": JSON.stringify(["a"]),
       });
       expect(
-        client.sendCommand.mock.calls.some(([args]) => args[0] === "LRANGE"),
-      ).toBe(false);
+        client.sendCommand.mock.calls
+          .map(([args]) => args)
+          .filter((args) => args[1] === REDIS_QUICKLIST_READ),
+      ).toEqual([
+        ["EVAL_RO", REDIS_QUICKLIST_READ, "1", "q:list"],
+        ["EVAL", REDIS_QUICKLIST_READ, "1", "q:list"],
+      ]);
+      expect(quicklistCommands(client)).not.toContain("LRANGE");
+    });
+
+    it("shows a marker for a quicklist when neither EVAL_RO nor EVAL is allowed", async () => {
+      const sendCommand = vi.fn(async (args: string[]) => {
+        if (args[0] === "EVAL_RO")
+          throw new ErrorReply(
+            "NOPERM User u has no permissions to run the 'eval_ro' command",
+          );
+        if (args[0] === "EVAL")
+          throw new ErrorReply(
+            "NOPERM User u has no permissions to run the 'eval' command",
+          );
+        return pagedCommand(entries, args);
+      });
+      const entries: Record<string, Entry> = {
+        "q:list": { type: "list", value: ["a"], encoding: "quicklist" },
+      };
+      const { driver, client } = harness(entries, { sendCommand });
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:list": oversized(
+          "RedisValueUnavailable(list, bounded read denied or unsupported)",
+        ),
+      });
+      expect(quicklistCommands(client)).not.toContain("LRANGE");
+    });
+
+    it("does not retry with EVAL when the script itself fails", async () => {
+      const sendCommand = vi.fn(async (args: string[]) => {
+        if (args[0] === "EVAL_RO" && args[1] === REDIS_QUICKLIST_READ)
+          throw new ErrorReply(
+            "NOPERM User u has no permissions to run the 'lrange' command",
+          );
+        if (args[0] === "EVAL_RO")
+          throw new ErrorReply("ERR unknown command 'EVAL_RO'");
+        return pagedCommand(entries, args);
+      });
+      const entries: Record<string, Entry> = {
+        "q:list": { type: "list", value: ["a"], encoding: "quicklist" },
+      };
+      const { driver, client } = harness(entries, { sendCommand });
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:list": oversized(
+          "RedisValueUnavailable(list, bounded read denied or unsupported)",
+        ),
+      });
+      expect(quicklistCommands(client)).not.toContain("EVAL");
+    });
+
+    // Lua does not run here: this pins the script's text. That #member counts
+    // bytes and that nothing past the limit leaves the server is shown by
+    // the live suite (redisQuicklistReadLive) and the review probes.
+    it("has the quicklist script stop at the member byte limit before it keeps a member", () => {
+      const guard = `if bytes > ${REDIS_PAGED_COLLECTION_BYTES} then return {length, bytes} end`;
+      const keep = "members[#members + 1] = member";
+      expect(REDIS_QUICKLIST_READ).toContain("bytes = bytes + #member");
+      expect(REDIS_QUICKLIST_READ).toContain(guard);
+      expect(REDIS_QUICKLIST_READ.indexOf(guard)).toBeLessThan(
+        REDIS_QUICKLIST_READ.indexOf(keep),
+      );
+      expect(REDIS_QUICKLIST_READ).toContain(
+        `if length > ${maxValueEntries} then return {length} end`,
+      );
+    });
+
+    it("refuses a quicklist over its MEMORY USAGE bound before the script runs", async () => {
+      const { driver, client } = legacy({
+        "q:at": {
+          type: "list",
+          value: ["a"],
+          encoding: "quicklist",
+          allocation: REDIS_QUICKLIST_PREFLIGHT_BYTES,
+        },
+        "q:past": {
+          type: "list",
+          value: ["a"],
+          encoding: "quicklist",
+          allocation: REDIS_QUICKLIST_PREFLIGHT_BYTES + 1,
+        },
+      });
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:at": JSON.stringify(["a"]),
+        "q:past": oversized(
+          `RedisValueTooLarge(list, ${REDIS_QUICKLIST_PREFLIGHT_BYTES + 1} bytes)`,
+        ),
+      });
+      expect(
+        client.sendCommand.mock.calls.filter(
+          ([args]) => args[1] === REDIS_QUICKLIST_READ && args[3] === "q:past",
+        ),
+      ).toEqual([]);
+    });
+
+    it.each<[string, unknown, string]>([
+      ["no list", null, "value changed during read"],
+      ["an empty reply", [], "bounded read denied or unsupported"],
+      [
+        "a count as text",
+        [Buffer.from("1")],
+        "bounded read denied or unsupported",
+      ],
+      [
+        "a sum as text",
+        [1, Buffer.from("1")],
+        "bounded read denied or unsupported",
+      ],
+      [
+        "fewer members than its count",
+        [2, 1, [Buffer.from("a")]],
+        "bounded read denied or unsupported",
+      ],
+      [
+        "members that are not strings",
+        [1, 1, [1]],
+        "bounded read denied or unsupported",
+      ],
+      [
+        "an extra element",
+        [1, 1, [Buffer.from("a")], 0],
+        "bounded read denied or unsupported",
+      ],
+    ])("shows a marker for a quicklist script reply with %s", async (_label, reply, reason) => {
+      const { driver } = legacy(
+        { "q:list": { type: "list", value: ["a"], encoding: "quicklist" } },
+        { quicklistReply: reply },
+      );
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:list": oversized(`RedisValueUnavailable(list, ${reason})`),
+      });
+    });
+
+    it("refuses a quicklist script reply whose members exceed the limit", async () => {
+      const members = [Buffer.alloc(REDIS_PAGED_COLLECTION_BYTES + 1, 97)];
+      const { driver } = legacy(
+        { "q:list": { type: "list", value: ["a"], encoding: "quicklist" } },
+        { quicklistReply: [1, 1, members] },
+      );
+      expect(rowsByKey((await readPage(driver)).rows)).toEqual({
+        "q:list": oversized(
+          `RedisValueTooLarge(list, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
+        ),
+      });
     });
 
     it("stops at the member byte limit with a marker instead of a partial value", async () => {
@@ -1329,16 +1632,11 @@ describe("RedisDriver — oversized values", () => {
         },
       });
       const values = rowsByKey((await readPage(driver)).rows);
+      // The read stops at the limit, so the marker gives the limit as a
+      // lower bound, not the bytes counted up to the reply that crossed it.
       for (const key of ["g:hash", "g:list"]) {
-        const marker = (values[key] as { displayValue: string }).displayValue;
-        const bytes = Number(/, (\d+) bytes\)$/.exec(marker)?.[1]);
-        expect(marker).toMatch(
-          /^RedisValueTooLarge\((hash|list), \d+ bytes\)$/,
-        );
-        expect(bytes).toBeGreaterThan(REDIS_PAGED_COLLECTION_BYTES);
-        // Stopped at the first reply that crossed the limit.
-        expect(bytes).toBeLessThanOrEqual(
-          REDIS_PAGED_COLLECTION_BYTES + REDIS_PAGED_COUNT * (chunk.length + 8),
+        expect((values[key] as { displayValue: string }).displayValue).toBe(
+          `RedisValueTooLarge(${key.slice(2)}, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
         );
       }
       expect(

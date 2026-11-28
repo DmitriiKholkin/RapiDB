@@ -6,6 +6,7 @@ export interface MssqlStatementCompletionMetadata {
   curCmd: number;
   more: boolean;
   rowCount?: number;
+  sqlError?: boolean;
 }
 
 export function isMssqlDmlCompletion(
@@ -90,6 +91,7 @@ export function bridgeMssqlCompletionMetadata(connection: object | undefined) {
                   curCmd: data.curCmd as number,
                   more: data.more,
                   rowCount: data.rowCount,
+                  sqlError: data.sqlError,
                 },
               });
             }

@@ -35,6 +35,7 @@ export function EditInput({
   initialMissing = false,
   nullable,
   category,
+  postgresEnum = false,
   suppressPlaceholder = false,
   showDefaultButton = false,
   onSetDefault,
@@ -47,6 +48,8 @@ export function EditInput({
   initialMissing?: boolean;
   nullable: boolean;
   category?: TypeCategory;
+  /** A PostgreSQL enum label may contain a line break. */
+  postgresEnum?: boolean;
   suppressPlaceholder?: boolean;
   showDefaultButton?: boolean;
   onSetDefault?: () => void;
@@ -65,7 +68,10 @@ export function EditInput({
     hasSelection: boolean;
   } | null>(null);
   const multiline =
-    category === "text" || category === "lob" || category === "other";
+    category === "text" ||
+    category === "lob" ||
+    category === "other" ||
+    (category === "enum" && postgresEnum);
   const ref = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const editedRef = useRef(false);
   const menuRef = useRef<HTMLDivElement>(null);

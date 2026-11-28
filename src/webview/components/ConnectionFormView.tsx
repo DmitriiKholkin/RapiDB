@@ -13,6 +13,7 @@ import {
 } from "react";
 import type {
   AwsCredentialMode,
+  ConnectionMcpAccess,
   ConnectionSshAuthMethod,
   ConnectionSshHostVerificationMode,
   ConnectionTlsMode,
@@ -53,7 +54,20 @@ import { Icon } from "./Icon";
 
 interface Props {
   existing?: ConnectionFormExistingState | null;
+  mcpAccessUnavailable?: boolean;
 }
+
+const MCP_ACCESS_HINT =
+  "Lets MCP clients such as AI agents browse and read while rapidb.mcp.enabled is on. RapiDB blocks known direct write operations; PostgreSQL and MySQL/MariaDB read-only transactions block ordinary writes in that transaction. SQL Server and Oracle allow table reads without enforced read-only mode. Database-defined views, routines or separate sessions can still have effects. Use a least-privilege database role for this connection. Database content returned to an agent is untrusted input.";
+
+const MCP_WRITE_HINT =
+  "An MCP client can also ask to run a statement that changes data. RapiDB asks you in two steps, a dialog that describes it and then its exact text in an editor, and runs it once on this connection only after you choose Run; session handling varies by engine. An agent that read malicious content can ask for harmful writes: read every statement before you run it, and use a database account with only the rights the agent needs.";
+
+const MCP_WRITE_READ_ONLY_HINT =
+  "Writes from MCP are refused while this connection is opened as read-only.";
+
+const MCP_ACCESS_UNAVAILABLE_HINT =
+  "Not available here: this window could not identify the connections as coming from user settings. Only connections saved in your user settings can be exposed to MCP clients.";
 
 const DB_TYPES: Array<{
   type: ConnectionType;
@@ -512,7 +526,10 @@ function getDefaultColor(): string {
   return "#ffffff";
 }
 
-export function ConnectionFormView({ existing }: Props): ReactElement {
+export function ConnectionFormView({
+  existing,
+  mcpAccessUnavailable = false,
+}: Props): ReactElement {
   const isEdit = !!existing;
   const existingMongo = existing?.type === "mongodb" ? existing : undefined;
   const existingHasStoredSecret = existing?.hasStoredSecret ?? false;
@@ -549,6 +566,7 @@ export function ConnectionFormView({ existing }: Props): ReactElement {
   const [connectionReadOnly, setConnectionReadOnly] = useState(
     existing?.readOnly ?? false,
   );
+  const [mcpAccess, setMcpAccess] = useState(existing?.mcpAccess);
 
   const [oracleServiceName, setOracleServiceName] = useState(
     existing?.serviceName ?? existing?.database ?? "",
@@ -991,6 +1009,7 @@ export function ConnectionFormView({ existing }: Props): ReactElement {
       name: name.trim(),
       type,
       readOnly: connectionReadOnly,
+      mcpAccess,
       folder: folder.trim() || undefined,
       color: color.trim() || undefined,
       useSecretStorage,
@@ -1169,6 +1188,7 @@ export function ConnectionFormView({ existing }: Props): ReactElement {
     name,
     type,
     connectionReadOnly,
+    mcpAccess,
     folder,
     color,
     useSecretStorage,
@@ -1504,6 +1524,32 @@ export function ConnectionFormView({ existing }: Props): ReactElement {
           disabled={saving}
           onChange={setConnectionReadOnly}
         />
+        <Field
+          label="MCP access"
+          hint={
+            mcpAccessUnavailable
+              ? MCP_ACCESS_UNAVAILABLE_HINT
+              : mcpAccess === "readWrite"
+                ? `${MCP_ACCESS_HINT} ${connectionReadOnly ? MCP_WRITE_READ_ONLY_HINT : MCP_WRITE_HINT}`
+                : MCP_ACCESS_HINT
+          }
+        >
+          <FocusSelect
+            aria-label="MCP access"
+            // The stored value has no effect here, so it is not shown.
+            value={mcpAccessUnavailable ? "none" : (mcpAccess ?? "none")}
+            disabled={saving || mcpAccessUnavailable}
+            onChange={(e) =>
+              setMcpAccess(e.target.value as ConnectionMcpAccess)
+            }
+          >
+            <option value="none">Not available to MCP clients</option>
+            <option value="readOnly">Read-only: browse and read data</option>
+            <option value="readWrite">
+              Read and write: each write needs your confirmation
+            </option>
+          </FocusSelect>
+        </Field>
       </Card>
 
       {existing?.hasAmbiguousStoredUri && (

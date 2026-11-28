@@ -1630,6 +1630,9 @@ export class TablePanel {
           : {}),
         ...(noSqlDeleteObservationIds ? { noSqlDeleteObservationIds } : {}),
         totalCount: result.totalCount,
+        ...(result.totalCountIsLowerBound
+          ? { totalCountIsLowerBound: true }
+          : {}),
         executionTimeMs: result.executionTimeMs,
       });
     } catch (err: unknown) {

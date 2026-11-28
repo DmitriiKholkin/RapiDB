@@ -141,6 +141,22 @@ Editing support depends on the database engine and column types. Review importan
 
 <br/>
 
+## 🤖 Let AI agents read your databases (MCP)
+
+RapiDB can run a local **MCP server** so an AI agent can use connections you already saved, without copying credentials anywhere. It is off by default and **read-only** unless you allow writes for a connection.
+
+1. Turn on `rapidb.mcp.enabled`.
+2. In **Edit Connection**, set **MCP access** to **Read-only** (`mcpAccess: readOnly`) to let the agent read, or **Read and write** (`mcpAccess: readWrite`) to also let it request writes. Every other connection stays invisible to it, and so does every connection that comes from workspace settings instead of your user settings. Exposed connections are marked **MCP** in the explorer (**MCP rw** when writes are allowed).
+3. In VS Code the server appears as **RapiDB** in the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and paste the snippet into the client's configuration.
+
+The agent can list connections, browse databases, schemas and tables, and read table pages. It can also run read-only queries except on SQL Server, Oracle and in-memory SQLite. Results are sized for a model: 50 rows by default, at most 1,000, with a 48 KiB tool-text budget that excludes the protocol framing. `read_table` can return only the columns asked for, and a page cut for size says where to continue (`nextOffset`).
+
+With **MCP access** set to **Read and write**, the agent can also ask to run a statement that changes data. Each one waits for you: RapiDB describes it in a dialog, opens its exact text in an editor, and sends it once, only when you then choose **Run** while that text is shown; on engines with isolated write sessions it starts in the connection's default database (or the selected PostgreSQL database). Oracle can reuse pooled session settings. SQLite file writes start in a fresh worker without editor session state; in-memory SQLite does not accept MCP writes. Confirmed writes appear in Query History unless history is disabled. A connection opened read-only never accepts them.
+
+> The copied config contains a secret token; do not commit or share it. If it leaks, run **RapiDB: Reset MCP Token**. Data returned from a database is untrusted input to the model: a stored value can contain text written to steer an agent. RapiDB refuses what it can recognise as a write in read-only access, but the real boundary is the database account: use one that can only read, or only change what the agent should change. An agent steered by such text can ask for a harmful write. The two-step confirmation is RapiDB’s app-level approval gate; review the exact statement before choosing Run. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for what read-only means on each engine.
+
+<br/>
+
 ---
 
 ## ⚙️ Settings worth knowing
@@ -154,6 +170,8 @@ Editing support depends on the database engine and column types. Review importan
 | `rapidb.defaultPageSize` | `25` | Default rows per page in the Table Data Viewer |
 | `rapidb.export.csvUtf8Bom` | `false` | Add a UTF-8 BOM to CSV exports for Excel |
 | `rapidb.skipTableMutationPreview` | `false` | Skip table mutation command previews; deleting multiple Redis keys still requires confirmation |
+| `rapidb.mcp.enabled` | `false` | Run the local MCP server for connections that opt in |
+| `rapidb.mcp.port` | `0` | Port of the MCP server on `127.0.0.1`; `0` picks a free port on each start. A fixed port that is in use is not replaced: the server then does not start in that window |
 
 For database-specific behavior and safety details, see the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md).
 

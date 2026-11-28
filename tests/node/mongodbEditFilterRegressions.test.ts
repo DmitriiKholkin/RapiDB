@@ -296,7 +296,7 @@ describe("MongoDB client-side table filtering", () => {
           filters: [{ column: "meta", operator: "like", value: "x" }],
         }),
       ),
-    ).rejects.toThrow(/limited to collections of 10000 documents/);
+    ).rejects.toThrow(/limited to 10000 candidate documents/);
   });
 
   it("matches like filters only against string values, like $regex", async () => {
@@ -307,6 +307,26 @@ describe("MongoDB client-side table filtering", () => {
       { _id: "d", code: new BSONSymbol("s12"), meta: { k: "v" } },
       { _id: "e", code: "nope", meta: { k: "v" } },
     ]);
+    const find = s.find.getMockImplementation();
+    s.find.mockImplementation((criteria, options) => {
+      if (!find) throw new Error("missing find implementation");
+      const cursor = find(criteria, options);
+      type Regex = { code?: { $regex: string } };
+      const parsed = criteria as Regex & { $or?: Regex[] };
+      const codeRegex = (parsed.$or?.[0] ?? parsed).code?.$regex;
+      if (codeRegex !== undefined) {
+        const matches = (value: unknown) =>
+          (typeof value === "string" || value instanceof BSONSymbol) &&
+          new RegExp(codeRegex).test(String(value));
+        const load = cursor.toArray.getMockImplementation();
+        cursor.toArray.mockImplementation(async () =>
+          ((await load?.()) ?? []).filter(({ code }) =>
+            (Array.isArray(code) ? code : [code]).some(matches),
+          ),
+        );
+      }
+      return cursor;
+    });
     const filters: FilterExpression[] = [
       { column: "code", operator: "like", value: "12" },
       { column: "meta", operator: "like", value: "v" },

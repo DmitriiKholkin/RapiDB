@@ -1657,6 +1657,16 @@ export function probeInstalledBetterSqlite3Runtime(): SQLiteInstalledRuntimeProb
   };
 }
 
+/**
+ * Whether opening a SQLite database now would ask the user to download the
+ * runtime. Checks without installing, locking or prompting; a host that
+ * cannot run the runtime at all fails on connect instead of asking.
+ */
+export function sqliteRuntimeInstallNeedsConsent(): boolean {
+  const layout = tryCurrentLayout();
+  return layout !== null && !installedRuntimeValid(layout);
+}
+
 export async function ensureSQLiteRuntimeInstalled(): Promise<string | null> {
   const layout = currentLayout();
   if (!layout) {

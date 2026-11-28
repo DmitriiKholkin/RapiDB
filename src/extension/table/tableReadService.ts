@@ -1,3 +1,4 @@
+import type { ConnectionType } from "../../shared/connectionTypes";
 import { isMssqlSqlVariantPrimaryKeyValue } from "../../shared/mssqlSqlVariantRowIdentity";
 import { observedNoSqlDeleteBackend } from "../../shared/noSqlDeleteObservation";
 import { isOracleTemporalPrimaryKeyValue } from "../../shared/oracleTemporalRowIdentity";
@@ -9,6 +10,7 @@ import {
   buildSqlDeleteSnapshot,
   readSqlDeleteObservations,
 } from "../dbDrivers/sqlDeleteSnapshot";
+import { assertSqlFilterBindLimit } from "../dbDrivers/sqlFilterPrelude";
 import {
   SQLITE_ATTACHMENT_CHANGED,
   type SQLiteAttachmentTarget,
@@ -21,7 +23,11 @@ import type {
   QueryResult,
 } from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
-import { buildWhere, validateFilterExpressions } from "./filterSql";
+import {
+  assertFilterExpressionShapes,
+  buildWhere,
+  validateFilterExpressions,
+} from "./filterSql";
 import type { SortConfig, TablePage } from "./tableDataContracts";
 import { tableDataReference } from "./tableDataReference";
 
@@ -31,6 +37,37 @@ type ExportOrderColumn = {
 };
 
 type ExportCursor = Record<string, unknown>;
+
+function validateSqlPageBindCount(
+  type: ConnectionType,
+  bindCount: number,
+): void {
+  if (type === "mssql") {
+    // The parameterized request uses sp_executesql, with two RPC arguments
+    // for the statement and parameter declarations.
+    assertSqlFilterBindLimit(
+      "SQL Server (2,100 total, including RPC arguments)",
+      2098,
+      bindCount,
+    );
+  } else if (type === "pg") {
+    assertSqlFilterBindLimit("PostgreSQL", 65535, bindCount);
+  } else if (type === "sqlite") {
+    assertSqlFilterBindLimit("SQLite", 32766, bindCount);
+  }
+  // Oracle has a separate per-IN limit; mysql2's query() expands parameters
+  // client-side, so MySQL has no prepared-statement bind limit on this path.
+}
+
+/** A primary key whose stored values are non-null, so no two rows share one. */
+function hasEnforcedPrimaryKey(columns: readonly ColumnTypeMeta[]): boolean {
+  const keys = columns.filter((column) => column.isPrimaryKey);
+  // SQLite accepts NULL in a nullable primary key of a rowid table.
+  return (
+    keys.length > 0 &&
+    keys.every((column) => !column.nullable || column.sqliteRowidAlias)
+  );
+}
 
 export class TableReadService {
   private readonly columnCache = new Map<string, ColumnTypeMeta[]>();
@@ -42,7 +79,20 @@ export class TableReadService {
     return `${value.length}:${value}`;
   }
 
-  constructor(private readonly connectionManager: ConnectionManager) {}
+  constructor(
+    private readonly connectionManager: ConnectionManager,
+    // Pages and counts read inside a transaction the engine keeps
+    // read-only, where the driver has one (PostgreSQL, MySQL): MCP's
+    // reads. The Table Viewer reads without it.
+    private readonly options: {
+      readOnly?: boolean;
+      countFailureLog?: "code";
+    } = {},
+  ) {}
+
+  private readOnlyScope() {
+    return this.options.readOnly ? { readOnly: true } : {};
+  }
 
   /** Set before the first metadata read on a Table Viewer-scoped service. */
   bindSQLiteAttachmentTarget(target: SQLiteAttachmentTarget): void {
@@ -73,14 +123,63 @@ export class TableReadService {
     }
   }
 
+  /**
+   * With `forColumns` (the columns a caller filters or sorts on), values are
+   * sampled only when one of them takes its metadata from sampled values:
+   * the Redis value column. The other columns are the same either way.
+   */
   async getColumns(
     connectionId: string,
     database: string,
     schema: string,
     table: string,
+    forColumns?: readonly string[],
+    filters?: readonly FilterExpression[],
+  ): Promise<ColumnTypeMeta[]> {
+    if (forColumns) {
+      const columns = await this.readColumns(
+        connectionId,
+        database,
+        schema,
+        table,
+        false,
+      );
+      if (
+        !columns.some(
+          (column) => column.redisValue && forColumns.includes(column.name),
+        )
+      ) {
+        return columns;
+      }
+      if (filters?.length) {
+        const { driver } = this.getConnectionDriver(connectionId);
+        const targeted = await driver.describeFilterColumns?.(
+          database,
+          schema,
+          table,
+          filters,
+          this.columnCache.has(
+            this.columnCacheKey(connectionId, database, schema, table),
+          ),
+        );
+        if (targeted) return targeted;
+      }
+    }
+    return this.readColumns(connectionId, database, schema, table, true);
+  }
+
+  private async readColumns(
+    connectionId: string,
+    database: string,
+    schema: string,
+    table: string,
+    sampleValues: boolean,
   ): Promise<ColumnTypeMeta[]> {
     const cacheKey = this.columnCacheKey(connectionId, database, schema, table);
-    const cached = this.columnCache.get(cacheKey);
+    const unsampledKey = `${cacheKey}|unsampled`;
+    const cached =
+      this.columnCache.get(cacheKey) ??
+      (sampleValues ? undefined : this.columnCache.get(unsampledKey));
     if (cached) {
       return cached;
     }
@@ -88,12 +187,16 @@ export class TableReadService {
     const generation = this.columnCacheGenerations.get(connectionId) ?? 0;
     const { driver } = this.getConnectionDriver(connectionId);
     const target = this.sqliteAttachmentTarget;
+    const unsampled =
+      !sampleValues && !target && driver.describeColumnsWithoutSamples;
     const columns = target
       ? await driver.describeSQLiteAttachmentColumns?.(target, table)
-      : await driver.describeColumns(database, schema, table);
+      : unsampled
+        ? await driver.describeColumnsWithoutSamples?.(database, schema, table)
+        : await driver.describeColumns(database, schema, table);
     if (!columns) throw new Error(SQLITE_ATTACHMENT_CHANGED);
     if ((this.columnCacheGenerations.get(connectionId) ?? 0) === generation) {
-      this.columnCache.set(cacheKey, columns);
+      this.columnCache.set(unsampled ? unsampledKey : cacheKey, columns);
     }
     return columns;
   }
@@ -108,7 +211,7 @@ export class TableReadService {
     const { driver } = this.getConnectionDriver(connectionId);
     if (
       !driver.getTableRowIdentityOrderExpressions ||
-      columns.some((column) => column.isPrimaryKey)
+      hasEnforcedPrimaryKey(columns)
     ) {
       return [];
     }
@@ -165,14 +268,19 @@ export class TableReadService {
     assertExportSession?.();
     signal?.throwIfAborted();
     browsingSnapshot?.throwIfAborted();
-    if (!Array.isArray(filters)) {
-      throw new Error("[RapiDB Filter] Filters must be an array.");
-    }
+    assertFilterExpressionShapes(filters);
 
     const { driver } = this.getConnectionDriver(connectionId);
     const columns =
       filters.length > 0
-        ? await this.getColumns(connectionId, database, schema, table)
+        ? await this.getColumns(
+            connectionId,
+            database,
+            schema,
+            table,
+            filters.map((filter) => filter.column),
+            filters,
+          )
         : undefined;
     assertExportSession?.();
     signal?.throwIfAborted();
@@ -202,6 +310,8 @@ export class TableReadService {
         ...(observeNoSqlDelete ? { observeNoSqlDelete: true } : {}),
         ...(conflictRefresh ? { conflictRefresh: true } : {}),
         ...(browsingSnapshot ? { browsingSnapshot } : {}),
+        ...(columns ? { filterColumns: columns } : {}),
+        ...this.readOnlyScope(),
         ...(signal ? { signal } : {}),
       });
     }
@@ -255,15 +365,16 @@ export class TableReadService {
       return;
     }
     signal?.throwIfAborted();
-    if (!Array.isArray(filters)) {
-      throw new Error("[RapiDB Filter] Filters must be an array.");
-    }
+    assertFilterExpressionShapes(filters);
+    let columns: ColumnTypeMeta[] | undefined;
     if (filters.length > 0) {
-      const columns = await this.getColumns(
+      columns = await this.getColumns(
         connectionId,
         database,
         schema,
         table,
+        filters.map((filter) => filter.column),
+        filters,
       );
       assertExportSession?.();
       signal?.throwIfAborted();
@@ -280,6 +391,7 @@ export class TableReadService {
       filters,
       sort,
       skipCount: true,
+      ...(columns ? { filterColumns: columns } : {}),
       ...(signal ? { signal } : {}),
     });
   }
@@ -302,7 +414,7 @@ export class TableReadService {
     assertExportSession?.();
     signal?.throwIfAborted();
     const startTime = performance.now();
-    const { driver } = this.getConnectionDriver(connectionId);
+    const { driver, type } = this.getConnectionDriver(connectionId);
 
     const qualifiedTableName = driver.qualifiedTableName(
       database,
@@ -321,21 +433,34 @@ export class TableReadService {
     );
     const from = tableDataReference(driver, database, schema, table, columns);
     const offset = (page - 1) * pageSize;
+    const rowIdentityOrder = await this.getRowIdentityOrderExpressions(
+      connectionId,
+      database,
+      schema,
+      table,
+      columns,
+    );
     const orderByClause = this.resolveFallbackOrderBy(
       driver,
       columns,
       sort,
       qualifiedTableName,
-      await this.getRowIdentityOrderExpressions(
-        connectionId,
-        database,
-        schema,
-        table,
-        columns,
-      ),
+      rowIdentityOrder,
     );
+    const uniqueOrder =
+      hasEnforcedPrimaryKey(columns) ||
+      (rowIdentityOrder.length > 0 && driver.rowIdentityOrderIsUnique === true);
     assertExportSession?.();
     signal?.throwIfAborted();
+    let pagination = driver.buildPagination(
+      offset,
+      pageSize,
+      whereParams.length + 1,
+    );
+    validateSqlPageBindCount(
+      type,
+      whereParams.length + pagination.params.length,
+    );
     const count = await this.readFallbackTotalCount(
       connectionId,
       driver,
@@ -349,11 +474,17 @@ export class TableReadService {
     assertExportSession?.();
     signal?.throwIfAborted();
     const fetchPageSize = count.countFailed ? pageSize + 1 : pageSize;
-    const pagination = driver.buildPagination(
-      offset,
-      fetchPageSize,
-      whereParams.length + 1,
-    );
+    if (fetchPageSize !== pageSize) {
+      pagination = driver.buildPagination(
+        offset,
+        fetchPageSize,
+        whereParams.length + 1,
+      );
+      validateSqlPageBindCount(
+        type,
+        whereParams.length + pagination.params.length,
+      );
+    }
     const effectiveOrderBy =
       orderByClause ||
       driver.buildOrderByDefault(
@@ -554,9 +685,14 @@ export class TableReadService {
             ),
           }
         : {}),
+      // Without a count, only rows read prove how many there are at least.
       totalCount: count.countFailed
-        ? offset + rows.length + (hasMoreRows ? 1 : 0)
+        ? rows.length > 0
+          ? offset + rows.length + (hasMoreRows ? 1 : 0)
+          : 0
         : count.totalCount,
+      ...(count.countFailed ? { totalCountIsLowerBound: true } : {}),
+      uniqueOrder,
       executionTimeMs,
     };
   }
@@ -641,23 +777,32 @@ export class TableReadService {
     missingCells?: QueryMissingCell[];
   }> {
     const { driver } = this.getConnectionDriver(connectionId);
-    if (!Array.isArray(filters)) {
-      throw new Error("[RapiDB Filter] Filters must be an array.");
-    }
+    assertFilterExpressionShapes(filters);
     if (driver.exportTableChunks) {
+      let columns: ColumnTypeMeta[] | undefined;
       if (filters.length > 0) {
-        const columns = await this.getColumns(
+        columns = await this.getColumns(
           connectionId,
           database,
           schema,
           table,
+          filters.map((filter) => filter.column),
+          filters,
         );
         assertSession?.();
         validateFilterExpressions(filters, columns);
       }
       assertSession?.();
       yield* driver.exportTableChunks(
-        { database, schema, table, chunkSize, filters, sort },
+        {
+          database,
+          schema,
+          table,
+          chunkSize,
+          filters,
+          sort,
+          ...(columns ? { filterColumns: columns } : {}),
+        },
         signal,
       );
       return;
@@ -763,9 +908,15 @@ export class TableReadService {
         columns,
         driver.buildTableDataOrderExpression ? tableReference : undefined,
       );
-      return defaultOrderBy || rowIdentityOrder.length === 0
-        ? defaultOrderBy
-        : `ORDER BY ${rowIdentityOrder.map((expression) => `${expression} ASC`).join(", ")}`;
+      if (rowIdentityOrder.length === 0) return defaultOrderBy;
+      const tieBreakers = rowIdentityOrder
+        .map((expression) => `${expression} ASC`)
+        .join(", ");
+      if (!defaultOrderBy) return `ORDER BY ${tieBreakers}`;
+      // A primary key that accepts NULL (SQLite) needs the row id after it.
+      return columns.some((column) => column.isPrimaryKey)
+        ? `${defaultOrderBy}, ${tieBreakers}`
+        : defaultOrderBy;
     }
     const name = (columnName: string) =>
       tableReference && driver.buildTableDataOrderExpression
@@ -807,6 +958,7 @@ export class TableReadService {
       const countResult = await driver.query(countSql, whereParams, {
         database,
         ...this.getSQLiteAttachmentScope(),
+        ...this.readOnlyScope(),
         ...(signal ? { signal } : {}),
       });
       signal?.throwIfAborted();
@@ -823,13 +975,15 @@ export class TableReadService {
         throw error;
       console.error(
         "[RapiDB] COUNT query failed, falling back to a lower-bound totalCount:",
-        normalizeUnknownError(
-          error,
-          this.connectionManager.getConnectionDiagnosticContext?.(
-            connectionId,
-            driver,
-          ),
-        ).message,
+        this.options.countFailureLog === "code"
+          ? "COUNT_FAILED"
+          : normalizeUnknownError(
+              error,
+              this.connectionManager.getConnectionDiagnosticContext?.(
+                connectionId,
+                driver,
+              ),
+            ).message,
       );
       return { totalCount: 0, countFailed: true };
     }
@@ -862,6 +1016,7 @@ export class TableReadService {
       const result = await driver.query(dataSql, params, {
         database,
         ...this.getSQLiteAttachmentScope(),
+        ...this.readOnlyScope(),
         ...(signal ? { signal } : {}),
       });
       signal?.throwIfAborted();
@@ -885,6 +1040,7 @@ export class TableReadService {
             {
               database,
               ...this.getSQLiteAttachmentScope(),
+              ...this.readOnlyScope(),
               ...(signal ? { signal } : {}),
             },
           );
@@ -972,7 +1128,7 @@ export class TableReadService {
     columns: ColumnTypeMeta[];
     rows: Record<string, unknown>[];
   }> {
-    const { driver } = this.getConnectionDriver(connectionId);
+    const { driver, type } = this.getConnectionDriver(connectionId);
     const qualifiedTableName = driver.qualifiedTableName(
       database,
       schema,
@@ -1041,6 +1197,7 @@ export class TableReadService {
         ...(cursorCondition?.params ?? []),
         ...pagination.params,
       ];
+      validateSqlPageBindCount(type, params.length);
       const dataResult = await this.readFallbackDataResult(
         driver,
         database,
@@ -1282,6 +1439,7 @@ export class TableReadService {
 
   private getConnectionDriver(connectionId: string): {
     driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
+    type: ConnectionType;
   } {
     const reconnectBlock =
       this.connectionManager.getAutomaticReconnectBlockReason?.(connectionId);
@@ -1292,6 +1450,6 @@ export class TableReadService {
       throw new Error(`[RapiDB] Not connected: ${connectionId}`);
     }
 
-    return { driver };
+    return { driver, type: connection.type };
   }
 }

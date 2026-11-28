@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { iterateMongoTableCursor } from "../../src/extension/dbDrivers/mongodbExportBson";
+import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 
@@ -196,13 +197,18 @@ describe("MongoDB Table Viewer read budgets", () => {
       data: "x".repeat(MiB),
     });
     const h = harness([[sample], Array(8).fill(item)]);
-    await expect(
-      h.driver.readTablePage({
+    const error = await h.driver
+      .readTablePage({
         ...request,
         pageSize: 8,
         filters: [{ column: "literal.field", operator: "eq", value: "yes" }],
-      }),
-    ).rejects.toThrow(/page.*8 MiB BSON.*No partial result/);
+      })
+      .catch((caught: unknown) => caught);
+    expect(String(error)).toMatch(
+      /page.*8 MiB BSON.*No partial result.*Use a smaller page size\./,
+    );
+    // RapiDB's own limit, without data: MCP shows it as written.
+    expect(isRequestRefusal(error)).toBe(true);
     expect(h.stats[1]).toMatchObject({ pulled: 8, closed: true });
   });
 
@@ -227,6 +233,32 @@ describe("MongoDB Table Viewer read budgets", () => {
       }),
     ).rejects.toThrow(/client-side filter or sort.*24 MiB display text/);
     expect(h.stats[1]).toMatchObject({ pulled: 7, closed: true });
+  });
+
+  it("marks the field and local candidate limits as recoverable request refusals", async () => {
+    const wide = BSON.serialize(
+      Object.fromEntries(
+        Array.from({ length: 1025 }, (_, index) => [`f${index}`, 1]),
+      ),
+    );
+    const fixtures = [
+      { h: harness([[wide]]), hint: "1024 distinct fields" },
+      {
+        h: harness([[sample], Array(10001).fill(sample)]),
+        hint: "10000 candidate documents",
+      },
+    ];
+    for (const { h, hint } of fixtures) {
+      const error = await h.driver
+        .readTablePage({
+          ...request,
+          sort: { column: "literal.field", direction: "asc" },
+        })
+        .catch((error: unknown) => error);
+      expect(isRequestRefusal(error)).toBe(true);
+      expect(String(error)).toContain(hint);
+      expect(String(error)).toContain("run_query");
+    }
   });
 
   it("propagates a chunk failure past the export service's page iterator", async () => {

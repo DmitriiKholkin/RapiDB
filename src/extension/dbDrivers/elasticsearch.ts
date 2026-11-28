@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { ConnectionOptions as TlsConnectionOptions } from "node:tls";
-import { Client } from "@elastic/elasticsearch";
+import { Client, errors } from "@elastic/elasticsearch";
 import { HttpConnection } from "@elastic/transport";
 import {
   getElasticsearchTlsEndpointError,
@@ -41,6 +41,7 @@ import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
+  exactFilterValues,
   flattenRootRecord,
   inferColumnsFromRows,
   pageRows,
@@ -49,8 +50,11 @@ import {
 } from "./nosqlUtils";
 import {
   isServerReportedQueryError,
+  markQueryNoEffect,
   markQueryNotSent,
+  withReportedQueryError,
 } from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
 import {
   DriverTimeoutError,
   type DriverTimeoutSettingsProvider,
@@ -68,18 +72,21 @@ import type {
   DriverInsertRowRequest,
   DriverMutationResult,
   DriverOperationContext,
+  DriverQueryResultSet,
   DriverTableExportChunk,
   DriverTableExportRequest,
   DriverTablePageRequest,
   DriverTablePageResult,
   DriverUpdateRowOutcome,
   DriverUpdateRowsRequest,
+  FilterExpression,
   ForeignKeyMeta,
   IDBDriver,
   IndexMeta,
   PaginationResult,
   QueryExecutionOptions,
   QueryResult,
+  QueryWriteReport,
   SchemaInfo,
   TableConstraintMeta,
   TableInfo,
@@ -87,7 +94,7 @@ import type {
   TriggerMeta,
   TypeCategory,
 } from "./types";
-import { resolveFilterOperators } from "./types";
+import { resolveFilterOperators, withStatementResultSets } from "./types";
 import {
   completeDriverUpdateRowsResult,
   failedDriverUpdateRows,
@@ -116,6 +123,8 @@ class SshTlsHttpConnection extends HttpConnection {
   }
 }
 
+// Failed items listed in a write report; the counts cover all of them.
+const ELASTICSEARCH_REPORTED_ITEM_ERRORS = 20;
 const ELASTICSEARCH_READ_ONLY_QUERY_REASON =
   "[RapiDB] Read-only Elasticsearch connections allow only GET requests and POST _search requests.";
 const MAX_ELASTICSEARCH_BROWSING_SNAPSHOTS = 8;
@@ -130,6 +139,30 @@ interface ElasticsearchRestCommand {
   pathSegments: string[];
   queryParams: URLSearchParams;
   body?: unknown;
+}
+
+export const ELASTICSEARCH_SUPPORTED_REQUESTS =
+  "Supported requests: PUT /<index> (create), DELETE /<index>, GET or PUT /<index>/_mapping or /_settings, GET or POST /<index>/_search or /_search, GET /<index>/_doc/<id>, PUT or POST /<index>/_doc/<id>, POST /<index>/_doc, POST /<index>/_update/<id>, DELETE /<index>/_doc/<id> and POST /_aliases. Send several as a script, one request after another.";
+
+function describeUnsupportedRestCommand(
+  command: Pick<ElasticsearchRestCommand, "method" | "path" | "pathSegments">,
+): string {
+  const endpoint = command.pathSegments.find((segment) =>
+    segment.startsWith("_"),
+  );
+  const why =
+    endpoint === "_bulk"
+      ? " _bulk is not supported: its items run one by one and its reply does not settle what took effect as a whole."
+      : endpoint === "_update_by_query" ||
+          endpoint === "_delete_by_query" ||
+          endpoint === "_reindex"
+        ? ` ${endpoint} is not supported: it changes documents one by one and can stop part-way.`
+        : endpoint === "_refresh"
+          ? " To make a write visible to searches at once, add ?refresh=wait_for (or ?refresh=true) to the write request itself."
+          : endpoint === "_create"
+            ? " To create a document only if it does not exist, use PUT /<index>/_doc/<id>?op_type=create."
+            : "";
+  return `Unsupported Elasticsearch REST command: ${command.method} ${command.path}.${why} ${ELASTICSEARCH_SUPPORTED_REQUESTS}`;
 }
 
 interface ElasticsearchDocumentTarget {
@@ -173,6 +206,18 @@ type ElasticsearchBrowsingSnapshot = {
 function isElasticsearchIndexUuid(value: unknown): value is string {
   // Elasticsearch's generated base64url UUID. In particular, reject "_na_".
   return typeof value === "string" && /^[A-Za-z0-9_-]{22}$/.test(value);
+}
+
+// eq and in on _id are looked up with an ids query instead of reading the
+// whole index; the filters are still applied to the documents read. No
+// document has an empty _id, and the ids query refuses one.
+function elasticsearchIdsQuery(
+  filters: readonly FilterExpression[],
+): { ids: { values: string[] } } | undefined {
+  const ids = exactFilterValues(filters, "_id");
+  return ids && ids.length <= ELASTICSEARCH_READ_BUDGET.hardCap
+    ? { ids: { values: ids.filter(Boolean) } }
+    : undefined;
 }
 
 const ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON =
@@ -508,7 +553,11 @@ export class ElasticsearchDriver implements IDBDriver {
     return [{ name: "indices" }];
   }
 
-  async listObjects(): Promise<TableInfo[]> {
+  async listObjects(
+    _database?: string,
+    _schema?: string,
+    options?: { includeAliases?: boolean },
+  ): Promise<TableInfo[]> {
     const response = await this.requireClient().indices.resolveIndex(
       {
         name: "*",
@@ -521,7 +570,7 @@ export class ElasticsearchDriver implements IDBDriver {
     const backingIndexNames = new Set(
       response.data_streams.flatMap((stream) => stream.backing_indices),
     );
-    return response.indices
+    const indices = response.indices
       .filter((entry) => {
         const attributes = new Set(entry.attributes ?? []);
         return (
@@ -534,11 +583,37 @@ export class ElasticsearchDriver implements IDBDriver {
       .map((entry) => entry.name)
       .filter((name): name is string => Boolean(name))
       .sort((left, right) => left.localeCompare(right))
-      .map((name) => ({
-        schema: "indices",
-        name,
-        type: "table",
-      }));
+      .map(
+        (name): TableInfo => ({
+          schema: "indices",
+          name,
+          type: "table",
+        }),
+      );
+    if (!options?.includeAliases) return indices;
+    const visibleIndices = new Set(indices.map(({ name }) => name));
+    return indices.concat(
+      response.aliases
+        .filter((alias) =>
+          (Array.isArray(alias.indices) ? alias.indices : [alias.indices]).some(
+            (index) => visibleIndices.has(index),
+          ),
+        )
+        .map(
+          ({ name }): TableInfo => ({ schema: "indices", name, type: "view" }),
+        ),
+    );
+  }
+
+  async tableExists(
+    _database: string,
+    _schema: string,
+    table: string,
+  ): Promise<boolean> {
+    return this.requireClient().indices.exists(
+      { index: table },
+      ...this.metadataTransportOptions(),
+    );
   }
 
   async describeTable(
@@ -706,8 +781,45 @@ export class ElasticsearchDriver implements IDBDriver {
     return this.executeRestCommands(commands, startedAt, options);
   }
 
+  /**
+   * The requests query() sends for this text, in order, parsed and checked
+   * as query() does. Throws what query() throws for a text it refuses.
+   */
+  static describeQueryRequests(sql: string): {
+    items: string[];
+    mayChangeSchema: boolean;
+  } {
+    // Parsing uses no connection state.
+    const parser = Object.create(
+      ElasticsearchDriver.prototype,
+    ) as ElasticsearchDriver;
+    const trimmed = sql.trim().replace(/;+$/, "");
+    const commands = trimmed ? parser.parseRestCommands(trimmed) : [];
+    return {
+      items: commands.map((command) => parser.formatParsedRestCommand(command)),
+      mayChangeSchema: commands.some(
+        (command) => !parser.isReadOnlyRestCommand(command),
+      ),
+    };
+  }
+
   private parseRestCommands(input: string): ElasticsearchRestCommand[] {
-    return this.splitRestStatements(input).map((statement) => {
+    let statements: string[];
+    try {
+      statements = this.splitRestStatements(input);
+    } catch (error) {
+      // A _bulk body is NDJSON, which no statement form here can hold.
+      const bulk = /^\s*(POST|PUT)\s+(\/[^\s?]*_bulk)(?=[\s?]|$)/im.exec(input);
+      if (!bulk) throw error;
+      throw new Error(
+        describeUnsupportedRestCommand({
+          method: bulk[1].toUpperCase() as ElasticsearchRestMethod,
+          path: bulk[2],
+          pathSegments: bulk[2].split("/").filter(Boolean),
+        }),
+      );
+    }
+    return statements.map((statement) => {
       const command = this.parseRestCommand(statement);
       if (!command) {
         throw this.buildInvalidRestCommandError();
@@ -724,16 +836,30 @@ export class ElasticsearchDriver implements IDBDriver {
   ): Promise<QueryResult> {
     if (commands.length === 1) {
       const [command] = commands;
-      const result = await this.executeRestCommand(command, startedAt, options);
+      let result: QueryResult;
+      try {
+        result = await this.executeRestCommand(command, startedAt, options);
+      } catch (error) {
+        this.markRejectedAsWhole(command, error);
+        throw error;
+      }
       throwIfQueryCancelled(options);
       return result;
     }
 
     const results: Array<Record<string, unknown>> = [];
+    const statementSets: DriverQueryResultSet[] = [];
+    const responseMetadata: Record<string, unknown>[] = [];
+    const reports: QueryWriteReport[] = [];
+    const statements: NonNullable<QueryWriteReport["statements"]> = [];
     let affectedRows = 0;
+    let counted = false;
     let mutated = false;
+    let definiteWrite = false;
     let partialError: string | undefined;
     let serverReportedError = false;
+    let failedStatement: number | undefined;
+    let scriptError: unknown;
     const total = commands.length;
     const completedText = (count: number) =>
       `${count} of ${total} statement${total === 1 ? "" : "s"} ${count === 1 ? "was" : "were"} completed and earlier writes were applied`;
@@ -742,11 +868,23 @@ export class ElasticsearchDriver implements IDBDriver {
       try {
         result = await this.executeRestCommand(command, startedAt, options);
       } catch (error: unknown) {
-        if (!mutated) throw error;
+        if (!mutated) {
+          // Only reads ran before it.
+          this.markRejectedAsWhole(command, error);
+          throw error;
+        }
+        scriptError = error;
         const message = error instanceof Error ? error.message : String(error);
         const statement = `statement ${index + 1} of ${total}`;
         serverReportedError =
           !options?.signal?.aborted && isServerReportedQueryError(error);
+        failedStatement = index + 1;
+        const status = serverReportedError ? "failed" : "unknown";
+        reports.push({
+          status,
+          summary: `Elasticsearch ${statement} ${serverReportedError ? "was rejected" : "has an unknown outcome"}. Later statements were not sent.`,
+        });
+        statements.push({ statement: index + 1, status });
         partialError = options?.signal?.aborted
           ? `Elasticsearch script was cancelled during ${statement} after ${completedText(index)}. The outcome of ${statement} is unknown and the remaining statements were not sent.`
           : serverReportedError
@@ -755,6 +893,9 @@ export class ElasticsearchDriver implements IDBDriver {
         break;
       }
       mutated ||= !this.isReadOnlyRestCommand(command);
+      for (const metadata of result.responseMetadata ?? []) {
+        responseMetadata.push({ ...metadata, request: index + 1 });
+      }
       try {
         throwIfQueryCancelled(options);
       } catch (error: unknown) {
@@ -762,6 +903,51 @@ export class ElasticsearchDriver implements IDBDriver {
         partialError = `Elasticsearch script was cancelled after ${completedText(index + 1)}.${index + 1 < total ? " The remaining statements were not sent." : ""}`;
       }
       affectedRows += result.affectedRows ?? 0;
+      counted ||= result.affectedRows !== undefined;
+      if (result.writeReport) {
+        reports.push({
+          ...result.writeReport,
+          summary: `Statement ${index + 1}: ${result.writeReport.summary}`,
+          itemErrors: result.writeReport.itemErrors?.map((item) => ({
+            ...item,
+            statement: index + 1,
+          })),
+        });
+        statements.push({
+          statement: index + 1,
+          status: result.writeReport.status,
+          ...(result.writeReport.counts
+            ? { counts: result.writeReport.counts }
+            : {}),
+        });
+        definiteWrite ||= result.writeReport.status === "partial";
+      } else if (!this.isReadOnlyRestCommand(command)) {
+        definiteWrite ||= result.affectedRows !== 0;
+        statements.push({
+          statement: index + 1,
+          status: "applied",
+          ...(result.affectedRows !== undefined
+            ? { counts: { affectedRows: result.affectedRows } }
+            : {}),
+        });
+      }
+      if (result.resultSets?.length) {
+        for (const set of result.resultSets) {
+          statementSets.push({
+            ...set,
+            id: `statement-${index + 1}-${set.id}`,
+          });
+        }
+      } else {
+        statementSets.push({
+          id: `statement-${index + 1}`,
+          columns: result.columns,
+          ...(result.columnMeta ? { columnMeta: result.columnMeta } : {}),
+          rows: result.rows,
+          rowCount: result.rowCount,
+          ...(result.truncated ? { truncated: true } : {}),
+        });
+      }
       results.push({
         statement: this.formatParsedRestCommand(command),
         rowCount: result.rowCount,
@@ -777,26 +963,110 @@ export class ElasticsearchDriver implements IDBDriver {
       });
       if (partialError !== undefined) break;
     }
-    return {
-      ...this.buildMultiStatementQueryResult(results, startedAt, affectedRows),
+    const scriptResult: QueryResult = {
+      ...this.buildMultiStatementQueryResult(
+        results,
+        startedAt,
+        counted ? affectedRows : undefined,
+      ),
+      ...(responseMetadata.length > 0 ? { responseMetadata } : {}),
       ...(partialError !== undefined ? { error: partialError } : {}),
       ...(partialError !== undefined && serverReportedError
-        ? { serverReportedError: true }
+        ? {
+            serverReportedError: true,
+            ...(failedStatement !== undefined
+              ? { failedStatement: { number: failedStatement, of: total } }
+              : {}),
+          }
+        : {}),
+      ...(reports.length > 0
+        ? {
+            writeReport: {
+              status: reports.some(({ status }) => status === "unknown")
+                ? ("unknown" as const)
+                : definiteWrite
+                  ? ("partial" as const)
+                  : ("failed" as const),
+              summary: reports.map((report) => report.summary).join(" "),
+              ...(reports.some(({ counts }) => counts !== undefined)
+                ? {
+                    counts: reports.reduce<Record<string, number>>(
+                      (counts, report) => {
+                        for (const [key, count] of Object.entries(
+                          report.counts ?? {},
+                        ))
+                          counts[key] = (counts[key] ?? 0) + count;
+                        return counts;
+                      },
+                      {},
+                    ),
+                  }
+                : {}),
+              statements,
+              diagnosticsTruncated: reports.some(
+                ({ diagnosticsTruncated }) => diagnosticsTruncated,
+              ),
+              itemErrors: reports
+                .flatMap((report) => report.itemErrors ?? [])
+                .slice(0, ELASTICSEARCH_REPORTED_ITEM_ERRORS),
+            },
+          }
         : {}),
     };
+    return withReportedQueryError(
+      withStatementResultSets(scriptResult, statementSets),
+      scriptError,
+    );
+  }
+
+  // A rejected request that changes one document or creates one index, or
+  // only reads, changed nothing.
+  private markRejectedAsWhole(
+    command: ElasticsearchRestCommand,
+    error: unknown,
+  ): void {
+    if (!isServerReportedQueryError(error)) return;
+    const kind = this.resolveRestCommandKind(command);
+    // One target named, no list or pattern: the request is checked whole.
+    const singleTarget = !/[,*]/.test(command.pathSegments[0] ?? "");
+    if (
+      [
+        "indexDocument",
+        "updateDocument",
+        "deleteDocument",
+        "createIndex",
+      ].includes(kind) ||
+      this.isReadOnlyRestCommand(command)
+    ) {
+      markQueryNoEffect(
+        error,
+        "Elasticsearch rejected the request, which changes a single document or creates a single index as a whole.",
+      );
+    } else if (
+      kind === "updateAliases" ||
+      (singleTarget &&
+        ["putMapping", "putSettings", "deleteIndex"].includes(kind))
+    ) {
+      markQueryNoEffect(
+        error,
+        kind === "updateAliases"
+          ? "Elasticsearch applies the actions of an _aliases request together or not at all, and rejected them."
+          : "Elasticsearch checks a mapping, settings or index deletion request on one index before applying it, and rejected it.",
+      );
+    }
   }
 
   private buildMultiStatementQueryResult(
     results: Array<Record<string, unknown>>,
     startedAt: number,
-    affectedRows: number,
+    affectedRows: number | undefined,
   ): QueryResult {
     const row = flattenRootRecord({ results }, stringifyElasticsearchJson);
     return {
       columns: ["results"],
       rows: [this.mapRowToQueryRow(row, ["results"])],
       rowCount: 1,
-      affectedRows: affectedRows > 0 ? affectedRows : undefined,
+      affectedRows,
       executionTimeMs: Date.now() - startedAt,
     };
   }
@@ -1010,9 +1280,7 @@ export class ElasticsearchDriver implements IDBDriver {
       return "putSettings";
     if (method === "POST" && length === 1 && first === "_aliases")
       return "updateAliases";
-    throw new Error(
-      `Unsupported Elasticsearch REST command: ${command.method} ${command.path}`,
-    );
+    throw new Error(describeUnsupportedRestCommand(command));
   }
 
   private validateRestCommand(command: ElasticsearchRestCommand): void {
@@ -1090,14 +1358,13 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildMetadataWriteResult(
         {
           acknowledged: response.acknowledged,
           shards_acknowledged: response.shards_acknowledged,
           index: response.index,
         },
         startedAt,
-        1,
       );
     }
 
@@ -1109,13 +1376,12 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildMetadataWriteResult(
         {
           acknowledged: response.acknowledged,
           index: firstSegment,
         },
         startedAt,
-        1,
       );
     }
 
@@ -1155,14 +1421,37 @@ export class ElasticsearchDriver implements IDBDriver {
     }
 
     if (kind === "getDocument") {
-      const response = await client.get(
-        {
-          index: firstSegment,
-          id: thirdSegment,
-          querystring: queryParams,
-        },
-        ...transportArgs,
-      );
+      let response: Awaited<ReturnType<typeof client.get>>;
+      try {
+        response = await client.get(
+          {
+            index: firstSegment,
+            id: thirdSegment,
+            querystring: queryParams,
+          },
+          ...transportArgs,
+        );
+      } catch (error) {
+        // A GET of a missing document is HTTP 404 with the usual reply,
+        // whose found is false: an answer, not an error. A missing index
+        // is an error document instead.
+        const body =
+          error instanceof errors.ResponseError
+            ? (error.body as { found?: unknown; error?: unknown } | undefined)
+            : undefined;
+        if (
+          error instanceof errors.ResponseError &&
+          error.statusCode === 404 &&
+          body?.found === false &&
+          body.error === undefined
+        ) {
+          return this.buildSingleRowQueryResult(
+            { _id: thirdSegment, _index: firstSegment, found: false },
+            startedAt,
+          );
+        }
+        throw error;
+      }
       const row = flattenRootRecord(
         {
           _id: response._id,
@@ -1216,19 +1505,45 @@ export class ElasticsearchDriver implements IDBDriver {
           id: thirdSegment,
         },
         startedAt,
-        1,
+        // "noop": the update would not have changed the document.
+        response.result === "noop" ? 0 : 1,
       );
     }
 
     if (kind === "deleteDocument") {
-      const response = await client.delete(
-        {
-          index: firstSegment,
-          id: thirdSegment,
-          querystring: queryParams,
-        },
-        ...transportArgs,
-      );
+      let response: { result?: unknown };
+      try {
+        response = await client.delete(
+          {
+            index: firstSegment,
+            id: thirdSegment,
+            querystring: queryParams,
+          },
+          ...transportArgs,
+        );
+      } catch (error) {
+        // Elasticsearch answers a delete of a missing document with HTTP 404
+        // and its usual reply, whose result is "not_found": it deleted
+        // nothing. A missing index is an error document instead.
+        const body =
+          error instanceof errors.ResponseError
+            ? (error.body as { result?: unknown; error?: unknown } | undefined)
+            : undefined;
+        if (
+          error instanceof errors.ResponseError &&
+          error.statusCode === 404 &&
+          body?.result === "not_found" &&
+          body.error === undefined &&
+          isServerReportedQueryError(error)
+        ) {
+          return this.buildSingleRowQueryResult(
+            { result: "not_found", index: firstSegment, id: thirdSegment },
+            startedAt,
+            0,
+          );
+        }
+        throw error;
+      }
       return this.buildSingleRowQueryResult(
         {
           result: response.result,
@@ -1236,7 +1551,7 @@ export class ElasticsearchDriver implements IDBDriver {
           id: thirdSegment,
         },
         startedAt,
-        1,
+        response.result === "not_found" ? 0 : 1,
       );
     }
 
@@ -1249,13 +1564,12 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildMetadataWriteResult(
         {
           acknowledged: response.acknowledged,
           index: firstSegment,
         },
         startedAt,
-        1,
       );
     }
 
@@ -1268,13 +1582,12 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildMetadataWriteResult(
         {
           acknowledged: response.acknowledged,
           index: firstSegment,
         },
         startedAt,
-        1,
       );
     }
 
@@ -1286,18 +1599,96 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      // Aliases are not documents: no row count. Since 8.14 the reply can
+      // also list each action, with an error for those that failed.
+      const reply = response as {
+        acknowledged?: unknown;
+        errors?: unknown;
+        action_results?: unknown;
+      };
+      const actions = Array.isArray(reply.action_results)
+        ? (reply.action_results as Array<Record<string, unknown>>)
+        : [];
+      const failed = actions.flatMap((action, index) => {
+        const status =
+          typeof action.status === "number" ? action.status : undefined;
+        const error = (action.error ?? undefined) as
+          | { type?: unknown; reason?: unknown }
+          | undefined;
+        return error !== undefined || (status !== undefined && status >= 300)
+          ? [
+              {
+                engine: "elasticsearch" as const,
+                index,
+                ...(status !== undefined ? { code: status } : {}),
+                ...(typeof error?.type === "string"
+                  ? { codeName: error.type }
+                  : {}),
+                ...(typeof error?.reason === "string"
+                  ? { message: error.reason }
+                  : {}),
+              },
+            ]
+          : [];
+      });
+      const result = this.buildMetadataWriteResult(
         {
-          acknowledged: response.acknowledged,
+          acknowledged: reply.acknowledged,
+          ...(reply.errors !== undefined ? { errors: reply.errors } : {}),
         },
         startedAt,
-        1,
       );
+      return reply.errors === true || failed.length > 0
+        ? {
+            ...result,
+            writeReport: {
+              status:
+                failed.length > 0 && failed.length === actions.length
+                  ? "failed"
+                  : failed.length > 0 && reply.acknowledged === true
+                    ? "partial"
+                    : "unknown",
+              summary:
+                failed.length > 0
+                  ? `Elasticsearch reported that ${failed.length} of the ${actions.length} listed alias action(s) failed${failed.length < actions.length && reply.acknowledged === true ? "; the others were applied" : reply.acknowledged === false ? "; the request was not acknowledged" : ""}.`
+                  : "Elasticsearch reported alias action errors without details. It is unknown what took effect.",
+              ...(failed.length > 0
+                ? {
+                    counts: {
+                      actions: actions.length,
+                      failedActions: failed.length,
+                    },
+                  }
+                : {}),
+              itemErrors: failed.slice(0, ELASTICSEARCH_REPORTED_ITEM_ERRORS),
+              ...(failed.length > ELASTICSEARCH_REPORTED_ITEM_ERRORS
+                ? { diagnosticsTruncated: true }
+                : {}),
+            },
+          }
+        : result;
     }
 
     throw new Error(
       `Unsupported Elasticsearch REST command: ${command.method} ${command.path}`,
     );
+  }
+
+  private buildMetadataWriteResult(
+    row: Record<string, unknown>,
+    startedAt: number,
+  ): QueryResult {
+    const result = this.buildSingleRowQueryResult(row, startedAt);
+    return row.acknowledged === false
+      ? {
+          ...result,
+          writeReport: {
+            status: "unknown",
+            summary:
+              "Elasticsearch did not acknowledge the metadata change. It may still have taken effect.",
+          },
+        }
+      : result;
   }
 
   private readObjectBody(
@@ -1410,11 +1801,27 @@ export class ElasticsearchDriver implements IDBDriver {
       };
     });
     const hitsResult = this.buildRowsQueryResult(rows, startedAt);
+    const total = response.hits.total;
+    const responseMetadata =
+      total === undefined
+        ? {}
+        : {
+            responseMetadata: [
+              {
+                hits: {
+                  total:
+                    typeof total === "number"
+                      ? { value: total, relation: "eq" }
+                      : total,
+                },
+              },
+            ],
+          };
     const hasSummary =
       response.aggregations !== undefined ||
       response.suggest !== undefined ||
       (hits.length === 0 && response.hits.total !== undefined);
-    if (!hasSummary) return hitsResult;
+    if (!hasSummary) return { ...hitsResult, ...responseMetadata };
     const summaryResult = this.buildSingleRowQueryResult(
       flattenRootRecord(
         {
@@ -1432,9 +1839,10 @@ export class ElasticsearchDriver implements IDBDriver {
       ),
       startedAt,
     );
-    if (hits.length === 0) return summaryResult;
+    if (hits.length === 0) return { ...summaryResult, ...responseMetadata };
     return {
       ...summaryResult,
+      ...responseMetadata,
       rowCount: summaryResult.rowCount + hitsResult.rowCount,
       resultSets: [
         {
@@ -1589,6 +1997,8 @@ export class ElasticsearchDriver implements IDBDriver {
         rows,
         rowUpdateBlockReasons: this.sourceUpdateBlockReasons(rows),
         totalCount,
+        // _shard_doc is a PIT tie-breaker, not a unique effective sort across reads.
+        uniqueOrder: false,
         executionTimeMs: Math.round(performance.now() - startTime),
       };
     }
@@ -1602,6 +2012,7 @@ export class ElasticsearchDriver implements IDBDriver {
       deadline,
       ELASTICSEARCH_READ_BUDGET.hardCap,
       snapshot,
+      elasticsearchIdsQuery(request.filters),
     )) {
       rows.push(...batch.rows);
     }
@@ -1627,6 +2038,7 @@ export class ElasticsearchDriver implements IDBDriver {
       rows: formatted,
       rowUpdateBlockReasons: this.sourceUpdateBlockReasons(paged),
       totalCount: request.skipCount ? 0 : sorted.length,
+      uniqueOrder: false,
       executionTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -1657,6 +2069,8 @@ export class ElasticsearchDriver implements IDBDriver {
       signal,
       Infinity,
       ELASTICSEARCH_READ_BUDGET.hardCap,
+      undefined,
+      elasticsearchIdsQuery(filters),
     )) {
       rows.push(...batch.rows);
     }
@@ -1681,6 +2095,9 @@ export class ElasticsearchDriver implements IDBDriver {
     pageDeadline = Infinity,
     fullIndexSafetyCap?: number,
     snapshot?: ElasticsearchBrowsingSnapshot,
+    query: { ids: { values: string[] } } | { match_all: object } = {
+      match_all: {},
+    },
   ): AsyncGenerator<{ rows: Record<string, unknown>[]; totalCount: number }> {
     signal?.throwIfAborted();
     const client = this.requireClient();
@@ -1727,7 +2144,7 @@ export class ElasticsearchDriver implements IDBDriver {
                   client.search(
                     {
                       pit: { id: pitId, keep_alive: "1m" },
-                      query: { match_all: {} },
+                      query,
                       sort: [{ _shard_doc: "asc" }],
                       size,
                       search_after: cursor === undefined ? undefined : [cursor],
@@ -1767,8 +2184,10 @@ export class ElasticsearchDriver implements IDBDriver {
               !Number.isSafeInteger(totalCount) ||
               totalCount < 0
             ) {
-              throw new Error(
-                "Elasticsearch full-index read requires an exact total hit count.",
+              throw markRequestRefusal(
+                new Error(
+                  `Elasticsearch ${"ids" in query ? "exact ID lookup" : "full-index read"} requires an exact total hit count.`,
+                ),
               );
             }
           }
@@ -1780,8 +2199,13 @@ export class ElasticsearchDriver implements IDBDriver {
             totalCount > fullIndexSafetyCap ||
             readCount > fullIndexSafetyCap
           ) {
-            throw new Error(
-              `Elasticsearch filtering or sorting requires reading the entire index and exceeded the ${fullIndexSafetyCap}-row safety limit. Use an unfiltered, unsorted read or export.`,
+            // A filtered or sorted export reads the same way.
+            throw markRequestRefusal(
+              new Error(
+                "ids" in query
+                  ? `Elasticsearch exact ID lookup exceeded the ${fullIndexSafetyCap}-candidate-hit safety limit. The same ID can match documents in multiple indices or with different routing. Narrow the set of IDs or target a concrete index or routing in a native _search via run_query.`
+                  : `Elasticsearch filtering or sorting requires reading the entire index and exceeded the ${fullIndexSafetyCap}-row safety limit. Read or export without filters and sorting, or filter with eq or in on _id (up to ${fullIndexSafetyCap} values), which reads only those documents.`,
+              ),
             );
           }
           if (hits.length < size && readCount !== totalCount) {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import { createDriverTimeoutSettingsSnapshot } from "../../src/extension/dbDrivers/timeout";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import { ELASTICSEARCH_READ_BUDGET } from "../../src/shared/safetyContracts";
@@ -61,6 +62,67 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
     expect(client.closePointInTime).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [
+      [{ column: "_id", operator: "eq", value: "doc-1" }],
+      { ids: { values: ["doc-1"] } },
+    ],
+    [
+      [{ column: "_id", operator: "in", value: " doc-1 ,doc-2,,doc-1" }],
+      { ids: { values: ["doc-1", "doc-2"] } },
+    ],
+    [
+      [
+        { column: "_id", operator: "in", value: "doc-1,doc-2" },
+        { column: "_id", operator: "eq", value: "doc-2" },
+        { column: "_source", operator: "like", value: "x" },
+      ],
+      { ids: { values: ["doc-2"] } },
+    ],
+    [[{ column: "_id", operator: "eq", value: "" }], { ids: { values: [] } }],
+    [[{ column: "_id", operator: "like", value: "doc-1" }], { match_all: {} }],
+    [[{ column: "_id", operator: "neq", value: "doc-1" }], { match_all: {} }],
+    [
+      [{ column: "_source", operator: "like", value: "doc-1" }],
+      { match_all: {} },
+    ],
+    [
+      [
+        {
+          column: "_id",
+          operator: "in",
+          value: Array.from(
+            { length: ELASTICSEARCH_READ_BUDGET.hardCap + 1 },
+            (_, n) => `doc-${n}`,
+          ).join(","),
+        },
+      ],
+      { match_all: {} },
+    ],
+  ] as const)("reads %j with the query %j", async (filters, query) => {
+    const { driver, client } = createElasticsearchPitMock(17, 7);
+    await driver.readTablePage({
+      ...request,
+      filters: filters as unknown as DriverTablePageRequest["filters"],
+    });
+    expect(client.search.mock.calls.length).toBeGreaterThan(0);
+    for (const [args] of client.search.mock.calls)
+      expect((args as { query?: unknown }).query).toEqual(query);
+    const exported = [];
+    for await (const chunk of driver.exportTableChunks({
+      database: "default",
+      schema: "indices",
+      table: "records",
+      chunkSize: 5,
+      filters: filters as unknown as DriverTablePageRequest["filters"],
+      sort: null,
+    }))
+      exported.push(chunk);
+    expect(
+      (client.search.mock.calls.at(-1)?.[0] as { query?: unknown }).query,
+    ).toEqual(query);
+  });
+
   it("keeps filter-only snapshot order and skipCount without skipping the full-index safety check", async () => {
     const { driver, documents } = createElasticsearchPitMock(17, 3);
     const result = await driver.readTablePage({
@@ -94,6 +156,8 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
         .slice(0, 2),
     );
     expect(result.totalCount).toBe(count);
+    // Every page reads its own point in time: the order is not confirmed.
+    expect(result.uniqueOrder).toBe(false);
     expect(snapshots.size).toBe(0);
   });
 
@@ -105,14 +169,20 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
       ELASTICSEARCH_READ_BUDGET.hardCap + 1,
       3,
     );
-    await expect(
-      driver.readTablePage({
+    const error = await driver
+      .readTablePage({
         ...request,
         sort: null,
         skipCount,
-        filters: [{ column: "_id", operator: "eq", value: "doc-1" }],
-      }),
-    ).rejects.toThrow("10000-row safety limit");
+        filters: [{ column: "_id", operator: "like", value: "doc-1" }],
+      })
+      .catch((caught: unknown) => caught);
+    expect(String(error)).toContain("10000-row safety limit");
+    // A filtered export reads the same way: the text does not offer one.
+    expect(String(error)).toContain(
+      "Read or export without filters and sorting, or filter with eq or in on _id",
+    );
+    expect(isRequestRefusal(error)).toBe(true);
     expect(client.search).toHaveBeenCalledOnce();
     expect(client.closePointInTime).toHaveBeenCalledOnce();
     expect(snapshots.size).toBe(0);
@@ -131,6 +201,39 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
     );
     expect(client.search).toHaveBeenCalledTimes(2);
     expect(snapshots.size).toBe(0);
+  });
+
+  it("distinguishes the candidate hit cap for a lookup of one ID", async () => {
+    const { driver, client } = createElasticsearchPitMock(10_001, 3);
+    const error = await driver
+      .readTablePage({
+        ...request,
+        filters: [{ column: "_id", operator: "eq", value: "duplicate" }],
+      })
+      .catch((error: unknown) => error);
+    expect(isRequestRefusal(error)).toBe(true);
+    expect(String(error)).toContain("10000-candidate-hit safety limit");
+    expect(String(error)).not.toContain("filter with eq or in");
+    expect(client.search.mock.calls[0][0]).toMatchObject({
+      query: { ids: { values: ["duplicate"] } },
+    });
+  });
+
+  it("does not claim an effective unique order just because a browsing PIT is reused", async () => {
+    const { driver } = createElasticsearchPitMock(5, 3);
+    const scope = new AbortController();
+    try {
+      expect(
+        await driver.readTablePage({
+          ...request,
+          filters: [],
+          sort: null,
+          browsingSnapshot: scope.signal,
+        }),
+      ).toMatchObject({ uniqueOrder: false });
+    } finally {
+      scope.abort();
+    }
   });
 
   it("also enforces the accumulated row cap if a server underreports the total", async () => {

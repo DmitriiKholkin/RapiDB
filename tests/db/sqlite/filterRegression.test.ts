@@ -248,15 +248,18 @@ describe.each([
       (item) => item.name === "event",
     );
     if (!column) throw new Error("Expected TIME column");
-    for (const value of ["12:30, 12:30+0200", "12:30, invalid", ", ,"]) {
+    for (const value of ["12:30, 12:30+0200", "12:30, invalid"]) {
       expect(() => driver.buildFilterCondition(column, "in", value, 1)).toThrow(
         /valid time/,
       );
     }
+    expect(() => driver.buildFilterCondition(column, "in", ", ,", 1)).toThrow(
+      /expects a filter value/,
+    );
     const condition = driver.buildFilterCondition(
       column,
       "in",
-      "12:30, 14:30+02:00",
+      "12:30, , 14:30+02:00,",
       1,
     );
     expect(condition?.params).toEqual(["12:30:00", "14:30:00+02:00"]);

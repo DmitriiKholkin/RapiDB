@@ -55,7 +55,10 @@ export interface TableInfo {
   type: DbObjectKind;
   routineIdentity?: string;
 }
-export type TableInfoList = TableInfo[] & { truncated?: boolean };
+export type TableInfoList = TableInfo[] & {
+  truncated?: boolean;
+  omittedBinaryKeys?: boolean;
+};
 export interface QueryJsonExportOverrides {
   /** Exact integers keyed by column ID, aligned with display rows. JSON only. */
   jsonExportCellOverrides?: readonly (
@@ -78,6 +81,11 @@ export interface QueryResult
   serializeJsonExportRow?: (entries: readonly [string, unknown][]) => string;
   responseMetadata?: Record<string, unknown>[];
   missingCells?: QueryMissingCell[];
+  /**
+   * Where a driver merged the rows of a script's statements into one set
+   * (MongoDB): how many of `rows` each statement returned, in order.
+   */
+  statementRows?: number[];
   executionTimeMs: number;
   truncated?: boolean;
   truncatedBySize?: boolean;
@@ -92,17 +100,118 @@ export interface QueryResult
    * Never set for transport loss, timeouts, cancellation or fatal errors.
    */
   serverReportedError?: boolean;
+  /**
+   * Set with `error` when the database rolled back everything the script
+   * did: none of its statements, including those before the failing one,
+   * was committed.
+   */
+  batchRolledBack?: boolean;
+  /**
+   * With `error`: the statement of the script that failed, where the driver
+   * sends each statement as one request and so knows which one it was.
+   */
+  failedStatement?: { number: number; of: number };
+  /**
+   * Set instead of `affectedRows` when the script ran transaction control
+   * of its own (BEGIN, COMMIT, ROLLBACK, a savepoint, or code that can run
+   * them): the rows its statements reported can include rows it rolled back.
+   */
+  affectedRowsWithheld?: "transaction-control";
+  /**
+   * What a write did where the engine reported more than `error` and the
+   * counts say: requests of a batch it did not process, items that failed,
+   * transactions it discarded.
+   */
+  writeReport?: QueryWriteReport;
+}
+export interface QueryWriteReport {
+  /**
+   * "partial": by the engine's own reply, some of the write took effect and
+   * some did not (or earlier work may have taken effect); "failed": none
+   * of it did; "unknown": the available replies do not settle the outcome.
+   */
+  status: "partial" | "failed" | "unknown";
+  /** RapiDB's own description of the reply; it quotes no stored data. */
+  summary: string;
+  /** Counts the engine reported, under names that say what they count. */
+  counts?: Record<string, number>;
+  /** The items that failed, as the engine reported them. */
+  itemErrors?: QueryWriteItemError[];
+  /** Keys of the requests the engine did not process. */
+  unprocessed?: unknown[];
+  /** Per-statement reports when an engine issues a script in parts. */
+  statements?: {
+    statement: number;
+    status: QueryWriteReport["status"] | "applied";
+    counts?: Record<string, number>;
+  }[];
+  diagnosticsTruncated?: boolean;
+}
+export interface QueryWriteItemError {
+  /** The containing statement in a script, from 1. */
+  statement?: number;
+  /** The item's position in the request, from 0, as the engine numbers it. */
+  index?: number;
+  /** The engine's code: a MongoDB error code or an HTTP status. */
+  code?: number;
+  /** The engine's name for the code, such as an Elasticsearch error type. */
+  codeName?: string;
+  /** The engine's message. Shown to an MCP client only where `code` allows. */
+  message?: string;
+  engine: "mongodb" | "elasticsearch";
 }
 export interface DatabaseExecutionScope {
   database?: string;
   sqliteAttachmentTarget?: SQLiteAttachmentTarget;
 }
 export interface QueryExecutionOptions extends DatabaseExecutionScope {
+  /** Return structured write diagnostics, not unfiltered raw reply errors. */
+  omitRawWriteDiagnostics?: boolean;
   requestToken?: number;
   readOnly?: boolean;
   signal?: AbortSignal;
   deadline?: number;
   hardCap?: number;
+  /**
+   * How many rows a read without a limit of its own returns, for a driver
+   * that would otherwise return its default sample (MongoDB: 100).
+   */
+  sampleRows?: number;
+  /**
+   * Runs on a session of its own: nothing an earlier statement left in a
+   * shared session (a Redis SELECT, MULTI or WATCH, a PostgreSQL SET) reaches
+   * this one, and what this one leaves is discarded with it. Drivers whose
+   * sessions keep no such state, or that never share one, ignore it.
+   */
+  ownSession?: boolean;
+  /**
+   * The text was sent to be written (MCP execute_write). DynamoDB then reads
+   * a body of only TableName and Key as DeleteItem, not GetItem.
+   */
+  nativeWriteIntent?: boolean;
+}
+const STATEMENT_RESULT_SETS = Symbol("rapidb.statementResultSets");
+/**
+ * Attaches the results of each statement of a script that the driver shows
+ * as one cell (Elasticsearch), in order. Not enumerable: it is not copied
+ * into webview messages, only read by MCP, which returns them as sets.
+ */
+export function withStatementResultSets<T extends QueryResult>(
+  result: T,
+  sets: DriverQueryResultSet[],
+): T {
+  Object.defineProperty(result, STATEMENT_RESULT_SETS, {
+    value: sets,
+    enumerable: false,
+  });
+  return result;
+}
+export function statementResultSetsOf(
+  result: QueryResult,
+): DriverQueryResultSet[] | undefined {
+  return (result as { [STATEMENT_RESULT_SETS]?: DriverQueryResultSet[] })[
+    STATEMENT_RESULT_SETS
+  ];
 }
 export function colKey(index: number): string {
   return `__col_${index}`;
@@ -111,6 +220,7 @@ export interface DatabaseInfo {
   name: string;
   schemas: SchemaInfo[];
 }
+export type DatabaseInfoList = DatabaseInfo[] & { truncated?: boolean };
 export interface SchemaInfo {
   name: string;
 }
@@ -216,6 +326,13 @@ export interface DriverTablePageRequest {
   conflictRefresh?: boolean;
   /** Stable across pages of one viewer/query. Abort when that view is reset. */
   browsingSnapshot?: AbortSignal;
+  /** The column metadata the filters were validated against. */
+  filterColumns?: readonly ColumnTypeMeta[];
+  /**
+   * Read inside a transaction the engine keeps read-only (MySQL START
+   * TRANSACTION READ ONLY), so that a view or function cannot write.
+   */
+  readOnly?: boolean;
   signal?: AbortSignal;
   deadline?: number;
 }
@@ -233,6 +350,12 @@ export interface DriverTablePageResult {
   sqlDeleteObservations?: Array<SqlDeleteObservation | null>;
   noSqlDeleteObservations?: Array<NoSqlDeleteObservation | null>;
   totalCount: number;
+  /** The count query failed: totalCount only says how many rows at least. */
+  totalCountIsLowerBound?: boolean;
+  /** The count was reused from an earlier call. */
+  totalCountFromCache?: boolean;
+  /** Whether the ORDER BY tells every row apart; absent when not known. */
+  uniqueOrder?: boolean;
   executionTimeMs?: number;
 }
 
@@ -242,6 +365,7 @@ export interface DriverTableExportRequest {
   table: string;
   chunkSize: number;
   filters?: FilterExpression[];
+  filterColumns?: readonly ColumnTypeMeta[];
   sort?: DriverSortConfig | null;
 }
 
@@ -336,9 +460,19 @@ export interface IDBDriver {
   ): Promise<void> | void;
   getEntityManifest?(): DriverEntityManifest;
   getCapabilities?(): DriverCapabilities;
-  listDatabases(): Promise<DatabaseInfo[]>;
+  listDatabases(): Promise<DatabaseInfoList>;
   listSchemas(database: string): Promise<SchemaInfo[]>;
-  listObjects(database: string, schema: string): Promise<TableInfoList>;
+  listObjects(
+    database: string,
+    schema: string,
+    options?: { includeAliases?: boolean },
+  ): Promise<TableInfoList>;
+  /** Exact object lookup when column discovery does not check the catalog. */
+  tableExists?(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<boolean>;
   getSQLiteAttachmentTarget?(schema: string): Promise<SQLiteAttachmentTarget>;
   describeSQLiteAttachmentColumns?(
     target: SQLiteAttachmentTarget,
@@ -354,6 +488,24 @@ export interface IDBDriver {
     schema: string,
     table: string,
   ): Promise<ColumnTypeMeta[]>;
+  /**
+   * describeColumns without reading values: a column whose metadata comes
+   * from sampled values (the Redis value column) keeps a placeholder, for
+   * callers that do not filter or sort on it.
+   */
+  describeColumnsWithoutSamples?(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<ColumnTypeMeta[]>;
+  /** Request-specific metadata for a filtered sample. */
+  describeFilterColumns?(
+    database: string,
+    schema: string,
+    table: string,
+    filters: readonly FilterExpression[],
+    hasCachedSample: boolean,
+  ): Promise<ColumnTypeMeta[] | undefined>;
   getIndexes(
     database: string,
     schema: string,
@@ -537,6 +689,11 @@ export interface IDBDriver {
     table: string,
     columns: readonly ColumnTypeMeta[],
   ): Promise<string[]>;
+  /**
+   * True when those expressions name a physical row id, so that ordering by
+   * them tells every row apart.
+   */
+  readonly rowIdentityOrderIsUnique?: boolean;
   coerceInputValue(value: unknown, column: ColumnTypeMeta): unknown;
   coerceTableEditValue?(
     value: unknown,
@@ -707,10 +864,11 @@ export function assertTransactionAffectedRows(
     );
   }
 }
-const TEXT_OPS: FilterOperator[] = ["like"];
+const TEXT_OPS: FilterOperator[] = ["like", "eq", "neq", "in"];
+const JSON_OPS: FilterOperator[] = ["like"];
 const INTERVAL_OPS: FilterOperator[] = ["eq", "neq"];
-const UUID_OPS: FilterOperator[] = ["like", "in"];
-const ENUM_OPS: FilterOperator[] = ["like", "in"];
+const UUID_OPS: FilterOperator[] = ["like", "eq", "neq", "in"];
+const ENUM_OPS: FilterOperator[] = ["like", "eq", "neq", "in"];
 const BOOL_OPS: FilterOperator[] = ["eq", "neq"];
 const BINARY_OPS: FilterOperator[] = ["eq", "neq"];
 const SEARCH_OPS: FilterOperator[] = ["like"];
@@ -736,6 +894,15 @@ export function composeFilterOperators(
   );
 
   return nullable ? [...scalarOperators, ...NULL_ONLY_OPS] : scalarOperators;
+}
+
+/** Text operators that need `=` on the native type; withheld where it has none. */
+export function withoutExactTextFilterOperators(
+  operators: readonly FilterOperator[],
+): FilterOperator[] {
+  return operators.filter(
+    (operator) => operator !== "eq" && operator !== "neq" && operator !== "in",
+  );
 }
 
 export function resolveFilterOperators(
@@ -767,7 +934,7 @@ export function filterOperatorsForCategory(
     case "text":
       return TEXT_OPS;
     case "json":
-      return TEXT_OPS;
+      return JSON_OPS;
     case "enum":
       return ENUM_OPS;
     case "date":

@@ -1,9 +1,11 @@
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
-import type { ConnectionConfig } from "../connectionManager";
 import { sqlReadOnlyQueryGuard } from "../utils/readOnlyGuards";
 import { SQLiteCoreDriver } from "./sqliteCore";
 import { SQLiteWorkerClient } from "./sqliteWorkerClient";
-import type { SQLiteWorkerMethod } from "./sqliteWorkerProtocol";
+import type {
+  SQLiteWorkerConfig,
+  SQLiteWorkerMethod,
+} from "./sqliteWorkerProtocol";
 import type { DriverTimeoutSettingsProvider } from "./timeout";
 import type {
   QueryExecutionOptions,
@@ -17,7 +19,7 @@ export class SQLiteDriver extends SQLiteCoreDriver {
   readonly driverTimeoutsManagedInternally = true;
   private readonly worker = new SQLiteWorkerClient();
   constructor(
-    private readonly connectionConfig: ConnectionConfig,
+    private readonly connectionConfig: SQLiteWorkerConfig,
     settings?: DriverTimeoutSettingsProvider,
   ) {
     super(connectionConfig, settings);

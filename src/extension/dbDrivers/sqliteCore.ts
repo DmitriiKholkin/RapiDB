@@ -2,17 +2,24 @@ import { randomUUID } from "node:crypto";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { normalizeNumericToken } from "../../shared/numericNormalization";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
-import type { ConnectionConfig } from "../connectionManager";
-import { BaseDBDriver } from "./BaseDBDriver";
+import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
+import { BaseDBDriver, looksLikeDateInput } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { literalContainsPattern } from "./literalContains";
 import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  markQueryNoEffect,
+  OpenTransactionRolledBackError,
+} from "./queryOutcomeMarks";
+import { markRequestRefusal } from "./requestRefusal";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   SQLITE_ATTACHMENT_CHANGED,
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
 import { openSQLiteDatabase, type SQLiteDatabase } from "./sqliteRuntime";
+import type { SQLiteWorkerConfig } from "./sqliteWorkerProtocol";
 import {
   type DriverTimeoutSettingsProvider,
   throwIfTransactionCancelled,
@@ -42,6 +49,8 @@ import type {
   ValueSemantics,
 } from "./types";
 import { assertTransactionAffectedRows, colKey } from "./types";
+
+export { splitSQLiteScript };
 
 const SQLITE_ENTITY_MANIFEST: DriverEntityManifest = {
   dbObjectKinds: ["table", "view"],
@@ -97,10 +106,12 @@ interface SQLiteTableXInfoRow {
   dflt_value: string | null;
   pk: number;
   hidden: number;
+  strictAny?: boolean;
 }
 interface SQLiteTableListRow {
   type: string;
   wr: number;
+  strict: number;
 }
 interface SQLiteGeneratedColumnDetail {
   expression?: string;
@@ -159,6 +170,57 @@ function exactSqliteIntegerFilterToken(value: string): string {
   return number >= SQLITE_INT64_MIN && number <= SQLITE_INT64_MAX
     ? number.toString()
     : value;
+}
+
+function canonicalSqliteDecimal(value: string): string | null {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (!match || !(match[2] || match[3])) return null;
+  const fraction = match[3] ?? "";
+  const digits = `${match[2]}${fraction}`.replace(/^0+/, "");
+  const significant = digits.replace(/0+$/, "");
+  if (!significant) return "0";
+  const exponent =
+    BigInt(match[4] ?? "0") -
+    BigInt(fraction.length) +
+    BigInt(digits.length - significant.length);
+  return `${match[1] === "-" ? "-" : ""}${significant}e${exponent}`;
+}
+
+function exactSqliteRealDecimal(number: number): string {
+  if (Number.isInteger(number)) return BigInt(number).toString();
+  // Non-integral IEEE doubles are mantissa / 2^scale. Convert that
+  // fraction to decimal without going through the shortest JS spelling.
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, Math.abs(number));
+  const bits = view.getBigUint64(0);
+  const exponent = Number(bits >> 52n);
+  const mantissa = (bits & ((1n << 52n) - 1n)) + (exponent ? 1n << 52n : 0n);
+  const scale = 1075 - (exponent || 1);
+  return `${number < 0 ? "-" : ""}${mantissa * 5n ** BigInt(scale)}e-${scale}`;
+}
+
+function sqliteNumericFilterBind(value: string): number | bigint | null {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return null;
+  const integerToken = exactSqliteIntegerFilterToken(value);
+  if (/^-?\d+$/.test(integerToken)) {
+    const integer = BigInt(integerToken);
+    if (
+      integer > SQLITE_JS_SAFE_INTEGER_MAX ||
+      integer < SQLITE_JS_SAFE_INTEGER_MIN
+    ) {
+      if (integer <= SQLITE_INT64_MAX && integer >= SQLITE_INT64_MIN) {
+        return integer;
+      }
+    }
+  }
+  const number = Number(value);
+  // A double that does not hold the entered value exactly would match a
+  // different stored number, so only an exact conversion gets a twin.
+  return Number.isFinite(number) &&
+    canonicalSqliteDecimal(value) ===
+      canonicalSqliteDecimal(exactSqliteRealDecimal(number))
+    ? number
+    : null;
 }
 
 function normalizeSqliteIntegerTrailingDot(value: string): string {
@@ -320,158 +382,6 @@ function isSQLiteDmlStatement(sql: string): boolean {
       ? sqliteWithMainKeyword(sql, leadingKeyword.next)
       : leadingKeyword?.keyword;
   return keyword !== undefined && SQLITE_DML_STARTERS.has(keyword);
-}
-// Statement boundaries follow SQLite's sqlite3_complete() state machine:
-// a CREATE [TEMP] TRIGGER statement only ends at a `;` that directly follows
-// `; END` (whitespace and comments aside), so `;` inside the trigger body,
-// CASE ... END and columns named END/BEGIN do not split it.
-type SQLiteScanState =
-  | "start"
-  | "normal"
-  | "explain"
-  | "create"
-  | "trigger"
-  | "semi"
-  | "end";
-type SQLiteScanToken =
-  | "semi"
-  | "other"
-  | "explain"
-  | "create"
-  | "temp"
-  | "trigger"
-  | "end";
-// Mirrors trans[][] in SQLite's complete.c (whitespace/comments: no change).
-function nextSQLiteScanState(
-  state: SQLiteScanState,
-  token: SQLiteScanToken,
-): SQLiteScanState {
-  if (token === "semi") {
-    return state === "trigger" || state === "semi" ? "semi" : "start";
-  }
-  switch (state) {
-    case "start":
-      return token === "explain" || token === "create" ? token : "normal";
-    case "explain":
-      if (token === "other") return "explain";
-      return token === "create" ? "create" : "normal";
-    case "create":
-      if (token === "temp") return "create";
-      return token === "trigger" ? "trigger" : "normal";
-    case "normal":
-      return "normal";
-    case "semi":
-      return token === "end" ? "end" : "trigger";
-    case "trigger":
-    case "end":
-      return "trigger";
-  }
-}
-const SQLITE_WORD_CHAR_RE = /[A-Za-z0-9_$\u0080-\uffff]/;
-// tokenize.c's CC_SPACE, not JavaScript whitespace (e.g. NBSP is an ID char).
-const SQLITE_SPACE_RE = /[\t\n\f\r ]/;
-// Trim leading BOM trivia for keyword checks, but never a BOM ending an ID.
-const SQLITE_TRIM_TRIVIA_RE = /^[\t\n\f\r \uFEFF]+|[\t\n\f\r ]+$/g;
-function sqliteScanKeywordToken(word: string): SQLiteScanToken {
-  switch (word.toUpperCase()) {
-    case "EXPLAIN":
-      return "explain";
-    case "CREATE":
-      return "create";
-    case "TEMP":
-    case "TEMPORARY":
-      return "temp";
-    case "TRIGGER":
-      return "trigger";
-    case "END":
-      return "end";
-    default:
-      return "other";
-  }
-}
-export function splitSQLiteScript(sql: string): string[] {
-  const stmts: string[] = [];
-  let buf = "";
-  let i = 0;
-  const n = sql.length;
-  let state: SQLiteScanState = "start";
-  const advance = (token: SQLiteScanToken) => {
-    state = nextSQLiteScanState(state, token);
-  };
-  const keepsComments = () =>
-    state === "trigger" || state === "semi" || state === "end";
-  while (i < n) {
-    if (sql[i] === "-" && sql[i + 1] === "-") {
-      const commentStart = i;
-      while (i < n && sql[i] !== "\n") i++;
-      buf += keepsComments() ? sql.slice(commentStart, i) : " ";
-      continue;
-    }
-    if (sql[i] === "/" && sql[i + 1] === "*") {
-      const commentStart = i;
-      i += 2;
-      while (i < n) {
-        if (sql[i] === "*" && sql[i + 1] === "/") {
-          i += 2;
-          break;
-        }
-        i++;
-      }
-      buf += keepsComments() ? sql.slice(commentStart, i) : " ";
-      continue;
-    }
-    if (sql[i] === "'" || sql[i] === '"' || sql[i] === "`" || sql[i] === "[") {
-      const q = sql[i];
-      const closing = q === "[" ? "]" : q;
-      buf += sql[i++];
-      while (i < n) {
-        const c = sql[i];
-        buf += c;
-        i++;
-        if (c === closing) {
-          if (closing !== "]" && sql[i] === closing) {
-            buf += sql[i++];
-          } else {
-            break;
-          }
-        }
-      }
-      advance("other");
-      continue;
-    }
-    if (sql[i] === ";") {
-      i++;
-      advance("semi");
-      if (state !== "start") {
-        buf += ";";
-        continue;
-      }
-      const stmt = buf.replace(SQLITE_TRIM_TRIVIA_RE, "");
-      if (stmt) stmts.push(stmt);
-      buf = "";
-      continue;
-    }
-    // tokenize.c's CC_BOM is TK_SPACE only at the start of a token.
-    // Keep FEFF in the word loop below: IdChar consumes it inside identifiers.
-    if (sql[i] === "\uFEFF") {
-      buf += sql[i++];
-      continue;
-    }
-    if (SQLITE_WORD_CHAR_RE.test(sql[i])) {
-      const wordStart = i;
-      while (i < n && SQLITE_WORD_CHAR_RE.test(sql[i])) i++;
-      const word = sql.slice(wordStart, i);
-      buf += word;
-      advance(sqliteScanKeywordToken(word));
-      continue;
-    }
-    const current = sql[i++];
-    buf += current;
-    if (!SQLITE_SPACE_RE.test(current)) advance("other");
-  }
-  const tail = buf.replace(SQLITE_TRIM_TRIVIA_RE, "");
-  if (tail) stmts.push(tail);
-  return stmts;
 }
 function skipSqlTrivia(sql: string, start: number): number {
   let index = start;
@@ -813,6 +723,28 @@ function sqliteSplitCreateDefinitions(rawCreateSql: string): string[] {
   }
   return definitions;
 }
+/** The WHERE condition of a CREATE INDEX statement, after its key list. */
+function sqlitePartialIndexPredicate(rawCreateSql: string): string | undefined {
+  const createSql = stripSqliteComments(rawCreateSql);
+  let index = 0;
+  while (index < createSql.length && createSql[index] !== "(") {
+    const current = createSql[index];
+    if (
+      current === '"' ||
+      current === "'" ||
+      current === "`" ||
+      current === "["
+    ) {
+      index = skipQuotedSql(createSql, index);
+      continue;
+    }
+    index++;
+  }
+  if (index >= createSql.length) return undefined;
+  const rest = createSql.slice(skipBalancedParens(createSql, index));
+  const match = /^\s*WHERE\s+([\s\S]+?)\s*;?\s*$/i.exec(rest);
+  return match?.[1];
+}
 function sqliteGeneratedKindFromHidden(
   hidden: number,
 ): GeneratedKind | undefined {
@@ -1022,8 +954,10 @@ function invalidSqliteTemporalFilterError(
   columnName: string,
   typeName: "time" | "datetime",
 ): Error {
-  return new Error(
-    `[RapiDB Filter] Column ${columnName} expects a valid ${typeName} value.`,
+  return markRequestRefusal(
+    new Error(
+      `[RapiDB Filter] Column ${columnName} expects a valid ${typeName} value.`,
+    ),
   );
 }
 function quoteSqliteIdentifier(identifier: string): string {
@@ -1054,9 +988,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     string,
     { generation: string; file: string | null }
   >();
-  private readonly config: ConnectionConfig;
+  private readonly config: SQLiteWorkerConfig;
   constructor(
-    config: ConnectionConfig,
+    config: SQLiteWorkerConfig,
     timeoutSettingsProvider?: DriverTimeoutSettingsProvider,
     private readonly runtimeTargets?: readonly string[],
     private readonly managedRuntimePackage?: string,
@@ -1079,6 +1013,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       {
         filePath: this.config.filePath,
         readOnly: this.config.readOnly,
+        expectedFileIdentity: this.config.expectedFileIdentity,
       },
       this.runtimeTargets,
       this.managedRuntimePackage,
@@ -1184,11 +1119,39 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     const db = this.requireDb();
     const sqliteSchema = this.resolveSqliteSchema(database, schema);
     const safeName = table.replace(/"/g, '""');
-    const rows = (
+    let rows = (
       db.all(
         `PRAGMA ${quoteSqliteIdentifier(sqliteSchema)}.table_xinfo("${safeName}")`,
       ) as unknown as SQLiteTableXInfoRow[]
     ).filter((row) => row.hidden !== 1);
+    const tableInfo = (database: string, tableName: string) =>
+      db.get(
+        `PRAGMA ${quoteSqliteIdentifier(database)}.table_list(${quoteSqliteIdentifier(tableName)})`,
+      ) as SQLiteTableListRow | undefined;
+    const info = tableInfo(sqliteSchema, table);
+    if (info?.type === "view") {
+      // A view reports a direct untyped or strict ANY origin as BLOB.
+      try {
+        const origins = db.columnOrigins(
+          `SELECT * FROM ${quoteSqliteIdentifier(sqliteSchema)}.${quoteSqliteIdentifier(table)}`,
+        );
+        if (origins.length === rows.length) {
+          rows = rows.map((row, index) => {
+            const { type, database, table, column } = origins[index];
+            if (!database || !table || !column) return row;
+            const strictAny =
+              type?.trim().toUpperCase() === "ANY" &&
+              tableInfo(database, table)?.strict === 1;
+            return { ...row, type: type ?? "", strictAny };
+          });
+        }
+      } catch {}
+    } else if (info?.strict === 1) {
+      rows = rows.map((row) => ({
+        ...row,
+        strictAny: row.type.trim().toUpperCase() === "ANY",
+      }));
+    }
     const fkRows = db.all(
       `PRAGMA ${quoteSqliteIdentifier(sqliteSchema)}.foreign_key_list("${safeName}")`,
     ) as {
@@ -1340,7 +1303,17 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         ? candidate
         : undefined;
     return metadata.rows.map((row) => {
-      const column = this.enrichColumn(this.toColumnMeta(row, metadata));
+      const meta = this.toColumnMeta(row, metadata);
+      const enriched = row.strictAny
+        ? {
+            ...this.enrichColumn({ ...meta, type: "text" }),
+            nativeType: meta.type,
+          }
+        : this.enrichColumn(meta);
+      const column: ColumnTypeMeta =
+        row.strictAny || row.type.trim() === ""
+          ? { ...enriched, sqliteUntyped: true }
+          : enriched;
       return row === rowidAlias
         ? { ...column, sqliteRowidAlias: true }
         : column;
@@ -1353,6 +1326,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     this.assertSQLiteAttachmentTarget(target);
     return this.describeColumns(target.schema, target.schema, table);
   }
+  readonly rowIdentityOrderIsUnique = true;
   async getTableRowIdentityOrderExpressions(
     database: string,
     schema: string,
@@ -1412,8 +1386,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         ),
       );
     if (transactional) db.exec("SAVEPOINT rapidb_query_deadline");
+    this.scriptEarlierWork = "none";
     try {
       const result = await this.executeQuery(sql, params, operationContext);
+      if (result.writeReport?.status === "partial") {
+        // The reported commits cannot be undone; do not leave unfinished
+        // work from a later explicit transaction in the worker.
+        if (db.inTransaction) db.exec("ROLLBACK");
+        return result;
+      }
       if (transactional) {
         if (deadlineExceeded()) {
           throw new Error("SQLite query deadline exceeded before completion.");
@@ -1421,8 +1402,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
       }
       if (db.inTransaction) {
-        throw new Error(
+        // Rolled back below; what came before it is known to the script.
+        throw new OpenTransactionRolledBackError(
           "Unfinished SQLite transaction was rolled back. Execute BEGIN/SAVEPOINT and COMMIT/ROLLBACK/RELEASE in the same script. Earlier commits are not undone.",
+          { earlierWork: this.scriptEarlierWork },
         );
       }
       return result;
@@ -1445,10 +1428,26 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             error,
           );
         }
+        // The script's own transaction ended with the error, and was rolled
+        // back with what it held; nothing before it committed.
+        if (
+          this.scriptEarlierWork === "none" &&
+          error instanceof Error &&
+          error.name === "SqliteError" &&
+          !/interrupt/i.test(error.message)
+        ) {
+          markQueryNoEffect(
+            error,
+            "SQLite rolled back the script's open transaction, and nothing before it in the script committed.",
+          );
+        }
       }
       throw error;
     }
   }
+  // What statements of the current script, before the transaction it is in
+  // now, may have committed (see _executeScript).
+  private scriptEarlierWork: "none" | "some" | "possible" = "none";
   private async executeQuery(
     sql: string,
     params?: unknown[],
@@ -1466,7 +1465,12 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (stmts.length === 1) {
       return this._executeSingle(stmts[0], [], start, hardCap);
     }
-    return this._executeScript(stmts, start, hardCap);
+    return this._executeScript(
+      stmts,
+      start,
+      hardCap,
+      operationContext?.ownSession,
+    );
   }
   private _executeSingle(
     sql: string,
@@ -1493,14 +1497,16 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       const result = db.queryBounded(sql, params, hardCap, onResultSet);
       const changes =
         result.changes === undefined ? undefined : isDml ? result.changes : 0;
-      const affectedRows =
-        changes ??
-        (isDml && canSQLiteStatementReturnRows(sql)
-          ? Number(
-              (db.get("SELECT changes() AS affected") as { affected: number })
-                .affected,
-            )
-          : undefined);
+      // Only DML has a row count; 0 for DDL would read as "no rows changed".
+      const affectedRows = !isDml
+        ? undefined
+        : (changes ??
+          (canSQLiteStatementReturnRows(sql)
+            ? Number(
+                (db.get("SELECT changes() AS affected") as { affected: number })
+                  .affected,
+              )
+            : undefined));
       return {
         ...mapSqliteQueryRows(result),
         rowCount: changes ?? result.rowCount,
@@ -1546,16 +1552,69 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     stmts: string[],
     start: number,
     hardCap?: number,
+    reportWriteProgress?: boolean,
   ): QueryResult {
     const resultSets: DriverQueryResultSet[] = [];
     let retainedRows = 0;
     let retainedColumns = 0;
     let resultSetsTruncated = false;
     let totalAffected = 0;
+    let completedStatements = 0;
+    let pendingWork = false;
+    let committedWork = false;
+    let mayHaveCommitted = false;
+    let wasInTransaction = this.requireDb().inTransaction;
+    let scriptFailure: Error | undefined;
+    const db = this.requireDb();
     for (const stmt of stmts) {
       const remainingHardCap =
         hardCap === undefined ? undefined : Math.max(1, hardCap - retainedRows);
-      const r = this._executeSingle(stmt, [], start, remainingHardCap);
+      let r: QueryResult;
+      try {
+        r = this._executeSingle(stmt, [], start, remainingHardCap);
+      } catch (error) {
+        if (
+          !committedWork ||
+          !(error instanceof Error) ||
+          error.name !== "SqliteError" ||
+          /interrupt/i.test(error.message)
+        )
+          throw error;
+        scriptFailure = error;
+        break;
+      }
+      completedStatements++;
+      {
+        // A statement that ran outside a transaction committed whatever it
+        // wrote; one that ended a transaction other than by ROLLBACK
+        // committed what that transaction held.
+        const head = /^\s*([a-z]+)/i.exec(stmt)?.[1].toUpperCase() ?? "";
+        const nowInTransaction = db.inTransaction;
+        if (
+          head !== "ROLLBACK" &&
+          !nowInTransaction &&
+          (wasInTransaction || !/^(SELECT|BEGIN|EXPLAIN|VALUES)$/.test(head))
+        ) {
+          mayHaveCommitted = true;
+        }
+        wasInTransaction = nowInTransaction;
+      }
+      if (reportWriteProgress) {
+        const head = /^\s*([a-z]+)/i.exec(stmt)?.[1].toUpperCase();
+        if (head === "ROLLBACK") pendingWork = false;
+        pendingWork ||=
+          (r.affectedRows ?? 0) > 0 ||
+          /^(CREATE|ALTER|DROP|REINDEX|VACUUM)$/.test(head ?? "");
+        if (!db.inTransaction) {
+          committedWork ||= pendingWork;
+          pendingWork = false;
+        }
+      }
+      this.scriptEarlierWork = committedWork
+        ? "some"
+        : mayHaveCommitted
+          ? "possible"
+          : "none";
       totalAffected += r.affectedRows ?? 0;
       if (r.columns.length === 0) continue;
       if (
@@ -1616,6 +1675,22 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       ...(resultSets.length === 0 && totalAffected > 0
         ? { affectedRows: totalAffected }
         : {}),
+      ...(scriptFailure
+        ? {
+            error: scriptFailure.message,
+            serverReportedError: true,
+            affectedRows: undefined,
+            failedStatement: {
+              number: completedStatements + 1,
+              of: stmts.length,
+            },
+            writeReport: {
+              status: "partial" as const,
+              summary: `SQLite stopped after ${completedStatements} of ${stmts.length} statements completed. Earlier work was committed.`,
+              counts: { completedStatements },
+            },
+          }
+        : {}),
     };
   }
   override getCapabilities() {
@@ -1655,7 +1730,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         (column) => column.cid < 0 || column.name === null,
       );
       let expressionTerms: string[] = [];
-      if (hasExpression) {
+      if (hasExpression || idx.partial === 1) {
         indexSqlByName ??= new Map(
           (
             db.all(
@@ -1664,10 +1739,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             ) as { name: string; sql: string | null }[]
           ).map((row) => [row.name, row.sql]),
         );
-        const terms = sqliteSplitCreateDefinitions(
-          indexSqlByName.get(idx.name) ?? "",
-        );
-        if (terms.length === keys.length) {
+        const terms = hasExpression
+          ? sqliteSplitCreateDefinitions(indexSqlByName.get(idx.name) ?? "")
+          : [];
+        if (hasExpression && terms.length === keys.length) {
           // Preserve the complete indexed term. ASC/DESC can be unquoted
           // column operands (a + desc), not necessarily sort-order suffixes.
           expressionTerms = terms;
@@ -1683,6 +1758,14 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         unique: idx.unique === 1,
         primary: idx.origin === "pk",
         ...(idx.partial === 1 ? { partial: true } : {}),
+        ...(idx.partial === 1 && indexSqlByName
+          ? (() => {
+              const predicate = sqlitePartialIndexPredicate(
+                indexSqlByName.get(idx.name) ?? "",
+              );
+              return predicate ? { predicate } : {};
+            })()
+          : {}),
         ...(hasExpression ? { expression: true } : {}),
       });
     }
@@ -1722,7 +1805,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       return columns;
     };
     return rows.map((r) => ({
+      // SQLite keeps no names for foreign keys.
       constraintName: `fk_${table}_${r.id}`,
+      generatedName: true,
       column: r.from,
       referencedSchema: sqliteSchema,
       referencedTable: r.table,
@@ -1734,7 +1819,14 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<import("./types").TableConstraintMeta[]> {
-    const constraints = await super.getConstraints(database, schema, table);
+    const constraints = (
+      await super.getConstraints(database, schema, table)
+    ).map((constraint) =>
+      // An automatic index's name is not the constraint's: SQLite keeps none.
+      constraint.name.startsWith("sqlite_autoindex_")
+        ? { ...constraint, generatedName: true }
+        : constraint,
+    );
     const sqliteSchema = this.resolveSqliteSchema(database, schema);
     const row = this.requireDb().get(
       `SELECT sql FROM ${quoteSqliteIdentifier(sqliteSchema)}.sqlite_master WHERE type='table' AND name=?`,
@@ -1749,6 +1841,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         columns: [],
         checkExpression: check.expression,
         source: "catalog",
+        ...(check.name === undefined || check.name === null
+          ? { generatedName: true }
+          : {}),
       });
     }
     return constraints;
@@ -2365,6 +2460,19 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
     return null;
   }
+  // A column that is not STRICT stores any value type, so eq and neq compare
+  // text that is not a date with what is stored, as entered.
+  protected override acceptsTemporalFilterKeyword(
+    _column: ColumnTypeMeta,
+    value: string,
+    operator: FilterOperator,
+  ): boolean {
+    return (
+      (operator === "eq" || operator === "neq") && !looksLikeDateInput(value)
+    );
+  }
+  // DATETIME and TIME values are checked below, with SQLite's own rules.
+  protected override assertTemporalFilterText(): void {}
   override normalizeFilterValue(
     column: ColumnTypeMeta,
     operator: FilterOperator,
@@ -2385,7 +2493,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       } else if (typeof value === "string") {
         value =
           operator === "in"
-            ? value.split(",").map(normalizeSqliteIntegerTrailingDot).join(",")
+            ? splitSqlFilterList(value)
+                .map(normalizeSqliteIntegerTrailingDot)
+                .join(",")
             : normalizeSqliteIntegerTrailingDot(value);
       }
     }
@@ -2403,10 +2513,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           throw error;
         }
         if (operator === "in") {
-          const parts = trimmed
-            .split(",")
-            .map((part) => part.trim())
-            .filter(Boolean);
+          const parts = splitSqlFilterList(trimmed);
           if (parts.length === 0) {
             throw error;
           }
@@ -2435,10 +2542,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         return [startLiteral, endLiteral];
       }
       if (operator === "in" && typeof normalized === "string") {
-        const parts = normalized
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const parts = splitSqlFilterList(normalized);
         if (parts.length === 0) {
           throw invalidSqliteTemporalFilterError(column.name, "time");
         }
@@ -2475,10 +2579,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         return [startLiteral, endLiteral];
       }
       if (operator === "in" && typeof normalized === "string") {
-        const parts = normalized
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const parts = splitSqlFilterList(normalized);
         if (parts.length === 0) {
           throw invalidSqliteTemporalFilterError(column.name, "datetime");
         }
@@ -2555,7 +2656,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       }
       if (typeof normalized === "string") {
         if (operator === "in") {
-          const parts = normalized.split(",").map((part) => part.trim());
+          const parts = splitSqlFilterList(normalized);
           return {
             sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
             params: parts,
@@ -2588,9 +2689,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = val
-          .split(",")
-          .map((part) => exactSqliteIntegerFilterToken(part.trim()));
+        const parts = splitSqlFilterList(val).map(
+          exactSqliteIntegerFilterToken,
+        );
         return {
           sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
           params: parts,
@@ -2664,10 +2765,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (typeof val === "string" && operator === "in") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const parts = splitSqlFilterList(val);
         return {
           sql: `${sqliteDateKeyExpression(col)} IN (${parts.map(() => literal).join(", ")})`,
           params: parts.flatMap((part) => [part, part]),
@@ -2697,17 +2795,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map((part) => {
-            const literal = normalizeSqliteTimeLiteral(part);
-            if (!literal) {
-              throw invalidSqliteTemporalFilterError(column.name, "time");
-            }
-            return literal;
-          });
+        const parts = splitSqlFilterList(val).map((part) => {
+          const literal = normalizeSqliteTimeLiteral(part);
+          if (!literal) {
+            throw invalidSqliteTemporalFilterError(column.name, "time");
+          }
+          return literal;
+        });
         if (parts.length === 0) {
           throw invalidSqliteTemporalFilterError(column.name, "time");
         }
@@ -2750,17 +2844,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean)
-          .map((part) => {
-            const literal = normalizeSqliteDatetimeLiteral(part);
-            if (!literal) {
-              throw invalidSqliteTemporalFilterError(column.name, "datetime");
-            }
-            return literal;
-          });
+        const parts = splitSqlFilterList(val).map((part) => {
+          const literal = normalizeSqliteDatetimeLiteral(part);
+          if (!literal) {
+            throw invalidSqliteTemporalFilterError(column.name, "datetime");
+          }
+          return literal;
+        });
         return {
           sql: `${sqliteDatetimeKeyExpression(col)} IN (${parts
             .map(() => "RAPIDB_DATETIME_KEY(?)")
@@ -2789,11 +2879,36 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         throw invalidSqliteTemporalFilterError(column.name, "datetime");
       }
     }
+    if (
+      column.category === "text" &&
+      column.sqliteUntyped &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      // Untyped and strict ANY columns preserve storage classes; a number
+      // and its text are distinct without affinity to convert either one.
+      const params = (
+        operator === "in" ? splitSqlFilterList(val) : [val]
+      ).flatMap((entry) => {
+        const numeric = sqliteNumericFilterBind(entry);
+        return numeric === null ? [entry] : [entry, numeric];
+      });
+      if (operator !== "in" && params.length === 1) {
+        return {
+          sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
+          params,
+        };
+      }
+      return {
+        sql: `${col} ${operator === "neq" ? "NOT IN" : "IN"} (${params.map(() => "?").join(", ")})`,
+        params,
+      };
+    }
     if (operator === "between" && Array.isArray(val)) {
       return { sql: `${col} BETWEEN ? AND ?`, params: [val[0], val[1]] };
     }
     if (operator === "in" && typeof val === "string") {
-      const parts = val.split(",").map((s) => s.trim());
+      const parts = splitSqlFilterList(val);
       return {
         sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
         params: parts,
@@ -2804,6 +2919,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       return {
         sql: `${col} LIKE ? ESCAPE '!'`,
         params: [literalContainsPattern(v)],
+      };
+    }
+    if (
+      (column.category === "text" || column.category === "uuid") &&
+      (operator === "eq" || operator === "neq")
+    ) {
+      return {
+        sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
+        params: [v],
       };
     }
     return { sql: `${col} LIKE ?`, params: [`%${v}%`] };

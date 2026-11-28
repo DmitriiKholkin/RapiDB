@@ -4613,6 +4613,10 @@ describe("ConnectionManager", () => {
     driverBehaviors.set(operation === "test" ? "__test__" : config.id, {
       constructorError: failure,
     });
+    const fingerprint = config.ssh?.hostFingerprintSha256;
+    if (!fingerprint) {
+      throw new Error("The SSH test connection has no host fingerprint.");
+    }
     const dispose = vi.fn(async () => undefined);
     const createSshRuntime = vi.fn(async () => ({
       transport: {
@@ -4622,7 +4626,7 @@ describe("ConnectionManager", () => {
         remoteHost: "db.internal",
         remotePort: 5432,
       },
-      verifiedFingerprintSha256: config.ssh!.hostFingerprintSha256!,
+      verifiedFingerprintSha256: fingerprint,
       dispose,
     }));
     const manager = new ConnectionManager(
@@ -6029,13 +6033,13 @@ describe("ConnectionManager", () => {
         error: expect.stringContaining(`permission denied: ${method}`),
       });
       expect(manager.getSchemaSnapshotState("discovery").status).toBe("error");
-      const calls = vi.mocked(behavior.listDatabasesImpl!).mock.calls.length;
+      const listDatabases = behavior.listDatabasesImpl;
+      if (!listDatabases) throw new Error("The behavior has no listDatabases.");
+      const calls = vi.mocked(listDatabases).mock.calls.length;
       manager.ensureSchemaSnapshotLoading("discovery");
       manager.ensureSchemaScopeLoading("discovery", scope);
       await Promise.resolve();
-      expect(vi.mocked(behavior.listDatabasesImpl!).mock.calls).toHaveLength(
-        calls,
-      );
+      expect(vi.mocked(listDatabases).mock.calls).toHaveLength(calls);
       expect(manager.getSchemaSnapshotState("discovery", scope).status).toBe(
         "error",
       );

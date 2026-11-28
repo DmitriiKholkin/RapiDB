@@ -143,7 +143,7 @@ describe("TableReadService query errors", () => {
         [{ column: "DATE_COL", operator: "eq", value: "not-a-date" }],
       ),
     ).rejects.toThrow(
-      "[RapiDB Filter] Column DATE_COL expects a valid Oracle temporal value.",
+      "[RapiDB Filter] Column DATE_COL expects a valid Oracle temporal value",
     );
     expect(driver.describeColumns).toHaveBeenCalledOnce();
     expect(query).not.toHaveBeenCalled();
@@ -222,7 +222,7 @@ describe("TableReadService query errors", () => {
         [filter],
       ),
     ).rejects.toThrow(
-      "[RapiDB Filter] Column DATE_COL expects a valid Oracle temporal value.",
+      "[RapiDB Filter] Column DATE_COL expects a valid Oracle temporal value",
     );
     expect(driver.describeColumns).toHaveBeenCalledOnce();
     expect(query).not.toHaveBeenCalled();

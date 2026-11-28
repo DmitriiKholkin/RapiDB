@@ -1,8 +1,31 @@
+import { keepsFilterValueAsEntered } from "../../shared/tableTypes";
+import { markRequestRefusal } from "./requestRefusal";
 import type {
   ColumnTypeMeta,
   FilterConditionResult,
   FilterOperator,
 } from "./types";
+
+export function splitSqlFilterList(value: string): string[] {
+  return value
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+export function assertSqlFilterBindLimit(
+  engine: string,
+  limit: number,
+  count: number,
+): void {
+  if (count > limit) {
+    throw markRequestRefusal(
+      new Error(
+        `[RapiDB Filter] ${engine} allows at most ${limit.toLocaleString("en-US")} parameters per table query, including paging.`,
+      ),
+    );
+  }
+}
 
 export interface SqlFilterPreambleInput {
   column: ColumnTypeMeta;
@@ -45,11 +68,26 @@ export function createSqlFilterPreamble({
       if (!column.filterable || value === undefined) {
         return null;
       }
+      if (
+        operator === "in" &&
+        typeof value === "string" &&
+        splitSqlFilterList(value).length === 0
+      ) {
+        throw markRequestRefusal(
+          new Error(
+            `[RapiDB Filter] Column ${column.name} expects a filter value.`,
+          ),
+        );
+      }
 
       return {
         kind: "ready",
         columnSql,
-        value: typeof value === "string" ? value.trim() : value,
+        value:
+          typeof value === "string" &&
+          !keepsFilterValueAsEntered(column.category, operator)
+            ? value.trim()
+            : value,
       };
   }
 }

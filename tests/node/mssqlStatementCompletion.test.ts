@@ -3,6 +3,7 @@ import mssql from "mssql";
 import { describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MssqlQuerySession } from "../../src/extension/dbDrivers/mssqlQuerySession";
+import { mssqlCompletionTokenHarness } from "../helpers/mssqlCompletionTokenHarness";
 import {
   MockMssqlRequest,
   mockMssqlSessionPool,
@@ -113,4 +114,72 @@ describe("MSSQL statement completion without DONE_COUNT", () => {
     expect(Reflect.get(request, "_setCurrentRequest")).toBe(originalSet);
     expect(Object.hasOwn(native, "emit")).toBe(false);
   });
+});
+
+it.each([
+  {
+    label: "with DONE_COUNT",
+    count: 2,
+    prefix: "",
+    prior: "2 rows affected",
+  },
+  {
+    label: "with NOCOUNT",
+    count: undefined,
+    prefix: "SET NOCOUNT ON; ",
+    prior: "affected row count unavailable",
+  },
+])("attributes completed inserts $label to the prior GO batch", async ({
+  count,
+  prefix,
+  prior,
+}) => {
+  const [first, failing, next] = Array.from(
+    { length: 3 },
+    () => new MockMssqlRequest(),
+  );
+  const pool = mockMssqlSessionPool([first, failing, next]);
+  const driver = new MSSQLDriver({
+    id: "go-qa",
+    name: "GO QA",
+    type: "mssql",
+  });
+  Object.assign(driver, { pool });
+  const tokens = mssqlCompletionTokenHarness(pool.connections[0], first);
+  const rejection = Object.assign(new Error("Incorrect syntax near 'INSER'."), {
+    name: "RequestError",
+    code: "EREQUEST",
+    number: 102,
+    class: 15,
+  });
+  first.execute.mockImplementation(async () => {
+    await tokens.complete(0xc3, count);
+    return {
+      recordsets: [],
+      recordset: [],
+      rowsAffected: count === undefined ? [] : [count],
+      output: {},
+    };
+  });
+  failing.execute.mockRejectedValue(rejection);
+
+  const result = await driver.query(
+    `${prefix}INSERT INTO t VALUES (1), (2)\nGO\nINSER INTO t VALUES (3)\nGO\nINSERT INTO t VALUES (4)`,
+    undefined,
+    { ownSession: true, hardCap: 10 },
+  );
+
+  expect(result.error).toContain("Incorrect syntax");
+  expect
+    .soft(result.writeReport?.summary)
+    .toContain(`Prior batch 1 completed: ${prior}.`);
+  expect(result.writeReport?.status).toBe("partial");
+  expect(result.writeReport?.summary).toContain("submitted batch 2 of 3");
+  expect(result.writeReport?.summary).not.toContain(
+    "after the error within that batch",
+  );
+  expect(result.writeReport?.summary).toContain(
+    "Later GO batches were not submitted.",
+  );
+  expect(next.batch).not.toHaveBeenCalled();
 });

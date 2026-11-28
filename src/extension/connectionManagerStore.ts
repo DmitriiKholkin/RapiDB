@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import * as vscode from "vscode";
 import type {
+  ConnectionsSource,
   ConnectionTlsConfig,
   ConnectionTlsMode,
 } from "../shared/connectionConfig";
@@ -54,12 +55,46 @@ export function readConnectionSecret(
     : storage.get(id);
 }
 
+function hasFolderConnectionsOverride(workspaceFolderValue: unknown): boolean {
+  return (
+    workspaceFolderValue !== undefined ||
+    (vscode.workspace.workspaceFolders?.some(
+      ({ uri }) =>
+        vscode.workspace
+          .getConfiguration("rapidb", uri)
+          ?.inspect?.("connections")?.workspaceFolderValue !== undefined,
+    ) ??
+      false)
+  );
+}
+
+function isDefaultConnectionsValue(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0;
+}
+
+/** No saved list to trust yet, but the first Save will write to user settings. */
+export function willCreateConnectionsInUserSettings(): boolean {
+  const configuration = vscode.workspace?.getConfiguration?.("rapidb");
+  const inspected = configuration?.inspect?.("connections");
+  return (
+    inspected !== undefined &&
+    inspected.globalValue === undefined &&
+    inspected.workspaceValue === undefined &&
+    (!("policyValue" in inspected) || inspected.policyValue === undefined) &&
+    isDefaultConnectionsValue(inspected.defaultValue) &&
+    isDefaultConnectionsValue(configuration?.get("connections")) &&
+    !hasFolderConnectionsOverride(inspected.workspaceFolderValue)
+  );
+}
+
 export interface ConnectionManagerStore {
   onDidChangeConfiguration(
     listener: (event: vscode.ConfigurationChangeEvent) => void,
     subscriptions: vscode.Disposable[],
   ): void;
   getConnections(): StoredConnectionConfig[];
+  /** Whether that list comes from user settings or from a workspace. */
+  getConnectionsSource(): ConnectionsSource;
   canMutateConnections?(): boolean;
   getConnectionsRevision(): string;
   saveConnectionsIfRevision(
@@ -132,6 +167,7 @@ export interface ConnectionStoreMutation<TResult> {
 
 interface ConnectionsConfigurationSnapshot {
   connections: StoredConnectionConfig[];
+  source: ConnectionsSource;
   target: vscode.ConfigurationTarget;
   revision: string;
   resource: vscode.Uri | undefined;
@@ -216,6 +252,7 @@ export function connectionSessionSettings(config: StoredConnectionConfig) {
     folder: _folder,
     color: _color,
     useSecretStorage: _storage,
+    mcpAccess: _mcpAccess,
     ...settings
   } = canonicalizeOracleServiceName({
     ...config,
@@ -474,10 +511,28 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
       target = vscode.ConfigurationTarget.Global;
     }
 
+    const revision = computeConnectionsRevision(connections);
     return {
       connections,
+      source:
+        workspaceValue !== undefined
+          ? "workspace"
+          : inspected?.globalValue !== undefined &&
+              !hasFolderConnectionsOverride(inspected.workspaceFolderValue) &&
+              (!("policyValue" in inspected) ||
+                inspected.policyValue === undefined) &&
+              // VS Code exposes a policy value as defaultValue, not as a
+              // separate field. The contributed default is the empty array.
+              (inspected.defaultValue === undefined ||
+                isDefaultConnectionsValue(inspected.defaultValue)) &&
+              computeConnectionsRevision(
+                configuration.get<StoredConnectionConfig[]>("connections") ??
+                  [],
+              ) === revision
+            ? "user"
+            : "unknown",
       target,
-      revision: computeConnectionsRevision(connections),
+      revision,
       resource,
       singleFolder:
         target === vscode.ConfigurationTarget.Workspace &&
@@ -818,6 +873,10 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
         });
     }
     return normalized.connections.map((connection) => ({ ...connection }));
+  }
+
+  getConnectionsSource(): ConnectionsSource {
+    return this.readConnectionsSnapshot().source;
   }
 
   getConnectionsRevision(): string {

@@ -171,10 +171,15 @@ describe("manual review: Oracle exact objects and temporal writes", () => {
       '"GEOM" AS "GEOM"',
     );
     for (const operator of ["eq", "neq"] as const) {
+      const compare =
+        'NVL(DBMS_LOB.COMPARE(SDO_UTIL.TO_WKTGEOMETRY("GEOM"), TO_CLOB(:2)), 1)';
       expect(
         oracle.buildFilterCondition(geometry, operator, "POINT (1 2)", 2),
       ).toEqual({
-        sql: `NVL(DBMS_LOB.COMPARE(SDO_UTIL.TO_WKTGEOMETRY("GEOM"), TO_CLOB(:2)), 1) ${operator === "eq" ? "=" : "!="} 0`,
+        sql:
+          operator === "eq"
+            ? `${compare} = 0`
+            : `("GEOM" IS NOT NULL AND ${compare} != 0)`,
         params: ["POINT (1 2)"],
       });
     }
@@ -1014,6 +1019,16 @@ describe("manual review: catalog and projection collisions", () => {
   });
 });
 
+// Exercise the client comparison explicitly; the fixture's readRows does not
+// evaluate native criteria, unlike MongoDB.
+const mongoClientFallback = {
+  planMongoTableRead: (localFilters: FilterExpression[]) => ({
+    criteria: {},
+    localFilters,
+    requiresClientSideSort: false,
+  }),
+};
+
 describe("manual review: unsigned BSON timestamps", () => {
   it("does not match a literal Timestamp string in typed equality or IN fallback", async () => {
     const driver = new MongoDBDriver({
@@ -1039,6 +1054,7 @@ describe("manual review: unsigned BSON timestamps", () => {
         column("obj", "object", "json"),
       ],
       readRows: async () => docs.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     for (const operator of ["eq", "in"] as const) {
       const page = await driver.readTablePage({
@@ -1121,6 +1137,7 @@ describe("manual review: unsigned BSON timestamps", () => {
     Object.assign(driver, {
       readSchemaDocuments: async () => documents,
       readRows: async () => documents.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     const run = async (filter?: FilterExpression) =>
       driver.readTablePage({
@@ -1371,6 +1388,7 @@ describe("manual review: IN value boundaries", () => {
     Object.assign(driver, {
       describeSchemaColumns: async () => [col, column("obj", "object", "json")],
       readRows: async () => docs.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     for (const operator of ["eq", "in", "neq"] as const) {
       const filter = { column: "v", operator, value: input };
@@ -1437,6 +1455,7 @@ describe("manual review: IN value boundaries", () => {
     Object.assign(driver, {
       describeSchemaColumns: async () => [col, column("obj", "object", "json")],
       readRows: async () => docs.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     for (const operator of ["eq", "in"] as const) {
       const filter = { column: "n", operator, value: "1e400" };
@@ -1513,6 +1532,7 @@ describe("manual review: IN value boundaries", () => {
     Object.assign(driver, {
       describeSchemaColumns: async () => [col, column("obj", "object", "json")],
       readRows: async () => docs.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     for (const [input, id] of [
       ["1.50", "fraction"],
@@ -1569,6 +1589,7 @@ describe("manual review: IN value boundaries", () => {
     Object.assign(driver, {
       readSchemaDocuments: async () => documents,
       readRows: async () => documents.map((doc) => state.toRow(doc)),
+      ...mongoClientFallback,
     });
     for (const value of [
       `"Alice, Smith",Jane`,
@@ -1576,15 +1597,23 @@ describe("manual review: IN value boundaries", () => {
       `"Alice, Smith","Jane"`,
     ]) {
       const filter = { column: "name", operator: "in", value } as const;
-      const expected = value.startsWith('"')
-        ? ["Alice, Smith", "Jane"]
+      // A field of strings takes each comma-separated value as given, quotes
+      // included, as Equals does.
+      const expected = value.startsWith('"Alice, Smith",')
+        ? value.endsWith("Jane")
+          ? ["Jane"]
+          : []
         : ["Jane", "O'Reilly", 'D"Angelo'];
       expect(
         state.buildMongoFilterCriteria(
           [filter],
           [column("name", "string", "text")],
         ),
-      ).toEqual({ name: { $in: expect.arrayContaining(expected) } });
+      ).toEqual({
+        name: {
+          $in: value.split(",").map((entry) => entry.trim()),
+        },
+      });
       const page = await driver.readTablePage({
         database: "qa",
         schema: "",

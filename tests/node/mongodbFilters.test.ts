@@ -68,9 +68,12 @@ const rows: Row[] = [
 
 function forceClientSideFiltering(driver: MongoDBDriver): void {
   Object.assign(driver, {
-    buildMongoFilterCriteria: () => {
-      throw new Error("untranslatable filter");
-    },
+    // No server criteria: the page filters in the extension.
+    planMongoTableRead: (filters: FilterExpression[]) => ({
+      criteria: {},
+      localFilters: filters,
+      requiresClientSideSort: true,
+    }),
   });
 }
 
@@ -133,6 +136,9 @@ describe("MongoDBDriver readTablePage filter coverage", () => {
     const specsByColumn: Record<string, Record<string, FilterSpec>> = {
       txt: {
         like: { value: "alp", expectedIds: [rows[0]._id] },
+        eq: { value: "alpha", expectedIds: [rows[0]._id] },
+        neq: { value: "alpha", expectedIds: [rows[1]._id] },
+        in: { value: "alpha, gamma", expectedIds: [rows[0]._id] },
         is_null: { expectedIds: [rows[2]._id] },
         is_not_null: { expectedIds: [rows[0]._id, rows[1]._id] },
       },
@@ -231,6 +237,14 @@ describe("MongoDBDriver readTablePage filter coverage", () => {
       },
       uuidVal: {
         like: { value: "4000", expectedIds: [rows[0]._id] },
+        eq: {
+          value: "123e4567-e89b-12d3-a456-426614174000",
+          expectedIds: [rows[0]._id],
+        },
+        neq: {
+          value: "123e4567-e89b-12d3-a456-426614174000",
+          expectedIds: [rows[1]._id],
+        },
         in: {
           value:
             "123e4567-e89b-12d3-a456-426614174000,123e4567-e89b-12d3-a456-426614174001",
@@ -241,11 +255,17 @@ describe("MongoDBDriver readTablePage filter coverage", () => {
       },
       jsonVal: {
         like: { value: '"two"', expectedIds: [rows[1]._id] },
+        eq: { value: '{"k":"two"}', expectedIds: [rows[1]._id] },
+        neq: { value: '{"k":"two"}', expectedIds: [rows[0]._id] },
+        in: { value: '{"k":"one"}', expectedIds: [rows[0]._id] },
         is_null: { expectedIds: [rows[2]._id] },
         is_not_null: { expectedIds: [rows[0]._id, rows[1]._id] },
       },
       arrayVal: {
         like: { value: "[4", expectedIds: [rows[1]._id] },
+        eq: { value: "[4,5,6]", expectedIds: [rows[1]._id] },
+        neq: { value: "[4,5,6]", expectedIds: [rows[0]._id] },
+        in: { value: "[1,2,3]", expectedIds: [rows[0]._id] },
         is_null: { expectedIds: [rows[2]._id] },
         is_not_null: { expectedIds: [rows[0]._id, rows[1]._id] },
       },

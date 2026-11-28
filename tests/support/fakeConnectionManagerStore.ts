@@ -45,6 +45,7 @@ function computeConnectionsRevision(
 
 export class FakeConnectionManagerStore implements ConnectionManagerStore {
   private connections: StoredConnectionConfig[] = [];
+  private connectionsSource: "user" | "workspace" = "user";
   private history: HistoryEntry[] = [];
   private bookmarks: BookmarkEntry[] = [];
   private readonly secrets = new Map<string, string>();
@@ -75,6 +76,14 @@ export class FakeConnectionManagerStore implements ConnectionManagerStore {
 
   getConnections(): StoredConnectionConfig[] {
     return this.connections.map((connection) => ({ ...connection }));
+  }
+
+  getConnectionsSource(): "user" | "workspace" {
+    return this.connectionsSource;
+  }
+
+  setConnectionsSource(source: "user" | "workspace"): void {
+    this.connectionsSource = source;
   }
 
   async saveConnections(connections: ConnectionConfig[]): Promise<void> {

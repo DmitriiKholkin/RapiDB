@@ -699,20 +699,25 @@ describe("ConnectionProvider", () => {
     const [root] = await provider.getChildren();
     let parent = root;
     let children = await provider.getChildren(parent);
+    const child = (kind: string) => {
+      const found = children.find((node) => node.kind === kind);
+      if (!found) throw new Error(`No ${kind} node among the children.`);
+      return found;
+    };
     expect(children.some((node) => node.kind === "status_error")).toBe(true);
     if (type === "pg" || type === "mysql") {
-      parent = children.find((node) => node.kind === "database")!;
+      parent = child("database");
       children = await provider.getChildren(parent);
       expect(children.some((node) => node.kind === "status_error")).toBe(true);
       if (type === "pg") {
-        parent = children.find((node) => node.kind === "schema")!;
+        parent = child("schema");
         children = await provider.getChildren(parent);
         expect(children.some((node) => node.kind === "status_error")).toBe(
           true,
         );
       }
     }
-    const tables = children.find((node) => node.kind === "category_tables")!;
+    const tables = child("category_tables");
     const failedChildren = await provider.getChildren(tables);
     expect(failedChildren.map((node) => node.kind)).toEqual([
       "table",

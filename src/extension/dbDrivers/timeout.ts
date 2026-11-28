@@ -108,6 +108,8 @@ const DB_OPERATION_METHODS = new Set([
   "listObjects",
   "describeTable",
   "describeColumns",
+  "describeColumnsWithoutSamples",
+  "describeFilterColumns",
   "getIndexes",
   "getForeignKeys",
   "getConstraints",

@@ -128,6 +128,9 @@ describe("inferColumnsFromRows", () => {
     expect(nameColumn?.nullable).toBe(true);
     expect(nameColumn?.filterOperators).toEqual([
       "like",
+      "eq",
+      "neq",
+      "in",
       "is_null",
       "is_not_null",
     ]);

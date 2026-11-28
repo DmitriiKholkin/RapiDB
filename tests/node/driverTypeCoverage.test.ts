@@ -5,6 +5,7 @@ import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import type {
+  ColumnMeta,
   ColumnTypeMeta,
   TypeCategory,
   ValueSemantics,
@@ -29,42 +30,26 @@ type DriverUnderTest = {
 };
 
 type DriverProbe = ReturnType<DriverUnderTest["make"]> & {
-  getValueSemantics: (
-    nativeType: string,
-    category: TypeCategory,
-  ) => ValueSemantics;
-  isFilterable: (nativeType: string, category: TypeCategory) => boolean;
+  enrichColumn: (column: ColumnMeta) => ColumnTypeMeta;
 };
 
+// The driver's own enrichColumn, so the coverage follows what it builds.
 function buildColumn(
   driver: DriverProbe,
   nativeType: string,
   category: TypeCategory,
 ): ColumnTypeMeta {
-  const valueSemantics = driver.getValueSemantics(
-    nativeType,
-    category,
-  ) as ValueSemantics;
-
-  const filterable = Boolean(driver.isFilterable(nativeType, category));
-
-  return {
+  const column = driver.enrichColumn({
     name: "probe_col",
     type: nativeType,
-    nativeType,
-    category,
     nullable: true,
     defaultValue: undefined,
     isPrimaryKey: false,
     primaryKeyOrdinal: undefined,
     isForeignKey: false,
-    filterable,
-    filterOperators: resolveFilterOperators(category, {
-      filterable,
-      nullable: true,
-    }),
-    valueSemantics,
-  };
+  });
+  expect(column.category).toBe(category);
+  return column;
 }
 
 type FilterabilityExpectation = {
@@ -93,6 +78,46 @@ const edgeFilterabilityExpectations: Record<
       expectedFilterable: true,
       expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
     },
+    {
+      nativeType: "text",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "character varying(20)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "character(5)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "name",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "inet",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "macaddr",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "tsvector",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "xml",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
   ],
   mysql: [
     {
@@ -103,7 +128,27 @@ const edgeFilterabilityExpectations: Record<
     {
       nativeType: "enum('A','B')",
       expectedFilterable: true,
-      expectedOperators: ["like", "in", "is_null", "is_not_null"],
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "varchar(100)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "char(4)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "text",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "longtext",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     },
   ],
   mssql: [
@@ -127,6 +172,31 @@ const edgeFilterabilityExpectations: Record<
       expectedFilterable: true,
       expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
     },
+    {
+      nativeType: "varchar(50)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "nvarchar(max)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "nchar(3)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "text",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "ntext",
+      expectedFilterable: true,
+      expectedOperators: ["like", "is_null", "is_not_null"],
+    },
   ],
   oracle: [
     {
@@ -136,8 +206,8 @@ const edgeFilterabilityExpectations: Record<
     },
     {
       nativeType: "INTERVAL DAY TO SECOND",
-      expectedFilterable: false,
-      expectedOperators: ["is_null", "is_not_null"],
+      expectedFilterable: true,
+      expectedOperators: ["eq", "neq", "like", "is_null", "is_not_null"],
     },
     {
       nativeType: "XMLTYPE",
@@ -149,17 +219,51 @@ const edgeFilterabilityExpectations: Record<
       expectedFilterable: true,
       expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
     },
+    {
+      nativeType: "VARCHAR2(20)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "CHAR(5)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "NVARCHAR2(10)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "NCHAR(3)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
   ],
-  sqlite: [],
+  sqlite: [
+    {
+      nativeType: "TEXT",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+    {
+      nativeType: "VARCHAR(10)",
+      expectedFilterable: true,
+      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    },
+  ],
 };
 
 describe("resolveFilterOperators", () => {
   it("includes null operators only for nullable columns", () => {
     expect(
       resolveFilterOperators("text", { filterable: true, nullable: true }),
-    ).toEqual(["like", "is_null", "is_not_null"]);
+    ).toEqual(["like", "eq", "neq", "in", "is_null", "is_not_null"]);
     expect(
       resolveFilterOperators("text", { filterable: true, nullable: false }),
+    ).toEqual(["like", "eq", "neq", "in"]);
+    expect(
+      resolveFilterOperators("json", { filterable: true, nullable: false }),
     ).toEqual(["like"]);
   });
 
@@ -1009,7 +1113,7 @@ describe("filter SQL compatibility for complex null-only types", () => {
     );
 
     expect(result).toEqual({
-      sql: 'NVL(DBMS_LOB.COMPARE("probe_col", TO_CLOB(:1)), 1) != 0',
+      sql: '("probe_col" IS NOT NULL AND NVL(DBMS_LOB.COMPARE("probe_col", TO_CLOB(:1)), 1) != 0)',
       params: ['<root><child id="1">Value</child></root>'],
     });
   });

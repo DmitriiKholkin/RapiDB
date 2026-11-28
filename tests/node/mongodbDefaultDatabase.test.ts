@@ -398,10 +398,12 @@ describe("MongoDB default scopes with real SDK database and collection objects",
     const catalog = await loadConnectionRootCatalog(driver, config());
     expect(catalog.defaultDatabaseName).toBe("app");
     expect(catalog.catalogSnapshot.databases[0].name).toBe("app");
-    if (denied)
-      expect(await driver.listDatabases()).toEqual([
-        { name: "app", schemas: [] },
-      ]);
+    if (denied) {
+      const databases = await driver.listDatabases();
+      expect([...databases]).toEqual([{ name: "app", schemas: [] }]);
+      expect(databases.truncated).toBe(true);
+      expect(catalog.databasesTruncated).toBe(true);
+    }
   });
 
   it("includes an explicit configured database even when it is absent from server enumeration", async () => {

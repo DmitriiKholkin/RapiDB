@@ -219,7 +219,8 @@ describe("Redis binary key identity: real node-redis transport", () => {
     ).resolves.toMatchObject({ affectedRows: 1 });
     const evalArgs = server.commands.find(
       (args) => args[0].toString() === "EVAL",
-    )!;
+    );
+    if (!evalArgs) throw new Error("The rename sent no EVAL.");
     expect(evalArgs[3]).toEqual(Buffer.alloc(0));
     expect(evalArgs[4]).toEqual(Buffer.from("renamed"));
     await expect(
@@ -230,9 +231,11 @@ describe("Redis binary key identity: real node-redis transport", () => {
         primaryKeyValuesList: [{ key: "" }],
       }),
     ).resolves.toMatchObject({ affectedRows: 1 });
-    expect(
-      server.commands.find((args) => args[0].toString() === "DEL")![1],
-    ).toEqual(Buffer.alloc(0));
+    const delArgs = server.commands.find(
+      (args) => args[0].toString() === "DEL",
+    );
+    if (!delArgs) throw new Error("The delete sent no DEL.");
+    expect(delArgs[1]).toEqual(Buffer.alloc(0));
   });
 
   it("aborts an in-flight SCAN through node-redis without reading late values or poisoning a retry", async () => {
@@ -459,6 +462,37 @@ describe("Redis binary key identity: real node-redis transport", () => {
         ["GET", "GETRANGE", "EVAL", "DEL"].includes(args[0].toString()),
       ),
     ).toBe(false);
+  });
+
+  it("looks up eq and in on key by their exact bytes, never through a surrogate alias", async () => {
+    // The keyspace holds a binary key: a scan would refuse the whole read.
+    const read = (filters: DriverTablePageRequest["filters"]) =>
+      driver.readTablePage({ ...pageRequest, filters });
+    server.commands.length = 0;
+    const alias = await read([
+      { column: "key", operator: "eq", value: "audit:\ud800" },
+    ]);
+    expect(alias.rows).toEqual([]);
+    expect(alias.totalCount).toBe(0);
+    expect(server.commands.map((args) => args[0].toString())).not.toContain(
+      "TYPE",
+    );
+    const page = await read([
+      { column: "key", operator: "in", value: "audit:\ud800,audit:\ufffd" },
+    ]);
+    expect(page.rows).toEqual([
+      { key: "audit:\ufffd", value: "VALID", ttl: null, type: "string" },
+    ]);
+    const sent = server.commands.map((args) => args[0].toString());
+    expect(sent).not.toContain("SCAN");
+    expect(
+      server.commands
+        .filter((args) => args[0].toString() === "TYPE")
+        .every((args) => args[1].equals(validKey)),
+    ).toBe(true);
+    await expect(
+      read([{ column: "key", operator: "like", value: "audit:" }]),
+    ).rejects.toThrow(binaryKeyError);
   });
 
   it("never string-coerces a binary identity in update or delete requests", async () => {

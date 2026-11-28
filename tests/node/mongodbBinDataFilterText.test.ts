@@ -134,9 +134,12 @@ describe("MongoDB binData filters with malformed literal text", () => {
   ])("matches eq %s on the client", async (value, ids) => {
     const s = setup(documents);
     Object.assign(s.driver, {
-      buildMongoFilterCriteria: () => {
-        throw new Error("untranslatable filter");
-      },
+      // No server criteria: the page filters in the extension.
+      planMongoTableRead: (localFilters: FilterExpression[]) => ({
+        criteria: {},
+        localFilters,
+        requiresClientSideSort: false,
+      }),
     });
     const page = await s.driver.readTablePage(
       pageRequest([{ column: "payload", operator: "eq", value }]),

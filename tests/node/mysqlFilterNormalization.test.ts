@@ -411,18 +411,25 @@ describe("mysql filter normalization", () => {
     });
   });
 
-  it("rejects true/false boolean filter values for MySQL", () => {
+  it("reads true and false as 1 and 0 in MySQL boolean filters, and refuses other values", () => {
     const booleanColumn = {
       ...buildColumn("is_active", "tinyint(1)", "boolean"),
       valueSemantics: "boolean" as const,
     };
 
+    expect(driver.normalizeFilterValue(booleanColumn, "eq", "true")).toBe("1");
+    expect(driver.normalizeFilterValue(booleanColumn, "neq", " FALSE ")).toBe(
+      "0",
+    );
+    expect(driver.normalizeFilterValue(booleanColumn, "in", "true, 0")).toBe(
+      "1, 0",
+    );
+    expect(
+      driver.normalizeFilterValue(booleanColumn, "between", ["false", "true"]),
+    ).toEqual(["0", "1"]);
     expect(() =>
-      driver.normalizeFilterValue(booleanColumn, "eq", "true"),
-    ).toThrow(/0 or 1/);
-    expect(() =>
-      driver.normalizeFilterValue(booleanColumn, "eq", "false"),
-    ).toThrow(/0 or 1/);
+      driver.normalizeFilterValue(booleanColumn, "eq", "yes"),
+    ).toThrow(/0, 1, true or false/);
   });
 
   it("skips strict persisted verification for temporal on-update columns", () => {

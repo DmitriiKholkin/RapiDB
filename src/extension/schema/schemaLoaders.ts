@@ -61,6 +61,7 @@ export async function loadConnectionRootCatalog(
 ): Promise<{
   catalogSnapshot: { databases: Array<{ name: string; schemas: never[] }> };
   defaultDatabaseName: string;
+  databasesTruncated?: boolean;
 }> {
   const configuredDb = getConfiguredDefaultDatabaseName(config);
   const allDbs = await driver.listDatabases();
@@ -80,6 +81,7 @@ export async function loadConnectionRootCatalog(
       })),
     },
     defaultDatabaseName: configuredDb || databaseNames[0] || "",
+    ...(allDbs.truncated ? { databasesTruncated: true } : {}),
   };
 }
 

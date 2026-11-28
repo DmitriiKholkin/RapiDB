@@ -12,7 +12,11 @@ import {
   it,
   vi,
 } from "vitest";
-import { RedisDriver } from "../../src/extension/dbDrivers/redis";
+import {
+  REDIS_ATOMIC_EDIT_SCRIPT,
+  REDIS_PAGED_COLLECTION_BYTES,
+  RedisDriver,
+} from "../../src/extension/dbDrivers/redis";
 import { logger } from "../../src/extension/utils/logger";
 
 const exec = promisify(execFile);
@@ -25,24 +29,27 @@ describe.runIf(live).each(["redis:7", "redis:6-alpine"])(
     const drivers: RedisDriver[] = [];
     let port: number;
     let client: ReturnType<typeof createClient>;
-    let started = false;
 
     beforeAll(async () => {
-      await exec("docker", [
-        "run",
-        "--detach",
-        "--name",
-        container,
-        "--publish",
-        "127.0.0.1::6379",
-        image,
-        "redis-server",
-        "--save",
-        "",
-        "--appendonly",
-        "no",
-      ]);
-      started = true;
+      await exec(
+        "docker",
+        [
+          "run",
+          "--detach",
+          "--pull=never",
+          "--name",
+          container,
+          "--publish",
+          "127.0.0.1::6379",
+          image,
+          "redis-server",
+          "--save",
+          "",
+          "--appendonly",
+          "no",
+        ],
+        { timeout: 20_000 },
+      );
       const mapping = await exec("docker", ["port", container, "6379/tcp"]);
       port = Number(mapping.stdout.trim().split(":").at(-1));
       client = createClient({
@@ -67,11 +74,19 @@ describe.runIf(live).each(["redis:7", "redis:6-alpine"])(
       await delay(0);
     });
 
+    async function removeContainer() {
+      try {
+        await exec("docker", ["rm", "--force", "--volumes", container]);
+      } catch (error) {
+        if (!String(error).includes("No such container")) throw error;
+      }
+    }
+
     afterAll(async () => {
       try {
         if (client?.isOpen) await client.close();
       } finally {
-        if (started) await exec("docker", ["rm", "--force", container]);
+        await removeContainer();
       }
     }, 30000);
 
@@ -358,7 +373,7 @@ describe.runIf(live).each(["redis:7", "redis:6-alpine"])(
       "list",
       "set",
       "zset",
-    ])("empty %s replacements remain single-command deletions", async (kind) => {
+    ])("empty %s replacements remain single-command deletions, and are not combined with a rename", async (kind) => {
       const source = `audit:${randomUUID()}:source`;
       const target = `${source}:target`;
       if (kind === "hash") await client.hSet(source, "field", "data");
@@ -366,16 +381,213 @@ describe.runIf(live).each(["redis:7", "redis:6-alpine"])(
       else if (kind === "set") await client.sAdd(source, "data");
       else await client.zAdd(source, { score: 1, value: "data" });
       const driver = await restricted("-rename", "-pexpire");
-      expect(
-        await update(driver, source, {
-          key: target,
-          value: kind === "hash" ? {} : [],
-          ttl: 60,
-        }),
-      ).toEqual({ affectedRows: 1 });
+      const value = kind === "hash" ? {} : [];
+      const original = await client.sendCommand(["DUMP", source]);
+      await expect(
+        update(driver, source, { key: target, value, ttl: 60 }),
+      ).rejects.toThrow(
+        "Delete the row, or rename the key on its own and keep a non-empty value.",
+      );
+      expect(await client.sendCommand(["DUMP", source])).toEqual(original);
+      expect(await client.exists(target)).toBe(0);
+      expect(await update(driver, source, { value, ttl: 60 })).toEqual({
+        affectedRows: 1,
+      });
       expect(await client.exists(source)).toBe(0);
       expect(await client.exists(target)).toBe(0);
       expect(await client.keys(`${source}:rapidb-edit:*`)).toEqual([]);
+    });
+
+    it.each([
+      "hash",
+      "list",
+      "set",
+      "zset",
+    ])("does not apply an empty %s replacement when DEL is denied", async (kind) => {
+      const source = `audit:${randomUUID()}:source`;
+      if (kind === "hash") await client.hSet(source, "field", "data");
+      else if (kind === "list") await client.rPush(source, "data");
+      else if (kind === "set") await client.sAdd(source, "data");
+      else await client.zAdd(source, { score: 1, value: "data" });
+      const before = await client.dump(source);
+      const driver = await restricted("-del");
+      const result = update(driver, source, {
+        value: kind === "hash" ? {} : [],
+      });
+      await expect(result).rejects.toMatchObject({
+        message: expect.stringContaining("requires DEL permission"),
+        result: { updateRowOutcomes: [{ rowIndex: 0, status: "not_applied" }] },
+      });
+      expect(await client.dump(source)).toEqual(before);
+      expect(await client.keys(`${source}:rapidb-edit:*`)).toEqual([]);
+    });
+
+    // A list edit compares one member at a time via LRANGE or LINDEX.
+    const listMembers = Array.from({ length: 40 }, (_, n) => `member ${n}`);
+    function updateList(
+      driver: RedisDriver,
+      source: string,
+      changes: Record<string, unknown>,
+      shown: readonly string[],
+    ) {
+      return driver.updateRows({
+        database: "db0",
+        schema: "",
+        table: "audit",
+        updates: [
+          {
+            primaryKeys: { key: source },
+            changes,
+            originalValues: {
+              key: source,
+              ttl: null,
+              value: JSON.stringify(shown),
+            },
+          },
+        ],
+      });
+    }
+
+    it("compares a list with LINDEX when LRANGE is denied", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      await client.rPush(source, listMembers);
+      const driver = await restricted("-lrange");
+      expect(
+        await updateList(driver, source, { ttl: 60 }, listMembers),
+      ).toEqual({ affectedRows: 1 });
+      expect(await client.pTTL(source)).toBeGreaterThan(59000);
+      const stale = [...listMembers];
+      stale[20] = "changed";
+      await expect(
+        updateList(driver, source, { ttl: null }, stale),
+      ).rejects.toThrow("Redis value changed after the row was loaded.");
+      expect(await client.pTTL(source)).toBeGreaterThan(59000);
+      expect(await client.lRange(source, 0, -1)).toEqual(listMembers);
+    });
+
+    it("does not apply a list edit when LRANGE and LINDEX are both denied", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      await client.rPush(source, listMembers);
+      const before = await client.dump(source);
+      const driver = await restricted("-lrange", "-lindex");
+      await expect(
+        updateList(driver, source, { ttl: 60 }, listMembers),
+      ).rejects.toThrow(
+        image === "redis:7"
+          ? "requires LRANGE permission"
+          : "requires LRANGE or LINDEX permission",
+      );
+      expect(await client.dump(source)).toEqual(before);
+      expect(await client.pTTL(source)).toBe(-1);
+    });
+
+    it("keeps a recreated list intact when the preview showed a string value", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      const driver = await restricted();
+      await client.set(source, '["a"]');
+      const update = {
+        primaryKeys: { key: source },
+        changes: { value: "[]" },
+        originalValues: { type: "string", value: '["a"]' },
+      };
+      const preview = await driver.buildMutationPreviewStatements(
+        "update",
+        "db0",
+        "",
+        "audit",
+        update,
+      );
+      expect(JSON.parse(preview[0]).expectedType).toBe("string");
+      await client.del(source);
+      await client.rPush(source, "a");
+      await expect(
+        client.eval(REDIS_ATOMIC_EDIT_SCRIPT, {
+          keys: [source, source, `${source}:staging`],
+          arguments: ["list", '["a"]', "1", "[]", "keep", "0", "1", "string"],
+        }),
+      ).resolves.toBe(-3);
+      await expect(
+        driver.updateRows({
+          database: "db0",
+          schema: "",
+          table: "audit",
+          updates: [update],
+        }),
+      ).rejects.toMatchObject({
+        result: {
+          updateRowOutcomes: [
+            { rowIndex: 0, status: "not_applied", conflict: true },
+          ],
+        },
+      });
+      expect(await client.lRange(source, 0, -1)).toEqual(["a"]);
+    });
+
+    it("does not ignore non-ACL LRANGE errors before changing TTL", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      await client.rPush(source, ["a", "b"]);
+      const script = REDIS_ATOMIC_EDIT_SCRIPT.replace(
+        "redis.call('LRANGE', source, index, index)",
+        "error('test: non-ACL LRANGE error')",
+      ).replace(
+        "redis.pcall('LRANGE', source, index, index)",
+        "{err = 'ERR test: non-ACL LRANGE error'}",
+      );
+      expect(script).not.toBe(REDIS_ATOMIC_EDIT_SCRIPT);
+      await expect(
+        client.eval(script, {
+          keys: [source, source, `${source}:staging`],
+          arguments: ["list", '["a","b"]', "0", "null", "set", "60", "1"],
+        }),
+      ).rejects.toThrow("non-ACL LRANGE error");
+      expect(await client.pTTL(source)).toBe(-1);
+    });
+
+    it("bounds the total matched list bytes before writing", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      const driver = await restricted();
+      const member = "é".repeat(REDIS_PAGED_COLLECTION_BYTES / 4);
+      await client.rPush(source, [member, member]);
+      await expect(
+        updateList(driver, source, { ttl: 60 }, [member, member]),
+      ).resolves.toEqual({ affectedRows: 1 });
+      await client.persist(source);
+      await client.lSet(source, 1, `${member}x`);
+      await expect(
+        updateList(driver, source, { ttl: 60 }, [member, `${member}x`]),
+      ).rejects.toThrow("list comparison exceeds the table viewer byte limit");
+      expect(await client.pTTL(source)).toBe(-1);
+    });
+
+    it("refuses an empty replacement with a rename in the script itself", async () => {
+      const source = `audit:${randomUUID()}:source`;
+      const target = `${source}:target`;
+      await client.rPush(source, "data");
+      const before = await client.dump(source);
+      const { REDIS_ATOMIC_EDIT_SCRIPT } = await import(
+        "../../src/extension/dbDrivers/redis"
+      );
+      await expect(
+        client.sendCommand([
+          "EVAL",
+          REDIS_ATOMIC_EDIT_SCRIPT,
+          "3",
+          source,
+          target,
+          `${source}:rapidb-edit:${randomUUID()}`,
+          "list",
+          "",
+          "1",
+          "[]",
+          "keep",
+          "0",
+          "0",
+        ]),
+      ).rejects.toThrow(
+        "RAPIDB_NOT_APPLIED An empty Redis value deletes the key, so it cannot be renamed in the same edit.",
+      );
+      expect(await client.dump(source)).toEqual(before);
+      expect(await client.exists(target)).toBe(0);
     });
 
     it("keeps an oversized existing TTL on rename-only edits without re-expiring", async () => {

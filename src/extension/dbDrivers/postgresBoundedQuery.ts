@@ -42,6 +42,34 @@ export function addPostgresAffectedRows(
   return (total ?? 0) + (result.rowCount ?? 0);
 }
 
+// Tags (their first word) of statements that start, end or roll back a
+// transaction or part of one (END and ABORT report COMMIT and ROLLBACK),
+// and of DO and CALL, whose code
+// can do so too. After one of them, a DML tag can count rows that were
+// rolled back.
+const POSTGRES_TRANSACTION_CONTROL_COMMANDS: ReadonlySet<string> = new Set([
+  "BEGIN",
+  "START",
+  "COMMIT",
+  "COMMIT PREPARED",
+  "ROLLBACK",
+  "ROLLBACK PREPARED",
+  "SAVEPOINT",
+  "RELEASE",
+  "PREPARE TRANSACTION",
+  "DO",
+  "CALL",
+]);
+
+export function isPostgresTransactionControlCommand(
+  command: string | null | undefined,
+): boolean {
+  return (
+    typeof command === "string" &&
+    POSTGRES_TRANSACTION_CONTROL_COMMANDS.has(command.toUpperCase())
+  );
+}
+
 const StreamingQueryBase = Query as unknown as new (
   config: QueryArrayConfig,
   callback: Completion,
@@ -131,6 +159,16 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
   readonly resultSets: BoundedPgResultSet[] = [];
   resultSetsTruncated = false;
   affectedRows: number | undefined;
+  /** Whether a statement's tag is one of transaction control. */
+  transactionControl = false;
+  committedWork = false;
+  /**
+   * A statement that ends or settles a transaction completed: COMMIT (or
+   * END), or COMMIT/ROLLBACK PREPARED and PREPARE TRANSACTION. Without one,
+   * nothing a script did can have been committed before its end.
+   */
+  transactionSettled = false;
+  private pendingWork = false;
   private activeResultSet: BoundedPgResultSet | undefined;
   private activeResultSetCompleted = false;
   private retainedRowCount = 0;
@@ -235,6 +273,26 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
       this.affectedRows,
       this._result,
     );
+    this.transactionControl ||= isPostgresTransactionControlCommand(
+      message.text ?? this._result.command,
+    );
+    const tag = message.text ?? this._result.command ?? "";
+    this.transactionSettled ||=
+      tag === "COMMIT" ||
+      tag === "COMMIT PREPARED" ||
+      tag === "ROLLBACK PREPARED" ||
+      tag === "PREPARE TRANSACTION";
+    if (tag === "COMMIT") {
+      this.committedWork ||= this.pendingWork;
+      this.pendingWork = false;
+    } else if (tag === "ROLLBACK" || tag === "PREPARE TRANSACTION") {
+      this.pendingWork = false;
+    } else if (
+      (addPostgresAffectedRows(undefined, this._result) ?? 0) > 0 ||
+      /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE)\b/.test(tag)
+    ) {
+      this.pendingWork = true;
+    }
     if (this.activeResultSet) {
       const decodedCompletely = this._canceledDueToError === false;
       this.activeResultSetCompleted = decodedCompletely;

@@ -128,6 +128,38 @@ function cellValueEditor(): HTMLInputElement | HTMLTextAreaElement {
 }
 
 describe("TableGrid editing regressions", () => {
+  it.each([
+    ["persisted", 0, []],
+    ["draft", 0, [{}]],
+  ] as const)("edits a PostgreSQL enum label over several lines in a %s row", (kind, rowIdx, newRows) => {
+    const enumColumns: ColumnTypeMeta[] = [
+      { ...columns[0], category: "enum", postgresEnum: true },
+      { ...columns[1], category: "enum" },
+    ];
+    const { unmount } = render(
+      <TableGrid
+        {...buildProps({
+          columns: enumColumns,
+          newRows: [...newRows],
+          editCell: { kind, rowIdx, col: "a" },
+        })}
+      />,
+    );
+    expect(cellValueEditor().tagName).toBe("TEXTAREA");
+    unmount();
+    // Other enums (MySQL ENUM) keep the one-line editor.
+    render(
+      <TableGrid
+        {...buildProps({
+          columns: enumColumns,
+          newRows: [...newRows],
+          editCell: { kind, rowIdx, col: "b" },
+        })}
+      />,
+    );
+    expect(cellValueEditor().tagName).toBe("INPUT");
+  });
+
   it("keeps the inline editor row mounted when it is virtualized out of view", () => {
     const rows = Array.from({ length: 50 }, (_, index) => ({
       a: `a${index}`,

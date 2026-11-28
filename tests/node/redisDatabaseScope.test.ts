@@ -256,6 +256,7 @@ const config: DriverConnectionConfig = {
 const drivers: RedisDriver[] = [];
 
 it("destroys only the owned metadata session on timeout", async () => {
+  const log = vi.spyOn(logger, "error");
   const driver = driverWith();
   await driver.connect();
   const editor = harness.clients[0];
@@ -271,6 +272,17 @@ it("destroys only the owned metadata session on timeout", async () => {
     const owned = harness.clients.at(-1);
     if (!owned || owned === editor)
       throw new Error("Expected an isolated metadata client");
+    const emitError = owned.on.mock.calls.find(
+      ([event]) => event === "error",
+    )?.[1];
+    const socket = owned.options?.socket as
+      | { signal?: AbortSignal }
+      | undefined;
+    expect(emitError).toBeTypeOf("function");
+    expect(socket?.signal).toBeInstanceOf(AbortSignal);
+    socket?.signal?.addEventListener("abort", () =>
+      emitError?.(new DOMException("The operation was aborted", "AbortError")),
+    );
     owned.scanGate = new Promise<void>(() => undefined);
     const assertion = expect(operation).rejects.toMatchObject({
       name: "DriverTimeoutError",
@@ -281,6 +293,10 @@ it("destroys only the owned metadata session on timeout", async () => {
     expect(editor.destroy).not.toHaveBeenCalled();
     expect(editor.isOpen).toBe(true);
     expect(driver.isConnected()).toBe(true);
+    expect(log).not.toHaveBeenCalled();
+    const realError = new Error("socket failure");
+    emitError?.(realError);
+    expect(log).toHaveBeenCalledWith("Redis client error", realError);
   } finally {
     vi.useRealTimers();
   }
@@ -374,7 +390,7 @@ describe("Redis keyspace schema", () => {
       nullable: false,
       isPrimaryKey: true,
       primaryKeyOrdinal: 1,
-      filterOperators: ["like"],
+      filterOperators: ["like", "eq", "neq", "in"],
     });
     expect(value).toMatchObject({
       category: "text",
@@ -385,7 +401,7 @@ describe("Redis keyspace schema", () => {
     expect(type).toMatchObject({
       nativeType: "redis_type",
       isReadOnly: true,
-      filterOperators: ["like"],
+      filterOperators: ["like", "eq", "neq", "in"],
     });
     expect(
       columns.filter((column) => !column.isReadOnly).map((c) => c.name),
@@ -468,11 +484,50 @@ describe("B09 Redis reserved default prefix", () => {
     await expect(
       driver.readTablePage({
         ...page("db0", REDIS_UNPREFIXED_KEYS_TABLE),
-        filters: [{ column: "key", operator: "eq", value: "key2000" }],
+        filters: [{ column: "key", operator: "like", value: "key2000" }],
       }),
     ).rejects.toThrow(
       "Redis filtering and non-key sorting read at most 2000 keys (the 2000-key safety limit)",
     );
+    // eq and in on key read the named keys without the scan.
+    for (const client of harness.clients) client.scan.mockClear();
+    const direct = await driver.readTablePage({
+      ...page("db0", REDIS_UNPREFIXED_KEYS_TABLE),
+      filters: [{ column: "key", operator: "in", value: "key2000, key0007" }],
+    });
+    expect(direct.rows.map((row) => row.key)).toEqual(["key0007", "key2000"]);
+    expect(direct.totalCount).toBe(2);
+    expect(harness.clients.length).toBeGreaterThan(0);
+    for (const client of harness.clients)
+      expect(client.scan).not.toHaveBeenCalled();
+  });
+
+  it("describes the key, TTL and type columns without reading the keyspace", async () => {
+    const driver = driverWith();
+    await driver.connect();
+    for (const client of harness.clients) {
+      client.scan.mockClear();
+      client.type.mockClear();
+    }
+    const cheap = await driver.describeColumnsWithoutSamples("db1");
+    for (const client of harness.clients) {
+      expect(client.scan).not.toHaveBeenCalled();
+      expect(client.type).not.toHaveBeenCalled();
+    }
+    const full = await driver.describeColumns("db1", "", "users");
+    const withoutValue = (columns: typeof full) =>
+      columns.filter((column) => column.name !== "value");
+    expect(withoutValue(cheap)).toEqual(withoutValue(full));
+    expect(cheap.map((column) => column.name)).toEqual(
+      full.map((column) => column.name),
+    );
+    expect(cheap.find((column) => column.name === "value")).toMatchObject({
+      redisValue: true,
+      category: "text",
+    });
+    await expect(
+      driver.describeColumnsWithoutSamples("db99x"),
+    ).rejects.toThrow();
   });
 
   it("filters and sorts beyond ten pages without a page-size-based key limit", async () => {
@@ -932,9 +987,9 @@ describe("B02 Redis logical database isolation", () => {
     await driver.connect();
     expect(harness.clients[0].database).toBe(0);
     harness.clients[0].info.mockRejectedValueOnce(new Error("INFO denied"));
-    expect(await driver.listDatabases()).toEqual([
-      { name: "db0", schemas: [] },
-    ]);
+    const databases = await driver.listDatabases();
+    expect([...databases]).toEqual([{ name: "db0", schemas: [] }]);
+    expect(databases.truncated).toBe(true);
   });
 
   it("reuses URI auth, forwarded endpoint and TLS policy for every native DB client", async () => {

@@ -1,6 +1,9 @@
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { normalizeNumericToken } from "../../shared/numericNormalization";
-import { normalizeBinaryHexDisplayPrefix } from "../../shared/tableTypes";
+import {
+  keepsFilterValueAsEntered,
+  normalizeBinaryHexDisplayPrefix,
+} from "../../shared/tableTypes";
 import type {
   QueryEditorPresentation,
   QueryEditorSqlDialect,
@@ -13,10 +16,22 @@ import {
   serializeCanonicalJson,
 } from "../utils/jsonCanonical";
 import { createSqlReadOnlyQueryGuard } from "../utils/readOnlyGuards";
+import {
+  assertFilterBetweenOrder,
+  DATE_FILTER_FORMAT,
+  DATETIME_FILTER_FORMAT,
+  invalidTypedFilterValueError,
+  isTemporalFilterText,
+  isTimeFilterText,
+  NUMBER_FILTER_FORMAT,
+  TIME_FILTER_FORMAT,
+} from "./filterOperands";
 import { literalContainsPattern } from "./literalContains";
+import { markRequestRefusal } from "./requestRefusal";
 import {
   createSqlFilterPreamble,
   type SqlFilterPreambleResult,
+  splitSqlFilterList,
 } from "./sqlFilterPrelude";
 import type { QuestionMarkPlaceholderOptions } from "./sqlPlaceholders";
 import {
@@ -60,11 +75,12 @@ import {
   DATETIME_SQL_RE,
   ISO_DATETIME_RE,
   resolveFilterOperators,
+  withoutExactTextFilterOperators,
 } from "./types";
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const SQL_FILTER_ERROR_RE =
-  /^\[RapiDB Filter\]|invalid input syntax|invalid cidr|malformed array|not a valid (binary|hex|uuid)|syntax error in input|invalid value for type|invalid number|operator does not exist|conversion failed|arithmetic overflow|ORA-00932|ORA-0(1841|1843|1858|1861|6502)|ORA-01722|incorrect (date|datetime|time)|Incorrect integer value|Truncated incorrect|data truncat/i;
+  /^\[RapiDB Filter\]|invalid input syntax|invalid input value for enum|invalid cidr|malformed array|not a valid (binary|hex|uuid)|syntax error in input|invalid value for type|invalid number|operator does not exist|conversion failed|arithmetic overflow|ORA-00932|ORA-0(1410|1841|1843|1858|1861|6502)|ORA-01722|incorrect (date|datetime|time)|Incorrect integer value|Truncated incorrect|data truncat/i;
 export function formatDatetimeForDisplay(val: unknown): string | null {
   if (val instanceof Date) {
     if (Number.isNaN(val.getTime())) return null;
@@ -250,7 +266,18 @@ function normalizeDateFilterValue(value: string): string | null {
   }
   return null;
 }
-function looksLikeDateInput(value: string): boolean {
+
+export {
+  assertFilterBetweenOrder,
+  DATE_FILTER_FORMAT,
+  DATETIME_FILTER_FORMAT,
+  invalidTypedFilterValueError,
+  isTemporalFilterText,
+  isTimeFilterText,
+  NUMBER_FILTER_FORMAT,
+  TIME_FILTER_FORMAT,
+} from "./filterOperands";
+export function looksLikeDateInput(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}(?:[ T].*)?$/.test(value.trim());
 }
 export function hasExplicitTimezone(value: string): boolean {
@@ -293,18 +320,12 @@ function hasValidDateTimeParts(value: string): boolean {
   return isValidDateOnly(date) && hours < 24 && minutes < 60 && seconds < 60;
 }
 function invalidFilterInputError(columnName: string, expected: string): Error {
-  return new Error(`[RapiDB Filter] Column ${columnName} expects ${expected}.`);
+  return markRequestRefusal(
+    new Error(`[RapiDB Filter] Column ${columnName} expects ${expected}.`),
+  );
 }
 function normalizeNumericFilterToken(rawValue: string): string | null {
   return normalizeNumericToken(rawValue);
-}
-function splitNumericFilterInList(rawValue: string): string[] {
-  const input = rawValue.trim();
-  if (input === "") return [];
-  return input
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
 }
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -930,6 +951,7 @@ export abstract class BaseDBDriver implements IDBDriver {
         kind: "primary_key",
         columns: primaryKeyColumns,
         source: "derived",
+        ...(primaryIndex ? {} : { generatedName: true }),
       });
     }
 
@@ -970,6 +992,7 @@ export abstract class BaseDBDriver implements IDBDriver {
           ? [foreignKey.referencedColumn]
           : [],
         source: "derived",
+        ...(foreignKey.generatedName ? { generatedName: true } : {}),
       });
     }
 
@@ -1104,10 +1127,14 @@ export abstract class BaseDBDriver implements IDBDriver {
     const category = this.mapTypeCategory(col.type);
     const valueSemantics = this.getValueSemantics(col.type, category);
     const filterable = this.isFilterable(col.type, category);
-    const filterOperators: FilterOperator[] = resolveFilterOperators(category, {
+    const operators: FilterOperator[] = resolveFilterOperators(category, {
       filterable,
       nullable: col.nullable,
     });
+    const filterOperators =
+      category === "text" && !this.supportsExactTextFilter(col.type)
+        ? withoutExactTextFilterOperators(operators)
+        : operators;
     return {
       ...col,
       category,
@@ -1119,6 +1146,10 @@ export abstract class BaseDBDriver implements IDBDriver {
   }
   protected isFilterable(_nativeType: string, category: TypeCategory): boolean {
     return !["lob", "spatial", "interval"].includes(category);
+  }
+  /** Whether a text column's native type compares whole values with `=`. */
+  protected supportsExactTextFilter(_nativeType: string): boolean {
+    return true;
   }
   quoteIdentifier(name: string): string {
     return `"${name.replace(/"/g, '""')}"`;
@@ -1593,25 +1624,73 @@ export abstract class BaseDBDriver implements IDBDriver {
       if (!Array.isArray(value)) {
         return value;
       }
-      return [
+      const bounds: [string, string] = [
         this.normalizeScalarFilterValue(column, value[0], operator),
         this.normalizeScalarFilterValue(column, value[1], operator),
       ];
+      if (!this.hasBooleanSemantics(column)) {
+        assertFilterBetweenOrder(column, bounds);
+      }
+      return bounds;
     }
     if (typeof value !== "string") {
       return value;
     }
     return this.normalizeScalarFilterValue(column, value, operator);
   }
+  /**
+   * Engine words a temporal column reads besides the ISO/SQL forms (for
+   * example PostgreSQL's infinity), accepted as entered.
+   */
+  protected acceptsTemporalFilterKeyword(
+    _column: ColumnTypeMeta,
+    _value: string,
+    _operator: FilterOperator,
+  ): boolean {
+    return false;
+  }
+  /** Refuses, before sending, a temporal value the column cannot read. */
+  protected assertTemporalFilterText(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    value: string,
+  ): void {
+    if (
+      operator === "like" ||
+      operator === "ilike" ||
+      this.acceptsTemporalFilterKeyword(column, value, operator)
+    ) {
+      return;
+    }
+    if (column.category === "datetime" && !isTemporalFilterText(value)) {
+      throw invalidTypedFilterValueError(
+        column.name,
+        operator,
+        value,
+        DATETIME_FILTER_FORMAT,
+      );
+    }
+    if (column.category === "time" && !isTimeFilterText(value)) {
+      throw invalidTypedFilterValueError(
+        column.name,
+        operator,
+        value,
+        TIME_FILTER_FORMAT,
+      );
+    }
+  }
   protected normalizeScalarFilterValue(
     column: ColumnTypeMeta,
     rawValue: string,
     operator: FilterOperator,
   ): string {
-    const value = rawValue.trim();
-    if (value === "") {
+    const keepAsEntered = keepsFilterValueAsEntered(column.category, operator);
+    // An exact text or enum value may be empty or all spaces: a request that
+    // names it (MCP) selects such stored values; the Table Viewer never sends one.
+    if (rawValue.trim() === "" && !keepAsEntered) {
       throw invalidFilterInputError(column.name, "a filter value");
     }
+    const value = keepAsEntered ? rawValue : rawValue.trim();
     if (this.hasBooleanSemantics(column)) {
       const normalized = normalizeBooleanFilterValue(value);
       if (!normalized) {
@@ -1621,40 +1700,56 @@ export abstract class BaseDBDriver implements IDBDriver {
     }
     if (this.isNumericCategory(column.category)) {
       if (operator === "in") {
-        const rawValues = splitNumericFilterInList(value);
+        const rawValues = splitSqlFilterList(value);
         if (rawValues.length === 0) {
           throw invalidFilterInputError(column.name, "comma-separated numbers");
         }
         const values = rawValues.map((part) =>
           normalizeNumericFilterToken(part),
         );
-        if (values.some((part) => part === null)) {
-          throw invalidFilterInputError(column.name, "comma-separated numbers");
+        const invalid = rawValues.find((_, index) => values[index] === null);
+        if (invalid !== undefined) {
+          throw invalidTypedFilterValueError(
+            column.name,
+            operator,
+            invalid,
+            "comma-separated numbers",
+          );
         }
         return values.join(", ");
       }
       const normalizedNumericValue = normalizeNumericFilterToken(value);
       if (!normalizedNumericValue) {
-        throw invalidFilterInputError(column.name, "a number");
+        throw invalidTypedFilterValueError(
+          column.name,
+          operator,
+          value,
+          NUMBER_FILTER_FORMAT,
+        );
       }
       return normalizedNumericValue;
     }
     if (column.category === "date") {
-      if (operator === "like") {
+      if (operator === "like" || operator === "ilike") {
+        return value;
+      }
+      if (this.acceptsTemporalFilterKeyword(column, value, operator)) {
         return value;
       }
       if (operator === "in") {
-        const values = value
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const values = splitSqlFilterList(value);
         if (values.length === 0) {
           throw invalidFilterInputError(column.name, "comma-separated dates");
         }
         const normalizedValues = values.map((part) => {
           const normalizedDate = normalizeDateFilterValue(part);
           if (!normalizedDate) {
-            throw invalidFilterInputError(column.name, "a valid date");
+            throw invalidTypedFilterValueError(
+              column.name,
+              operator,
+              part,
+              `comma-separated dates, each ${DATE_FILTER_FORMAT}`,
+            );
           }
           return normalizedDate;
         });
@@ -1664,8 +1759,20 @@ export abstract class BaseDBDriver implements IDBDriver {
       if (normalizedDate) {
         return normalizedDate;
       }
-      if (looksLikeDateInput(value)) {
-        throw invalidFilterInputError(column.name, "a valid date");
+      throw invalidTypedFilterValueError(
+        column.name,
+        operator,
+        value,
+        DATE_FILTER_FORMAT,
+      );
+    }
+    if (column.category === "datetime" || column.category === "time") {
+      if (operator === "in") {
+        for (const part of splitSqlFilterList(value)) {
+          this.assertTemporalFilterText(column, operator, part);
+        }
+      } else {
+        this.assertTemporalFilterText(column, operator, value);
       }
     }
     return value;
@@ -1781,20 +1888,14 @@ export abstract class BaseDBDriver implements IDBDriver {
         params: [literalContainsPattern(val)],
       };
     }
-    if (operator === "eq") {
+    if (operator === "eq" || operator === "neq") {
       return {
-        sql: `CAST(${col} AS CHAR) LIKE ? ESCAPE '!'`,
-        params: [literalContainsPattern(val)],
-      };
-    }
-    if (operator === "neq") {
-      return {
-        sql: `CAST(${col} AS CHAR) NOT LIKE ? ESCAPE '!'`,
-        params: [literalContainsPattern(val)],
+        sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
+        params: [val],
       };
     }
     if (operator === "in") {
-      const parts = val.split(",").map((s) => s.trim());
+      const parts = splitSqlFilterList(val);
       return {
         sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
         params: parts,

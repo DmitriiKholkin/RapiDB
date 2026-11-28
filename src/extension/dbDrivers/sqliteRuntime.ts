@@ -18,11 +18,18 @@ interface BetterSqlite3OpenOptions {
   nativeBinding?: string;
 }
 
+interface SQLiteColumnOrigin {
+  type: string | null;
+  database: string | null;
+  table: string | null;
+  column: string | null;
+}
+
 interface BetterSqlite3Statement {
   readonly reader: boolean;
   safeIntegers(toggle?: boolean): BetterSqlite3Statement;
   raw(toggle?: boolean): BetterSqlite3Statement;
-  columns(): { name: string }[];
+  columns(): ({ name: string } & SQLiteColumnOrigin)[];
   all(...params: unknown[]): unknown[];
   iterate(...params: unknown[]): IterableIterator<unknown[]>;
   get(...params: unknown[]): unknown;
@@ -81,6 +88,7 @@ export interface SQLiteDatabase {
     truncated: boolean;
   };
   get(sql: string, params?: readonly unknown[]): unknown;
+  columnOrigins(sql: string): SQLiteColumnOrigin[];
   run(
     sql: string,
     params?: readonly unknown[],
@@ -92,6 +100,7 @@ export interface SQLiteDatabase {
 export interface SQLiteRuntimeOpenConfig {
   filePath: string;
   readOnly?: boolean;
+  expectedFileIdentity?: string;
 }
 
 // The prebuild target RapiDB selects for this host (glibc and musl Linux
@@ -620,6 +629,10 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
     return executeStatement<unknown>(this.database.prepare(sql), "get", params);
   }
 
+  columnOrigins(sql: string): SQLiteColumnOrigin[] {
+    return this.database.prepare(sql).columns();
+  }
+
   run(
     sql: string,
     params: readonly unknown[] = [],
@@ -646,10 +659,19 @@ export async function openSQLiteDatabase(
   const readOnly = config.readOnly === true;
   let database: BetterSqlite3Database;
   beforeOpen?.();
+  const checkFile = () => {
+    if (
+      config.expectedFileIdentity !== undefined &&
+      sqliteFileIdentity(config.filePath) !== config.expectedFileIdentity
+    ) {
+      throw new Error("[RapiDB] The SQLite file changed before it was opened.");
+    }
+  };
+  checkFile();
   try {
     database = new Database(config.filePath, {
       readonly: readOnly,
-      fileMustExist: readOnly,
+      fileMustExist: readOnly || config.expectedFileIdentity !== undefined,
       ...(nativeBinding ? { nativeBinding } : {}),
     });
   } catch (error) {
@@ -657,6 +679,7 @@ export async function openSQLiteDatabase(
   }
 
   try {
+    checkFile();
     database.pragma("schema_version", { simple: true });
     database.pragma("foreign_keys = ON");
     database.function(
@@ -701,3 +724,5 @@ export async function openSQLiteDatabase(
     throw error;
   }
 }
+
+import { sqliteFileIdentity } from "./sqliteFileIdentity";

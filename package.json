@@ -49,7 +49,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Dynamic native SQLite runtime installation is disabled in untrusted workspaces."
+      "description": "Dynamic native SQLite runtime installation and the MCP server are disabled in untrusted workspaces."
     }
   },
   "contributes": {
@@ -190,6 +190,32 @@
         "title": "Clear Bookmarks",
         "category": "RapiDB",
         "icon": "$(trash)"
+      },
+      {
+        "command": "rapidb.copyMcpConfig",
+        "title": "Copy MCP Config",
+        "category": "RapiDB",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "rapidb.resetMcpToken",
+        "title": "Reset MCP Token",
+        "category": "RapiDB",
+        "icon": "$(key)"
+      }
+    ],
+    "languages": [
+      {
+        "id": "rapidb-mcp-statement",
+        "aliases": [
+          "RapiDB MCP Statement"
+        ]
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "rapidb.mcpServer",
+        "label": "RapiDB"
       }
     ],
     "viewsContainers": {
@@ -597,6 +623,16 @@
                 "default": false,
                 "description": "Open the connection in read-only mode. Table edits are blocked and query execution is limited to reads; MSSQL and Oracle query editor execution is blocked entirely, while table data and schema browsing remain available. Use database-enforced read-only permissions, including restrictions on executable routines, with a regular connection to run queries. This application safeguard does not replace database permissions."
               },
+              "mcpAccess": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "readOnly",
+                  "readWrite"
+                ],
+                "default": "none",
+                "description": "Exposure of this connection to MCP clients such as AI agents while rapidb.mcp.enabled is on. \"readOnly\" allows schema browsing, table page reads and, on supported engines, free-form read queries. RapiDB blocks known direct operations; PostgreSQL and MySQL/MariaDB read-only transactions block ordinary writes in that transaction. SQL Server and Oracle allow table reads without enforced read-only mode. Database-defined views, routines or separate sessions can still have effects. Use a least-privilege database role. \"readWrite\" also lets an MCP client ask to run a statement that can change data: you review each one in two steps, a dialog that describes it and then its exact text in an editor, and it runs only after you choose Run. A connection with \"readOnly\": true never accepts MCP writes. Omitted or \"none\" keeps the connection invisible to MCP. Honoured only for connections identified as coming from user settings."
+              },
               "serviceName": {
                 "type": "string",
                 "description": "Oracle service name (e.g. XEPDB1). If omitted, the legacy database field is used as the service name; SID is not supported."
@@ -808,12 +844,31 @@
           "description": "Store to open for reviews. Auto uses Marketplace for VS Code and Open VSX for other editors; override this for a custom gallery.",
           "scope": "application"
         },
+        "rapidb.mcp.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run a local MCP (Model Context Protocol) server inside the extension so AI agents can browse and read connections that opt in with \"mcpAccess\": \"readOnly\" or \"readWrite\". The server listens on 127.0.0.1 only, requires a secret bearer token, and never starts in an untrusted workspace. On \"readWrite\" connections an agent can also request writes. Each request requires two steps: review the dialog, then review the exact statement in an editor and choose Run. Database content returned to an agent is untrusted input to its model.",
+          "scope": "application"
+        },
+        "rapidb.mcp.port": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "TCP port on 127.0.0.1 for the RapiDB MCP server. 0 picks a free port on each start. If a fixed port is already in use, for example by another window, the server does not start in this window and shows an error. It does not fall back to another port.",
+          "scope": "application"
+        },
         "rapidb.skipTableMutationPreview": {
           "type": "boolean",
           "default": false,
           "description": "Skip command previews for Table Data Viewer mutations. Deleting multiple Redis keys still requires a brief confirmation because some keys can be deleted even if others fail.",
           "scope": "application"
         }
+      }
+    },
+    "configurationDefaults": {
+      "[rapidb-mcp-statement]": {
+        "editor.wordWrap": "on"
       }
     },
     "viewsWelcome": [
@@ -862,6 +917,7 @@
     "test:db:mssql": "vitest run --project db-mssql",
     "test:db:oracle": "vitest run --project db-oracle",
     "test:db:nosql": "node ./tests/scripts/run-nosql-vitest.mjs",
+    "test:db:redis-acl": "node ./tests/scripts/run-redis-acl-vitest.mjs",
     "test:extension": "vitest run --project extension-host",
     "test:workflow": "node ./tests/scripts/run-npm-scripts.mjs db:check db:up db:prepare test:workflow:run --finally db:down --finally-if-env-not RAPIDB_KEEP_TEST_SERVICES",
     "test:workflow:run": "vitest run --project db-workflow",
@@ -895,6 +951,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.16",
+    "@modelcontextprotocol/client": "2.4.0",
     "@testing-library/react": "16.3.2",
     "@testing-library/user-event": "14.6.1",
     "@types/mssql": "12.3.0",
@@ -903,7 +960,7 @@
     "@types/pg": "8.20.0",
     "@types/react": "19.2.15",
     "@types/react-dom": "19.2.3",
-    "@types/vscode": "1.90.0",
+    "@types/vscode": "1.101.0",
     "@vscode/test-electron": "2.5.2",
     "@vscode/vsce": "4.1.0",
     "axe-core": "4.11.4",
@@ -932,6 +989,8 @@
     "@aws-sdk/xml-builder": "3.972.29",
     "@dagrejs/dagre": "3.0.0",
     "@elastic/elasticsearch": "9.4.2",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@smithy/core": "3.24.7",
     "@smithy/node-http-handler": "4.7.5",
     "@smithy/signature-v4": "5.4.7",
@@ -952,6 +1011,7 @@
     "redis": "6.0.0",
     "sql-formatter": "15.8.0",
     "ssh2": "1.17.0",
+    "zod": "4.6.7",
     "zustand": "5.0.14"
   }
 }

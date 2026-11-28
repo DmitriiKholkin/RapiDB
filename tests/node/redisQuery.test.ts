@@ -51,6 +51,40 @@ function createDriver() {
 }
 
 describe("RedisDriver — query()", () => {
+  it("keeps confirmed scripts on one socket without changing the editor policy", () => {
+    const driver = new RedisDriver({
+      id: "single-socket",
+      name: "single socket",
+      type: "redis",
+      host: "localhost",
+    }) as unknown as {
+      createDatabaseClient(
+        db: number,
+        signal: AbortSignal,
+        singleSocket?: boolean,
+      ): ReturnType<typeof createClient>;
+    };
+    for (const singleSocket of [false, true]) {
+      const client = driver.createDatabaseClient(
+        0,
+        new AbortController().signal,
+        singleSocket,
+      );
+      const reconnect = client.options?.socket?.reconnectStrategy;
+      expect(typeof reconnect).toBe("function");
+      if (typeof reconnect !== "function")
+        throw new Error("Missing reconnect policy");
+      client.emit("ready");
+      const result = reconnect(0, new Error("socket lost"));
+      if (singleSocket) {
+        expect(client.options?.disableOfflineQueue).toBe(true);
+        expect(result).toBe(false);
+      } else {
+        expect(client.options?.disableOfflineQueue).not.toBe(true);
+        expect(typeof result).toBe("number");
+      }
+    }
+  });
   it("preserves quoted arguments and escaped spaces when tokenizing commands", async () => {
     const { driver, sendCommand } = createDriver();
 
@@ -1144,7 +1178,7 @@ describe("RedisDriver — metadata and pages", () => {
     const column = columns.find(({ name }) => name === "value");
     expect(column).toMatchObject({
       category: "text",
-      filterOperators: ["like", "is_null", "is_not_null"],
+      filterOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     });
     if (!column) throw new Error("Missing Redis value column");
     const filters = serializeFilterDrafts(columns, {

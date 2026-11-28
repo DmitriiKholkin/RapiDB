@@ -3,7 +3,8 @@ import { PAGE_SIZES, tableButtonStyle } from "./tableViewHelpers";
 interface TableFooterProps {
   page: number;
   pageSize: number;
-  totalPages: number;
+  totalPages: number | null;
+  hasNextPage: boolean;
   onNextPage: () => void;
   onPreviousPage: () => void;
   onPageSizeChange: (pageSize: number) => void;
@@ -13,6 +14,7 @@ export function TableFooter({
   page,
   pageSize,
   totalPages,
+  hasNextPage,
   onNextPage,
   onPreviousPage,
   onPageSizeChange,
@@ -40,12 +42,13 @@ export function TableFooter({
         ← Prev
       </button>
       <span style={{ opacity: 0.7 }}>
-        Page {page} of {totalPages}
+        Page {page}
+        {totalPages === null ? "" : ` of ${totalPages}`}
       </span>
       <button
         type="button"
-        style={tableButtonStyle("ghost", page >= totalPages)}
-        disabled={page >= totalPages}
+        style={tableButtonStyle("ghost", !hasNextPage)}
+        disabled={!hasNextPage}
         onClick={onNextPage}
       >
         Next →

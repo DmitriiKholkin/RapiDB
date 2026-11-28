@@ -35,6 +35,10 @@ import {
 import { logger } from "../utils/logger";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
+import {
+  assertFilterBetweenOrder,
+  invalidTypedFilterValueError,
+} from "./filterOperands";
 import { getMetadataContext } from "./metadataCancellation";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
@@ -42,10 +46,13 @@ import {
   applySort,
   flattenRootRecord,
   inferColumnsFromRows,
+  isComparableAs,
+  isRangeCategory,
   pageRows,
   stringifyCommandPayload,
   unsupported,
 } from "./nosqlUtils";
+import { markQueryNotSent, withReportedQueryError } from "./queryErrorOutcome";
 import {
   REDIS_COMPARE_DELETE,
   REDIS_DELETE_EVIDENCE_BYTES,
@@ -56,8 +63,10 @@ import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_EMPTY_PREFIX_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
+  redisKeyLookupCandidates,
   redisKeyspacePattern,
 } from "./redisKeyspace";
+import { markRequestRefusal } from "./requestRefusal";
 import {
   DriverTimeoutError,
   type DriverTimeoutSettingsProvider,
@@ -69,17 +78,19 @@ import type {
   ColumnMeta,
   ColumnTypeMeta,
   DatabaseExecutionScope,
-  DatabaseInfo,
+  DatabaseInfoList,
   DriverDeleteRowsRequest,
   DriverEntityManifest,
   DriverInsertRowRequest,
   DriverMutationResult,
   DriverOperationContext,
   DriverTableExportChunk,
+  DriverTableExportRequest,
   DriverTablePageRequest,
   DriverTablePageResult,
   DriverUpdateRowOutcome,
   DriverUpdateRowsRequest,
+  FilterExpression,
   ForeignKeyMeta,
   IDBDriver,
   IndexMeta,
@@ -88,6 +99,7 @@ import type {
   PreparedObservedDelete,
   QueryExecutionOptions,
   QueryResult,
+  QueryWriteReport,
   SchemaInfo,
   TableConstraintMeta,
   TableInfoList,
@@ -128,17 +140,55 @@ const REDIS_MAX_TTL_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
 
 const REDIS_SCAN_COUNT = 1000;
 
+// List members read per LRANGE inside a script; one LINDEX per index would
+// unpack a compressed quicklist node again for every member.
+const REDIS_LIST_SCRIPT_BATCH = 16;
+export const REDIS_PAGED_COLLECTION_BYTES = 256 * 1024;
+
 const REDIS_EDIT_NOT_APPLIED_REPLY = /^(?:ERR )?RAPIDB_NOT_APPLIED (.*)$/s;
 
-const REDIS_ATOMIC_EDIT_SCRIPT = `
+export const REDIS_ATOMIC_EDIT_SCRIPT = `
 local source = KEYS[1]
 local target = KEYS[2]
 local staging = KEYS[3]
+local denied = nil
+local function aclDenied(err)
+  return string.match(err, '^NOPERM%s') or
+    string.match(err, "^ERR The user executing the script can't run this command") or
+    string.match(err, "^@user_script: %d+: The user executing the script can't run this command") or
+    string.match(err, "^ERR ACL failure in script")
+end
+local function requirePermission(command, ...)
+  if not denied and not redis.acl_check_cmd(command, ...) then
+    denied = 'RAPIDB_NOT_APPLIED Redis edit requires ' .. command .. ' permission on its keys.'
+  end
+end
+-- Commands checked before the first write; a denied one must not look like a failed write.
+local function requireIfCheckable(command, ...)
+  if redis.acl_check_cmd then requirePermission(command, ...) end
+  return denied
+end
+if requireIfCheckable('EXISTS', source) or (source ~= target and requireIfCheckable('EXISTS', target)) or requireIfCheckable('TYPE', source) then return redis.error_reply(denied) end
 if redis.call('EXISTS', source) == 0 then return 0 end
 if source ~= target and redis.call('EXISTS', target) ~= 0 then return -1 end
 local kind = redis.call('TYPE', source)['ok']
+if ARGV[8] and ARGV[8] ~= '' and kind ~= ARGV[8] then return -3 end
 if ARGV[1] ~= '' and kind ~= ARGV[1] then return -2 end
+-- A list is compared with LRANGE, or member by member with LINDEX when only that is allowed.
+local listByIndex = false
 if ARGV[7] == '1' then
+  if kind == 'string' then requireIfCheckable('GET', source)
+  elseif kind == 'hash' then requireIfCheckable('HGET', source, 'field'); requireIfCheckable('HLEN', source)
+  elseif kind == 'list' then
+    requireIfCheckable('LLEN', source)
+    if redis.acl_check_cmd and not redis.acl_check_cmd('LRANGE', source, '0', '-1') then
+      listByIndex = true
+      if not redis.acl_check_cmd('LINDEX', source, '0') then requirePermission('LRANGE', source, '0', '-1') end
+    end
+  elseif kind == 'set' then requireIfCheckable('SCARD', source); requireIfCheckable('SISMEMBER', source, 'member')
+  elseif kind == 'zset' then requireIfCheckable('ZCARD', source); requireIfCheckable('ZSCORE', source, 'member')
+  end
+  if denied then return redis.error_reply(denied) end
   if kind == 'string' then
     if redis.call('GET', source) ~= ARGV[2] then return -3 end
   elseif kind == 'hash' then
@@ -151,9 +201,41 @@ if ARGV[7] == '1' then
     if redis.call('HLEN', source) ~= count then return -3 end
   elseif kind == 'list' then
     local expected = cjson.decode(ARGV[2])
+    if type(expected) ~= 'table' then return -3 end
     if redis.call('LLEN', source) ~= #expected then return -3 end
-    for index, entry in ipairs(expected) do
-      if redis.call('LINDEX', source, index - 1) ~= tostring(entry) then return -3 end
+    -- Redis has no list-member length command and quicklist MEMORY USAGE can
+    -- be compressed. Check only one member at a time: at most the matching
+    -- byte budget plus one possibly oversized mismatch is materialized.
+    local bytes = 0
+    for index = 0, #expected - 1 do
+      bytes = bytes + #tostring(expected[index + 1])
+      if bytes > ${REDIS_PAGED_COLLECTION_BYTES} then
+        return redis.error_reply('RAPIDB_NOT_APPLIED Redis list comparison exceeds the table viewer byte limit.')
+      end
+      local member
+      if not listByIndex then
+        local batch
+        if redis.acl_check_cmd then
+          batch = redis.call('LRANGE', source, index, index)
+        else
+          batch = redis.pcall('LRANGE', source, index, index)
+          if batch.err then
+            if not aclDenied(batch.err) then return batch end
+            listByIndex = true
+          end
+        end
+        member = batch[1]
+      end
+      if listByIndex then
+        member = redis.pcall('LINDEX', source, index)
+        if type(member) == 'table' and member.err then
+          if aclDenied(member.err) then
+            return redis.error_reply('RAPIDB_NOT_APPLIED Redis edit requires LRANGE or LINDEX permission on its keys.')
+          end
+          return member
+        end
+      end
+      if member ~= tostring(expected[index + 1]) then return -3 end
     end
   elseif kind == 'set' then
     local expected = cjson.decode(ARGV[2])
@@ -170,6 +252,7 @@ if ARGV[7] == '1' then
     end
   end
 end
+if requireIfCheckable('PTTL', source) then return redis.error_reply(denied) end
 local ttl = redis.call('PTTL', source)
 local expiry = nil
 if ARGV[5] == 'set' then
@@ -181,20 +264,29 @@ if ARGV[5] == 'set' then
 elseif ARGV[5] ~= 'keep' and ARGV[5] ~= 'persist' then
   return redis.error_reply('RAPIDB_NOT_APPLIED Redis edit TTL mode is invalid.')
 end
-local denied = nil
-local function requirePermission(command, ...)
-  if not denied and not redis.acl_check_cmd(command, ...) then
-    denied = 'RAPIDB_NOT_APPLIED Redis edit requires ' .. command .. ' permission on its keys.'
-  end
-end
 if ARGV[3] == '1' then
   local value = cjson.decode(ARGV[4])
   if kind ~= 'string' and kind ~= 'hash' and kind ~= 'list' and kind ~= 'set' and kind ~= 'zset' then return -2 end
+  if requireIfCheckable('EXISTS', staging) then return redis.error_reply(denied) end
   if staging == source or staging == target or redis.call('EXISTS', staging) ~= 0 then
     return redis.error_reply('RAPIDB_NOT_APPLIED Redis edit staging key already exists.')
   end
   if kind ~= 'string' and next(value) == nil then
-    redis.call('DEL', source)
+    if source ~= target then
+      return redis.error_reply('RAPIDB_NOT_APPLIED An empty Redis value deletes the key, so it cannot be renamed in the same edit.')
+    end
+    if requireIfCheckable('DEL', source) then return redis.error_reply(denied) end
+    if redis.acl_check_cmd then
+      redis.call('DEL', source)
+    else
+      local removed = redis.pcall('DEL', source)
+      if type(removed) == 'table' and removed.err then
+        if aclDenied(removed.err) then
+          return redis.error_reply('RAPIDB_NOT_APPLIED Redis edit requires DEL permission on its keys.')
+        end
+        return removed
+      end
+    end
     return 1
   end
   if not redis.acl_check_cmd then
@@ -266,45 +358,85 @@ end
 return 1
 `;
 
+// Commands Redis flags as read-only that do not block: they read keys or
+// return values, and change none. EVAL_RO and FCALL_RO run scripts that
+// Redis itself stops from writing.
 const READ_ONLY_REDIS_COMMANDS = new Set([
+  "BITCOUNT",
+  "BITPOS",
   "DBSIZE",
+  "EVAL_RO",
+  "EVALSHA_RO",
   "EXISTS",
+  "EXPIRETIME",
+  "FCALL_RO",
+  "GEODIST",
+  "GEOHASH",
+  "GEOPOS",
+  "GEORADIUSBYMEMBER_RO",
+  "GEORADIUS_RO",
+  "GEOSEARCH",
   "GET",
+  "GETBIT",
   "GETRANGE",
+  "HEXISTS",
   "HGET",
   "HGETALL",
-  "HEXISTS",
   "HKEYS",
   "HLEN",
   "HMGET",
+  "HRANDFIELD",
   "HSCAN",
+  "HSTRLEN",
   "HVALS",
   "KEYS",
+  "LCS",
   "LINDEX",
   "LLEN",
+  "LPOS",
   "LRANGE",
   "MGET",
+  "PEXPIRETIME",
   "PING",
   "PTTL",
   "SCAN",
   "SCARD",
+  "SDIFF",
+  "SINTER",
+  "SINTERCARD",
   "SISMEMBER",
   "SMEMBERS",
+  "SMISMEMBER",
   "SRANDMEMBER",
   "SSCAN",
   "STRLEN",
+  "SUBSTR",
+  "SUNION",
+  "OBJECT",
   "TTL",
   "TYPE",
   "XLEN",
   "XRANGE",
   "XREVRANGE",
   "ZCARD",
+  "ZCOUNT",
+  "ZDIFF",
+  "ZINTER",
+  "ZINTERCARD",
+  "ZLEXCOUNT",
+  "ZMSCORE",
+  "ZRANDMEMBER",
   "ZRANGE",
+  "ZRANGEBYLEX",
+  "ZRANGEBYSCORE",
   "ZRANK",
   "ZREVRANGE",
+  "ZREVRANGEBYLEX",
+  "ZREVRANGEBYSCORE",
   "ZREVRANK",
-  "ZSCORE",
   "ZSCAN",
+  "ZSCORE",
+  "ZUNION",
 ]);
 
 interface RedisKeyMetadata {
@@ -333,10 +465,16 @@ const REDIS_TABLE_VALUE_COMMANDS = 4;
 // (Redis < 7, non-compact encodings, ACLs without EVAL_RO). Before any member
 // is transferred, MEMORY USAGE ... SAMPLES 0 must bound the whole value: it
 // walks every element and counts the allocations, which are never smaller
-// than the uncompressed member bytes. Each page reply is then counted and the
-// read stops (no partial value) once the members exceed the raw limit.
+// than the uncompressed member bytes (except in compressed quicklist nodes,
+// see REDIS_QUICKLIST_READ). Each page reply is then counted and the read
+// stops (no partial value) once the members exceed the raw limit.
 export const REDIS_PAGED_PREFLIGHT_BYTES = 1024 * 1024;
-export const REDIS_PAGED_COLLECTION_BYTES = 256 * 1024;
+// A quicklist the script accepts holds at most 256 KiB of members; with node
+// and allocator overhead its MEMORY USAGE stays below this (at most 352 KiB
+// measured on Redis 7.4, for 1,000 one-member nodes; 323 KiB with the default
+// node size). The bound limits how much compressed data the script can unpack
+// before it stops.
+export const REDIS_QUICKLIST_PREFLIGHT_BYTES = 384 * 1024;
 export const REDIS_PAGED_COUNT = 64;
 const REDIS_PAGED_MAX_COMMANDS = 1024;
 // A compact collection has <=64 KiB backing storage and <=1000 entries; a
@@ -346,6 +484,28 @@ const REDIS_PAGED_MAX_COMMANDS = 1024;
 // escaping plus labels/structure stays under 2 MiB. Leave room for the
 // in-flight reply, DUMP (64 KiB) and the visible hash proof.
 const REDIS_COLLECTION_READ_RESERVATION = 3 * 1024 * 1024;
+// MEMORY USAGE does not bound a quicklist: its nodes stay compressed with the
+// list-compress-depth in force when the list was created, whatever the
+// server's setting is now. The members are read in LRANGE batches, summed
+// one at a time and returned only while the sum is within the limit, so the
+// script holds at most the limit plus one batch and nothing past the limit
+// is sent.
+// Replies: false (no list), {length} (too many entries), {length, bytes}
+// (too many bytes) or {length, bytes, members}.
+export const REDIS_QUICKLIST_READ = `local key = KEYS[1]
+if redis.call('TYPE', key).ok ~= 'list' then return false end
+local length = redis.call('LLEN', key)
+if length > ${REDIS_READ_BUDGET.maxValueEntries} then return {length} end
+local members, bytes = {}, 0
+for start = 0, length - 1, ${REDIS_LIST_SCRIPT_BATCH} do
+  local batch = redis.call('LRANGE', key, start, start + ${REDIS_LIST_SCRIPT_BATCH - 1})
+  for _, member in ipairs(batch) do
+    bytes = bytes + #member
+    if bytes > ${REDIS_PAGED_COLLECTION_BYTES} then return {length, bytes} end
+    members[#members + 1] = member
+  end
+end
+return {length, bytes, members}`;
 
 interface RedisDeleteState {
   client: RedisClient;
@@ -614,6 +774,103 @@ function compareRedisValueTypes(left: string, right: string): number {
   return leftIndex - rightIndex;
 }
 
+// TYPE answers from a fixed set of names (string, hash, list, set, zset,
+// stream, and module types such as ReJSON-RL), so equality on the type
+// column trims the value and ignores case.
+function redisTypeColumnEquality(
+  row: Record<string, unknown>,
+  filter: FilterExpression,
+): boolean | undefined {
+  if (
+    filter.column !== "type" ||
+    (filter.operator !== "eq" &&
+      filter.operator !== "neq" &&
+      filter.operator !== "in")
+  ) {
+    return undefined;
+  }
+  if (typeof row.type !== "string") return false;
+  const wanted = (
+    filter.operator === "in" ? filter.value.split(",") : [filter.value]
+  ).map((entry) => entry.trim().toLowerCase());
+  const matches = wanted.includes(row.type.toLowerCase());
+  return filter.operator === "neq" ? !matches : matches;
+}
+
+function isRedisValueRange(filter: FilterExpression): boolean {
+  return (
+    filter.column === "value" &&
+    ["gt", "gte", "lt", "lte", "between"].includes(filter.operator)
+  );
+}
+
+// TTL is a whole number of seconds: any other operand would only match
+// nothing.
+function assertRedisTtlOperands(filters: readonly FilterExpression[]): void {
+  for (const filter of filters) {
+    if (filter.column !== "ttl" || !("value" in filter)) continue;
+    const operands =
+      filter.operator === "between"
+        ? Array.isArray(filter.value)
+          ? filter.value
+          : [String(filter.value)]
+        : filter.operator === "in"
+          ? String(filter.value).split(",")
+          : [String(filter.value)];
+    const invalid = operands.find(
+      (operand) => !/^[+-]?\d+$/.test(String(operand).trim()),
+    );
+    if (invalid !== undefined) {
+      throw invalidTypedFilterValueError(
+        "ttl",
+        filter.operator,
+        String(invalid).trim(),
+        filter.operator === "in"
+          ? "whole numbers of seconds separated by commas"
+          : "a whole number of seconds, such as 3600",
+      );
+    }
+    if (filter.operator === "between" && Array.isArray(filter.value)) {
+      assertFilterBetweenOrder({ name: "ttl", category: "integer" }, [
+        filter.value[0].trim(),
+        filter.value[1].trim(),
+      ]);
+    }
+  }
+}
+
+function assertRedisValueRangeOperands(
+  filters: readonly FilterExpression[],
+  category?: TypeCategory,
+): void {
+  assertRedisTtlOperands(filters);
+  for (const filter of filters.filter(isRedisValueRange)) {
+    const operands =
+      filter.operator === "between"
+        ? filter.value
+        : ["value" in filter ? filter.value : undefined];
+    if (
+      !Array.isArray(operands) ||
+      operands.length !== (filter.operator === "between" ? 2 : 1) ||
+      operands.some(
+        (value) =>
+          typeof value !== "string" ||
+          !(category && isRangeCategory(category)
+            ? isComparableAs(category, value)
+            : (["integer", "date", "datetime", "time"] as const).some(
+                (candidate) => isComparableAs(candidate, value),
+              )),
+      )
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] Column value expects ${category && isRangeCategory(category) ? category : "numeric or temporal"} operands for ${filter.operator}.`,
+        ),
+      );
+    }
+  }
+}
+
 function compareRedisKeys(left: string, right: string): number {
   return (
     left.localeCompare(right) || (left < right ? -1 : left > right ? 1 : 0)
@@ -675,7 +932,7 @@ function redisKeyspaceColumn(
   };
 }
 
-function splitRedisStatements(input: string): string[] {
+export function splitRedisStatements(input: string): string[] {
   const statements: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
@@ -743,7 +1000,10 @@ interface RedisClosedTransaction {
     | "watchAborted"
     | "discarded"
     | "reset"
-    | "quit";
+    | "quit"
+    // The script ended inside MULTI: the client's DISCARD, or the end of
+    // its own connection, discards what was queued.
+    | "unclosed";
 }
 
 // RESET de-authenticates the connection and QUIT closes it, so scripts using
@@ -769,11 +1029,274 @@ function describeClosedTransaction({
       return `${queued} were not applied because RESET at statement ${closeIndex + 1} discarded them`;
     case "quit":
       return `${queued} were not applied because QUIT at statement ${closeIndex + 1} closed the connection`;
+    case "unclosed":
+      return `${queued} were not applied because the script ended without EXEC`;
     case "partial":
       return `some of ${queued} returned errors in the EXEC result at statement ${closeIndex + 1}`;
     default:
       return undefined;
   }
+}
+
+// Commands that open, close or guard a transaction, or that only change
+// the session; none of them writes a key.
+const REDIS_SESSION_COMMANDS = new Set([
+  "MULTI",
+  "EXEC",
+  "DISCARD",
+  "WATCH",
+  "UNWATCH",
+  "SELECT",
+  "ECHO",
+  "PING",
+  "AUTH",
+  "HELLO",
+  "RESET",
+  "QUIT",
+  "READONLY",
+  "READWRITE",
+  "ASKING",
+]);
+
+const REDIS_SESSION_CLIENT_SUBCOMMANDS = new Set([
+  "CACHING",
+  "GETNAME",
+  "ID",
+  "INFO",
+  "NO-EVICT",
+  "NO-TOUCH",
+  "REPLY",
+  "SETINFO",
+  "SETNAME",
+  "TRACKING",
+  "TRACKINGINFO",
+]);
+// Redis's own write commands check their arguments and the types of the
+// keys they touch before they change anything: an error reply from one of
+// them means it wrote nothing. Scripts, functions and module commands can
+// write before they return an error, and are not listed.
+const REDIS_ATOMIC_ON_ERROR = new Set([
+  // strings and keys
+  "APPEND",
+  "COPY",
+  "DECR",
+  "DECRBY",
+  "DEL",
+  "EXPIRE",
+  "EXPIREAT",
+  "GETDEL",
+  "GETEX",
+  "GETSET",
+  "INCR",
+  "INCRBY",
+  "INCRBYFLOAT",
+  "MOVE",
+  "MSET",
+  "MSETNX",
+  "PERSIST",
+  "PEXPIRE",
+  "PEXPIREAT",
+  "PSETEX",
+  "RENAME",
+  "RENAMENX",
+  "RESTORE",
+  "SET",
+  "SETBIT",
+  "SETEX",
+  "SETNX",
+  "SETRANGE",
+  "UNLINK",
+  // hashes
+  "HDEL",
+  "HEXPIRE",
+  "HEXPIREAT",
+  "HGETDEL",
+  "HGETEX",
+  "HINCRBY",
+  "HINCRBYFLOAT",
+  "HMSET",
+  "HPERSIST",
+  "HPEXPIRE",
+  "HPEXPIREAT",
+  "HSET",
+  "HSETEX",
+  "HSETNX",
+  // lists
+  "LINSERT",
+  "LMOVE",
+  "LMPOP",
+  "LPOP",
+  "LPUSH",
+  "LPUSHX",
+  "LREM",
+  "LSET",
+  "LTRIM",
+  "RPOP",
+  "RPOPLPUSH",
+  "RPUSH",
+  "RPUSHX",
+  // sets
+  "SADD",
+  "SDIFFSTORE",
+  "SINTERSTORE",
+  "SMOVE",
+  "SPOP",
+  "SREM",
+  "SUNIONSTORE",
+  // sorted sets
+  "ZADD",
+  "ZDIFFSTORE",
+  "ZINCRBY",
+  "ZINTERSTORE",
+  "ZMPOP",
+  "ZPOPMAX",
+  "ZPOPMIN",
+  "ZRANGESTORE",
+  "ZREM",
+  "ZREMRANGEBYLEX",
+  "ZREMRANGEBYRANK",
+  "ZREMRANGEBYSCORE",
+  "ZUNIONSTORE",
+  // streams, bitmaps, HyperLogLog, geo
+  "XACK",
+  "XADD",
+  "XDEL",
+  "XSETID",
+  "XTRIM",
+  "BITOP",
+  "PFADD",
+  "PFMERGE",
+  "GEOADD",
+  "GEOSEARCHSTORE",
+]);
+// Replies Redis gives before it runs a command at all: it does not know it,
+// the arguments are too few or many, the ACL, memory or a replica refuse it,
+// or the script it names is not loaded.
+const REDIS_REFUSED_BEFORE_RUNNING =
+  /^(?:ERR unknown command|ERR wrong number of arguments|NOPERM|OOM|READONLY|NOSCRIPT)\b/;
+
+// Unknown/module commands and opaque scripts remain conservative.
+export function redisCommandMayWrite([command, subcommand]: readonly (
+  | string
+  | Buffer
+)[]): boolean {
+  const name = String(command ?? "").toUpperCase();
+  return (
+    !REDIS_SESSION_COMMANDS.has(name) &&
+    !READ_ONLY_REDIS_COMMANDS.has(name) &&
+    !(
+      name === "CLIENT" &&
+      REDIS_SESSION_CLIENT_SUBCOMMANDS.has(
+        String(subcommand ?? "").toUpperCase(),
+      )
+    )
+  );
+}
+
+function redisCompletedCommandsMayWrite(
+  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  skipped: readonly RedisClosedTransaction[],
+  end: number,
+): boolean {
+  let span = 0;
+  for (let index = 0; index < end; index++) {
+    const transaction = skipped[span];
+    if (transaction && index === transaction.multiIndex) {
+      index = transaction.closeIndex;
+      span++;
+    } else if (redisCommandMayWrite(commands[index])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What a script's transactions did where the replies say more than that it
+// ran: a discarded or aborted transaction ran none of its commands, one
+// whose EXEC returned errors ran only some. Only for a script that ran to
+// its end.
+function describeRedisWriteReport(
+  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  closedTransactions: readonly RedisClosedTransaction[],
+): QueryWriteReport | undefined {
+  const notApplied = closedTransactions.filter(
+    ({ outcome }) => outcome !== "applied" && outcome !== "partial",
+  );
+  const partial = closedTransactions.some(
+    ({ outcome }) => outcome === "partial",
+  );
+  if (notApplied.length === 0 && !partial) return undefined;
+  // A command that can write and ran outside the transactions that ran
+  // nothing, applied transactions included.
+  const wroteOutside = redisCompletedCommandsMayWrite(
+    commands,
+    notApplied,
+    commands.length,
+  );
+  const described = closedTransactions
+    .filter(({ outcome }) => outcome !== "applied")
+    .flatMap((transaction) => describeClosedTransaction(transaction) ?? []);
+  return {
+    status: partial || wroteOutside ? "partial" : "failed",
+    summary: `${capitalize(described.join("; "))}.${
+      notApplied.length === 0
+        ? ""
+        : wroteOutside
+          ? " Commands outside those transactions ran and may have written."
+          : " No command outside those transactions wrote anything."
+    }${partial ? " Redis does not roll back successful commands or writes a failing command made before returning its error." : ""}`,
+  };
+}
+
+function describeRedisRejectedCommand(
+  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  closedTransactions: readonly RedisClosedTransaction[],
+  index: number,
+  multiIndex: number | undefined,
+  error: ErrorReply,
+): QueryWriteReport {
+  const earlierWrites = redisCompletedCommandsMayWrite(
+    commands,
+    closedTransactions.filter(
+      ({ outcome }) => outcome !== "applied" && outcome !== "partial",
+    ),
+    multiIndex ?? index,
+  );
+  // A script/module can return an arbitrary error (including one that looks
+  // like an arity or ACL error) after writing.
+  const name = String(commands[index][0] ?? "").toUpperCase();
+  const refusedBeforeRunning = REDIS_REFUSED_BEFORE_RUNNING.test(error.message);
+  const failingMayWrite =
+    multiIndex === undefined &&
+    !REDIS_ATOMIC_ON_ERROR.has(name) &&
+    !refusedBeforeRunning &&
+    redisCommandMayWrite(commands[index]);
+  const unfinished = multiIndex !== undefined;
+  return {
+    status: earlierWrites || failingMayWrite ? "partial" : "failed",
+    summary: [
+      `Redis statement ${index + 1} of ${commands.length} failed.`,
+      ...(unfinished ? ["Nothing in the unfinished transaction ran."] : []),
+      ...(earlierWrites ? ["Earlier statements may have written."] : []),
+      ...(failingMayWrite
+        ? [
+            "The failing statement itself may have written before returning the error.",
+          ]
+        : earlierWrites || unfinished
+          ? []
+          : [
+              refusedBeforeRunning
+                ? "Nothing took effect: Redis refused the command before running it, and no earlier statement wrote."
+                : "Nothing took effect: the command wrote nothing before its error, and no earlier statement wrote.",
+            ]),
+      ...(name === "EXEC" && error.message.startsWith("EXECABORT")
+        ? ["Redis aborted EXEC without applying its queued commands."]
+        : []),
+      ...(index + 1 < commands.length
+        ? ["Later statements were not run."]
+        : []),
+    ].join(" "),
+  };
 }
 
 function describeRedisTransactionWarning(
@@ -783,7 +1306,7 @@ function describeRedisTransactionWarning(
   if (outcome === "partial") {
     return `EXEC at statement ${closeIndex + 1} returned errors for one or more commands queued after MULTI at statement ${multiIndex + 1}. Redis does not roll back successful sibling commands.`;
   }
-  if (outcome === "watchAborted") {
+  if (outcome === "watchAborted" || outcome === "unclosed") {
     const description = describeClosedTransaction(transaction);
     if (description) return `${capitalize(description)}.`;
   }
@@ -793,6 +1316,7 @@ function describeRedisTransactionWarning(
 function describeRedisScriptProgress(
   statement: string,
   index: number,
+  total: number,
   multiIndex: number | undefined,
   closedTransactions: readonly RedisClosedTransaction[],
   failure: "notRun" | "rejected" | "unknown",
@@ -813,6 +1337,8 @@ function describeRedisScriptProgress(
         ? `${subject} completed and ${writes} were applied`
         : `${subject} completed. ${notes.map(capitalize).join(". ")}. ${capitalize(writes.replace("any", "any other"))} were applied`;
   if (multiIndex === undefined) {
+    if (!completed)
+      return index + 1 < total ? "Later statements were not run." : "";
     return failure === "unknown"
       ? `${completed}; the outcome of ${statement} is unknown and later statements were not run.`
       : `${completed}; later statements were not run.`;
@@ -835,7 +1361,7 @@ function formatRedisPreviewCommand(
   return [command, ...args.map((arg) => JSON.stringify(String(arg)))].join(" ");
 }
 
-function tokenizeRedisCommand(input: string): Array<string | Buffer> {
+export function tokenizeRedisCommand(input: string): Array<string | Buffer> {
   const tokens: Array<string | Buffer> = [];
   let current = "";
   let bytes: Buffer[] | null = null;
@@ -1072,6 +1598,7 @@ export class RedisDriver implements IDBDriver {
   private createDatabaseClient(
     database: number,
     signal: AbortSignal,
+    singleSocket = false,
   ): RedisClient {
     const forwardedTransport = getSshTcpForwardTransport(this.config);
     const tlsSettings = this.tlsSettings;
@@ -1119,12 +1646,13 @@ export class RedisDriver implements IDBDriver {
       ...socket,
       signal,
       reconnectStrategy: (retries: number) =>
-        signal.aborted || !hasBeenReady
+        singleSocket || signal.aborted || !hasBeenReady
           ? false
           : Math.min(2 ** retries * 50, 2000) + Math.floor(Math.random() * 200),
     };
     const username = this.config.username?.trim();
     const client: RedisClient = createClient({
+      ...(singleSocket ? { disableOfflineQueue: true } : {}),
       url: uri?.toString(),
       socket: socketOptions,
       database,
@@ -1135,6 +1663,14 @@ export class RedisDriver implements IDBDriver {
       hasBeenReady = true;
     });
     client.on("error", (error: unknown) => {
+      // Aborting the socket during normal owned-session cleanup emits this
+      // event. Real socket errors still matter, even on a closing client.
+      if (
+        signal.aborted &&
+        error instanceof Error &&
+        error.name === "AbortError"
+      )
+        return;
       logger.error("Redis client error", error);
     });
     return client;
@@ -1171,9 +1707,13 @@ export class RedisDriver implements IDBDriver {
     return error;
   }
 
-  private openClient(database: number): RedisClientEntry {
+  private openClient(database: number, singleSocket = false): RedisClientEntry {
     const abort = new AbortController();
-    const client = this.createDatabaseClient(database, abort.signal);
+    const client = this.createDatabaseClient(
+      database,
+      abort.signal,
+      singleSocket,
+    );
     const entry: RedisClientEntry = {
       client,
       cancelled: false,
@@ -1280,7 +1820,7 @@ export class RedisDriver implements IDBDriver {
     };
   }
 
-  async listDatabases(): Promise<DatabaseInfo[]> {
+  async listDatabases(): Promise<DatabaseInfoList> {
     try {
       const client = getMetadataContext()
         ? await this.getDatabaseClient()
@@ -1296,7 +1836,10 @@ export class RedisDriver implements IDBDriver {
       }
       return names.map((name) => ({ name, schemas: [] }));
     } catch {
-      return [{ name: `db${this.resolveDbIndex()}`, schemas: [] }];
+      return Object.assign(
+        [{ name: `db${this.resolveDbIndex()}`, schemas: [] }],
+        { truncated: true },
+      );
     }
   }
 
@@ -1310,6 +1853,7 @@ export class RedisDriver implements IDBDriver {
   ): Promise<TableInfoList> {
     const client = await this.getDatabaseClient(database);
     let truncated = false;
+    let omittedBinaryKeys = false;
     const keys = await this.scanKeys(
       client,
       "*",
@@ -1318,6 +1862,9 @@ export class RedisDriver implements IDBDriver {
       undefined,
       {
         skipBinaryKeys: true,
+        onBinaryKey: () => {
+          omittedBinaryKeys = true;
+        },
         onTruncated: () => {
           truncated = true;
           logger.warn(
@@ -1350,6 +1897,7 @@ export class RedisDriver implements IDBDriver {
       type: "table",
     }));
     if (truncated) objects.truncated = true;
+    if (omittedBinaryKeys) objects.omittedBinaryKeys = true;
     return objects;
   }
 
@@ -1386,6 +1934,102 @@ export class RedisDriver implements IDBDriver {
       200,
     );
     return this.inferRedisColumns(rows);
+  }
+
+  // Only the value column's category and type label come from the sample.
+  async describeColumnsWithoutSamples(
+    database: string,
+  ): Promise<ColumnTypeMeta[]> {
+    await this.getDatabaseClient(database);
+    return this.inferRedisColumns([]);
+  }
+
+  async describeFilterColumns(
+    database: string,
+    _schema: string,
+    table: string,
+    filters: readonly FilterExpression[],
+    hasCachedSample: boolean,
+  ): Promise<ColumnTypeMeta[] | undefined> {
+    assertRedisValueRangeOperands(filters);
+    const keys = redisKeyLookupCandidates(
+      table,
+      filters,
+      REDIS_READ_BUDGET.maxValueReads,
+    );
+    if (
+      !keys &&
+      (hasCachedSample || filters.every(({ column }) => column === "value"))
+    ) {
+      return undefined;
+    }
+    const context = getMetadataContext();
+    const baseClient = await this.getDatabaseClient(database, context?.signal);
+    const client = context?.signal
+      ? baseClient.withAbortSignal(context.signal)
+      : baseClient;
+    const sampleKeys = keys ?? [];
+    if (!keys) {
+      const sampleLimit = 200;
+      // SCAN's COUNT is only a hint. Pipeline bounded windows of TYPE/TTL
+      // from each reply, stopping as soon as the eligible sample is full.
+      await this.scanTableKeys(
+        client,
+        table,
+        REDIS_READ_BUDGET.maxValueReads,
+        false,
+        context,
+        async (batch) => {
+          for (let offset = 0; offset < batch.length; offset += sampleLimit) {
+            const eligible = this.rowsStillMatching(
+              await this.readRowMetadata(
+                baseClient,
+                batch.slice(offset, offset + sampleLimit),
+                context,
+                true,
+              ),
+              filters,
+            );
+            for (const { row } of eligible) {
+              sampleKeys.push(String(row.key));
+              if (sampleKeys.length === sampleLimit) return true;
+            }
+          }
+          return false;
+        },
+      );
+    }
+    const rows = this.rowsStillMatching(
+      await this.readRowsForKeys(client, sampleKeys, context, { filters }),
+      filters,
+    );
+    const columns = this.inferRedisColumns(rows);
+    const ranges = filters.filter(isRedisValueRange);
+    if (
+      ranges.length > 0 &&
+      !rows.some(
+        ({ row }) =>
+          row.value != null && !isRedisOversizedValueSnapshot(row.value),
+      )
+    ) {
+      // There is no comparison category to validate yet. Let the page read
+      // decide from its loaded values, or return an empty page.
+      return columns.map((column) =>
+        column.name === "value"
+          ? {
+              ...column,
+              category: "other",
+              filterOperators: [
+                ...new Set([
+                  ...column.filterOperators,
+                  ...ranges.map(({ operator }) => operator),
+                ]),
+              ],
+            }
+          : column,
+      );
+    }
+    return columns;
   }
 
   async getIndexes(): Promise<IndexMeta[]> {
@@ -1470,11 +2114,13 @@ export class RedisDriver implements IDBDriver {
       this.queries.set(options.requestToken, abort);
     let entry: RedisClientEntry | undefined;
     let onAbort: (() => void) | undefined;
+    let dispatched = false;
     try {
       querySignal.throwIfAborted();
       this.requireClient();
       if (
         options?.database ||
+        options?.ownSession === true ||
         options?.requestToken !== undefined ||
         externalSignal !== undefined ||
         commands.some(([command]) =>
@@ -1483,7 +2129,12 @@ export class RedisDriver implements IDBDriver {
           ),
         )
       ) {
-        entry = this.openClient(this.resolveDbIndex(options?.database));
+        // Confirmed scripts must never resume on a new socket: SELECT,
+        // MULTI and other session state would have been lost.
+        entry = this.openClient(
+          this.resolveDbIndex(options?.database),
+          options?.ownSession === true,
+        );
         const owned = entry;
         onAbort = () => {
           this.cancelClientEntry(owned, querySignal.reason);
@@ -1499,6 +2150,9 @@ export class RedisDriver implements IDBDriver {
           : baseClient;
       let partialError: string | undefined;
       let partialErrorReportedByServer = false;
+      let failedStatement: number | undefined;
+      let rejectedWriteReport: QueryWriteReport | undefined;
+      let rejectedError: ErrorReply | undefined;
       let multiIndex: number | undefined;
       const closedTransactions: RedisClosedTransaction[] = [];
       for (const [index, parts] of commands.entries()) {
@@ -1511,6 +2165,7 @@ export class RedisDriver implements IDBDriver {
           describeRedisScriptProgress(
             statement,
             index,
+            commands.length,
             multiIndex,
             closedTransactions,
             failure,
@@ -1527,6 +2182,7 @@ export class RedisDriver implements IDBDriver {
         }
         let result: unknown;
         try {
+          dispatched = true;
           result = await this.waitForResult(
             client.sendCommand(
               [
@@ -1549,10 +2205,25 @@ export class RedisDriver implements IDBDriver {
             querySignal,
           );
         } catch (error) {
-          if (results.length === 0) throw error;
+          if (
+            results.length === 0 &&
+            !(options?.ownSession && error instanceof ErrorReply)
+          ) {
+            throw error;
+          }
           if (error instanceof ErrorReply) {
+            rejectedError = error;
+            rejectedWriteReport = describeRedisRejectedCommand(
+              commands,
+              closedTransactions,
+              index,
+              multiIndex,
+              error,
+            );
             partialError = `Redis ${statement} failed: ${stripTrailingPeriod(error.message)}. ${progress("rejected")}`;
+            partialError = partialError.trimEnd();
             partialErrorReportedByServer = true;
+            failedStatement = index + 1;
             results.push(formatRedisReplyValue(error));
             // Only EXECABORT ends MULTI; other rejected EXEC/DISCARD calls
             // (arity errors) leave it open, so the cleanup DISCARD must run.
@@ -1595,6 +2266,13 @@ export class RedisDriver implements IDBDriver {
         } else if (commandName === "MULTI" && multiIndex === undefined)
           multiIndex = index;
       }
+      if (!partialError && multiIndex !== undefined) {
+        closedTransactions.push({
+          multiIndex,
+          closeIndex: commands.length - 1,
+          outcome: "unclosed",
+        });
+      }
       if (!entry && multiIndex !== undefined && epoch === this.epoch) {
         void baseClient.sendCommand(["DISCARD"]).catch((error: unknown) => {
           logger.error("Redis DISCARD after interrupted script failed", error);
@@ -1614,7 +2292,10 @@ export class RedisDriver implements IDBDriver {
         : closedTransactions.flatMap(
             (transaction) => describeRedisTransactionWarning(transaction) ?? [],
           );
-      return {
+      const writeReport = partialError
+        ? rejectedWriteReport
+        : describeRedisWriteReport(commands, closedTransactions);
+      const queryResult: QueryResult = {
         columns,
         columnMeta: [
           {
@@ -1629,10 +2310,24 @@ export class RedisDriver implements IDBDriver {
         executionTimeMs: Date.now() - startedAt,
         ...(partialError ? { error: partialError } : {}),
         ...(partialError && partialErrorReportedByServer
-          ? { serverReportedError: true }
+          ? {
+              serverReportedError: true,
+              ...(failedStatement !== undefined
+                ? {
+                    failedStatement: {
+                      number: failedStatement,
+                      of: commands.length,
+                    },
+                  }
+                : {}),
+            }
           : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
+        ...(writeReport ? { writeReport } : {}),
       };
+      return withReportedQueryError(queryResult, rejectedError);
+    } catch (error) {
+      throw dispatched ? error : markQueryNotSent(error);
     } finally {
       if (onAbort) querySignal.removeEventListener("abort", onAbort);
       if (
@@ -1693,16 +2388,19 @@ export class RedisDriver implements IDBDriver {
         executionTimeMs: Math.round(performance.now() - startTime),
       };
     }
-    const rows = await this.readRowsForKeys(plan.client, plan.keys, request, {
+    const read = await this.readRowsForKeys(plan.client, plan.keys, request, {
       deleteReadScope: scope,
     });
     throwIfQueryCancelled(request);
+    const rows = this.rowsStillMatching(read, request.filters);
     const pageRows = rows.map((entry) => entry.row);
     return {
       columns: this.inferRedisColumns(rows),
       rows: pageRows,
       ...observations(pageRows),
-      totalCount: request.skipCount ? 0 : plan.totalCount,
+      totalCount: request.skipCount
+        ? 0
+        : plan.totalCount - (read.length - rows.length),
       executionTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -1715,7 +2413,58 @@ export class RedisDriver implements IDBDriver {
       yield { columns: plan.columns, rows: plan.rows };
       return;
     }
-    const { keys } = plan;
+    yield* this.readPlannedKeyChunks(plan.client, plan.keys, request);
+  }
+
+  async *exportTableChunks(
+    request: DriverTableExportRequest,
+    signal?: AbortSignal,
+  ): AsyncGenerator<DriverTableExportChunk> {
+    const pageRequest: DriverTablePageRequest = {
+      ...request,
+      filters: request.filters ?? [],
+      sort: request.sort ?? null,
+      page: 1,
+      pageSize: REDIS_READ_BUDGET.maxScanKeys,
+      skipCount: true,
+      signal,
+    };
+    const plan = await this.planTablePage(pageRequest);
+    const size = Math.max(1, request.chunkSize);
+    // A short or empty emitted chunk says nothing about how many planned
+    // keys remain. Traverse this plan once, independently of emitted rows.
+    if ("rows" in plan) {
+      if (plan.rows.length === 0) {
+        yield { columns: plan.columns, rows: [] };
+      }
+      for (let i = 0; i < plan.rows.length; i += size) {
+        throwIfQueryCancelled(pageRequest);
+        yield { columns: plan.columns, rows: plan.rows.slice(i, i + size) };
+      }
+    } else if (plan.keys.length === 0) {
+      yield { columns: this.inferRedisColumns([]), rows: [] };
+    } else {
+      let emitted = false;
+      for (let i = 0; i < plan.keys.length; i += size) {
+        for await (const chunk of this.readPlannedKeyChunks(
+          plan.client,
+          plan.keys.slice(i, i + size),
+          pageRequest,
+        )) {
+          if (chunk.rows.length === 0) continue;
+          emitted = true;
+          yield chunk;
+        }
+      }
+      if (!emitted) yield { columns: this.inferRedisColumns([]), rows: [] };
+    }
+  }
+
+  private async *readPlannedKeyChunks(
+    client: RedisClient,
+    keys: readonly string[],
+    request: DriverTablePageRequest,
+  ): AsyncGenerator<DriverTableExportChunk> {
     if (keys.length === 0) {
       yield { columns: this.inferRedisColumns([]), rows: [] };
       return;
@@ -1727,7 +2476,7 @@ export class RedisDriver implements IDBDriver {
     let start = 0;
     while (start < keys.length) {
       const pending = keys.slice(start).filter((key) => !held.has(key));
-      const rows = await this.readRowsForKeys(plan.client, pending, request, {
+      const rows = await this.readRowsForKeys(client, pending, request, {
         metadata,
         initialBytes: heldBytes,
         stopWhenBudgetSpent: true,
@@ -1744,7 +2493,7 @@ export class RedisDriver implements IDBDriver {
       if (end === start) {
         held.clear();
         const [single] = await this.readRowsForKeys(
-          plan.client,
+          client,
           [keys[start]],
           request,
           { metadata },
@@ -1758,9 +2507,14 @@ export class RedisDriver implements IDBDriver {
         const entry = held.get(key) as RedisSampleRow;
         held.delete(key);
         heldBytes -= redisRowValueBytes(entry.row.value);
-        return entry.row;
+        return entry;
       });
-      yield { columns, rows: ready };
+      yield {
+        columns,
+        rows: this.rowsStillMatching(ready, request.filters).map(
+          (entry) => entry.row,
+        ),
+      };
       start = end;
     }
   }
@@ -1777,6 +2531,11 @@ export class RedisDriver implements IDBDriver {
       }
   > {
     throwIfQueryCancelled(request);
+    assertRedisValueRangeOperands(
+      request.filters,
+      request.filterColumns?.find((column) => column.name === "value")
+        ?.category,
+    );
     const baseClient = await this.getDatabaseClient(
       request.database,
       request.signal,
@@ -1808,22 +2567,34 @@ export class RedisDriver implements IDBDriver {
     const valueQuery =
       request.sort?.column === "value" ||
       request.filters.some((filter) => filter.column === "value");
+    const directKeys = redisKeyLookupCandidates(
+      request.table,
+      request.filters,
+      boundedReadLimit,
+    );
     if (!valueQuery) {
       const keys = (
-        await this.scanTableKeys(
+        directKeys ??
+        (await this.scanTableKeys(
           client,
           request.table,
           boundedReadLimit,
           "filtering",
           request,
-        )
+        ))
       ).sort(compareRedisKeys);
-      const metadata = await this.readRowMetadata(client, keys, request);
+      // A key that expired or was deleted after SCAN or that was never there.
+      const metadata = (
+        await this.readRowMetadata(client, keys, request)
+      ).filter((entry) => entry.redisType !== "none");
       const metadataRows = metadata.map((entry) => entry.row);
       const filtered = applyFilters(
         metadataRows,
         request.filters,
         this.inferRedisColumns(metadata),
+        undefined,
+        undefined,
+        redisTypeColumnEquality,
       );
       const sorted = applySort(
         filtered,
@@ -1838,13 +2609,24 @@ export class RedisDriver implements IDBDriver {
         totalCount: sorted.length,
       };
     }
-    const rows = await this.readRows(
-      client,
-      request.table,
-      boundedReadLimit,
-      "filtering",
-      request,
-      deleteReadScope,
+    // eq or in on key names the only keys a row can have: their values
+    // decide the comparison, as the scanned keys' values do otherwise.
+    const keys = (
+      directKeys ??
+      (await this.scanTableKeys(
+        client,
+        request.table,
+        boundedReadLimit,
+        "filtering",
+        request,
+      ))
+    ).sort(compareRedisKeys);
+    const rows = this.rowsStillMatching(
+      await this.readRowsForKeys(client, keys, request, {
+        deleteReadScope,
+        filters: request.filters,
+      }),
+      request.filters,
     );
     const displayToOriginal = new Map(
       rows.map((entry) => [redisComparisonRow(entry.row), entry.row]),
@@ -1856,20 +2638,105 @@ export class RedisDriver implements IDBDriver {
       const reason = isRedisUnavailableValueSnapshot(omittedValueRow.row.value)
         ? "could not be loaded safely"
         : `has a value beyond the table viewer read limit (${REDIS_READ_BUDGET.maxValueEntries} entries or ${REDIS_READ_BUDGET.maxValueBytes} bytes per value, ${REDIS_READ_BUDGET.maxTotalValueBytes} bytes per read)`;
-      throw new Error(
-        `Redis key '${String(omittedValueRow.row.key)}' ${reason}, so filtering or sorting by value is unavailable. Narrow the keyspace or filter by key, type, or TTL.`,
+      // The key is stored data: an MCP client gets the text without it.
+      throw markRequestRefusal(
+        new Error(
+          `Redis key '${String(omittedValueRow.row.key)}' ${reason}, so filtering or sorting by value is unavailable. Exclude the key with a key, type, or TTL filter, narrow the keyspace, or remove value filters and sorting.`,
+        ),
+        "A value in this keyspace cannot be loaded for filtering or sorting by value. Exclude its key with a key, type, or TTL filter, narrow the table, or remove value filters and sorting.",
       );
     }
     const rowRecords = [...displayToOriginal.keys()];
     const columns = this.inferRedisColumns(rows);
-    const filtered = applyFilters(rowRecords, request.filters, columns);
-    const sorted = applySort(filtered, request.sort, columns);
+    const comparisonColumns = this.redisValueRangeColumns(
+      columns,
+      rowRecords,
+      request,
+    );
+    const filtered = applyFilters(
+      rowRecords,
+      request.filters,
+      comparisonColumns,
+      undefined,
+      undefined,
+      redisTypeColumnEquality,
+    );
+    const sorted = applySort(filtered, request.sort, comparisonColumns);
     const paged = pageRows(sorted, request.page, request.pageSize);
     return {
       columns,
       rows: paged.map((row) => displayToOriginal.get(row) ?? row),
       totalCount: sorted.length,
     };
+  }
+
+  // A range filter on value compares as the type the value column had when
+  // the filter was validated (else as the values read have), and only when
+  // every row the other filters leave has a value of that type: a number
+  // range never becomes a text comparison.
+  private redisValueRangeColumns(
+    columns: ColumnTypeMeta[],
+    rows: readonly Record<string, unknown>[],
+    request: DriverTablePageRequest,
+  ): ColumnTypeMeta[] {
+    const ranges = request.filters.filter(isRedisValueRange);
+    const validatedCategory = request.filterColumns?.find(
+      (column) => column.name === "value",
+    )?.category;
+    if (ranges.length === 0 || rows.length === 0) return columns;
+    const category =
+      validatedCategory && validatedCategory !== "other"
+        ? validatedCategory
+        : columns.find((column) => column.name === "value")?.category;
+    const candidates = applyFilters(
+      rows,
+      request.filters.filter((filter) => !isRedisValueRange(filter)),
+      columns,
+      undefined,
+      undefined,
+      redisTypeColumnEquality,
+    );
+    if (
+      !category ||
+      !isRangeCategory(category) ||
+      candidates.some(
+        (row) => row.value != null && !isComparableAs(category, row.value),
+      )
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          category && isRangeCategory(category)
+            ? `[RapiDB Filter] Column value compares ${ranges.map((filter) => filter.operator).join(" and ")} as ${category} values, and a value in this keyspace is not one (the column's type comes from a sample of values). Filter by key, type or TTL, or narrow the table.`
+            : `[RapiDB Filter] Column value holds values that are not all numbers or dates, so it cannot compare ${ranges.map((filter) => filter.operator).join(" and ")}. Filter by key, type or TTL, or narrow the table.`,
+        ),
+      );
+    }
+    assertRedisValueRangeOperands(ranges, category);
+    return columns.map((column) =>
+      column.name === "value" ? { ...column, category } : column,
+    );
+  }
+
+  // A key read after planning can have expired, been deleted or changed:
+  // only rows that still exist and still pass the key, type and TTL filters.
+  private rowsStillMatching(
+    rows: readonly RedisSampleRow[],
+    filters: readonly FilterExpression[],
+  ): RedisSampleRow[] {
+    const live = rows.filter((entry) => entry.redisType !== "none");
+    const checks = filters.filter((filter) => filter.column !== "value");
+    if (checks.length === 0) return live;
+    const matching = new Set(
+      applyFilters(
+        live.map((entry) => entry.row),
+        checks,
+        this.inferRedisColumns(live),
+        undefined,
+        undefined,
+        redisTypeColumnEquality,
+      ),
+    );
+    return live.filter((entry) => matching.has(entry.row));
   }
 
   private canUseKeyOnlyPaging(request: DriverTablePageRequest): boolean {
@@ -1928,7 +2795,12 @@ export class RedisDriver implements IDBDriver {
           continue;
         }
 
-        const currentType = await client.type(sourceKey);
+        const observedType =
+          typeof update.originalValues?.type === "string"
+            ? update.originalValues.type
+            : undefined;
+        const liveType = await client.type(sourceKey);
+        const currentType = observedType ?? liveType;
         if (currentType === "stream" && hasValueChange) {
           throw new Error(
             "Redis stream values are read-only in the table viewer.",
@@ -1959,16 +2831,21 @@ export class RedisDriver implements IDBDriver {
         if (
           hasValueChange &&
           (isRedisOversizedValueSnapshot(originalSnapshot) ||
-            this.exceedsRedisValueLimit(
-              currentType,
-              await this.readRedisValueSize(client, sourceKey, currentType),
-            ))
+            (currentType === liveType &&
+              this.exceedsRedisValueLimit(
+                currentType,
+                await this.readRedisValueSize(client, sourceKey, currentType),
+              )))
         ) {
           throw new Error(
             "Redis values larger than the table viewer read limit are read-only. Rename, TTL changes, and deletion remain available.",
           );
         }
-        if (currentType === "string" && hasValueChange) {
+        if (
+          currentType === "string" &&
+          currentType === liveType &&
+          hasValueChange
+        ) {
           const currentBytes = await client
             .withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer })
             .get(sourceKey);
@@ -1986,6 +2863,13 @@ export class RedisDriver implements IDBDriver {
         const encodedValue = hasValueChange
           ? this.encodeRedisLuaValue(currentType, value)
           : "null";
+        if (hasValueChange) {
+          this.assertRedisEditKeepsRenamedKey(
+            currentType,
+            encodedValue,
+            keyChanged,
+          );
+        }
         const ttlSeconds = hasTtlChange
           ? this.parseRedisTtlInput(update.changes.ttl, "Redis TTL updates")
           : undefined;
@@ -2025,6 +2909,7 @@ export class RedisDriver implements IDBDriver {
               ? "0"
               : String(ttlSeconds),
             hasOriginalValue ? "1" : "0",
+            ...(observedType ? [observedType] : []),
           ]),
         );
         if (result === -1) {
@@ -2047,7 +2932,11 @@ export class RedisDriver implements IDBDriver {
             status: "not_applied",
             conflict: true,
           });
-          throw new Error("Redis value changed after the row was loaded.");
+          throw new Error(
+            observedType
+              ? "Redis value or type changed after the row was loaded."
+              : "Redis value changed after the row was loaded.",
+          );
         }
         if (result === 1) {
           writeMayHaveApplied = false;
@@ -2277,6 +3166,7 @@ export class RedisDriver implements IDBDriver {
     data: {
       primaryKeys?: Record<string, unknown>;
       changes?: Record<string, unknown>;
+      originalValues?: Record<string, unknown>;
       values?: Record<string, unknown>;
       primaryKeyValuesList?: Array<Record<string, unknown>>;
     },
@@ -2300,6 +3190,7 @@ export class RedisDriver implements IDBDriver {
     data: {
       primaryKeys?: Record<string, unknown>;
       changes?: Record<string, unknown>;
+      originalValues?: Record<string, unknown>;
       values?: Record<string, unknown>;
       primaryKeyValuesList?: Array<Record<string, unknown>>;
     },
@@ -2320,20 +3211,43 @@ export class RedisDriver implements IDBDriver {
     );
     const sourceKey = this.resolveStoredKey(data.primaryKeys?.key);
     if (sourceKey !== null && hasValueChange) {
-      const redisType = await (await this.getDatabaseClient(database)).type(
-        sourceKey,
-      );
+      const redisType =
+        typeof data.originalValues?.type === "string"
+          ? data.originalValues.type
+          : await (await this.getDatabaseClient(database)).type(sourceKey);
       if (redisType === "stream") {
         throw new Error(
           "Redis stream values are read-only in the table viewer.",
         );
       }
-      this.encodeRedisLuaValue(
+      this.assertRedisEditKeepsRenamedKey(
         redisType,
-        changes.value ?? changes.json ?? changes.text,
+        this.encodeRedisLuaValue(
+          redisType,
+          changes.value ?? changes.json ?? changes.text,
+        ),
+        typeof changes.key === "string" && changes.key !== sourceKey,
       );
     }
     return [this.buildRedisUpdatePreview(data)];
+  }
+
+  // An empty hash, list, set or sorted set deletes the key, so the edit
+  // script would delete the source and never create the new name.
+  private assertRedisEditKeepsRenamedKey(
+    redisType: string,
+    encodedValue: string,
+    keyChanged: boolean,
+  ): void {
+    if (
+      keyChanged &&
+      ["hash", "list", "set", "zset"].includes(redisType) &&
+      (encodedValue === "[]" || encodedValue === "{}")
+    ) {
+      throw new Error(
+        "An empty Redis value deletes the key, so it cannot be renamed in the same edit. Delete the row, or rename the key on its own and keep a non-empty value.",
+      );
+    }
   }
 
   async runTransaction(
@@ -2572,6 +3486,7 @@ export class RedisDriver implements IDBDriver {
     limit: number,
     failOnTruncation: RedisKeyLimitPurpose | false = false,
     context?: QueryExecutionOptions,
+    stopAfterBatch?: (keys: readonly string[]) => Promise<boolean>,
   ): Promise<string[]> {
     return this.scanKeys(
       client,
@@ -2579,9 +3494,12 @@ export class RedisDriver implements IDBDriver {
       limit,
       failOnTruncation,
       context,
-      isRedisUnprefixedKeysTable(table)
-        ? { matches: (bytes) => !bytes.includes(0x3a) }
-        : {},
+      {
+        ...(isRedisUnprefixedKeysTable(table)
+          ? { matches: (bytes: Buffer) => !bytes.includes(0x3a) }
+          : {}),
+        stopAfterBatch,
+      },
     );
   }
 
@@ -2594,6 +3512,7 @@ export class RedisDriver implements IDBDriver {
       initialBytes?: number;
       stopWhenBudgetSpent?: boolean;
       deleteReadScope?: RedisDeleteReadScope;
+      filters?: readonly FilterExpression[];
     } = {},
   ): Promise<RedisSampleRow[]> {
     const read = async <T>(operation: () => Promise<T>): Promise<T> => {
@@ -2607,25 +3526,43 @@ export class RedisDriver implements IDBDriver {
     let inFlightReads = 0;
     let budgetSpent = false;
     const budgetWaiters: Array<() => void> = [];
+    const metadataFilters =
+      options.filters?.filter((filter) => filter.column !== "value") ?? [];
+    const metadataColumns = this.inferRedisColumns([]);
     return pMapWithLimit(
       [...keys],
       REDIS_READ_BUDGET.parallelValueReads,
       async (key) => {
         let metadata = options.metadata?.get(key);
         if (!metadata) {
-          const type = await read(() => client.type(key));
-          const [size, ttl] = await read(() =>
-            Promise.all([
-              this.readRedisValueSize(client, key, type).catch(
-                (error: unknown) => {
-                  if (error instanceof ErrorReply) return undefined;
-                  throw error;
-                },
-              ),
-              typeof client.ttl === "function"
-                ? client.ttl(key)
-                : Promise.resolve(-1),
-            ]),
+          const observedType = await read(() => client.type(key));
+          const ttl =
+            typeof client.ttl === "function"
+              ? await read(() => client.ttl(key))
+              : -1;
+          const type = ttl === -2 ? "none" : observedType;
+          const row = { key, value: null, ttl: ttl >= 0 ? ttl : null, type };
+          if (
+            type === "none" ||
+            (metadataFilters.length > 0 &&
+              applyFilters(
+                [row],
+                metadataFilters,
+                metadataColumns,
+                undefined,
+                undefined,
+                redisTypeColumnEquality,
+              ).length === 0)
+          ) {
+            return { redisType: type, row };
+          }
+          const size = await read(() =>
+            this.readRedisValueSize(client, key, type).catch(
+              (error: unknown) => {
+                if (error instanceof ErrorReply) return undefined;
+                throw error;
+              },
+            ),
           );
           metadata = { type, size, ttl };
           options.metadata?.set(key, metadata);
@@ -2634,10 +3571,18 @@ export class RedisDriver implements IDBDriver {
         const loadedRow = (
           value: unknown,
           currentTtl = ttl,
-        ): RedisSampleRow => ({
-          redisType: type,
-          row: { key, value, ttl: currentTtl >= 0 ? currentTtl : null, type },
-        });
+        ): RedisSampleRow => {
+          const currentType = currentTtl === -2 ? "none" : type;
+          return {
+            redisType: currentType,
+            row: {
+              key,
+              value,
+              ttl: currentTtl >= 0 ? currentTtl : null,
+              type: currentType,
+            },
+          };
+        };
         if (type === "none") return loadedRow(null);
         const isString = type === "string";
         const canReadCompact = ["hash", "list", "set", "zset"].includes(type);
@@ -2821,8 +3766,8 @@ export class RedisDriver implements IDBDriver {
     return value === undefined ? undefined : { deleteState, ttl, value };
   }
 
-  // Reads a collection in pages without an atomic snapshot. The result is
-  // display data only and never carries delete evidence.
+  // Reads a collection in pages without an atomic snapshot (a quicklist list
+  // in one bounded script). The result never carries delete evidence.
   private async readPagedRedisCollection(
     client: RedisClient,
     key: string,
@@ -2833,7 +3778,8 @@ export class RedisDriver implements IDBDriver {
       reason:
         | "no byte-bounded read"
         | "bounded read denied or unsupported"
-        | "value changed during read",
+        | "value changed during read"
+        | "collection scan budget exhausted",
     ) => ({ value: redisUnavailableValueSnapshot(type, reason) });
     if (!["hash", "list", "set", "zset"].includes(type)) {
       return unavailable("no byte-bounded read");
@@ -2846,21 +3792,14 @@ export class RedisDriver implements IDBDriver {
       this.runTableValueCommand(() => reader.sendCommand(args), context);
     const text = (value: unknown) =>
       Buffer.isBuffer(value) ? value.toString("latin1") : value;
+    let quicklist = false;
     try {
       if (type === "list") {
-        // Compressed quicklist nodes make MEMORY USAGE smaller than the data.
         const encoding = text(await send(["OBJECT", "ENCODING", key]));
         if (encoding === null) return unavailable("value changed during read");
-        if (encoding === "quicklist") {
-          const config = await send(["CONFIG", "GET", "list-compress-depth"]);
-          if (
-            !Array.isArray(config) ||
-            config.length !== 2 ||
-            text(config[1]) !== "0"
-          ) {
-            return unavailable("no byte-bounded read");
-          }
-        } else if (
+        quicklist = encoding === "quicklist";
+        if (
+          !quicklist &&
           !["listpack", "ziplist", "linkedlist"].includes(String(encoding))
         ) {
           return unavailable("no byte-bounded read");
@@ -2877,7 +3816,12 @@ export class RedisDriver implements IDBDriver {
       if (!Number.isSafeInteger(usage) || (usage as number) < 0) {
         return unavailable("bounded read denied or unsupported");
       }
-      if ((usage as number) > REDIS_PAGED_PREFLIGHT_BYTES) {
+      if (
+        (usage as number) >
+        (quicklist
+          ? REDIS_QUICKLIST_PREFLIGHT_BYTES
+          : REDIS_PAGED_PREFLIGHT_BYTES)
+      ) {
         return {
           value: redisOversizedValueSnapshot(type, usage as number, "bytes"),
         };
@@ -2887,18 +3831,31 @@ export class RedisDriver implements IDBDriver {
       const collected: Buffer[] = [];
       const seen = new Set<string>();
       let bytes = 0;
+      let transferredBytes = 0;
+      const scanBudgetExhausted = () =>
+        unavailable("collection scan budget exhausted");
+      // The read stops at a limit, so the value is larger than that limit.
       const tooLarge = () => ({
         value:
           bytes > REDIS_PAGED_COLLECTION_BYTES
-            ? redisOversizedValueSnapshot(type, bytes, "bytes")
+            ? redisOversizedValueSnapshot(
+                type,
+                REDIS_PAGED_COLLECTION_BYTES,
+                "bytes",
+                false,
+                true,
+              )
             : redisOversizedValueSnapshot(
                 type,
-                collected.length / (paired ? 2 : 1),
+                Math.min(collected.length / (paired ? 2 : 1), maxValueEntries),
+                "entries",
+                false,
+                true,
               ),
       });
       const accept = (reply: unknown[]): boolean => {
-        for (const item of reply) bytes += (item as Buffer).length;
         if (type === "list") {
+          for (const item of reply) bytes += (item as Buffer).length;
           collected.push(...(reply as Buffer[]));
         } else {
           const step = paired ? 2 : 1;
@@ -2906,7 +3863,10 @@ export class RedisDriver implements IDBDriver {
             const member = (reply[i] as Buffer).toString("latin1");
             if (seen.has(member)) continue;
             seen.add(member);
-            collected.push(...(reply.slice(i, i + step) as Buffer[]));
+            for (const item of reply.slice(i, i + step) as Buffer[]) {
+              bytes += item.length;
+              collected.push(item);
+            }
           }
         }
         return (
@@ -2916,9 +3876,56 @@ export class RedisDriver implements IDBDriver {
       };
       const isBuffers = (value: unknown): value is Buffer[] =>
         Array.isArray(value) && value.every(Buffer.isBuffer);
-      if (type === "list") {
+      if (quicklist) {
+        let reply: unknown;
+        try {
+          reply = await send(["EVAL_RO", REDIS_QUICKLIST_READ, "1", key]);
+        } catch (error) {
+          // Before Redis 7 (no EVAL_RO), or an ACL without it: the same
+          // read-only script with EVAL, if the ACL allows that.
+          if (
+            !(error instanceof ErrorReply) ||
+            !/unknown command|eval_ro/i.test(error.message)
+          )
+            throw error;
+          reply = await send(["EVAL", REDIS_QUICKLIST_READ, "1", key]);
+        }
+        if (reply === null) return unavailable("value changed during read");
+        const parts: unknown[] = Array.isArray(reply) ? reply : [];
+        const [length, sum, members] = parts;
+        if (typeof length !== "number" || !Number.isSafeInteger(length)) {
+          return unavailable("bounded read denied or unsupported");
+        }
+        if (parts.length === 1) {
+          return { value: redisOversizedValueSnapshot(type, length) };
+        }
+        if (typeof sum !== "number" || !Number.isSafeInteger(sum)) {
+          return unavailable("bounded read denied or unsupported");
+        }
+        if (parts.length === 2) {
+          // The script stopped once the members passed the limit.
+          return {
+            value: redisOversizedValueSnapshot(
+              type,
+              REDIS_PAGED_COLLECTION_BYTES,
+              "bytes",
+              false,
+              true,
+            ),
+          };
+        }
+        if (
+          parts.length !== 3 ||
+          !isBuffers(members) ||
+          members.length !== length
+        ) {
+          return unavailable("bounded read denied or unsupported");
+        }
+        if (!accept(members)) return tooLarge();
+      } else if (type === "list") {
         for (let start = 0, commands = 0; ; start += REDIS_PAGED_COUNT) {
-          if (++commands > REDIS_PAGED_MAX_COMMANDS) return tooLarge();
+          if (++commands > REDIS_PAGED_MAX_COMMANDS)
+            return scanBudgetExhausted();
           const reply = await send([
             "LRANGE",
             key,
@@ -2938,7 +3945,8 @@ export class RedisDriver implements IDBDriver {
         const cursors = new Set<string>();
         let cursor = "0";
         do {
-          if (cursors.size >= REDIS_PAGED_MAX_COMMANDS) return tooLarge();
+          if (cursors.size >= REDIS_PAGED_MAX_COMMANDS)
+            return scanBudgetExhausted();
           cursors.add(cursor);
           const reply = await send([
             command,
@@ -2957,6 +3965,10 @@ export class RedisDriver implements IDBDriver {
             return unavailable("bounded read denied or unsupported");
           }
           if (!accept(reply[1])) return tooLarge();
+          for (const item of reply[1]) transferredBytes += item.length;
+          if (transferredBytes > REDIS_PAGED_PREFLIGHT_BYTES) {
+            return scanBudgetExhausted();
+          }
           cursor = reply[0].toString("latin1");
           if (cursor !== "0" && cursors.has(cursor)) {
             return unavailable("value changed during read");
@@ -3038,27 +4050,35 @@ export class RedisDriver implements IDBDriver {
     client: RedisClient,
     keys: readonly string[],
     context?: QueryExecutionOptions,
+    pipeline = false,
   ): Promise<RedisSampleRow[]> {
+    const read = async (key: string) => {
+      throwIfQueryCancelled(context);
+      const pending = Promise.all([
+        client.type(key),
+        typeof client.ttl === "function"
+          ? client.ttl(key)
+          : Promise.resolve(-1),
+      ]);
+      const [observedType, ttl] = pipeline
+        ? await pending
+        : await this.waitForResult(pending, context?.signal);
+      throwIfQueryCancelled(context);
+      const type = ttl === -2 ? "none" : observedType;
+      return {
+        redisType: type,
+        row: { key, value: null, ttl: ttl >= 0 ? ttl : null, type },
+      };
+    };
+    if (pipeline) {
+      // The client auto-pipelines commands queued in the same tick.
+      // Cancel the window as a unit rather than adding a listener per command.
+      return this.waitForResult(Promise.all(keys.map(read)), context?.signal);
+    }
     return pMapWithLimit(
       [...keys],
       REDIS_READ_BUDGET.parallelValueReads,
-      async (key) => {
-        throwIfQueryCancelled(context);
-        const [type, ttl] = await this.waitForResult(
-          Promise.all([
-            client.type(key),
-            typeof client.ttl === "function"
-              ? client.ttl(key)
-              : Promise.resolve(-1),
-          ]),
-          context?.signal,
-        );
-        throwIfQueryCancelled(context);
-        return {
-          redisType: type,
-          row: { key, value: null, ttl: ttl >= 0 ? ttl : null, type },
-        };
-      },
+      read,
       context?.signal,
     );
   }
@@ -3077,18 +4097,24 @@ export class RedisDriver implements IDBDriver {
       { nullableMode: "schemaLess", consistentCategories: true },
     );
     const valueType = valueTypeLabel ?? sampledValue?.nativeType ?? "string";
+    const valueColumn =
+      sampledValue ??
+      redisKeyspaceColumn("value", "string", "string", "text", {
+        nullable: true,
+      });
     return [
       redisKeyspaceColumn("key", "string", "string", "text", {
         isPrimaryKey: true,
       }),
       {
-        ...(sampledValue ??
-          redisKeyspaceColumn("value", "string", "string", "text", {
-            nullable: true,
-          })),
+        ...valueColumn,
         type: valueType,
         nativeType: valueType,
         redisValue: true,
+        exactText: true,
+        filterOperators: [
+          ...new Set([...valueColumn.filterOperators, "eq", "neq"] as const),
+        ],
       },
       redisKeyspaceColumn("ttl", "integer", "ttl_seconds", "integer", {
         nullable: true,
@@ -3158,6 +4184,7 @@ export class RedisDriver implements IDBDriver {
   private buildRedisUpdatePreview(data: {
     primaryKeys?: Record<string, unknown>;
     changes?: Record<string, unknown>;
+    originalValues?: Record<string, unknown>;
   }): string {
     const changes = data.changes ?? {};
     const source = this.resolveStoredKey(data.primaryKeys?.key);
@@ -3174,6 +4201,9 @@ export class RedisDriver implements IDBDriver {
       ? this.parseRedisTtlInput(changes.ttl, "Redis TTL updates")
       : undefined;
     return JSON.stringify({
+      ...(typeof data.originalValues?.type === "string"
+        ? { expectedType: data.originalValues.type }
+        : {}),
       preview: "Redis update description only; not an executable command",
       source: source ?? "<missing key>",
       target: target ?? "<missing key>",
@@ -3397,7 +4427,9 @@ export class RedisDriver implements IDBDriver {
     options: {
       matches?: (bytes: Buffer) => boolean;
       skipBinaryKeys?: boolean;
+      onBinaryKey?: () => void;
       onTruncated?: () => void;
+      stopAfterBatch?: (keys: readonly string[]) => Promise<boolean>;
     } = {},
   ): Promise<string[]> {
     const keys = new Set<string>();
@@ -3409,8 +4441,10 @@ export class RedisDriver implements IDBDriver {
     const scanBatch = async () => {
       throwIfQueryCancelled(context);
       if (!canScan()) {
-        throw new Error(
-          `Redis SCAN did not complete within its safety budget of ${REDIS_READ_BUDGET.maxScanIterations} iterations (about ${REDIS_READ_BUDGET.maxScanIterations * REDIS_SCAN_COUNT} keys examined). The keyspace may be very large or changing; narrow the keyspace and retry.`,
+        throw markRequestRefusal(
+          new Error(
+            `Redis SCAN did not complete within its safety budget of ${REDIS_READ_BUDGET.maxScanIterations} iterations (about ${REDIS_READ_BUDGET.maxScanIterations * REDIS_SCAN_COUNT} keys examined). The keyspace may be very large or changing; narrow the keyspace and retry. To read particular keys of a table, filter with eq or in on key: those keys are read directly, without a scan.`,
+          ),
         );
       }
       seenCursors.add(cursor);
@@ -3425,29 +4459,39 @@ export class RedisDriver implements IDBDriver {
       );
       throwIfQueryCancelled(context);
       cursor = response.cursor.toString();
+      const added: string[] = [];
       for (const bytes of response.keys) {
         if (options.matches && !options.matches(bytes)) continue;
         const key = bytes.toString("utf8");
         if (!Buffer.from(key, "utf8").equals(bytes)) {
-          if (options.skipBinaryKeys) continue;
+          if (options.skipBinaryKeys) {
+            options.onBinaryKey?.();
+            continue;
+          }
           throw new Error(
             "Redis keyspace contains a non-UTF-8 key. The table viewer cannot safely display or edit binary keys. Use a binary-safe Redis client or narrow the keyspace.",
           );
         }
+        if (options.stopAfterBatch && keys.size < limit && !keys.has(key)) {
+          added.push(key);
+        }
         keys.add(key);
       }
+      return added.length > 0 && (await options.stopAfterBatch?.(added));
     };
     do {
-      await scanBatch();
+      if (await scanBatch()) break;
     } while (
       cursor !== "0" &&
       (failOnTruncation ? keys.size <= limit : keys.size < limit)
     );
     if (failOnTruncation && keys.size > limit) {
-      throw new Error(
-        failOnTruncation === "filtering"
-          ? `Redis filtering and non-key sorting read at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix, or clear filters and non-key sorting to page through all keys.`
-          : `Redis key paging reads at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix before continuing or exporting.`,
+      throw markRequestRefusal(
+        new Error(
+          failOnTruncation === "filtering"
+            ? `Redis filtering and non-key sorting read at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix, or clear filters and non-key sorting to page through all keys. eq or in on key (up to ${REDIS_READ_BUDGET.maxValueReads} values) reads those keys directly, without this limit.`
+            : `Redis key paging reads at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix before continuing or exporting. eq or in on key (up to ${REDIS_READ_BUDGET.maxValueReads} values) reads those keys directly, without this limit.`,
+        ),
       );
     }
     if (

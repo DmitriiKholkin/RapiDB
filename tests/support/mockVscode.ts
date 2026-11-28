@@ -64,8 +64,133 @@ export interface MockVscodeState {
   writeClipboard: ReturnType<typeof vi.fn>;
   createWebviewPanel: ReturnType<typeof vi.fn>;
   registerWebviewPanelSerializer: ReturnType<typeof vi.fn>;
+  registerTextDocumentContentProvider: ReturnType<typeof vi.fn>;
+  openTextDocument: ReturnType<typeof vi.fn>;
+  setTextDocumentLanguage: ReturnType<typeof vi.fn>;
+  showTextDocument: ReturnType<typeof vi.fn>;
+  createQuickPick: ReturnType<typeof vi.fn>;
+  closeTabs: ReturnType<typeof vi.fn>;
   panels: MockWebviewPanel[];
   treeViews: MockTreeView[];
+  quickPicks: MockQuickPick[];
+  /**
+   * Editor tabs opened through showTextDocument and not closed since. A tab
+   * with `hidden` set is open but shown in no editor group.
+   */
+  tabs: { input: unknown; hidden?: boolean; isActive?: boolean }[];
+  extraVisibleTextDocuments: MockUri[];
+  /** Tells listeners of tabGroups.onDidChangeTabs that the tabs changed. */
+  fireTabsChanged(): void;
+}
+
+export interface MockQuickPickItem {
+  label: string;
+  description?: string;
+  alwaysShow?: boolean;
+}
+
+export interface MockQuickPick {
+  title?: string;
+  placeholder?: string;
+  ignoreFocusOut: boolean;
+  value: string;
+  items: MockQuickPickItem[];
+  activeItems: MockQuickPickItem[];
+  selectedItems: MockQuickPickItem[];
+  visible: boolean;
+  disposed: boolean;
+  show(): void;
+  hide(): void;
+  dispose(): void;
+  onDidAccept(listener: () => void): { dispose(): void };
+  onDidHide(listener: () => void): { dispose(): void };
+  onDidChangeValue(listener: (value: string) => void): { dispose(): void };
+  onDidChangeActive(listener: (items: readonly MockQuickPickItem[]) => void): {
+    dispose(): void;
+  };
+  /** As the user does: moves to an item. */
+  activate(item: MockQuickPickItem): void;
+  /**
+   * As the user does: types in the filter. As in VS Code, the first item
+   * whose label contains the text becomes active.
+   */
+  type(text: string): void;
+  /** As the user does: presses Enter, or clicks the active item. */
+  accept(): void;
+}
+
+export interface MockUri {
+  scheme: string;
+  path: string;
+  toString(): string;
+}
+
+interface MockTextDocumentContentProvider {
+  provideTextDocumentContent(uri: MockUri): string | Promise<string>;
+}
+
+class MockTabInputText {
+  constructor(readonly uri: MockUri) {}
+}
+
+export class MockTabInputTextDiff {
+  constructor(
+    readonly original: MockUri,
+    readonly modified: MockUri,
+  ) {}
+}
+
+function createMockQuickPick(): MockQuickPick {
+  const accept = new MockEventEmitter<void>();
+  const hide = new MockEventEmitter<void>();
+  const changeValue = new MockEventEmitter<string>();
+  const changeActive = new MockEventEmitter<readonly MockQuickPickItem[]>();
+  const pick: MockQuickPick = {
+    ignoreFocusOut: false,
+    value: "",
+    items: [],
+    activeItems: [],
+    selectedItems: [],
+    visible: false,
+    disposed: false,
+    show() {
+      pick.visible = true;
+    },
+    hide() {
+      if (!pick.visible) return;
+      pick.visible = false;
+      hide.fire();
+    },
+    dispose() {
+      pick.hide();
+      pick.disposed = true;
+      accept.dispose();
+      hide.dispose();
+      changeValue.dispose();
+      changeActive.dispose();
+    },
+    onDidAccept: (listener) => accept.event(listener),
+    onDidHide: (listener) => hide.event(listener),
+    onDidChangeValue: (listener) => changeValue.event(listener),
+    onDidChangeActive: (listener) => changeActive.event(listener),
+    activate(item) {
+      pick.activeItems = [item];
+      changeActive.fire(pick.activeItems);
+    },
+    type(text) {
+      pick.value += text;
+      const match = pick.items.find((item) =>
+        item.label.toLowerCase().includes(pick.value.toLowerCase()),
+      );
+      if (match) pick.activate(match);
+      changeValue.fire(pick.value);
+    },
+    accept() {
+      pick.selectedItems = pick.activeItems;
+      accept.fire();
+    },
+  };
+  return pick;
 }
 
 function createMockWebview(): MockWebview {
@@ -118,6 +243,11 @@ export function createMockVscodeModule(): {
 } {
   const panels: MockWebviewPanel[] = [];
   const treeViews: MockTreeView[] = [];
+  const contentProviders = new Map<string, MockTextDocumentContentProvider>();
+  const quickPicks: MockQuickPick[] = [];
+  const tabs: MockVscodeState["tabs"] = [];
+  const extraVisibleTextDocuments: MockUri[] = [];
+  const tabsChanged = new MockEventEmitter<void>();
 
   const state: MockVscodeState = {
     registerCommand: vi.fn(
@@ -192,8 +322,60 @@ export function createMockVscodeModule(): {
       return panel;
     }),
     registerWebviewPanelSerializer: vi.fn(() => ({ dispose: vi.fn() })),
+    registerTextDocumentContentProvider: vi.fn(
+      (scheme: string, provider: MockTextDocumentContentProvider) => {
+        contentProviders.set(scheme, provider);
+        return {
+          dispose: vi.fn(() => {
+            if (contentProviders.get(scheme) === provider) {
+              contentProviders.delete(scheme);
+            }
+          }),
+        };
+      },
+    ),
+    // Documents of a registered scheme are read-only in VS Code.
+    openTextDocument: vi.fn(async (uri: MockUri) => {
+      const provider = contentProviders.get(uri.scheme);
+      if (!provider) throw new Error(`no content provider for ${uri.scheme}`);
+      const text = await provider.provideTextDocumentContent(uri);
+      return { uri, languageId: "plaintext", getText: () => text };
+    }),
+    setTextDocumentLanguage: vi.fn(
+      async (document: object, languageId: string) => ({
+        ...document,
+        languageId,
+      }),
+    ),
+    showTextDocument: vi.fn(async (document: { uri?: MockUri }) => {
+      if (document?.uri) {
+        tabs.push({
+          input: new MockTabInputText(document.uri),
+          isActive: true,
+        });
+        tabsChanged.fire();
+      }
+      return document;
+    }),
+    createQuickPick: vi.fn(() => {
+      const pick = createMockQuickPick();
+      quickPicks.push(pick);
+      return pick;
+    }),
+    closeTabs: vi.fn(async (closing: { input: unknown }[]) => {
+      for (const tab of closing) {
+        const index = tabs.indexOf(tab);
+        if (index >= 0) tabs.splice(index, 1);
+      }
+      tabsChanged.fire();
+      return true;
+    }),
     panels,
     treeViews,
+    quickPicks,
+    tabs,
+    extraVisibleTextDocuments,
+    fireTabsChanged: () => tabsChanged.fire(),
   };
 
   return {
@@ -201,7 +383,7 @@ export function createMockVscodeModule(): {
       EventEmitter: MockEventEmitter,
       ProgressLocation: { Window: 10, Notification: 15 },
       ExtensionMode: { Production: 1, Development: 2, Test: 3 },
-      ViewColumn: { One: 1 },
+      ViewColumn: { One: 1, Beside: -2 },
       ConfigurationTarget: { Global: 1 },
       window: {
         createTreeView: state.createTreeView,
@@ -212,6 +394,30 @@ export function createMockVscodeModule(): {
         showWarningMessage: state.showWarningMessage,
         showErrorMessage: state.showErrorMessage,
         withProgress: state.withProgress,
+        showTextDocument: state.showTextDocument,
+        createQuickPick: state.createQuickPick,
+        tabGroups: {
+          get all() {
+            return [{ tabs: [...tabs] }];
+          },
+          close: state.closeTabs,
+          onDidChangeTabs: tabsChanged.event,
+        },
+        get visibleTextEditors() {
+          return [
+            ...tabs.flatMap((tab) =>
+              tab.input instanceof MockTabInputText && !tab.hidden
+                ? [{ document: { uri: tab.input.uri } }]
+                : [],
+            ),
+            ...extraVisibleTextDocuments.map((uri) => ({ document: { uri } })),
+          ];
+        },
+      },
+      TabInputText: MockTabInputText,
+      TabInputTextDiff: MockTabInputTextDiff,
+      languages: {
+        setTextDocumentLanguage: state.setTextDocumentLanguage,
       },
       commands: {
         registerCommand: state.registerCommand,
@@ -222,9 +428,28 @@ export function createMockVscodeModule(): {
         },
       },
       workspace: {
-        onDidChangeConfiguration: vi.fn(),
+        isTrusted: true,
+        onDidChangeConfiguration: vi.fn(() => ({ dispose: vi.fn() })),
+        onDidGrantWorkspaceTrust: vi.fn(() => ({ dispose: vi.fn() })),
         getConfiguration: state.getConfiguration,
+        registerTextDocumentContentProvider:
+          state.registerTextDocumentContentProvider,
+        openTextDocument: state.openTextDocument,
       },
+      Uri: {
+        from: ({
+          scheme,
+          path,
+        }: {
+          scheme: string;
+          path: string;
+        }): MockUri => ({
+          scheme,
+          path,
+          toString: () => `${scheme}:${path}`,
+        }),
+      },
+      lm: undefined,
       ThemeIcon: class ThemeIcon {
         constructor(
           readonly id: string,

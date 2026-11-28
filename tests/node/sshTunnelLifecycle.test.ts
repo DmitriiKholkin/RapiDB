@@ -367,7 +367,11 @@ describe("ConnectionManager SSH tunnel lifecycle", () => {
       await vi.waitFor(() =>
         expect(manager.getDriver(config.id)).toBeUndefined(),
       );
-      expect(driverInstances[0].disconnectCalls).toBe(1);
+      // The driver is taken out of use at once and closed a moment later:
+      // other holders of handles on the database are asked to let go first.
+      await vi.waitFor(() =>
+        expect(driverInstances[0].disconnectCalls).toBe(1),
+      );
       await vi.waitFor(() => expect(runtime.dispose).toHaveBeenCalledOnce());
     } finally {
       await manager.dispose();

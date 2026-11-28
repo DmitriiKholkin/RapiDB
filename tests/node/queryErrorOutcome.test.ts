@@ -11,10 +11,12 @@ import {
   TransactionInProgressException,
 } from "@aws-sdk/client-dynamodb";
 import { errors } from "@elastic/elasticsearch";
+import { Int32, MongoServerError } from "mongodb";
 import { describe, expect, it } from "vitest";
 import {
   isServerReportedQueryError,
   markQueryNotSent,
+  mongoErrorCode,
 } from "../../src/extension/dbDrivers/queryErrorOutcome";
 
 const metadata = (httpStatusCode: number, attempts = 1) => ({
@@ -269,6 +271,57 @@ describe("Elasticsearch query error outcomes", () => {
     ],
   ] as const)("classifies %s as known: %s", (_label, make, known) => {
     expect(isServerReportedQueryError(make())).toBe(known);
+  });
+});
+
+describe("MongoDB query error outcomes", () => {
+  const serverError = (code: unknown, codeName: string) =>
+    new MongoServerError({ errmsg: codeName, code, codeName });
+  // An interruption, a time limit, a shutdown or a step-down: the operation
+  // may or may not have finished.
+  const unknownOutcome: Array<[number, string]> = [
+    [50, "MaxTimeMSExpired"],
+    [262, "ExceededTimeLimit"],
+    [11601, "Interrupted"],
+    [11600, "InterruptedAtShutdown"],
+    [11602, "InterruptedDueToReplStateChange"],
+    [91, "ShutdownInProgress"],
+    [189, "PrimarySteppedDown"],
+    [10107, "NotWritablePrimary"],
+    [13435, "NotPrimaryNoSecondaryOk"],
+  ];
+
+  it.each(
+    unknownOutcome,
+  )("leaves the outcome of code %i (%s) open", (code, codeName) => {
+    expect(isServerReportedQueryError(serverError(code, codeName))).toBe(false);
+  });
+
+  // find, aggregate and runCommand read with BSON options that keep every
+  // value as the server sent it, and the error reply with them: the code of
+  // such an error is an Int32 object, as observed against a live server for
+  // db.runCommand({ find: …, maxTimeMS: … }).
+  it.each(
+    unknownOutcome,
+  )("leaves it open as well when code %i (%s) arrives undecoded", (code, codeName) => {
+    expect(
+      isServerReportedQueryError(serverError(new Int32(code), codeName)),
+    ).toBe(false);
+  });
+
+  it("takes a request error as reported, however its code is carried", () => {
+    expect(isServerReportedQueryError(serverError(2, "BadValue"))).toBe(true);
+    expect(
+      isServerReportedQueryError(serverError(new Int32(2), "BadValue")),
+    ).toBe(true);
+  });
+
+  it("reads a code that is a number or an Int32, and nothing else", () => {
+    expect(mongoErrorCode(serverError(50, "x"))).toBe(50);
+    expect(mongoErrorCode(serverError(new Int32(50), "x"))).toBe(50);
+    expect(mongoErrorCode(serverError("50", "x"))).toBeUndefined();
+    expect(mongoErrorCode(serverError({ value: 50 }, "x"))).toBeUndefined();
+    expect(mongoErrorCode(serverError(undefined, "x"))).toBeUndefined();
   });
 });
 

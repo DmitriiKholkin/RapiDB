@@ -126,9 +126,8 @@ describe("MongoDB Table Viewer literal field edit safety", () => {
     });
     if (clientFallback)
       Object.assign(s.driver, {
-        buildMongoFilterCriteria: () => {
-          throw new Error("untranslatable filter");
-        },
+        // No server criteria: the page filters in the extension.
+        buildMongoFilterCriteria: () => undefined,
       });
     const page = await s.driver.readTablePage({
       database: "db",

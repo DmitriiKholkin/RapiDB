@@ -22,7 +22,10 @@ import {
   preserveTrustedSshFingerprint,
 } from "../connectionEditState";
 import type { ConnectionConfig, ConnectionManager } from "../connectionManager";
-import { readConnectionSecret } from "../connectionManagerStore";
+import {
+  readConnectionSecret,
+  willCreateConnectionsInUserSettings,
+} from "../connectionManagerStore";
 import {
   assertConnectionSecretBinding,
   connectionSecretTarget,
@@ -210,9 +213,7 @@ function sanitizeExistingForForm(
     uri,
     endpoint,
     awsEndpoint,
-    ...rest
   } = existing;
-  delete rest.secretStorageProfile;
   const existingRedisUri =
     existing.type === "redis"
       ? getExistingRedisUri(existing, storedSecrets)
@@ -228,10 +229,13 @@ function sanitizeExistingForForm(
       storedSecrets.awsSecretAccessKey ?? _awsSecretAccessKey,
     ) !== undefined;
   const tls =
-    rest.tls !== undefined
+    existing.tls !== undefined
       ? {
-          ...rest.tls,
-          keyPassphrase: undefined,
+          mode: existing.tls.mode,
+          caFilePath: existing.tls.caFilePath,
+          certFilePath: existing.tls.certFilePath,
+          keyFilePath: existing.tls.keyFilePath,
+          serverNameOverride: existing.tls.serverNameOverride,
         }
       : undefined;
 
@@ -247,7 +251,34 @@ function sanitizeExistingForForm(
     : undefined;
 
   return {
-    ...rest,
+    id: existing.id,
+    name: existing.name,
+    type: existing.type,
+    readOnly: existing.readOnly,
+    mcpAccess: existing.mcpAccess,
+    host: existing.host,
+    port: existing.port,
+    database: existing.database,
+    username: existing.username,
+    filePath: existing.filePath,
+    folder: existing.folder,
+    serviceName: existing.serviceName,
+    replicaSet: existing.replicaSet,
+    directConnection: existing.directConnection,
+    awsCredentialMode: existing.awsCredentialMode,
+    awsProfile: existing.awsProfile,
+    cloudId: existing.cloudId,
+    mongoUriHasCredentials: existing.mongoUriHasCredentials,
+    mongoScheme: existing.mongoScheme,
+    mongoConnectionMode: existing.mongoConnectionMode,
+    mongoAuthMethod: existing.mongoAuthMethod,
+    authMechanism: existing.authMechanism,
+    authSource: existing.authSource,
+    awsRegion: existing.awsRegion,
+    awsSessionTokenRequired: existing.awsSessionTokenRequired,
+    awsStsEndpoint: sanitizeCredentialBearingUri(existing.awsStsEndpoint),
+    useSecretStorage: existing.useSecretStorage,
+    color: existing.color,
     ...(existing.type === "dynamodb"
       ? {
           awsCredentialMode: resolveAwsCredentialMode({
@@ -416,7 +447,7 @@ export class ConnectionFormPanel {
     panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     connectionManager: ConnectionManager,
-    existing?: ConnectionConfig,
+    existing?: ConnectionFormExistingState,
     private readonly savePrecondition: ConnectionSavePrecondition = {
       kind: "create",
     },
@@ -1304,8 +1335,14 @@ export class ConnectionFormPanel {
 
   private buildHtml(
     context: vscode.ExtensionContext,
-    existing?: ConnectionConfig,
+    existing?: ConnectionFormExistingState,
   ): string {
+    const source = this.connectionManager.getConnectionsSource?.();
+    const canOfferMcpAccess =
+      source === "user" ||
+      (!existing &&
+        source === "unknown" &&
+        willCreateConnectionsInUserSettings());
     return createWebviewShell({
       context,
       webview: this.panel.webview,
@@ -1313,6 +1350,7 @@ export class ConnectionFormPanel {
       initialState: {
         view: "connection",
         existing: existing ?? null,
+        ...(canOfferMcpAccess ? {} : { mcpAccessUnavailable: true }),
         panelRetentionMode: CONNECTION_FORM_RETENTION_MODE,
       },
       includeMediaRoot: true,

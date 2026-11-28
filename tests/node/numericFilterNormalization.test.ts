@@ -383,7 +383,7 @@ describe("numeric filter normalization", () => {
     expect(() =>
       postgresDriver.normalizeFilterValue(moneyColumn, "in", "$1,234.56, nope"),
     ).toThrow(
-      "[RapiDB Filter] Column col_money expects comma-separated numbers.",
+      '[RapiDB Filter] Column col_money cannot compare "nope" with in: it expects comma-separated numbers.',
     );
   });
 

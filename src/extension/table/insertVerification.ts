@@ -135,6 +135,10 @@ export function prepareInsertVerification(
   }
   const keyBinds = keys.map((column, index) => {
     const name = driver.quoteIdentifier(column.name);
+    const domainEnum = column.postgresDomainEnumBase
+      ? driver.buildPrimaryKeyComparison?.(column, keyValues[index], index + 1)
+      : null;
+    if (domainEnum) return { ...domainEnum, comparison: domainEnum.sql };
     const mysqlKey =
       backend === "mysql" && !captureKeys && keyValues[index] !== null;
     const written = mysqlKey
@@ -206,7 +210,8 @@ export function prepareInsertVerification(
         if (!captureKeys) return keyBinds[index].comparison;
         if (
           (backend === "pg" &&
-            (column.postgresArrayPrimaryKey ||
+            (column.postgresDomainEnumBase ||
+              column.postgresArrayPrimaryKey ||
               column.postgresIntervalPrimaryKey)) ||
           (backend === "mysql" && driver.buildTablePrimaryKeyExpr?.(column))
         ) {

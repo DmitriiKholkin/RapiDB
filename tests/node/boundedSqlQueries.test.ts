@@ -83,7 +83,9 @@ describe("driver-owned result budgets", () => {
       },
     );
     expect(result.error).toBeUndefined();
-    expect(result.affectedRows).toBe(2);
+    // The script commits itself: its count is not reported (see below).
+    expect(result.affectedRows).toBeUndefined();
+    expect(result.affectedRowsWithheld).toBe("transaction-control");
     expect(result.resultSets?.[0]).toMatchObject({
       rows: [{ __col_0: "ok" }],
       rowCount: 2,
@@ -96,6 +98,56 @@ describe("driver-owned result budgets", () => {
     expect(client.release).toHaveBeenCalledExactlyOnceWith();
   });
 
+  it.each([
+    ["an explicit ROLLBACK", ["BEGIN", "INSERT 0 1", "ROLLBACK"]],
+    ["ROLLBACK TO a savepoint", ["SAVEPOINT", "INSERT 0 1", "ROLLBACK"]],
+    ["a DO block", ["INSERT 0 1", "DO"]],
+    ["a CALL", ["UPDATE 3", "CALL"]],
+    ["START TRANSACTION and END", ["START TRANSACTION", "DELETE 2", "COMMIT"]],
+  ])("PG reports no row count for a script with %s", async (_label, tags) => {
+    const { driver } = postgresHarness((query) => {
+      for (const text of tags) query.handleCommandComplete({ text }, {});
+      query.handleReadyForQuery({});
+    });
+
+    const result = await driver.query("script", undefined, { hardCap: 10 });
+
+    expect(result.error).toBeUndefined();
+    expect(result.affectedRows).toBeUndefined();
+    expect(result).toMatchObject({
+      affectedRowsUnknown: true,
+      affectedRowsWithheld: "transaction-control",
+    });
+  });
+
+  it("PG counts the rows of a script without transaction control", async () => {
+    const { driver } = postgresHarness((query) => {
+      query.handleCommandComplete({ text: "INSERT 0 1" }, {});
+      query.handleCommandComplete({ text: "UPDATE 2" }, {});
+      query.handleReadyForQuery({});
+    });
+
+    const result = await driver.query("script", undefined, { hardCap: 10 });
+
+    expect(result.affectedRows).toBe(3);
+    expect(result).not.toHaveProperty("affectedRowsWithheld");
+  });
+
+  it("PG resets the session after a statement that asks for a session of its own", async () => {
+    const { driver, client } = postgresHarness((query) => {
+      query.handleCommandComplete({ text: "SET" }, {});
+      query.handleReadyForQuery({});
+    });
+    Reflect.set(client, "getTransactionStatus", () => "I");
+
+    await driver.query("SET search_path = elsewhere", undefined, {
+      ownSession: true,
+      hardCap: 10,
+    });
+
+    expect(client.query).toHaveBeenCalledWith("DISCARD ALL");
+  });
+
   it("PG discards the client after a local read timeout while draining a size-truncated result", async () => {
     const { driver, client } = postgresHarness((query) => {
       query.handleRowDescription({
@@ -105,17 +157,12 @@ describe("driver-owned result budgets", () => {
       query.handleDataRow({ fields: ["x".repeat(128 * 1024)] });
       query.handleError(new Error("Query read timeout"), {});
     });
-    const result = await driver.query("SELECT id FROM items", undefined, {
-      requestToken: 22,
-      hardCap: 10,
-    });
-    expect(result.error).toContain("may have committed");
-    expect(result.resultSets?.[0]).toMatchObject({
-      rows: [{ __col_0: "ok" }],
-      rowCount: 2,
-      partial: true,
-      truncatedBySize: true,
-    });
+    await expect(
+      driver.query("SELECT id FROM items", undefined, {
+        requestToken: 22,
+        hardCap: 10,
+      }),
+    ).rejects.toThrow("Query read timeout");
     expect(client.query).toHaveBeenCalledOnce();
     expect(client.release).toHaveBeenCalledExactlyOnceWith(true);
   });
@@ -953,6 +1000,37 @@ describe("driver-owned result budgets", () => {
     expect(drained).toBe(true);
     expect(request.cancel).not.toHaveBeenCalled();
     expect(request.eventNames()).toEqual([]);
+  });
+
+  it("MSSQL reports a DML completion after an error in the current batch without sending the next GO batch", async () => {
+    const [first, next] = [new Request(), new Request()];
+    let tokens!: ReturnType<typeof mssqlCompletionTokenHarness>;
+    const driver = mssqlHarness([first, next], (connection) => {
+      tokens = mssqlCompletionTokenHarness(connection, first);
+    });
+    const rejection = Object.assign(new Error("duplicate key"), {
+      name: "RequestError",
+      code: "EREQUEST",
+      number: 2627,
+      class: 14,
+    });
+    first.query.mockImplementation(async () => {
+      first.emit("error", rejection);
+      await tokens.complete(0xc3, 1);
+      throw rejection;
+    });
+    const result = await driver.query(
+      "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)\nGO\nINSERT INTO t VALUES (3)",
+      undefined,
+      { ownSession: true, hardCap: 10 },
+    );
+    expect(result.writeReport).toMatchObject({
+      status: "partial",
+      summary: expect.stringMatching(
+        /submitted batch 1 of 2\. Statements of the script changed data that no rollback undid \(outside a transaction, or in one that was committed\), and that stays\. Later GO batches were not submitted/,
+      ),
+    });
+    expect(next.batch).not.toHaveBeenCalled();
   });
 
   it("MSSQL explicit cancellation still terminates a bounded draining request", async () => {

@@ -75,6 +75,7 @@ import {
   type DynamoDBTarget,
   DynamoDBTargetChangedError,
 } from "./dynamodbTarget";
+import { assertFilterBetweenOrder } from "./filterOperands";
 import { getMetadataContext } from "./metadataCancellation";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
@@ -88,8 +89,11 @@ import {
 } from "./nosqlUtils";
 import {
   isServerReportedQueryError,
+  markQueryNoEffect,
   markQueryNotSent,
+  withReportedQueryError,
 } from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
 import { throwIfQueryCancelled } from "./timeout";
 import type {
   ColumnMeta,
@@ -154,6 +158,114 @@ const DYNAMODB_CREATE_TABLE_REQUEST_FIELDS = [
   "WarmThroughput",
 ] as const;
 
+// The members of each request in the DynamoDB API. The SDK sends only
+// these and drops any other without a word: RapiDB refuses them instead.
+const DYNAMODB_REQUEST_MEMBERS: Record<
+  DynamoDbNativeOperationName,
+  readonly string[]
+> = {
+  PutItem: [
+    "TableName",
+    "Item",
+    "ConditionExpression",
+    "ConditionalOperator",
+    "Expected",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "ReturnConsumedCapacity",
+    "ReturnItemCollectionMetrics",
+    "ReturnValues",
+    "ReturnValuesOnConditionCheckFailure",
+  ],
+  UpdateItem: [
+    "TableName",
+    "Key",
+    "UpdateExpression",
+    "AttributeUpdates",
+    "ConditionExpression",
+    "ConditionalOperator",
+    "Expected",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "ReturnConsumedCapacity",
+    "ReturnItemCollectionMetrics",
+    "ReturnValues",
+    "ReturnValuesOnConditionCheckFailure",
+  ],
+  DeleteItem: [
+    "TableName",
+    "Key",
+    "ConditionExpression",
+    "ConditionalOperator",
+    "Expected",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "ReturnConsumedCapacity",
+    "ReturnItemCollectionMetrics",
+    "ReturnValues",
+    "ReturnValuesOnConditionCheckFailure",
+  ],
+  GetItem: [
+    "TableName",
+    "Key",
+    "AttributesToGet",
+    "ConsistentRead",
+    "ExpressionAttributeNames",
+    "ProjectionExpression",
+    "ReturnConsumedCapacity",
+  ],
+  Query: [
+    "TableName",
+    "IndexName",
+    "KeyConditionExpression",
+    "KeyConditions",
+    "FilterExpression",
+    "QueryFilter",
+    "ConditionalOperator",
+    "ProjectionExpression",
+    "AttributesToGet",
+    "Select",
+    "ConsistentRead",
+    "ScanIndexForward",
+    "Limit",
+    "ExclusiveStartKey",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "ReturnConsumedCapacity",
+  ],
+  Scan: [
+    "TableName",
+    "IndexName",
+    "FilterExpression",
+    "ScanFilter",
+    "ConditionalOperator",
+    "ProjectionExpression",
+    "AttributesToGet",
+    "Select",
+    "ConsistentRead",
+    "Limit",
+    "ExclusiveStartKey",
+    "Segment",
+    "TotalSegments",
+    "ExpressionAttributeNames",
+    "ExpressionAttributeValues",
+    "ReturnConsumedCapacity",
+  ],
+  BatchGetItem: ["RequestItems", "ReturnConsumedCapacity"],
+  BatchWriteItem: [
+    "RequestItems",
+    "ReturnConsumedCapacity",
+    "ReturnItemCollectionMetrics",
+  ],
+  TransactGetItems: ["TransactItems", "ReturnConsumedCapacity"],
+  TransactWriteItems: [
+    "TransactItems",
+    "ClientRequestToken",
+    "ReturnConsumedCapacity",
+    "ReturnItemCollectionMetrics",
+  ],
+};
+
 import { resolveFilterOperators } from "./types";
 
 const DYNAMODB_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -181,6 +293,18 @@ const DYNAMODB_ESCAPED_NATIVE_CELL_TEXT_PATTERN =
   /^\\+DynamoDB native value \(nested sets\/binary\): /;
 const DYNAMODB_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const DYNAMODB_TABLE_FILTER_ERROR_PREFIX = "Invalid DynamoDB table filter:";
+export const DYNAMODB_KEY_REQUEST_RULE =
+  'A body of only TableName and Key, such as {"TableName":"T","Key":{"PK":{"S":"a"}}}, is a GetItem in run_query and the Query Editor and a DeleteItem in execute_write; a Key with ReturnValues, ConditionExpression or Expected is always a DeleteItem.';
+function isBareDynamoKeyRequest(input: Record<string, unknown>): boolean {
+  const keys = Object.keys(input);
+  return (
+    keys.length === 2 && keys.includes("TableName") && keys.includes("Key")
+  );
+}
+// The IN comparator of a condition expression takes at most 100 operands.
+const DYNAMODB_MAX_IN_OPERANDS = 100;
+// No expression string may be longer than 4 KB.
+const DYNAMODB_MAX_EXPRESSION_BYTES = 4096;
 const DYNAMODB_READ_MAX_ATTEMPTS = 8;
 const DYNAMODB_READ_RETRY_BASE_DELAY_MS = 50;
 const DYNAMODB_READ_RETRY_MAX_DELAY_MS = 600;
@@ -367,7 +491,13 @@ type QueryDispatchResult = {
   rows: Record<string, unknown>[];
   responseMetadata?: Record<string, unknown>;
   affectedRows?: number;
+  /** BatchWriteItem: the requests sent, and those DynamoDB left unprocessed. */
+  batchWrites?: { requested: number; unprocessed: unknown[] };
 };
+
+// Keys of unprocessed BatchWriteItem requests listed in a write report; the
+// count covers all of them.
+const DYNAMODB_REPORTED_UNPROCESSED_KEYS = 20;
 
 type DynamoReadContext = Pick<DriverTablePageRequest, "signal" | "deadline">;
 
@@ -1012,7 +1142,10 @@ export class DynamoDBDriver implements IDBDriver {
     let preparedInputs: Record<string, unknown>[];
     try {
       const inputs = parseDynamoDbNativeQueryInputs(queryText);
-      operation = this.resolveNativeOperation(inputs);
+      operation = this.resolveNativeOperation(
+        inputs,
+        options?.nativeWriteIntent === true,
+      );
       preparedInputs = inputs.map((input) => this.requireInputRecord(input));
     } catch (error: unknown) {
       throw markQueryNotSent(error);
@@ -1025,6 +1158,13 @@ export class DynamoDBDriver implements IDBDriver {
     let affectedRowsUnknown = false;
     let partialError: string | undefined;
     let serverReportedError = false;
+    let batchRequested = 0;
+    let failedRequest: number | undefined;
+    let scriptError: unknown;
+    const unprocessed: Record<string, unknown>[] = [];
+    const batchReports: NonNullable<
+      NonNullable<QueryResult["writeReport"]>["statements"]
+    > = [];
 
     const isMutation = !READ_ONLY_DYNAMODB_OPERATIONS.has(operation);
     const total = preparedInputs.length;
@@ -1045,12 +1185,22 @@ export class DynamoDBDriver implements IDBDriver {
         result = await this.dispatchNativeCommand(operation, input, options);
       } catch (error: unknown) {
         if (index === 0 || !isMutation) {
+          // DynamoDB applies each request whole or rejects it, and nothing
+          // before it wrote.
+          if (!options?.signal?.aborted && isServerReportedQueryError(error)) {
+            markQueryNoEffect(
+              error,
+              "DynamoDB rejected the request as a whole.",
+            );
+          }
           throw error;
         }
+        scriptError = error;
         const message = error instanceof Error ? error.message : String(error);
         const request = `request ${index + 1} of ${total}`;
         serverReportedError =
           !options?.signal?.aborted && isServerReportedQueryError(error);
+        failedRequest = index + 1;
         partialError = options?.signal?.aborted
           ? `DynamoDB ${operation} script was cancelled during ${request} after ${completedText(index)}. The outcome of ${request} is unknown and the remaining requests were not sent.`
           : this.isConditionalCheckFailure(error) ||
@@ -1062,8 +1212,35 @@ export class DynamoDBDriver implements IDBDriver {
         break;
       }
       rawRows.push(...result.rows);
+      if (result.batchWrites) {
+        const { requested, unprocessed: pending } = result.batchWrites;
+        batchRequested += requested;
+        unprocessed.push(
+          ...pending.map((entry) => ({
+            ...(entry as Record<string, unknown>),
+            statement: index + 1,
+          })),
+        );
+        batchReports.push({
+          statement: index + 1,
+          status:
+            pending.length === 0
+              ? "applied"
+              : pending.length === requested
+                ? "failed"
+                : "partial",
+          counts: {
+            writeRequests: requested,
+            processedWriteRequests: requested - pending.length,
+            unprocessedWriteRequests: pending.length,
+          },
+        });
+      }
       if (result.responseMetadata) {
-        responseMetadata.push(result.responseMetadata);
+        responseMetadata.push({
+          ...result.responseMetadata,
+          ...(!isMutation && total > 1 ? { request: index + 1 } : {}),
+        });
       }
       if (result.affectedRows !== undefined) {
         sawMutation = true;
@@ -1086,6 +1263,37 @@ export class DynamoDBDriver implements IDBDriver {
       partialError = `${partialError} Completed responses also reported: ${unprocessedWarnings.join(" ")}`;
     }
 
+    const processed = batchRequested - unprocessed.length;
+    const writeReport: QueryResult["writeReport"] =
+      batchReports.length > 0 &&
+      (partialError !== undefined || unprocessed.length > 0)
+        ? {
+            status:
+              failedRequest !== undefined
+                ? "unknown"
+                : processed > 0
+                  ? "partial"
+                  : "failed",
+            summary: `${failedRequest !== undefined ? `DynamoDB request ${failedRequest} of ${total} failed; the overall outcome is unknown. Later requests were not sent. ` : partialError !== undefined ? "The remaining requests were not sent. " : ""}DynamoDB did not process ${unprocessed.length} of the ${batchRequested} write request(s) in the replies it returned: they were not applied. It processed the other ${processed}; a processed DeleteRequest does not say whether an item existed.`,
+            counts: {
+              writeRequests: batchRequested,
+              processedWriteRequests: processed,
+              unprocessedWriteRequests: unprocessed.length,
+            },
+            statements:
+              failedRequest === undefined
+                ? batchReports
+                : [
+                    ...batchReports,
+                    { statement: failedRequest, status: "unknown" },
+                  ],
+            unprocessed: unprocessed.slice(
+              0,
+              DYNAMODB_REPORTED_UNPROCESSED_KEYS,
+            ),
+          }
+        : undefined;
+
     const columns = inferColumnsFromRows(rawRows, "id").map(
       (column) => column.name,
     );
@@ -1095,7 +1303,7 @@ export class DynamoDBDriver implements IDBDriver {
       ),
     );
 
-    return {
+    const queryResult: QueryResult = {
       columns,
       columnMeta: columns.map((name) => ({
         category:
@@ -1130,7 +1338,12 @@ export class DynamoDBDriver implements IDBDriver {
       ...(partialError !== undefined && serverReportedError
         ? { serverReportedError: true }
         : {}),
+      ...(failedRequest !== undefined
+        ? { failedStatement: { number: failedRequest, of: total } }
+        : {}),
+      ...(writeReport ? { writeReport } : {}),
     };
+    return withReportedQueryError(queryResult, scriptError);
   }
 
   private decideReadOnlyQuery(queryText: string) {
@@ -1169,6 +1382,7 @@ export class DynamoDBDriver implements IDBDriver {
       describedColumns.map((column) => [column.name, column]),
     );
     const plan = this.buildReadPlan(request, schema, describedColumns);
+    this.validateNativeExpressionLimits(plan);
     const requiresMaterializedFiltering = this.requiresClientSideFiltering(
       request.filters,
       describedColumns,
@@ -1211,11 +1425,15 @@ export class DynamoDBDriver implements IDBDriver {
         plan,
         DYNAMODB_MAX_MATERIALIZED_ROWS,
         request,
+        true,
+        requiresMaterializedSort ? null : request.sort,
       );
       if (materialized.truncated) {
-        const reason = requiresMaterializedSort ? "sorting" : "filtering";
-        throw new Error(
-          `${reason[0]?.toUpperCase() ?? "F"}${reason.slice(1)} DynamoDB data with the current request requires materializing up to ${DYNAMODB_MAX_MATERIALIZED_ROWS} rows. Narrow the filters or sort by the key-compatible order instead.`,
+        const reason = requiresMaterializedSort ? "Sorting" : "Filtering";
+        throw markRequestRefusal(
+          new Error(
+            `${reason} DynamoDB data with the current request was refused: it would read more than ${DYNAMODB_MAX_MATERIALIZED_ROWS} candidate items into RapiDB. Narrow the filters or sort by the key-compatible order instead.`,
+          ),
         );
       }
 
@@ -1229,20 +1447,19 @@ export class DynamoDBDriver implements IDBDriver {
       );
       const sortedRows = applySort(
         filteredRows,
-        request.sort,
+        requiresMaterializedSort ? request.sort : null,
         describedColumns,
         this.rowValueCategory,
       );
+      const page = pageRows(sortedRows, request.page, request.pageSize);
       return {
         columns: this.resolveReadTablePageColumns(
           sortedRows.length > 0 ? materialized.rows : [],
           schema,
           describedColumns,
         ),
-        rows: pageRows(sortedRows, request.page, request.pageSize),
-        rowValueTypes: pageRows(sortedRows, request.page, request.pageSize).map(
-          (row) => this.getTableRowValueTypes(row),
-        ),
+        rows: page,
+        rowValueTypes: page.map((row) => this.getTableRowValueTypes(row)),
         totalCount: request.skipCount ? 0 : sortedRows.length,
         executionTimeMs: Math.round(performance.now() - startTime),
       };
@@ -1258,6 +1475,18 @@ export class DynamoDBDriver implements IDBDriver {
     const formattedRows = pageResult.rows.map((row) =>
       this.formatDynamoRowForDisplay(row),
     );
+    const count = request.skipCount
+      ? { totalCount: 0 }
+      : await this.countReadPlan(plan, request).catch((error: unknown) => {
+          throwIfReadCancelled(request);
+          if (error instanceof Error && error.name === "AbortError")
+            throw error;
+          return {
+            // A cached cursor is a position, not proof that earlier rows still exist.
+            totalCount: formattedRows.length,
+            totalCountIsLowerBound: true,
+          };
+        });
 
     return {
       columns: this.resolveReadTablePageColumns(
@@ -1269,9 +1498,7 @@ export class DynamoDBDriver implements IDBDriver {
       rowValueTypes: formattedRows.map((row) =>
         this.getTableRowValueTypes(row),
       ),
-      totalCount: request.skipCount
-        ? 0
-        : await this.countReadPlan(plan, request),
+      ...count,
       executionTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -2568,6 +2795,13 @@ export class DynamoDBDriver implements IDBDriver {
           return null;
         }
         const values = this.splitFilterList(filter.value);
+        if (values.length > DYNAMODB_MAX_IN_OPERANDS) {
+          throw markRequestRefusal(
+            new Error(
+              `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} lists ${values.length} values for in; DynamoDB accepts at most ${DYNAMODB_MAX_IN_OPERANDS}.`,
+            ),
+          );
+        }
         if (values.length === 0) {
           return null;
         }
@@ -2938,7 +3172,7 @@ export class DynamoDBDriver implements IDBDriver {
   private async countReadPlan(
     plan: DynamoReadPlan,
     context: DynamoReadContext,
-  ): Promise<number> {
+  ): Promise<{ totalCount: number; totalCountFromCache?: boolean }> {
     throwIfReadCancelled(context);
     if (plan.kind === "getItem") {
       const response = await this.retryRead(
@@ -2954,13 +3188,13 @@ export class DynamoDBDriver implements IDBDriver {
         context.deadline,
       );
       throwIfReadCancelled(context);
-      return response.Item ? 1 : 0;
+      return { totalCount: response.Item ? 1 : 0 };
     }
 
     const cacheKey = `${plan.requestSignature}::count`;
     const session = this.getCursorSession(cacheKey);
     if (session.totalCount !== undefined) {
-      return session.totalCount;
+      return { totalCount: session.totalCount, totalCountFromCache: true };
     }
 
     let totalCount = 0;
@@ -3007,13 +3241,17 @@ export class DynamoDBDriver implements IDBDriver {
     } while (cursor !== undefined);
 
     session.totalCount = totalCount;
-    return totalCount;
+    return { totalCount };
   }
 
   private async materializeReadPlanRows(
     plan: DynamoReadPlan,
     maxRows: number,
     context: DynamoReadContext = {},
+    // Call it truncated only once a matching item past maxRows turns up: a
+    // read can end with an empty page after exactly maxRows.
+    confirmTruncation = false,
+    sort: DriverSortConfig | null = null,
   ): Promise<MaterializedReadResult> {
     if (plan.kind === "getItem") {
       const response = await this.retryRead(
@@ -3044,7 +3282,7 @@ export class DynamoDBDriver implements IDBDriver {
         plan,
         cursor,
         Math.min(maxRows - rows.length, DYNAMODB_CURSOR_FETCH_LIMIT),
-        null,
+        sort,
         context,
         { cursorHistory },
       );
@@ -3055,6 +3293,40 @@ export class DynamoDBDriver implements IDBDriver {
         break;
       }
     } while (cursor !== undefined && rows.length < maxRows);
+    while (truncated && confirmTruncation && cursor !== undefined) {
+      const input = {
+        ...plan.baseInput,
+        Limit: plan.baseInput.FilterExpression
+          ? DYNAMODB_CURSOR_FETCH_LIMIT
+          : 1,
+        Select: "COUNT" as const,
+        ExclusiveStartKey: cursor,
+      };
+      const client = this.requireClient();
+      const options = context.signal
+        ? { abortSignal: context.signal }
+        : undefined;
+      const probe = await this.retryRead<
+        QueryCommandOutput | ScanCommandOutput
+      >(
+        () =>
+          plan.kind === "query"
+            ? client.send(
+                new QueryCommand({
+                  ...input,
+                  ScanIndexForward: this.resolveScanIndexForward(plan, sort),
+                }),
+                options,
+              )
+            : client.send(new ScanCommand(input), options),
+        context.signal,
+        context.deadline,
+      );
+      throwIfReadCancelled(context);
+      if ((probe.Count ?? 0) > 0) break;
+      cursor = this.trackReadCursor(probe.LastEvaluatedKey, cursorHistory);
+      truncated = cursor !== undefined;
+    }
 
     return { rows, truncated };
   }
@@ -3539,6 +3811,29 @@ export class DynamoDBDriver implements IDBDriver {
     }
   }
 
+  /**
+   * The action and the requests query() sends for this text, parsed and
+   * checked as query() does. Throws what query() throws for a text it
+   * refuses before sending.
+   */
+  static describeQueryRequests(
+    queryText: string,
+    options: { writeIntent?: boolean } = {},
+  ): {
+    operation: DynamoDbNativeOperationName;
+    inputs: Record<string, unknown>[];
+  } {
+    // Parsing uses no connection state.
+    const parser = Object.create(DynamoDBDriver.prototype) as DynamoDBDriver;
+    const inputs = parseDynamoDbNativeQueryInputs(queryText);
+    const operation = parser.resolveNativeOperation(
+      inputs,
+      options.writeIntent === true,
+    );
+    for (const input of inputs) parser.requireInputRecord(input);
+    return { operation, inputs };
+  }
+
   private requireInputRecord(input: unknown): Record<string, unknown> {
     if (input === undefined) {
       return {};
@@ -3551,10 +3846,11 @@ export class DynamoDBDriver implements IDBDriver {
 
   private resolveNativeOperation(
     inputs: readonly Record<string, unknown>[],
+    writeIntent = false,
   ): DynamoDbNativeOperationName {
     if (inputs.some(isUnsupportedDynamoDbCreateTableInput)) {
       throw new Error(
-        "DynamoDB Query Editor does not support CreateTable requests. Create tables with AWS administration tooling.",
+        "DynamoDB Query Editor does not support table administration requests (CreateTable, UpdateTable, DeleteTable). Manage tables with AWS administration tooling.",
       );
     }
 
@@ -3572,16 +3868,43 @@ export class DynamoDBDriver implements IDBDriver {
       );
     }
 
-    const inferredOperation = inferredOperations.values().next().value as
+    let inferredOperation = inferredOperations.values().next().value as
       | DynamoDbNativeOperationName
       | undefined;
+    // TableName and Key alone fit both GetItem and DeleteItem. Text sent to
+    // be written (execute_write) means DeleteItem; anywhere else GetItem.
+    if (
+      writeIntent &&
+      inferredOperation === "GetItem" &&
+      inputs.every(isBareDynamoKeyRequest)
+    ) {
+      inferredOperation = "DeleteItem";
+    }
 
     if (inferredOperation) {
+      const allowed = DYNAMODB_REQUEST_MEMBERS[inferredOperation];
+      const unknown = [
+        ...new Set(
+          inputs.flatMap((input) =>
+            Object.keys(input).filter((key) => !allowed.includes(key)),
+          ),
+        ),
+      ];
+      if (unknown.length > 0) {
+        throw new Error(
+          `This ${inferredOperation} request has member(s) ${inferredOperation} does not take: ${unknown
+            .slice(0, 5)
+            .map((key) => JSON.stringify(key))
+            .join(
+              ", ",
+            )}${unknown.length > 5 ? ", …" : ""}. The AWS SDK would drop them without a word, so RapiDB sends nothing. ${inferredOperation} takes: ${allowed.join(", ")}.`,
+        );
+      }
       return inferredOperation;
     }
 
     throw new Error(
-      "DynamoDB request type could not be determined from the JSON body. Use an unambiguous AWS request shape.",
+      `DynamoDB request type could not be determined. Send a bare AWS JSON request body, not an operation wrapper: TableName + Item for PutItem, Key + UpdateExpression for UpdateItem, RequestItems for BatchWriteItem or BatchGetItem, TransactItems for TransactWriteItems or TransactGetItems, TableName with KeyConditionExpression for Query, or TableName alone (or with FilterExpression) for Scan. ${DYNAMODB_KEY_REQUEST_RULE}`,
     );
   }
 
@@ -3897,6 +4220,12 @@ export class DynamoDBDriver implements IDBDriver {
         return {
           rows: [],
           affectedRows: Math.max(0, requestedCount - unprocessedCount),
+          batchWrites: {
+            requested: requestedCount,
+            unprocessed: this.unprocessedWriteKeys(
+              typedOutput.UnprocessedItems,
+            ),
+          },
           ...this.unprocessedBatchMetadata(
             "UnprocessedItems",
             typedOutput.UnprocessedItems,
@@ -3994,6 +4323,36 @@ export class DynamoDBDriver implements IDBDriver {
         [field]: this.serializeNativePreviewValue(unprocessed),
       },
     };
+  }
+
+  // Each unprocessed request as its table, kind and key: a PutRequest names
+  // the item's key attributes only, which DynamoDB does not say, so its
+  // whole item is given there.
+  private unprocessedWriteKeys(unprocessed: unknown): unknown[] {
+    if (!isRecord(unprocessed)) return [];
+    return Object.entries(unprocessed).flatMap(([table, requests]) =>
+      Array.isArray(requests)
+        ? requests.map((request) => {
+            const kind = isRecord(request)
+              ? isRecord(request.DeleteRequest)
+                ? "DeleteRequest"
+                : "PutRequest"
+              : "PutRequest";
+            const body = isRecord(request) ? request[kind] : undefined;
+            const key = isRecord(body)
+              ? kind === "DeleteRequest"
+                ? body.Key
+                : body.Item
+              : undefined;
+            return {
+              table,
+              request: kind,
+              [kind === "DeleteRequest" ? "key" : "item"]:
+                this.serializeNativePreviewValue(key),
+            };
+          })
+        : [],
+    );
   }
 
   private countBatchGetKeys(requestItems: unknown): number {
@@ -4243,8 +4602,38 @@ export class DynamoDBDriver implements IDBDriver {
         (value) => !DYNAMODB_NUMBER_RE.test(value.trim()),
       );
       if (invalidValue !== undefined) {
-        throw new Error(
-          `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} requires a numeric value; received ${JSON.stringify(invalidValue.trim())}.`,
+        throw markRequestRefusal(
+          new Error(
+            `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} requires a numeric value; received ${JSON.stringify(invalidValue.trim())}.`,
+          ),
+        );
+      }
+      // DynamoDB rejects BETWEEN with the bounds reversed, in its own words.
+      if (filter.operator === "between") {
+        assertFilterBetweenOrder({ name: filter.column, category: "decimal" }, [
+          values[0].trim(),
+          values[1].trim(),
+        ]);
+      }
+    }
+  }
+
+  private validateNativeExpressionLimits(plan: DynamoReadPlan): void {
+    if (plan.kind === "getItem") return;
+    const input = plan.baseInput as {
+      KeyConditionExpression?: string;
+      FilterExpression?: string;
+    };
+    for (const expression of [
+      input.KeyConditionExpression,
+      input.FilterExpression,
+    ]) {
+      const bytes = expression ? Buffer.byteLength(expression) : 0;
+      if (bytes > DYNAMODB_MAX_EXPRESSION_BYTES) {
+        throw markRequestRefusal(
+          new Error(
+            `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} the filters make a DynamoDB expression of ${bytes} bytes; DynamoDB accepts at most ${DYNAMODB_MAX_EXPRESSION_BYTES}. Use fewer in values or fewer filters.`,
+          ),
         );
       }
     }
@@ -4287,8 +4676,10 @@ export class DynamoDBDriver implements IDBDriver {
         (value) => !/^(?:true|false|1|0)$/i.test(value.trim()),
       );
       if (invalidValue !== undefined) {
-        throw new Error(
-          `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} requires true, false, 1, or 0; received ${JSON.stringify(invalidValue.trim())}.`,
+        throw markRequestRefusal(
+          new Error(
+            `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} requires true, false, 1, or 0; received ${JSON.stringify(invalidValue.trim())}.`,
+          ),
         );
       }
     }

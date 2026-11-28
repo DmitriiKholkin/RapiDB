@@ -134,6 +134,62 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     await expectPreserved(original);
   });
 
+  // The script checks its commands and compares the stored value before its
+  // first write. A list is compared with LINDEX when only LRANGE is denied.
+  it.each([
+    ["list", "lrange", '["next"]', '["original"]', ["-lindex"]],
+    ["hash", "hget", '{"field":"next"}', '{"field":"original"}', []],
+    ["hash", "pttl", '{"field":"next"}', '{"field":"original"}', []],
+    ["hash", "exists", '{"field":"next"}', '{"field":"original"}', []],
+    ["hash", "del", "{}", '{"field":"original"}', []],
+  ])("reports a %s edit as not applied when the ACL denies %s", async (kind, command, value, shown, rules) => {
+    const original = await seed(kind);
+    const error = await update(
+      await makeDriver(command, rules),
+      { value },
+      { value: shown },
+    ).catch((caught: unknown) => caught);
+    expect(String(error)).toContain(
+      `Redis edit requires ${command.toUpperCase()} permission on its keys.`,
+    );
+    expect((error as { result?: unknown }).result).toEqual({
+      affectedRows: 0,
+      updateRowOutcomes: [{ rowIndex: 0, status: "not_applied" }],
+    });
+    await expectPreserved(original);
+  });
+
+  it("reports an edit as not applied when only the staging key denies EXISTS", async () => {
+    const original = await seed("hash");
+    const driver = await makeDriver("exists", [`(+exists ~${key})`]);
+    const error = await update(driver, { value: '{"field":"next"}' }).catch(
+      (caught: unknown) => caught,
+    );
+    expect(String(error)).toContain(
+      "Redis edit requires EXISTS permission on its keys.",
+    );
+    expect((error as { result?: unknown }).result).toEqual({
+      affectedRows: 0,
+      updateRowOutcomes: [{ rowIndex: 0, status: "not_applied" }],
+    });
+    await expectPreserved(original);
+  });
+
+  it("renames when separate Redis 7 selectors allow EXISTS on each key", async () => {
+    const original = await seed("hash");
+    const target = `${prefix}target`;
+    const driver = await makeDriver("exists", [
+      `(+exists ~${key})`,
+      `(+exists ~${target})`,
+    ]);
+    expect(await update(driver, { key: target })).toMatchObject({
+      affectedRows: 1,
+    });
+    expect(await admin.sendCommand(["DUMP", target])).toEqual(original);
+    expect(await admin.pTTL(target)).toBeGreaterThan(100000);
+    expect(await admin.keys(`${prefix}*`)).toEqual([target]);
+  });
+
   it("checks Redis 7 key-specific DEL selectors before committing a rename", async () => {
     const original = await seed("hash");
     const driver = await makeDriver("del", [
@@ -178,6 +234,47 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     expect(await admin.keys(`${prefix}*`)).toEqual([]);
   });
 
+  // An empty collection deletes the key: emptying it and renaming it in one
+  // edit is refused before the script runs, whatever the TTL change, an
+  // occupied target or an ACL that denies RENAME.
+  it.each([
+    ["hash", "{}", '{"field":"original"}'],
+    ["list", "[]", '["original"]'],
+    ["set", "[]", '["original"]'],
+    ["zset", "[]", '[{"value":"original","score":1}]'],
+  ])("refuses to empty a %s and rename it in the same edit", async (kind, value, shown) => {
+    const original = await seed(kind);
+    const target = `${prefix}target`;
+    const cases: Array<[string | undefined, Record<string, unknown>]> = [
+      [undefined, {}],
+      [undefined, { ttl: "60" }],
+      [undefined, { ttl: "-1" }],
+      ["rename", {}],
+    ];
+    for (const [denied, ttl] of cases) {
+      const driver = await makeDriver(denied);
+      const error = await update(
+        driver,
+        { key: target, value, ...ttl },
+        { value: shown },
+      ).catch((caught: unknown) => caught);
+      expect(String(error)).toContain(
+        "An empty Redis value deletes the key, so it cannot be renamed in the same edit. Delete the row, or rename the key on its own and keep a non-empty value.",
+      );
+      expect((error as { result?: unknown }).result).toEqual({
+        affectedRows: 0,
+        updateRowOutcomes: [{ rowIndex: 0, status: "not_applied" }],
+      });
+      await expectPreserved(original);
+    }
+    await admin.set(target, "unrelated");
+    await expect(
+      update(await makeDriver(), { key: target, value }, { value: shown }),
+    ).rejects.toThrow(/rename the key on its own/);
+    expect(await admin.get(target)).toBe("unrelated");
+    expect(await admin.sendCommand(["DUMP", key])).toEqual(original);
+  });
+
   it("replaces in place, sets/persists TTL and rejects stale values or occupied targets", async () => {
     await seed("hash");
     const driver = await makeDriver();
@@ -190,13 +287,77 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     ).rejects.toThrow(/changed/);
     await admin.set(`${prefix}target`, "unrelated");
     await expect(
-      update(driver, { key: `${prefix}target`, value: "{}" }),
+      update(driver, { key: `${prefix}target`, value: '{"field":"other"}' }),
     ).rejects.toThrow(/already exists/);
     expect(await admin.get(`${prefix}target`)).toBe("unrelated");
     expect(await admin.hGetAll(key)).toEqual({ field: "next" });
     await update(driver, { value: '{"field":"persisted"}', ttl: "-1" });
     expect(await admin.pTTL(key)).toBe(-1);
     expect(await admin.keys(`${prefix}*`)).toHaveLength(2);
+  });
+
+  // The script compares a list in LRANGE batches of 16: changes at the
+  // edges of a batch, in the last partial batch, and in the length.
+  const listMembers = Array.from(
+    { length: 40 },
+    (_, n) => `member ${String(n).padStart(2, "0")} ${"l".repeat(300)}`,
+  );
+  it("applies a list edit when the list still holds the value the grid showed", async () => {
+    await admin.rPush(key, listMembers);
+    expect(await admin.sendCommand(["OBJECT", "ENCODING", key])).toBe(
+      "quicklist",
+    );
+    const next = [...listMembers];
+    next[39] = "edited";
+    expect(
+      await update(
+        await makeDriver(),
+        { value: JSON.stringify(next) },
+        { value: JSON.stringify(listMembers) },
+      ),
+    ).toEqual({ affectedRows: 1 });
+    expect(await admin.lRange(key, 0, -1)).toEqual(next);
+  });
+
+  const changed = (index: number, shown = listMembers) => {
+    const list = [...shown];
+    list[index] = "changed";
+    return list;
+  };
+  const shown33 = listMembers.slice(0, 33);
+  const shown32 = listMembers.slice(0, 32);
+  it.each([
+    ["first member", listMembers, changed(0)],
+    ["last member of a batch", listMembers, changed(15)],
+    ["first member of a batch", listMembers, changed(16)],
+    ["last member", listMembers, changed(39)],
+    ["length (one more)", listMembers, [...listMembers, "appended"]],
+    ["length (one fewer)", listMembers, listMembers.slice(0, -1)],
+    ["member at index 32 of a 33-entry list", shown33, changed(32, shown33)],
+    [
+      "length (one more appended to a 32-entry list)",
+      shown32,
+      [...shown32, "appended"],
+    ],
+  ])("refuses a list edit with a conflict when its %s changed", async (_label, shown, current) => {
+    await admin.rPush(key, current);
+    const original = await admin.sendCommand(["DUMP", key]);
+    const error = await update(
+      await makeDriver(),
+      { value: JSON.stringify(["replacement"]) },
+      { value: JSON.stringify(shown) },
+    ).catch((caught: unknown) => caught);
+    expect(String(error)).toContain(
+      "Redis value changed after the row was loaded.",
+    );
+    expect((error as { result?: unknown }).result).toEqual({
+      affectedRows: 0,
+      updateRowOutcomes: [
+        { rowIndex: 0, status: "not_applied", conflict: true },
+      ],
+    });
+    expect(await admin.sendCommand(["DUMP", key])).toEqual(original);
+    expect(await admin.keys(`${prefix}*`)).toEqual([key]);
   });
 });
 

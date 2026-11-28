@@ -272,7 +272,9 @@ export function TableView({
     setSelected(new Set());
   }, [data.rows]);
 
-  const totalPages = Math.max(1, Math.ceil(data.totalCount / data.pageSize));
+  const totalPages = data.totalCountIsLowerBound
+    ? null
+    : Math.max(1, Math.ceil(data.totalCount / data.pageSize));
   const unresolvedPendingCount = mutation.unresolvedPendingEdits.length;
   const unresolvedPendingColumns = [
     ...new Set(
@@ -424,10 +426,14 @@ export function TableView({
         readOnlyTable={data.readOnlyTable}
         selectedCount={selected.size}
         totalCount={data.totalCount}
+        totalCountIsLowerBound={data.totalCountIsLowerBound}
         onAddRow={mutation.startInsertRow}
         onDeleteSelected={mutation.deleteSelected}
         onExport={(format, filters) => {
-          if (data.totalCount > data.rows.length) {
+          if (
+            data.totalCountIsLowerBound ||
+            data.totalCount > data.rows.length
+          ) {
             setExportChoice({
               format,
               filters,
@@ -560,10 +566,17 @@ export function TableView({
         page={data.page}
         pageSize={data.pageSize}
         totalPages={totalPages}
+        hasNextPage={
+          totalPages === null
+            ? data.rows.length === data.pageSize
+            : data.page < totalPages
+        }
         onNextPage={() =>
           guardRowNavigation(() =>
             data.setRequestedPage((currentPage) =>
-              Math.min(totalPages, currentPage + 1),
+              totalPages === null
+                ? currentPage + 1
+                : Math.min(totalPages, currentPage + 1),
             ),
           )
         }
@@ -588,6 +601,7 @@ export function TableView({
         structuredCellDialog={mutation.structuredCellDialog}
         rowsLength={data.rows.length}
         totalCount={data.totalCount}
+        totalCountIsLowerBound={data.totalCountIsLowerBound}
         onCancelExport={() => setExportChoice(null)}
         onCancelMutationPreview={mutation.cancelMutationPreview}
         onCancelStructuredCellDialog={mutation.cancelStructuredCellDialog}

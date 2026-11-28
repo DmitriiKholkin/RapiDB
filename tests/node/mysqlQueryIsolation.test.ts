@@ -236,6 +236,63 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     expect(connection.destroy).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    false,
+    true,
+  ])("fails a read-only table page if its %s skipCount lease fails cleanup, then the editor uses a fresh lease", async (skipCount) => {
+    const { driver, connection, sql, tracked } = harness();
+    const next = harness();
+    tracked.pool = {
+      getConnection: vi
+        .fn()
+        .mockResolvedValueOnce(connection)
+        .mockResolvedValueOnce(next.connection),
+    };
+    vi.spyOn(driver, "describeColumns").mockResolvedValue([
+      {
+        name: "id",
+        type: "int",
+        nativeType: "int",
+        category: "integer",
+        nullable: false,
+        isPrimaryKey: true,
+        isForeignKey: false,
+        filterable: true,
+        filterOperators: [],
+        valueSemantics: "plain",
+      },
+    ]);
+    connection.query.mockImplementation(async (input) => {
+      const text = typeof input === "string" ? input : input.sql;
+      sql.push(text);
+      if (text === "ROLLBACK") throw new Error("rollback refused");
+      if (text.startsWith("SELECT"))
+        return [[[1]], [{ name: "id", columnType: 3 }]];
+      return [[], []];
+    });
+    await expect(
+      driver.readTablePage({
+        database: "db",
+        schema: "db",
+        table: "t",
+        page: 1,
+        pageSize: 10,
+        filters: [],
+        sort: null,
+        skipCount,
+        readOnly: true,
+        omitRowIdentity: true,
+      }),
+    ).rejects.toThrow(
+      /Read-only transaction rollback failed: rollback refused; the connection was discarded/,
+    );
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    expect(connection.release).not.toHaveBeenCalled();
+    expect(sql.filter((text) => text.startsWith("SELECT"))).toHaveLength(1);
+    await expect(driver.query("SELECT 2")).resolves.not.toHaveProperty("error");
+    expect(next.sql).toEqual(["SELECT 2", "DO 0"]);
+  });
+
   it("keeps the native query error when read-only rollback also fails", async () => {
     const { driver, connection, sql } = harness();
     connection.query.mockImplementation(async (input) => {

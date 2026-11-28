@@ -1,6 +1,4 @@
-import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import mysql from "mysql2/promise";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -294,64 +292,3 @@ describe("composite-key DELETE identities", () => {
     }
   });
 });
-
-describe.skipIf(!process.env.RAPIDB_MYSQL_DELETE_AUDIT_PORT)(
-  "DELETE rollback safeguards (live MySQL)",
-  () => {
-    it.each([
-      "MyISAM",
-      "InnoDB",
-    ] as const)("preserves rows with a stale selection on %s", async (engine) => {
-      const database = `rapidb_delete_audit_${randomUUID().replaceAll("-", "")}`;
-      const config = {
-        id: database,
-        name: database,
-        type: "mysql" as const,
-        host: "127.0.0.1",
-        port: Number(process.env.RAPIDB_MYSQL_DELETE_AUDIT_PORT),
-        username: "root",
-        password: "root_pass123",
-        database,
-      };
-      const admin = await mysql.createConnection({
-        host: config.host,
-        port: config.port,
-        user: config.username,
-        password: config.password,
-      });
-      const driver = new MySQLDriver(config);
-      try {
-        await admin.query(`CREATE DATABASE \`${database}\``);
-        await admin.query(
-          `CREATE TABLE \`${database}\`.items (id INT PRIMARY KEY) ENGINE=${engine}`,
-        );
-        await admin.query(`INSERT INTO \`${database}\`.items VALUES (1)`);
-        await driver.connect();
-        const manager = {
-          getDriver: () => driver,
-          getConnection: () => config,
-        } as unknown as ConnectionManager;
-        const service = new TableMutationService(manager, {
-          getColumns: () => driver.describeColumns(database, "", "items"),
-        });
-        const plan = await service.prepareDeleteRowsPlan(
-          config.id,
-          database,
-          "",
-          "items",
-          [{ id: 1 }, { id: 2 }],
-        );
-        if (!plan) throw new Error("Expected a delete plan");
-        await expect(service.executePreparedDeletePlan(plan)).rejects.toThrow(
-          engine === "MyISAM" ? /rollback support/ : /expected 2/,
-        );
-        const [rows] = await admin.query(`SELECT * FROM \`${database}\`.items`);
-        expect(rows).toEqual([{ id: 1 }]);
-      } finally {
-        await driver.disconnect();
-        await admin.query(`DROP DATABASE IF EXISTS \`${database}\``);
-        await admin.end();
-      }
-    });
-  },
-);

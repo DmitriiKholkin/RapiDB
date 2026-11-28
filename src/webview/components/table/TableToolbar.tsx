@@ -18,6 +18,7 @@ interface TableToolbarProps {
   readOnlyTable: boolean;
   selectedCount: number;
   totalCount: number;
+  totalCountIsLowerBound: boolean;
   onAddRow: () => void;
   onDeleteSelected: () => void;
   onExport: (format: ExportFormat, filters: unknown[]) => void;
@@ -35,6 +36,7 @@ export function TableToolbar({
   readOnlyTable,
   selectedCount,
   totalCount,
+  totalCountIsLowerBound,
   onAddRow,
   onDeleteSelected,
   onExport,
@@ -108,7 +110,11 @@ export function TableToolbar({
               : `${(executionTimeMs / 1000).toFixed(1)}s`}
           </span>
         )}
-        {`${totalCount.toLocaleString()} rows total`}
+        {totalCountIsLowerBound
+          ? totalCount > 0
+            ? `At least ${totalCount.toLocaleString()} rows`
+            : "Total unavailable"
+          : `${totalCount.toLocaleString()} rows total`}
       </span>
     </div>
   );

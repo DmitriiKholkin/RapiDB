@@ -16,9 +16,12 @@ import {
   Long,
   MaxKey,
   MinKey,
+  MongoBulkWriteError,
   MongoClient,
+  MongoNetworkError,
   MongoOperationTimeoutError,
   MongoServerError,
+  MongoServerSelectionError,
   MongoWriteConcernError,
   ObjectId,
   Timestamp,
@@ -56,6 +59,10 @@ import {
   parseHexToBuffer,
 } from "./BaseDBDriver";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
+import {
+  assertFilterBetweenOrder,
+  invalidTypedFilterValueError,
+} from "./filterOperands";
 import { getMetadataSdkOptions } from "./metadataCancellation";
 import {
   buildMongoObservedDeleteFilter,
@@ -74,6 +81,7 @@ import {
 import {
   MONGO_TABLE_COLUMN_LIMIT,
   MongoTableReadBudget,
+  throwMongoTableColumnLimit,
 } from "./mongodbTableReadBudget";
 import { assertMongoshSupportedSyntax } from "./mongoshSyntax";
 import { MutationNotExecutedError } from "./mutationExecutionState";
@@ -84,7 +92,16 @@ import {
   inferColumnsFromRows,
   pageRows,
   splitInFilterValues,
+  splitPlainInFilterValues,
 } from "./nosqlUtils";
+import {
+  isServerReportedQueryError,
+  markQueryNoEffect,
+  mongoErrorCode,
+  reportedQueryErrorOf,
+  withReportedQueryError,
+} from "./queryErrorOutcome";
+import { isRequestRefusal, markRequestRefusal } from "./requestRefusal";
 import {
   type DriverTimeoutSettingsProvider,
   getDefaultDriverTimeoutSettings,
@@ -94,7 +111,7 @@ import {
 import type {
   ColumnMeta,
   ColumnTypeMeta,
-  DatabaseInfo,
+  DatabaseInfoList,
   DriverDeleteRowsRequest,
   DriverEntityManifest,
   DriverInsertRowRequest,
@@ -117,6 +134,8 @@ import type {
   QueryColumnMeta,
   QueryExecutionOptions,
   QueryResult,
+  QueryWriteItemError,
+  QueryWriteReport,
   SchemaInfo,
   TableInfo,
   TransactionOperation,
@@ -126,6 +145,7 @@ import {
   colKey,
   filterOperatorsForCategory,
   resolveFilterOperators,
+  withoutExactTextFilterOperators,
 } from "./types";
 import {
   completeDriverUpdateRowsResult,
@@ -149,7 +169,7 @@ const MONGODB_ENTITY_MANIFEST: DriverEntityManifest = {
 
 type MongoSchemaType = MongoValueTypeHint;
 
-type MongoshChainOperation = {
+export type MongoshChainOperation = {
   op: string;
   args: unknown[];
 };
@@ -196,7 +216,7 @@ const MONGO_DB_POINTER_TYPE: MongoSchemaType = {
   nativeType: "dbPointer",
 };
 
-type MongoshOperation = {
+export type MongoshOperation = {
   dbName?: string;
   collName?: string;
   op: string;
@@ -207,6 +227,16 @@ type MongoshOperation = {
 const MONGO_SCALAR_MISS = Symbol("mongo-scalar-miss");
 const MONGO_NUMERIC_LITERAL_RE =
   /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const MONGO_TYPED_NUMERIC_NATIVE_TYPES = new Set([
+  "int",
+  "int32",
+  "long",
+  "int64",
+  "double",
+  "number",
+  "decimal",
+  "decimal128",
+]);
 const MONGO_CLIENT_SIDE_LIKE_NATIVE_TYPES = new Set([
   "objectId",
   "javascript",
@@ -1113,6 +1143,20 @@ function parseMongoshOperations(queryText: string): MongoshOperation[] {
   return operations;
 }
 
+/**
+ * The operations query() runs for this text, in order, parsed and checked as
+ * query() does. Throws what query() throws for a text it refuses.
+ */
+export function parseMongoQueryOperations(
+  queryText: string,
+): MongoshOperation[] {
+  const operations = parseMongoshOperations(
+    normalizeMongoshQueryText(queryText),
+  );
+  for (const operation of operations) validateMongoshOperation(operation);
+  return operations;
+}
+
 const MONGOSH_SUPPORTED_OPERATIONS = new Set([
   "find",
   "findOne",
@@ -1394,6 +1438,71 @@ const MONGODB_READ_ONLY_CHAIN_OPS = new Set([
   "close",
 ]);
 
+// Operations on one document, index or collection, which the server
+// applies whole or not at all.
+// Errors MongoDB raises while it parses a request or resolves its names and
+// options, before it runs it.
+const MONGO_PARSE_REFUSAL_CODES = new Set([
+  9, // FailedToParse
+  13, // Unauthorized
+  26, // NamespaceNotFound
+  27, // IndexNotFound
+  40, // ConflictingUpdateOperators
+  59, // CommandNotFound
+  72, // InvalidOptions
+  73, // InvalidNamespace
+  115, // CommandNotSupported
+  166, // CommandNotSupportedOnView
+  168, // InvalidPipelineOperator
+]);
+// The server's parser of command fields (IDL) refuses a field or value it
+// does not take with these texts before anything runs, for example an
+// invalid $merge option.
+function isMongoRequestParseError(error: MongoServerError): boolean {
+  return /^(?:BSON field '|Enumeration value '|Unrecognized pipeline stage name: ')/.test(
+    error.message,
+  );
+}
+// Operations that can write documents one by one before an error about one
+// of them: only parse refusals prove they wrote nothing.
+const MONGO_MULTI_DOCUMENT_OPERATIONS = new Set([
+  "adminCommand",
+  "aggregate",
+  "bulkWrite",
+  "runCommand",
+  "deleteMany",
+  "insertMany",
+  "updateMany",
+]);
+// Errors MongoDB raises while it checks a request, before it runs it.
+const MONGO_REFUSED_BEFORE_RUNNING_CODES = new Set([
+  2, // BadValue
+  9, // FailedToParse
+  13, // Unauthorized
+  14, // TypeMismatch
+  26, // NamespaceNotFound
+  27, // IndexNotFound
+  40, // ConflictingUpdateOperators
+  59, // CommandNotFound
+  72, // InvalidOptions
+  73, // InvalidNamespace
+  85, // IndexOptionsConflict
+  86, // IndexKeySpecsConflict
+  115, // CommandNotSupported
+  166, // CommandNotSupportedOnView
+  168, // InvalidPipelineOperator
+  197, // InvalidIndexSpecificationOption
+]);
+const MONGO_SINGLE_TARGET_OPERATIONS = new Set([
+  "insertOne",
+  "updateOne",
+  "deleteOne",
+  "createIndex",
+  "createCollection",
+  "createView",
+  "drop",
+]);
+
 function isReadOnlyMongoOperation(operation: MongoshOperation): boolean {
   if (
     operation.chainOps.some(
@@ -1492,6 +1601,70 @@ function coerceMongoNumericInput(
   }
 
   return value;
+}
+
+function withMongoFilterRefusal<T>(
+  filter: FilterExpression,
+  build: () => T,
+): T {
+  try {
+    return build();
+  } catch (error) {
+    if (isRequestRefusal(error)) throw error;
+    throw markRequestRefusal(
+      new Error(
+        `[RapiDB Filter] Column ${filter.column} cannot compare ${"value" in filter ? JSON.stringify(filter.value) : "the value"} for ${filter.operator} filters: it is not a valid value of the field's type. Quote a string value, for example "100".`,
+      ),
+    );
+  }
+}
+
+// The table page samples again; it compares a filter value as the metadata
+// the filter was validated against says, or refuses.
+function isMongoDisplayTextColumn(column: ColumnTypeMeta): boolean {
+  return (
+    column.category === "text" &&
+    !column.mongoMixedNumericText &&
+    (column.mongoTextNativeTypes ?? [column.nativeType]).every(
+      (type) => type === "string" || type === "objectId" || type === "symbol",
+    )
+  );
+}
+
+function assertMongoFilterSemanticsUnchanged(
+  filters: readonly FilterExpression[],
+  validatedColumns: readonly ColumnTypeMeta[] | undefined,
+  columns: readonly ColumnTypeMeta[],
+): void {
+  if (!validatedColumns) return;
+  for (const filter of filters) {
+    if (filter.operator === "is_null" || filter.operator === "is_not_null")
+      continue;
+    const before = validatedColumns.find(({ name }) => name === filter.column);
+    const now = columns.find(({ name }) => name === filter.column);
+    if (!before || !now) continue;
+    const textContains =
+      (filter.operator === "like" || filter.operator === "ilike") &&
+      isMongoDisplayTextColumn(before) &&
+      isMongoDisplayTextColumn(now);
+    if (
+      !now.filterOperators.includes(filter.operator) ||
+      (!textContains &&
+        !(before.mongoMixedNumericText && now.mongoMixedNumericText) &&
+        (before.category !== now.category ||
+          before.nativeType !== now.nativeType ||
+          before.bsonSubtype !== now.bsonSubtype ||
+          !before.mongoMixedNumericText !== !now.mongoMixedNumericText ||
+          String(before.mongoTextNativeTypes) !==
+            String(now.mongoTextNativeTypes)))
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] MongoDB field ${filter.column} now holds other value types than the table metadata the filter was checked against, so the filter would compare differently. Refresh the table and set the filter again.`,
+        ),
+      );
+    }
+  }
 }
 
 function unwrapQuotedMongoDisplay(value: string): string {
@@ -2096,6 +2269,84 @@ function serializeMongoJsonExportRow(
     .join(",")}}`;
 }
 
+// Per-item errors listed in a write report; the counts cover all of them.
+const MONGO_REPORTED_WRITE_ERRORS = 20;
+
+function mongoReplyInteger(value: unknown): number | undefined {
+  const number =
+    value instanceof Int32 || value instanceof Double
+      ? value.valueOf()
+      : value instanceof Long
+        ? value.toNumber()
+        : value;
+  return typeof number === "number" && Number.isSafeInteger(number)
+    ? number
+    : undefined;
+}
+
+// The write errors of a reply as MongoDB reports each one: its position in
+// the request, its code and its message.
+function mongoWriteItemErrors(
+  errors: readonly unknown[],
+): QueryWriteItemError[] {
+  return errors.slice(0, MONGO_REPORTED_WRITE_ERRORS).map((error) => {
+    const item = (error ?? {}) as Record<string, unknown>;
+    const index = mongoReplyInteger(item.index);
+    const code = mongoReplyInteger(item.code);
+    const message = item.errmsg ?? item.message;
+    return {
+      engine: "mongodb",
+      ...(index !== undefined ? { index } : {}),
+      ...(code !== undefined ? { code } : {}),
+      ...(typeof item.codeName === "string" ? { codeName: item.codeName } : {}),
+      ...(typeof message === "string" ? { message } : {}),
+    };
+  });
+}
+
+function mongoWriteReport(
+  writeErrors: readonly unknown[],
+  errorCount: number,
+  counts: Record<string, number | undefined>,
+): QueryWriteReport {
+  const known = Object.fromEntries(
+    Object.entries(counts).filter(
+      (entry): entry is [string, number] => entry[1] !== undefined,
+    ),
+  );
+  const values = Object.values(known);
+  // Nothing took effect only when every count the server gave is 0.
+  const nothing = values.length > 0 && values.every((count) => count === 0);
+  return {
+    status: nothing ? "failed" : "partial",
+    summary: `MongoDB reported ${errorCount} write error(s) for this request: ${
+      nothing
+        ? "its counts say that nothing of it took effect."
+        : "the items before or beside the failing ones may have taken effect, as its counts say."
+    } An ordered write stops at its first error; an unordered one goes on with the other items.`,
+    counts: { ...known, writeErrors: errorCount },
+    itemErrors: mongoWriteItemErrors(writeErrors),
+    ...(errorCount > MONGO_REPORTED_WRITE_ERRORS
+      ? { diagnosticsTruncated: true }
+      : {}),
+  };
+}
+
+function mongoUnacknowledgedWrite(startedAt: number): QueryResult {
+  return {
+    columns: [],
+    rows: [],
+    rowCount: 0,
+    executionTimeMs: Date.now() - startedAt,
+    affectedRowsUnknown: true,
+    writeReport: {
+      status: "unknown",
+      summary:
+        "MongoDB did not acknowledge the write (write concern w=0). It may have taken effect; no counts are available.",
+    },
+  };
+}
+
 function promoteMongoCommandDisplayDocument(
   document: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -2486,12 +2737,6 @@ function addMongoTableColumnNames(
   }
 }
 
-function throwMongoTableColumnLimit(): never {
-  throw new Error(
-    `MongoDB Table Viewer supports at most ${MONGO_TABLE_COLUMN_LIMIT} distinct fields in a read. No partial result was returned. Use a projected query or a database-native export.`,
-  );
-}
-
 function unsupportedMongoTableFieldMessage(name: string): string {
   return `MongoDB Table Viewer cannot safely edit literal field ${JSON.stringify(name)}: empty names, names containing a dot or starting with "$" are read-only. Use the Query Editor with explicit literal-field operations instead.`;
 }
@@ -2557,10 +2802,56 @@ function isMongoInterruption(error: unknown, signal?: AbortSignal): boolean {
   return (
     signal?.aborted === true ||
     error instanceof MongoOperationTimeoutError ||
-    (error instanceof MongoServerError && error.code === 50) ||
+    (error instanceof MongoServerError && mongoErrorCode(error) === 50) ||
     (error instanceof Error &&
       (error.name === "AbortError" || error.name === "DriverTimeoutError"))
   );
+}
+
+function isMongoBulkTransportFailure(
+  error: unknown,
+  seen = new Set<Error>(),
+): boolean {
+  if (!(error instanceof Error) || seen.has(error)) return false;
+  seen.add(error);
+  return (
+    error instanceof MongoNetworkError ||
+    error instanceof MongoServerSelectionError ||
+    (isMongoInterruption(error) &&
+      (!(error instanceof MongoBulkWriteError) ||
+        (mongoErrorCode(error) === 50 &&
+          error.err === undefined &&
+          error.result?.getWriteConcernError?.() === undefined))) ||
+    isMongoBulkTransportFailure(error.cause, seen) ||
+    // The SDK stores the original exception as the wrapper's errorResponse,
+    // which is normally a reply document on genuine server errors.
+    (error instanceof MongoBulkWriteError &&
+      isMongoBulkTransportFailure(error.errorResponse, seen))
+  );
+}
+
+function mongoConfirmedBulkInserts(error: MongoBulkWriteError): number {
+  if (
+    error.err !== undefined ||
+    error.result?.getWriteConcernError?.() !== undefined
+  ) {
+    // This accumulator can include a batch whose write concern was not met.
+    return 0;
+  }
+  const accumulated = mongoReplyInteger(error.result?.insertedCount) ?? 0;
+  const timeout = error.errorResponse;
+  const reply =
+    timeout instanceof MongoOperationTimeoutError &&
+    timeout.cause instanceof MongoServerError
+      ? timeout.cause.errorResponse
+      : undefined;
+  // The SDK wraps a client-side operation timeout before merging its reply,
+  // so this batch's count does not overlap with the accumulator.
+  const unmerged =
+    reply && mongoReplyInteger(reply.ok) === 1 && !reply.writeConcernError
+      ? (mongoReplyInteger(reply.n) ?? 0)
+      : 0;
+  return accumulated + unmerged;
 }
 
 function mongoIdKey(id: unknown): string {
@@ -2858,7 +3149,7 @@ export class MongoDBDriver implements IDBDriver {
     };
   }
 
-  async listDatabases(): Promise<DatabaseInfo[]> {
+  async listDatabases(): Promise<DatabaseInfoList> {
     try {
       const admin = this.requireClient().db().admin();
       const dbs = await admin.listDatabases(getMetadataSdkOptions());
@@ -2867,7 +3158,10 @@ export class MongoDBDriver implements IDBDriver {
         schemas: [],
       }));
     } catch {
-      return [{ name: this.defaultDatabaseName(), schemas: [] }];
+      return Object.assign(
+        [{ name: this.defaultDatabaseName(), schemas: [] }],
+        { truncated: true },
+      );
     }
   }
 
@@ -2940,19 +3234,15 @@ export class MongoDBDriver implements IDBDriver {
     _schema: string,
     table: string,
   ): Promise<IndexMeta[]> {
-    try {
-      const indexes = await this.requireDb(database)
-        .collection(table)
-        .indexes(getMetadataSdkOptions());
-      return indexes.map((index) => ({
-        name: index.name ?? "index",
-        columns: Object.keys(index.key),
-        unique: Boolean(index.unique),
-        primary: index.name === "_id_",
-      }));
-    } catch {
-      return [];
-    }
+    const indexes = await this.requireDb(database)
+      .collection(table)
+      .indexes(getMetadataSdkOptions());
+    return indexes.map((index) => ({
+      name: index.name ?? "index",
+      columns: Object.keys(index.key),
+      unique: Boolean(index.unique),
+      primary: index.name === "_id_",
+    }));
   }
 
   getForeignKeys = MONGODB_UNSUPPORTED_METADATA.getForeignKeys;
@@ -3114,13 +3404,25 @@ export class MongoDBDriver implements IDBDriver {
             response,
             startedAt,
             false,
+            options?.omitRawWriteDiagnostics,
           );
           if (failure.error === undefined) throw error;
           return failure;
         }
+        const commandName = Object.keys(command)[0]?.toLowerCase();
+        if (
+          ["insert", "update", "delete", "bulkwrite"].includes(commandName) &&
+          // Db.command sends the command as given; unlike collection helpers,
+          // it does not inherit the connection's write concern.
+          mongoReplyInteger(command.writeConcern?.w) === 0
+        ) {
+          return mongoUnacknowledgedWrite(startedAt);
+        }
         return this.buildMongoCommandQueryResult(
           decodeMongoExportCommand(reply),
           startedAt,
+          true,
+          options?.omitRawWriteDiagnostics,
         );
       };
 
@@ -3132,7 +3434,7 @@ export class MongoDBDriver implements IDBDriver {
           ? 1
           : explicitLimit === 0
             ? MONGODB_QUERY_HARD_CAP
-            : (explicitLimit ?? 100),
+            : (explicitLimit ?? options?.sampleRows ?? 100),
       );
       const fetchLimit = Math.min(
         resultLimit + 1,
@@ -3273,9 +3575,53 @@ export class MongoDBDriver implements IDBDriver {
         single
           ? mongoCollection.deleteOne(normalizeCriteria(), ...sdkArgs)
           : mongoCollection.deleteMany(normalizeCriteria(), ...sdkArgs);
+      // updateMany and deleteMany change documents one by one and stop at a
+      // write error. The SDK throws only the error, without the reply's
+      // counts: the documents changed before it are not known.
+      const stoppedAtWriteError = (error: unknown): QueryResult | undefined => {
+        if (
+          !(error instanceof MongoServerError) ||
+          error instanceof MongoWriteConcernError ||
+          typeof (error as { index?: unknown }).index !== "number" ||
+          !isServerReportedQueryError(error)
+        )
+          return undefined;
+        return withReportedQueryError(
+          {
+            columns: [],
+            rows: [],
+            rowCount: 0,
+            executionTimeMs: Date.now() - startedAt,
+            affectedRowsUnknown: true,
+            error: `The server reported a write error (code ${mongoErrorCode(error) ?? "unknown"}).`,
+            serverReportedError: true,
+            writeReport: {
+              status: "partial" as const,
+              summary: `MongoDB stopped ${op} at a write error. Documents it changed before the error stay changed; the server's error does not say how many.`,
+              itemErrors: mongoWriteItemErrors([error.errorResponse ?? error]),
+            },
+          },
+          error,
+        );
+      };
 
       const collectionHandlers: Record<string, () => Promise<QueryResult>> = {
-        drop: () => runRawCommand({ drop: collName }),
+        drop: async () => {
+          const result = await runRawCommand({ drop: collName });
+          // Since MongoDB 7.0 dropping a collection that does not exist
+          // answers ok, without the namespace and index count of a drop.
+          return result.error === undefined &&
+            !result.columns.includes("ns") &&
+            !result.columns.includes("nIndexesWas")
+            ? {
+                ...result,
+                warnings: [
+                  ...(result.warnings ?? []),
+                  `MongoDB answered ok without dropping anything: collection "${collName}" did not exist.`,
+                ],
+              }
+            : result;
+        },
         find: async () =>
           this.buildMongoDocumentRowsQueryResult(
             await findDocuments(fetchLimit),
@@ -3302,18 +3648,84 @@ export class MongoDBDriver implements IDBDriver {
         insertOne: async () => {
           const doc = opArgs[0] as Record<string, unknown>;
           const result = await mongoCollection.insertOne(doc, ...sdkArgs);
-          return this.buildMongoSingleRowQueryResult(
+          const row = this.buildMongoSingleRowQueryResult(
             {
               acknowledged: result.acknowledged,
               insertedId: String(result.insertedId),
             },
             startedAt,
-            result.acknowledged ? 1 : 0,
+            result.acknowledged === false ? undefined : 1,
           );
+          if (result.acknowledged !== false) return row;
+          const { affectedRowsUnknown, writeReport } =
+            mongoUnacknowledgedWrite(startedAt);
+          return { ...row, affectedRowsUnknown, writeReport };
         },
         insertMany: async () => {
           const docs = opArgs[0] as Record<string, unknown>[];
-          const result = await mongoCollection.insertMany(docs, ...sdkArgs);
+          let result: Awaited<ReturnType<typeof mongoCollection.insertMany>>;
+          try {
+            result = await mongoCollection.insertMany(docs, ...sdkArgs);
+          } catch (error) {
+            if (isMongoBulkTransportFailure(error)) {
+              const inserted =
+                error instanceof MongoBulkWriteError
+                  ? mongoConfirmedBulkInserts(error)
+                  : 0;
+              // Zero can just be the SDK's initial counter, before any reply.
+              const confirmed = inserted > 0;
+              const summary = `MongoDB could not confirm the bulk insert outcome.${confirmed ? ` Server replies confirmed ${inserted} inserted document(s); the total is unknown.` : ""}`;
+              return {
+                columns: [],
+                rows: [],
+                rowCount: 0,
+                executionTimeMs: Date.now() - startedAt,
+                affectedRowsUnknown: true,
+                error: summary,
+                writeReport: {
+                  status: "unknown",
+                  summary,
+                  ...(confirmed
+                    ? { counts: { confirmedInsertedCount: inserted } }
+                    : {}),
+                },
+              };
+            }
+            // The server answered with errors for some of the documents, and
+            // with how many it inserted. A write concern error leaves that
+            // open, and is passed on as it is.
+            const writeErrors =
+              error instanceof MongoBulkWriteError
+                ? [error.writeErrors].flat()
+                : [];
+            if (
+              !(error instanceof MongoBulkWriteError) ||
+              writeErrors.length === 0 ||
+              error.err !== undefined ||
+              error.result?.getWriteConcernError?.() !== undefined
+            ) {
+              throw error;
+            }
+            const inserted = error.result?.insertedCount;
+            return {
+              ...this.buildMongoSingleRowQueryResult(
+                {
+                  acknowledged: true,
+                  insertedCount: inserted,
+                  writeErrors: writeErrors.length,
+                },
+                startedAt,
+                inserted,
+              ),
+              error: `The server reported ${writeErrors.length} write error(s) (code ${mongoReplyInteger(writeErrors[0]?.code) ?? "unknown"}). It inserted ${inserted ?? "an unknown number of"} document(s).`,
+              serverReportedError: true,
+              writeReport: mongoWriteReport(writeErrors, writeErrors.length, {
+                insertedCount: mongoReplyInteger(inserted),
+              }),
+            };
+          }
+          if (result.acknowledged === false)
+            return mongoUnacknowledgedWrite(startedAt);
           return this.buildMongoSingleRowQueryResult(
             {
               acknowledged: result.acknowledged,
@@ -3325,6 +3737,8 @@ export class MongoDBDriver implements IDBDriver {
         },
         updateOne: async () => {
           const result = await runUpdate(true);
+          if (result.acknowledged === false)
+            return mongoUnacknowledgedWrite(startedAt);
           return this.buildMongoSingleRowQueryResult(
             {
               matchedCount: result.matchedCount,
@@ -3335,7 +3749,16 @@ export class MongoDBDriver implements IDBDriver {
           );
         },
         updateMany: async () => {
-          const result = await runUpdate(false);
+          let result: Awaited<ReturnType<typeof runUpdate>>;
+          try {
+            result = await runUpdate(false);
+          } catch (error) {
+            const stopped = stoppedAtWriteError(error);
+            if (stopped) return stopped;
+            throw error;
+          }
+          if (result.acknowledged === false)
+            return mongoUnacknowledgedWrite(startedAt);
           return this.buildMongoSingleRowQueryResult(
             {
               matchedCount: result.matchedCount,
@@ -3347,6 +3770,8 @@ export class MongoDBDriver implements IDBDriver {
         },
         deleteOne: async () => {
           const result = await runDelete(true);
+          if (result.acknowledged === false)
+            return mongoUnacknowledgedWrite(startedAt);
           return this.buildMongoSingleRowQueryResult(
             { deletedCount: result.deletedCount },
             startedAt,
@@ -3354,7 +3779,16 @@ export class MongoDBDriver implements IDBDriver {
           );
         },
         deleteMany: async () => {
-          const result = await runDelete(false);
+          let result: Awaited<ReturnType<typeof runDelete>>;
+          try {
+            result = await runDelete(false);
+          } catch (error) {
+            const stopped = stoppedAtWriteError(error);
+            if (stopped) return stopped;
+            throw error;
+          }
+          if (result.acknowledged === false)
+            return mongoUnacknowledgedWrite(startedAt);
           return this.buildMongoSingleRowQueryResult(
             { deletedCount: result.deletedCount },
             startedAt,
@@ -3421,8 +3855,42 @@ export class MongoDBDriver implements IDBDriver {
     };
 
     if (operations.length === 1) {
-      const result = await executeOperation(operations[0]);
-      throwIfQueryCancelled(options);
+      let result: QueryResult;
+      try {
+        result = await executeOperation(operations[0]);
+      } catch (error) {
+        // One document, index or collection: the server applies it whole.
+        if (
+          isServerReportedQueryError(error) &&
+          (MONGO_SINGLE_TARGET_OPERATIONS.has(operations[0].op) ||
+            isReadOnlyMongoOperation(operations[0]))
+        ) {
+          markQueryNoEffect(
+            error,
+            "MongoDB rejected the operation, which changes a single document, index or collection as a whole.",
+          );
+        } else if (
+          isServerReportedQueryError(error) &&
+          error instanceof MongoServerError &&
+          (MONGO_MULTI_DOCUMENT_OPERATIONS.has(operations[0].op)
+            ? MONGO_PARSE_REFUSAL_CODES.has(mongoErrorCode(error) ?? -1) ||
+              isMongoRequestParseError(error)
+            : MONGO_REFUSED_BEFORE_RUNNING_CODES.has(
+                mongoErrorCode(error) ?? -1,
+              ))
+        ) {
+          markQueryNoEffect(
+            error,
+            "MongoDB refused the request before running it (it could not parse it, or a name or option in it is not valid or not there).",
+          );
+        }
+        throw error;
+      }
+      // A timed-out bulk operation can still carry confirmed counts from
+      // earlier replies. Do not replace that result with a deadline error.
+      if (result.error === undefined || result.affectedRowsUnknown !== true)
+        throwIfQueryCancelled(options);
+      else options?.signal?.throwIfAborted();
       return result;
     }
 
@@ -3431,10 +3899,37 @@ export class MongoDBDriver implements IDBDriver {
     const categoriesByColumn = new Map<string, (TypeCategory | null)[]>();
     let affectedRows = 0;
     let sawAffectedRows = false;
+    let affectedRowsUnknown = false;
     let totalRowCount = 0;
     let truncated = false;
     let partialError: string | undefined;
+    let partialErrorReportedByServer = false;
+    let failedStatement: number | undefined;
     let completedWrite = false;
+    let definiteWrite = false;
+    let unknownWrite = false;
+    // The native error of the statement that stopped the script.
+    let scriptError: unknown;
+    const reports: QueryWriteReport[] = [];
+    const statementRows: number[] = [];
+    const statementReports: NonNullable<QueryWriteReport["statements"]> = [];
+    const recordReport = (number: number, report: QueryWriteReport) => {
+      statementReports.push({
+        statement: number,
+        status: report.status,
+        ...(report.counts ? { counts: report.counts } : {}),
+      });
+      reports.push({
+        ...report,
+        summary: `Statement ${number}: ${report.summary}`,
+        itemErrors: report.itemErrors?.map((item) => ({
+          ...item,
+          statement: number,
+        })),
+      });
+      unknownWrite ||= report.status === "unknown";
+      definiteWrite ||= report.status === "partial";
+    };
     const total = operations.length;
 
     for (const [index, operation] of operations.entries()) {
@@ -3444,14 +3939,45 @@ export class MongoDBDriver implements IDBDriver {
       try {
         result = await executeOperation(operation, availableSlots);
       } catch (error: unknown) {
-        if (!completedWrite) throw error;
+        if (!completedWrite && !isServerReportedQueryError(error)) throw error;
+        scriptError = error;
+        partialErrorReportedByServer =
+          !options?.signal?.aborted && isServerReportedQueryError(error);
+        failedStatement = index + 1;
         const failure = options?.signal?.aborted
           ? "was cancelled"
           : `failed: ${error instanceof Error ? error.message : String(error)}`;
         partialError = `MongoDB ${statement} ${failure}. Earlier statements completed${isReadOnlyMongoOperation(operation) ? "" : `; the outcome of statement ${index + 1} is unknown`}; later statements were not run.`;
+        recordReport(index + 1, {
+          status:
+            partialErrorReportedByServer || isReadOnlyMongoOperation(operation)
+              ? "failed"
+              : "unknown",
+          summary: `MongoDB ${partialErrorReportedByServer ? "reported a server error" : "did not confirm completion"}.`,
+        });
         break;
       }
       completedWrite ||= !isReadOnlyMongoOperation(operation);
+      affectedRowsUnknown ||= result.affectedRowsUnknown === true;
+      if (result.writeReport) {
+        recordReport(index + 1, result.writeReport);
+      } else if (result.error !== undefined) {
+        recordReport(index + 1, {
+          status: result.serverReportedError ? "failed" : "unknown",
+          summary: result.serverReportedError
+            ? "MongoDB reported a server error."
+            : "MongoDB did not confirm what took effect.",
+        });
+      } else if (!isReadOnlyMongoOperation(operation)) {
+        definiteWrite ||= result.affectedRows !== 0;
+        statementReports.push({
+          statement: index + 1,
+          status: "applied",
+          ...(result.affectedRows !== undefined
+            ? { counts: { affectedRows: result.affectedRows } }
+            : {}),
+        });
+      }
       try {
         throwIfQueryCancelled(options);
       } catch (error: unknown) {
@@ -3462,6 +3988,7 @@ export class MongoDBDriver implements IDBDriver {
       totalRowCount += mappedRows.length;
       truncated ||=
         result.truncated === true || mappedRows.length > availableSlots;
+      statementRows.push(Math.min(mappedRows.length, availableSlots));
       if (availableSlots > 0) {
         const retainedRows = mappedRows.slice(0, availableSlots);
         rawRows.push(...retainedRows);
@@ -3497,13 +4024,16 @@ export class MongoDBDriver implements IDBDriver {
       }
       if (result.error !== undefined) {
         partialError = `MongoDB ${statement} failed: ${result.error}${index + 1 < total ? " Later statements were not run." : ""}`;
+        partialErrorReportedByServer = result.serverReportedError === true;
+        failedStatement = index + 1;
+        scriptError = reportedQueryErrorOf(result);
       }
       if (partialError !== undefined) break;
     }
 
     const columns = inferColumnsFromRows(rawRows, "_id").map((c) => c.name);
     const missingCells = this.queryMissingCells(rawRows, columns);
-    return {
+    const scriptResult: QueryResult = {
       columns,
       columnMeta: columns.map((column) =>
         mongoQueryColumnMetaFromCategories(
@@ -3522,12 +4052,54 @@ export class MongoDBDriver implements IDBDriver {
           }
         : {}),
       ...(missingCells.length ? { missingCells } : {}),
+      statementRows,
       rowCount: totalRowCount,
-      affectedRows: sawAffectedRows ? affectedRows : undefined,
+      affectedRows: sawAffectedRows && !unknownWrite ? affectedRows : undefined,
+      ...(affectedRowsUnknown ? { affectedRowsUnknown: true } : {}),
       executionTimeMs: Date.now() - startedAt,
       ...(truncated ? { truncated: true } : {}),
       ...(partialError !== undefined ? { error: partialError } : {}),
+      ...(partialError !== undefined && partialErrorReportedByServer
+        ? { serverReportedError: true }
+        : {}),
+      ...(failedStatement !== undefined
+        ? { failedStatement: { number: failedStatement, of: total } }
+        : {}),
+      ...(reports.length > 0
+        ? {
+            writeReport: {
+              status: unknownWrite
+                ? "unknown"
+                : definiteWrite
+                  ? "partial"
+                  : "failed",
+              summary: `${reports.map(({ summary }) => summary).join(" ")}${failedStatement !== undefined && failedStatement < total ? " Later statements were not run." : ""}`,
+              ...(reports.some(({ counts }) => counts !== undefined)
+                ? {
+                    counts: reports.reduce<Record<string, number>>(
+                      (counts, report) => {
+                        for (const [key, count] of Object.entries(
+                          report.counts ?? {},
+                        ))
+                          counts[key] = (counts[key] ?? 0) + count;
+                        return counts;
+                      },
+                      {},
+                    ),
+                  }
+                : {}),
+              itemErrors: reports
+                .flatMap(({ itemErrors }) => itemErrors ?? [])
+                .slice(0, MONGO_REPORTED_WRITE_ERRORS),
+              statements: statementReports,
+              diagnosticsTruncated: reports.some(
+                ({ diagnosticsTruncated }) => diagnosticsTruncated,
+              ),
+            },
+          }
+        : {}),
     };
+    return withReportedQueryError(scriptResult, scriptError);
   }
 
   async readTablePage(
@@ -3597,29 +4169,52 @@ export class MongoDBDriver implements IDBDriver {
       () => this.tablePageSdkOptions(request),
       MONGODB_SCHEMA_SAMPLE_LIMIT,
     );
+    const sampledColumns = schemaColumns.filter(
+      (column) => !this.mongoExtendedSampleColumns.has(column),
+    );
+    assertMongoFilterSemanticsUnchanged(
+      request.filters,
+      request.filterColumns,
+      sampledColumns,
+    );
+    const predicateColumns = new Map(
+      schemaColumns.map((column) => [column.name, column]),
+    );
+    for (const column of request.filterColumns ?? []) {
+      const fresh = predicateColumns.get(column.name);
+      if (!fresh || this.mongoExtendedSampleColumns.has(fresh)) {
+        predicateColumns.set(column.name, column);
+      }
+    }
+    const filterColumns = [...predicateColumns.values()];
     const normalizedFilters = this.normalizeInlineFilters(
       request.filters,
-      schemaColumns,
+      filterColumns,
     );
-    const requiresClientSideFiltering = this.shouldUseClientSideFiltering(
-      normalizedFilters,
-      schemaColumns,
-    );
-    const requiresClientSideSort =
-      request.sort !== null &&
-      isUnsupportedMongoTableField(request.sort.column);
     const offset = Math.max(0, (request.page - 1) * request.pageSize);
-    let criteria: Record<string, unknown> | undefined;
-    if (!requiresClientSideFiltering) {
-      try {
-        criteria = this.buildMongoFilterCriteria(
-          normalizedFilters,
-          schemaColumns,
-        );
-      } catch {}
+    // Building the comparisons refuses a value the field's type cannot read
+    // before any document is read.
+    const { criteria, localFilters, requiresClientSideSort } =
+      this.planMongoTableRead(normalizedFilters, filterColumns, request.sort);
+    const clientEquality = this.buildClientScalarEquality(
+      localFilters,
+      filterColumns,
+    );
+    const clientInValues = new Map<string, readonly string[]>();
+    for (const filter of localFilters) {
+      if (filter.operator !== "in") continue;
+      const column = predicateColumns.get(filter.column);
+      clientInValues.set(
+        `${filter.column}\u0000${filter.value}`,
+        withMongoFilterRefusal(filter, () =>
+          this.splitMongoInValues(filter.value, column).map((entry) =>
+            column ? this.normalizeInlineFilterScalar(column, entry) : entry,
+          ),
+        ),
+      );
     }
 
-    if (criteria && !requiresClientSideSort) {
+    if (localFilters.length === 0 && !requiresClientSideSort) {
       const sort = request.sort
         ? ([
             [request.sort.column, request.sort.direction === "desc" ? -1 : 1],
@@ -3659,12 +4254,29 @@ export class MongoDBDriver implements IDBDriver {
         rows,
         new MongoTableReadBudget("page"),
       );
-      const countOptions = this.tablePageSdkOptions(request);
-      const rawCount = request.skipCount
-        ? 0
-        : Object.keys(countOptions).length > 0
-          ? await collection.countDocuments(criteria, countOptions)
-          : await collection.countDocuments(criteria);
+      let totalCount = 0;
+      let countFailed = false;
+      if (!request.skipCount) {
+        let rawCount = 0;
+        try {
+          const countOptions = this.tablePageSdkOptions(request);
+          rawCount =
+            Object.keys(countOptions).length > 0
+              ? await collection.countDocuments(criteria, countOptions)
+              : await collection.countDocuments(criteria);
+          throwIfQueryCancelled(request);
+        } catch (error: unknown) {
+          throwIfQueryCancelled(request);
+          if (error instanceof Error && error.name === "AbortError")
+            throw error;
+          countFailed = true;
+        }
+        totalCount = countFailed
+          ? rows.length > 0
+            ? offset + rows.length
+            : 0
+          : toMongoTableTotalCount(rawCount);
+      }
 
       return {
         columns:
@@ -3685,7 +4297,8 @@ export class MongoDBDriver implements IDBDriver {
         ...rowIdentity(rows),
         ...deleteObservations(rows),
         mongoValueTypes: rows.map((row) => this.getTableRowValueTypes(row)),
-        totalCount: toMongoTableTotalCount(rawCount),
+        totalCount,
+        ...(countFailed ? { totalCountIsLowerBound: true } : {}),
         executionTimeMs: Math.round(performance.now() - startTime),
       };
     }
@@ -3702,8 +4315,10 @@ export class MongoDBDriver implements IDBDriver {
       schemaColumns,
     );
     if (rows.length > MONGODB_QUERY_HARD_CAP) {
-      throw new Error(
-        `MongoDB evaluates this filter or sort in the extension, which is limited to collections of ${MONGODB_QUERY_HARD_CAP} documents. Use filters and sorts MongoDB can evaluate on the server, or run a query instead.`,
+      throw markRequestRefusal(
+        new Error(
+          `MongoDB evaluates this filter or sort in the extension, which is limited to ${MONGODB_QUERY_HARD_CAP} candidate documents. Narrow the filter or use run_query with a native find or aggregate.`,
+        ),
       );
     }
     const comparisonColumns =
@@ -3749,23 +4364,17 @@ export class MongoDBDriver implements IDBDriver {
               };
             },
           );
-    const filtered = criteria
-      ? rows
-      : applyFilters(
-          rows,
-          normalizedFilters,
-          comparisonColumns,
-          this.rowValueCategory,
-          (value, name) => {
-            const column = schemaColumns.find(
-              (candidate) => candidate.name === name,
-            );
-            return splitInFilterValues(value).map((entry) =>
-              column ? this.normalizeInlineFilterScalar(column, entry) : entry,
-            );
-          },
-          this.buildClientScalarEquality(normalizedFilters, schemaColumns),
-        );
+    const filtered =
+      localFilters.length === 0
+        ? rows
+        : applyFilters(
+            rows,
+            localFilters,
+            filterColumns.length > 0 ? filterColumns : comparisonColumns,
+            this.rowValueCategory,
+            (value, name) => clientInValues.get(`${name}\u0000${value}`) ?? [],
+            clientEquality,
+          );
     const sorted = applySort(
       filtered,
       request.sort,
@@ -3831,6 +4440,25 @@ export class MongoDBDriver implements IDBDriver {
     };
   }
 
+  private planMongoTableRead(
+    filters: readonly FilterExpression[],
+    columns: readonly ColumnTypeMeta[],
+    sort: DriverTablePageRequest["sort"],
+  ) {
+    const localFilters = filters.filter((filter) =>
+      this.shouldUseClientSideFiltering([filter], columns),
+    );
+    return {
+      localFilters,
+      criteria: this.buildMongoFilterCriteria(
+        filters.filter((filter) => !localFilters.includes(filter)),
+        columns,
+      ),
+      requiresClientSideSort:
+        sort !== null && isUnsupportedMongoTableField(sort.column),
+    };
+  }
+
   private buildMongoFilterCriteria(
     filters: readonly FilterExpression[],
     columns: readonly ColumnTypeMeta[],
@@ -3844,112 +4472,160 @@ export class MongoDBDriver implements IDBDriver {
 
     for (const filter of filters) {
       const column = columnMap.get(filter.column);
-      switch (filter.operator) {
-        case "is_null":
-        case "is_not_null": {
-          const nullTypeCheck = {
-            $in: [
-              { $type: `$${filter.column}` },
-              [...MONGO_NULL_LIKE_BSON_TYPES],
-            ],
-          };
-          andClauses.push({
-            $expr:
-              filter.operator === "is_null"
-                ? nullTypeCheck
-                : { $not: [nullTypeCheck] },
-          });
-          break;
-        }
-        case "between": {
-          const start = this.coerceFilterInput(filter.value[0], column);
-          const end = this.coerceFilterInput(filter.value[1], column);
-          andClauses.push({
-            [filter.column]: {
-              $gte: start,
-              $lte: end,
-            },
-          });
-          break;
-        }
-        case "eq": {
-          const candidates = this.getFilterInputCandidates(
-            filter.value,
-            column,
-          );
-          if (candidates.length === 1) {
-            const [candidate] = candidates;
-            const prototype =
-              candidate !== null && typeof candidate === "object"
-                ? Object.getPrototypeOf(candidate)
-                : undefined;
+      this.assertTypedFilterOperands(filter, column);
+      withMongoFilterRefusal(filter, () => {
+        switch (filter.operator) {
+          case "is_null":
+          case "is_not_null": {
+            const nullTypeCheck = {
+              $in: [
+                { $type: `$${filter.column}` },
+                [...MONGO_NULL_LIKE_BSON_TYPES],
+              ],
+            };
             andClauses.push({
-              [filter.column]:
-                prototype === Object.prototype || prototype === null
-                  ? { $eq: candidate }
-                  : candidate,
+              $expr:
+                filter.operator === "is_null"
+                  ? nullTypeCheck
+                  : { $not: [nullTypeCheck] },
             });
-          } else {
+            break;
+          }
+          case "between": {
+            const start = this.coerceFilterInput(filter.value[0], column);
+            const end = this.coerceFilterInput(filter.value[1], column);
             andClauses.push({
-              $or: candidates.map((candidate) => ({
-                [filter.column]: { $eq: candidate },
+              [filter.column]: {
+                $gte: start,
+                $lte: end,
+              },
+            });
+            break;
+          }
+          case "eq": {
+            const candidates = this.getFilterInputCandidates(
+              filter.value,
+              column,
+            );
+            if (candidates.length === 1) {
+              const [candidate] = candidates;
+              const prototype =
+                candidate !== null && typeof candidate === "object"
+                  ? Object.getPrototypeOf(candidate)
+                  : undefined;
+              andClauses.push({
+                [filter.column]:
+                  prototype === Object.prototype || prototype === null
+                    ? { $eq: candidate }
+                    : candidate,
+              });
+            } else {
+              andClauses.push({
+                $or: candidates.map((candidate) => ({
+                  [filter.column]: { $eq: candidate },
+                })),
+              });
+            }
+            break;
+          }
+          case "neq": {
+            const candidates = this.getFilterInputCandidates(
+              filter.value,
+              column,
+            );
+            andClauses.push({
+              $and: candidates.map((candidate) => ({
+                [filter.column]: { $ne: candidate },
               })),
             });
+            break;
           }
-          break;
-        }
-        case "neq": {
-          const candidates = this.getFilterInputCandidates(
-            filter.value,
-            column,
-          );
-          andClauses.push({
-            $and: candidates.map((candidate) => ({
-              [filter.column]: { $ne: candidate },
-            })),
-          });
-          break;
-        }
-        case "gt":
-        case "gte":
-        case "lt":
-        case "lte": {
-          const operatorMap = {
-            gt: "$gt",
-            gte: "$gte",
-            lt: "$lt",
-            lte: "$lte",
-          } as const;
-          andClauses.push({
-            [filter.column]: {
-              [operatorMap[filter.operator]]: this.coerceFilterInput(
-                filter.value,
-                column,
-              ),
-            },
-          });
-          break;
-        }
-        case "in": {
-          const entries = splitInFilterValues(filter.value).flatMap((entry) =>
-            this.getFilterInputCandidates(entry, column),
-          );
-          if (entries.length > 0) {
-            andClauses.push({ [filter.column]: { $in: entries } });
+          case "gt":
+          case "gte":
+          case "lt":
+          case "lte": {
+            const operatorMap = {
+              gt: "$gt",
+              gte: "$gte",
+              lt: "$lt",
+              lte: "$lte",
+            } as const;
+            andClauses.push({
+              [filter.column]: {
+                [operatorMap[filter.operator]]: this.coerceFilterInput(
+                  filter.value,
+                  column,
+                ),
+              },
+            });
+            break;
           }
-          break;
+          case "in": {
+            const entries = this.splitMongoInValues(
+              filter.value,
+              column,
+            ).flatMap((entry) => this.getFilterInputCandidates(entry, column));
+            if (entries.length > 0) {
+              andClauses.push({ [filter.column]: { $in: entries } });
+            }
+            break;
+          }
+          case "like":
+          case "ilike": {
+            const regex = this.buildContainsRegex(filter.value);
+            const options = filter.operator === "ilike" ? "i" : "";
+            const native = {
+              [filter.column]: {
+                $regex: regex,
+                ...(options ? { $options: options } : {}),
+              },
+            };
+            // A later ObjectId can match only a hexadecimal substring. Match
+            // its display text even if no ObjectId made it into the sample.
+            if (
+              (column?.category === "text" || column?.mongoMixedNumericText) &&
+              /^[a-f0-9]{0,24}$/i.test(filter.value.trim())
+            ) {
+              const field = `$${filter.column}`;
+              andClauses.push({
+                $or: [
+                  native,
+                  {
+                    $expr: {
+                      $anyElementTrue: [
+                        {
+                          $map: {
+                            input: {
+                              $cond: [{ $isArray: field }, field, [field]],
+                            },
+                            as: "value",
+                            in: {
+                              $cond: [
+                                { $eq: [{ $type: "$$value" }, "objectId"] },
+                                {
+                                  $regexMatch: {
+                                    input: { $toString: "$$value" },
+                                    regex,
+                                    options,
+                                  },
+                                },
+                                false,
+                              ],
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              });
+            } else {
+              andClauses.push(native);
+            }
+            break;
+          }
         }
-        case "like":
-        case "ilike": {
-          andClauses.push({
-            [filter.column]: {
-              $regex: this.buildContainsRegex(filter.value),
-              ...(filter.operator === "ilike" ? { $options: "i" } : {}),
-            },
-          });
-          break;
-        }
-      }
+      });
     }
 
     if (andClauses.length === 0) {
@@ -4009,9 +4685,25 @@ export class MongoDBDriver implements IDBDriver {
     column: ColumnTypeMeta | undefined,
   ): unknown[] {
     const normalized = unwrapQuotedMongoDisplay(value);
+    // A field of one text type compares the value as given, quotes included.
+    if (this.isExactTextColumn(column)) {
+      return [column?.nativeType === "symbol" ? new BSONSymbol(value) : value];
+    }
     const explicitString = parseExplicitMongoFilterString(value);
     if (explicitString !== undefined) {
       return [explicitString];
+    }
+    if (column?.mongoMixedNumericText) {
+      if (!MONGO_NUMERIC_LITERAL_RE.test(normalized)) return [value];
+      const decimal = Decimal128.fromString(normalized);
+      const double = Number(normalized);
+      // MongoDB may compare a fractional Double and Decimal128 as unequal.
+      // Safe integers already compare equally across the two BSON types.
+      return Number.isFinite(double) &&
+        !Number.isSafeInteger(double) &&
+        String(double) === normalized
+        ? [decimal, new Double(double)]
+        : [decimal];
     }
     if (
       !MONGO_NUMERIC_LITERAL_RE.test(normalized) ||
@@ -4035,6 +4727,91 @@ export class MongoDBDriver implements IDBDriver {
     return [Decimal128.fromString(normalized)];
   }
 
+  private isExactTextColumn(column: ColumnTypeMeta | undefined): boolean {
+    return (
+      column?.category === "text" &&
+      (column.nativeType === "string" || column.nativeType === "symbol") &&
+      !column.mongoMixedNumericText &&
+      !column.mongoTextNativeTypes
+    );
+  }
+
+  /**
+   * On a field whose sampled values are all numbers or all ObjectIds, an
+   * operand of another type would only match nothing: refuse it, and say how
+   * to compare with a string that is stored there all the same.
+   */
+  private assertTypedFilterOperands(
+    filter: FilterExpression,
+    column: ColumnTypeMeta | undefined,
+  ): void {
+    if (!column || !("value" in filter)) return;
+    const numeric =
+      (column.category === "integer" ||
+        column.category === "float" ||
+        column.category === "decimal") &&
+      !column.mongoMixedNumericText &&
+      MONGO_TYPED_NUMERIC_NATIVE_TYPES.has(column.nativeType);
+    const objectId = column.nativeType === "objectId";
+    if (!numeric && !objectId) return;
+    if (
+      !["eq", "neq", "gt", "gte", "lt", "lte", "between", "in"].includes(
+        filter.operator,
+      )
+    ) {
+      return;
+    }
+    const operands =
+      filter.operator === "between"
+        ? [...filter.value]
+        : filter.operator === "in"
+          ? this.splitMongoInValues(filter.value, column)
+          : [filter.value];
+    const quotedAllowed =
+      filter.operator === "eq" ||
+      filter.operator === "neq" ||
+      filter.operator === "in";
+    const invalid = operands.find((operand) => {
+      const text = operand.trim();
+      if (quotedAllowed && isQuotedMongoString(text)) return false;
+      return numeric
+        ? !MONGO_NUMERIC_LITERAL_RE.test(text)
+        : !/^[0-9a-f]{24}$/i.test(text);
+    });
+    if (invalid !== undefined) {
+      const expected = numeric
+        ? "a number, such as 42 or -1.5"
+        : "an ObjectId as 24 hexadecimal digits";
+      const error = invalidTypedFilterValueError(
+        column.name,
+        filter.operator,
+        invalid.trim(),
+        filter.operator === "in"
+          ? `values separated by commas, each ${expected}`
+          : expected,
+      );
+      if (quotedAllowed) {
+        error.message = `${error.message.slice(0, -1)}. To compare with a string stored in this field, quote it: ${JSON.stringify(JSON.stringify(invalid.trim()))}.`;
+      }
+      throw error;
+    }
+    if (filter.operator === "between" && numeric) {
+      assertFilterBetweenOrder({ name: column.name, category: "decimal" }, [
+        filter.value[0].trim(),
+        filter.value[1].trim(),
+      ]);
+    }
+  }
+
+  private splitMongoInValues(
+    value: string,
+    column: ColumnTypeMeta | undefined,
+  ): string[] {
+    return this.isExactTextColumn(column)
+      ? splitPlainInFilterValues(value)
+      : splitInFilterValues(value);
+  }
+
   private buildClientScalarEquality(
     filters: readonly FilterExpression[],
     columns: readonly ColumnTypeMeta[],
@@ -4046,13 +4823,38 @@ export class MongoDBDriver implements IDBDriver {
     const numeric = (category: TypeCategory) =>
       category === "integer" || category === "decimal" || category === "float";
     for (const filter of filters) {
+      const column = columns.find((column) => column.name === filter.column);
       if (
         (filter.operator === "like" || filter.operator === "ilike") &&
-        !this.shouldUseClientSideFiltering([filter], columns)
+        column &&
+        isMongoDisplayTextColumn(column)
       ) {
-        predicates.set(filter, (row) =>
-          this.matchesServerLikeFilter(row, filter),
-        );
+        const needle =
+          filter.operator === "ilike"
+            ? filter.value.trim().toLowerCase()
+            : filter.value.trim();
+        predicates.set(filter, (row) => {
+          const document = this.tableRowRawDocuments.get(row);
+          if (!document) return undefined;
+          const raw = document[filter.column];
+          return (Array.isArray(raw) ? raw : [raw]).some((value) => {
+            const text =
+              typeof value === "string"
+                ? value
+                : value instanceof BSONSymbol
+                  ? value.valueOf()
+                  : value instanceof ObjectId
+                    ? value.toHexString()
+                    : undefined;
+            return (
+              text !== undefined &&
+              (filter.operator === "ilike"
+                ? text.toLowerCase()
+                : text
+              ).includes(needle)
+            );
+          });
+        });
         continue;
       }
       if (
@@ -4061,69 +4863,52 @@ export class MongoDBDriver implements IDBDriver {
         typeof filter.value !== "string"
       )
         continue;
-      const column = columns.find((column) => column.name === filter.column);
       if (!column || ["json", "array", "other"].includes(column.category))
         continue;
-      const candidates = (
-        filter.operator === "in"
-          ? splitInFilterValues(filter.value)
-          : [filter.value]
-      ).flatMap((input) =>
-        this.getFilterInputCandidates(input, column).map((value) => ({
-          value,
-          schema: inferMongoSchemaType(value),
-          display: formatMongoDisplayValue(value),
-        })),
+      const value = filter.value;
+      const candidates = withMongoFilterRefusal(filter, () =>
+        (filter.operator === "in"
+          ? this.splitMongoInValues(value, column)
+          : [value]
+        ).flatMap((input) =>
+          this.getFilterInputCandidates(input, column).map((value) => ({
+            value,
+            schema: inferMongoSchemaType(value),
+            display: formatMongoDisplayValue(value),
+          })),
+        ),
       );
       predicates.set(filter, (row) => {
         const schema = this.tableRowSchemas.get(row);
         if (!schema) return undefined;
-        const actual = schema.get(filter.column);
-        const value = row[filter.column];
-        const match = candidates.some((candidate) => {
-          if (candidate.value == null) return value == null;
-          if (!actual || value == null) return false;
-          if (numeric(actual.category) && numeric(candidate.schema.category))
-            return (
-              compareNumericTokens(String(value), String(candidate.display)) ===
-              0
-            );
-          if (
-            actual.nativeType !== candidate.schema.nativeType ||
-            actual.bsonSubtype !== candidate.schema.bsonSubtype
-          )
-            return false;
-          return String(value) === String(candidate.display);
-        });
+        const raw = this.tableRowRawDocuments.get(row)?.[filter.column];
+        const values = Array.isArray(raw) ? raw : [raw];
+        const match = values.some((rawValue) =>
+          candidates.some((candidate) => {
+            if (candidate.value == null) return rawValue == null;
+            if (rawValue == null) return false;
+            const actual = inferMongoSchemaType(rawValue);
+            const value = formatMongoDisplayValue(rawValue);
+            if (numeric(actual.category) && numeric(candidate.schema.category))
+              return (
+                compareNumericTokens(
+                  String(value),
+                  String(candidate.display),
+                ) === 0
+              );
+            if (
+              actual.nativeType !== candidate.schema.nativeType ||
+              actual.bsonSubtype !== candidate.schema.bsonSubtype
+            )
+              return false;
+            return String(value) === String(candidate.display);
+          }),
+        );
         return filter.operator === "neq" ? !match : match;
       });
     }
     return (row: Record<string, unknown>, filter: FilterExpression) =>
       predicates.get(filter)?.(row);
-  }
-
-  private matchesServerLikeFilter(
-    row: Record<string, unknown>,
-    filter: FilterExpression,
-  ): boolean | undefined {
-    const document = this.tableRowRawDocuments.get(row);
-    if (!document || !("value" in filter) || typeof filter.value !== "string")
-      return undefined;
-    const needle = filter.value.trim();
-    const matches = (value: unknown): boolean => {
-      const text =
-        typeof value === "string"
-          ? value
-          : value instanceof BSONSymbol
-            ? value.valueOf()
-            : undefined;
-      if (text === undefined) return false;
-      return filter.operator === "ilike"
-        ? text.toLowerCase().includes(needle.toLowerCase())
-        : text.includes(needle);
-    };
-    const value = document[filter.column];
-    return Array.isArray(value) ? value.some(matches) : matches(value);
   }
 
   private buildContainsRegex(value: string): string {
@@ -4971,6 +5756,14 @@ export class MongoDBDriver implements IDBDriver {
     if (value === undefined) {
       return undefined;
     }
+    if (
+      (operator === "like" || operator === "ilike") &&
+      typeof value === "string" &&
+      column.category === "text" &&
+      (column.nativeType === "objectId" || column.mongoTextNativeTypes)
+    ) {
+      return unwrapQuotedMongoDisplay(value);
+    }
     if (operator === "in" && typeof value === "string") {
       return column.nativeType === "timestamp"
         ? splitInFilterValues(value)
@@ -4980,10 +5773,15 @@ export class MongoDBDriver implements IDBDriver {
     }
     if (
       typeof value === "string" &&
-      (operator === "eq" || operator === "neq") &&
-      isQuotedMongoString(value)
+      (operator === "eq" || operator === "neq")
     ) {
-      return value.trim();
+      if (this.isExactTextColumn(column)) return value;
+      if (isQuotedMongoString(value)) return value.trim();
+      if (
+        column.mongoMixedNumericText &&
+        !MONGO_NUMERIC_LITERAL_RE.test(value.trim())
+      )
+        return value;
     }
     if (Array.isArray(value)) {
       return value.map((entry) =>
@@ -5184,6 +5982,8 @@ export class MongoDBDriver implements IDBDriver {
     ];
   }
 
+  private readonly mongoExtendedSampleColumns = new WeakSet<ColumnTypeMeta>();
+
   private async describeSchemaColumns(
     database: string,
     table: string,
@@ -5193,15 +5993,35 @@ export class MongoDBDriver implements IDBDriver {
   ): Promise<ColumnTypeMeta[]> {
     const pointersByName = new Set<string>();
     const unknownPointers: Document[] = [];
+    type Observation = {
+      first: MongoSchemaType;
+      firstNonNull?: MongoSchemaType;
+      categories: Set<TypeCategory>;
+      textNativeTypes: Set<string>;
+    };
+    const observe = (observation: Observation, value: unknown) => {
+      const type = inferMongoSchemaType(value);
+      if (observation.first.nativeType === "undefined")
+        observation.first = type;
+      if (value != null) {
+        observation.firstNonNull ??= type;
+        observation.categories.add(type.category);
+        if (type.category === "text")
+          observation.textNativeTypes.add(type.nativeType);
+      }
+    };
+    const emptyObservation = (): Observation => ({
+      first: { category: "other", nativeType: "undefined" },
+      categories: new Set(),
+      textNativeTypes: new Set(),
+    });
+    // Types and filters come from the first writableSampleLimit documents,
+    // the documents describeColumns samples, so a table page compares a filter
+    // value as the metadata it was validated against says. Later documents
+    // only add fields.
     const fields = new Map<
       string,
-      {
-        first: MongoSchemaType;
-        firstNonNull?: MongoSchemaType;
-        categories: Set<TypeCategory>;
-        textNativeTypes: Set<string>;
-        writable: boolean;
-      }
+      { sample: Observation; all: Observation; writable: boolean }
     >();
     let index = 0;
     for await (const document of await this.readSchemaDocuments(
@@ -5212,29 +6032,23 @@ export class MongoDBDriver implements IDBDriver {
     )) {
       let unknown = false;
       for (const [name, value] of Object.entries(document)) {
-        const type = inferMongoSchemaType(value);
         let field = fields.get(name);
         if (!field) {
           if (fields.size >= MONGO_TABLE_COLUMN_LIMIT) {
             throwMongoTableColumnLimit();
           }
           field = {
-            first: type,
-            categories: new Set(),
-            textNativeTypes: new Set(),
+            sample: emptyObservation(),
+            all: emptyObservation(),
             writable: false,
           };
           fields.set(name, field);
-        } else if (field.first.nativeType === "undefined") {
-          field.first = type;
         }
-        if (index < writableSampleLimit) field.writable = true;
-        if (value != null) {
-          field.firstNonNull ??= type;
-          field.categories.add(type.category);
-          if (type.category === "text")
-            field.textNativeTypes.add(type.nativeType);
+        if (index < writableSampleLimit) {
+          field.writable = true;
+          observe(field.sample, value);
         }
+        observe(field.all, value);
         if (value instanceof DBRef) {
           const pointer = mongoWireIsDbPointer(value);
           if (pointer) pointersByName.add(name);
@@ -5261,14 +6075,16 @@ export class MongoDBDriver implements IDBDriver {
     if (!isView && idIndex > 0) entries.unshift(...entries.splice(idIndex, 1));
     return entries.map(([name, field]) => {
       const isPrimaryKey = !isView && name === "_id";
+      const observation = field.writable ? field.sample : field.all;
       const { category, nativeType, bsonSubtype } = pointersByName.has(name)
         ? MONGO_DB_POINTER_TYPE
-        : (field.firstNonNull ?? field.first);
+        : (observation.firstNonNull ?? observation.first);
       const filterable = category !== "spatial";
       const nullable = !isPrimaryKey;
-      const observedCategories = field.categories;
-      const observedTextNativeTypes = field.textNativeTypes;
+      const observedCategories = observation.categories;
+      const observedTextNativeTypes = observation.textNativeTypes;
       const filterOperators = new Set<FilterOperator>();
+      let mixedNumericText = false;
       if (filterable) {
         const categories =
           observedCategories.size > 0 ? [...observedCategories] : [category];
@@ -5285,14 +6101,21 @@ export class MongoDBDriver implements IDBDriver {
           categories.every(
             (candidate) => candidate === "text" || isNumericCategory(candidate),
           );
+        // Exact text needs one BSON type: a string never equals an ObjectId
+        // or a symbol with the same characters.
         const operators =
           categories.length === 1
-            ? filterOperatorsForCategory(categories[0])
+            ? categories[0] === "text" && observedTextNativeTypes.size > 1
+              ? withoutExactTextFilterOperators(
+                  filterOperatorsForCategory("text"),
+                )
+              : filterOperatorsForCategory(categories[0])
             : allNumeric
               ? filterOperatorsForCategory("decimal")
               : mixedTextAndNumeric
                 ? (["like", "eq", "neq", "in"] as FilterOperator[])
                 : [];
+        mixedNumericText = mixedTextAndNumeric;
         for (const operator of operators) {
           filterOperators.add(operator);
         }
@@ -5306,7 +6129,7 @@ export class MongoDBDriver implements IDBDriver {
         }
       }
 
-      return {
+      const column = {
         name,
         type: nativeType,
         nativeType,
@@ -5325,7 +6148,14 @@ export class MongoDBDriver implements IDBDriver {
         !field.writable
           ? { isReadOnly: true }
           : {}),
+        ...(mixedNumericText ? { mongoMixedNumericText: true } : {}),
+        ...(mixedNumericText ? { exactText: true as const } : {}),
+        ...(filterable && observedTextNativeTypes.size > 1
+          ? { mongoTextNativeTypes: [...observedTextNativeTypes].sort() }
+          : {}),
       } satisfies ColumnTypeMeta;
+      if (!field.writable) this.mongoExtendedSampleColumns.add(column);
+      return column;
     });
   }
 
@@ -5568,10 +6398,15 @@ export class MongoDBDriver implements IDBDriver {
         return false;
       }
 
+      // Contains on strings mixed with ObjectIds matches the displayed text
+      // of both, whichever type the sample met first.
       return (
         column.category === "json" ||
         column.category === "array" ||
-        MONGO_CLIENT_SIDE_LIKE_NATIVE_TYPES.has(column.nativeType)
+        MONGO_CLIENT_SIDE_LIKE_NATIVE_TYPES.has(column.nativeType) ||
+        (column.mongoTextNativeTypes ?? []).some((type) =>
+          MONGO_CLIENT_SIDE_LIKE_NATIVE_TYPES.has(type),
+        )
       );
     });
   }
@@ -5702,8 +6537,10 @@ export class MongoDBDriver implements IDBDriver {
     ) {
       const parsed = parseMongoTemporalInput(trimmed, column.nativeType);
       if (!parsed) {
-        throw new Error(
-          `Invalid MongoDB ${column.nativeType} filter value ${JSON.stringify(trimmed)}. Use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS[.fff]] with an optional Z or ±HH:MM offset${column.nativeType === "timestamp" ? ", or Timestamp(seconds, increment)" : ""}.`,
+        throw markRequestRefusal(
+          new Error(
+            `Invalid MongoDB ${column.nativeType} filter value ${JSON.stringify(trimmed)}. Use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS[.fff]] with an optional Z or ±HH:MM offset${column.nativeType === "timestamp" ? ", or Timestamp(seconds, increment)" : ""}.`,
+          ),
         );
       }
       return String(formatMongoDisplayValue(parsed));
@@ -5747,12 +6584,9 @@ export class MongoDBDriver implements IDBDriver {
     document: Record<string, unknown>,
     startedAt: number,
     preserveBson = true,
+    omitRawWriteDiagnostics = false,
   ): QueryResult {
     const display = promoteMongoCommandDisplayDocument(document);
-    const result = this.buildMongoSingleRowQueryResult(
-      formatMongoQueryRow(display),
-      startedAt,
-    );
     const writeErrors: unknown[] = Array.isArray(display.writeErrors)
       ? display.writeErrors
       : [];
@@ -5774,10 +6608,44 @@ export class MongoDBDriver implements IDBDriver {
         : "";
     };
     const writeConcernError = display.writeConcernError;
+    const result = this.buildMongoSingleRowQueryResult(
+      formatMongoQueryRow(
+        omitRawWriteDiagnostics
+          ? Object.fromEntries(
+              Object.entries(display).filter(
+                ([key]) =>
+                  key !== "writeErrors" &&
+                  key !== "writeConcernError" &&
+                  key !== "writeConcernErrors" &&
+                  !(key === "cursor" && writeErrorCount > 0),
+              ),
+            )
+          : display,
+      ),
+      startedAt,
+    );
     const replyCount =
       typeof display.n === "number" && Number.isSafeInteger(display.n)
         ? ` The server reported n=${display.n}.`
         : "";
+    // A reply that names its write errors and no write concern error says
+    // what it did: what it counts took effect, the items it lists did not.
+    const writeReport =
+      preserveBson &&
+      writeErrorCount > 0 &&
+      !(writeConcernError && typeof writeConcernError === "object")
+        ? mongoWriteReport(
+            Array.isArray(document.writeErrors) ? document.writeErrors : [],
+            writeErrorCount,
+            {
+              n: mongoReplyInteger(document.n),
+              nModified: mongoReplyInteger(document.nModified),
+              upserted: Array.isArray(document.upserted)
+                ? document.upserted.length
+                : undefined,
+            },
+          )
+        : undefined;
     const failure = [
       ...(writeErrorCount > 0
         ? [
@@ -5792,7 +6660,7 @@ export class MongoDBDriver implements IDBDriver {
     ].join(" ");
     return {
       ...result,
-      ...(preserveBson
+      ...(preserveBson && !omitRawWriteDiagnostics
         ? {
             exportRows: [this.mapBsonQueryExportRow(document, result.columns)],
             serializeJsonExportRow: serializeMongoJsonExportRow,
@@ -5803,6 +6671,7 @@ export class MongoDBDriver implements IDBDriver {
             error: `${failure}${replyCount} Some writes may already have been applied.`,
           }
         : {}),
+      ...(writeReport ? { writeReport, serverReportedError: true } : {}),
     };
   }
 

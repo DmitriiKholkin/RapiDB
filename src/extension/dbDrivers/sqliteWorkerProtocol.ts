@@ -1,4 +1,10 @@
 import type { ConnectionConfig } from "../connectionManager";
+import type { SQLiteRuntimeOpenConfig } from "./sqliteRuntime";
+
+export type SQLiteWorkerConfig = ConnectionConfig &
+  Pick<SQLiteRuntimeOpenConfig, "expectedFileIdentity">;
+
+import type { OpenTransactionRollback } from "./queryOutcomeMarks";
 import type { TransactionVerificationFailure } from "./transactionVerification";
 
 export const SQLITE_WORKER_METHODS = [
@@ -36,7 +42,7 @@ export interface SQLiteWorkerRequest {
   method: SQLiteWorkerMethod | "connect" | "disconnect";
   args: unknown[];
   deadline: number; // Monotonic milliseconds for connect, wall time otherwise.
-  config?: ConnectionConfig;
+  config?: SQLiteWorkerConfig;
   runtimeTargets?: string[];
   managedRuntimePackage?: string;
 }
@@ -59,5 +65,11 @@ export interface SQLiteWorkerResponse {
     verificationFailure?: TransactionVerificationFailure;
     rollbackConfirmed?: boolean;
     executionState?: "not-executed" | "unknown";
+    /** SQLite itself raised the error, possibly wrapped on the way out. */
+    engineReported?: boolean;
+    /** See OpenTransactionRolledBackError. */
+    openTransactionRollback?: OpenTransactionRollback;
+    /** See markQueryNoEffect. */
+    noEffectReason?: string;
   };
 }

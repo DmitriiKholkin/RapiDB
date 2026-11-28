@@ -1,6 +1,6 @@
 import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
 import { errors } from "@elastic/elasticsearch";
-import { MongoServerError, MongoWriteConcernError } from "mongodb";
+import { Int32, MongoServerError, MongoWriteConcernError } from "mongodb";
 import { DatabaseError } from "pg";
 import { ErrorReply } from "redis";
 
@@ -94,9 +94,23 @@ function oracleOutcomeKnown(error: {
     typeof error.code === "string" &&
     error.code.startsWith("ORA-") &&
     error.errorNum > 0 &&
-    !(error.errorNum >= 12_000 && error.errorNum < 13_000) && // Net errors
+    // Net errors, but not ORA-12899 (value too large for a column).
+    !(
+      error.errorNum >= 12_000 &&
+      error.errorNum < 13_000 &&
+      error.errorNum !== 12_899
+    ) &&
     !ORACLE_UNKNOWN_OUTCOME.has(error.errorNum)
   );
+}
+
+// RapiDB reads from MongoDB with BSON options that keep every value as the
+// server sent it. An error reply of such a read arrives undecoded as well:
+// its code is then an Int32, not a number.
+export function mongoErrorCode(error: MongoServerError): number | undefined {
+  const code: unknown = error.code;
+  if (code instanceof Int32) return code.value;
+  return typeof code === "number" ? code : undefined;
 }
 
 function mongoOutcomeKnown(error: MongoServerError): boolean {
@@ -108,7 +122,7 @@ function mongoOutcomeKnown(error: MongoServerError): boolean {
   ) {
     return false;
   }
-  const code = typeof error.code === "number" ? error.code : -1;
+  const code = mongoErrorCode(error) ?? -1;
   // Interrupted, MaxTimeMSExpired, ExceededTimeLimit, shutdown / step-down.
   return ![11600, 11601, 11602, 50, 262, 91, 189, 10107, 13435].includes(code);
 }
@@ -194,6 +208,16 @@ function dynamoOutcomeKnown(error: DynamoDBServiceException): boolean {
   );
 }
 
+export {
+  markQueryNoEffect,
+  type OpenTransactionRollback,
+  OpenTransactionRolledBackError,
+  openTransactionRollbackOf,
+  queryNoEffectReason,
+  reportedQueryErrorOf,
+  withReportedQueryError,
+} from "./queryOutcomeMarks";
+
 const NOT_SENT = Symbol("rapidb.queryNotSent");
 
 // Marks an error raised while validating a request before anything was sent
@@ -205,11 +229,38 @@ export function markQueryNotSent(error: unknown): unknown {
   return error;
 }
 
+export function isQueryNotSent(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    (error as { [NOT_SENT]?: unknown })[NOT_SENT] === true
+  );
+}
+
+const BATCH_ROLLED_BACK = Symbol("rapidb.queryBatchRolledBack");
+
+// Marks a query error after which nothing the script did was committed,
+// the statements before the failing one included.
+export function markQueryBatchRolledBack(error: unknown): unknown {
+  if (error && typeof error === "object") {
+    Object.defineProperty(error, BATCH_ROLLED_BACK, { value: true });
+  }
+  return error;
+}
+
+export function isQueryBatchRolledBack(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    (error as { [BATCH_ROLLED_BACK]?: unknown })[BATCH_ROLLED_BACK] === true
+  );
+}
+
 function knownOutcome(error: unknown): boolean | undefined {
   if (!error || typeof error !== "object") return undefined;
   const candidate = error as Record<string, unknown>;
   if (candidate.executionState === "unknown") return false;
-  if ((error as { [NOT_SENT]?: unknown })[NOT_SENT] === true) return true;
+  if (isQueryNotSent(error)) return true;
   if (error instanceof AggregateError) return false;
   if (error instanceof errors.ResponseError) {
     return elasticsearchOutcomeKnown(error);
@@ -237,15 +288,25 @@ function knownOutcome(error: unknown): boolean | undefined {
   return undefined;
 }
 
-export function isServerReportedQueryError(error: unknown): boolean {
+/**
+ * The error in the `cause` chain that decides the outcome, when it is one the
+ * database itself reported for the request (see the comment at the top).
+ */
+export function findServerReportedQueryError(
+  error: unknown,
+): object | undefined {
   const seen = new Set<unknown>();
   let current: unknown = error;
   // Drivers may wrap the native error (line numbers, context) via `cause`.
   while (current && typeof current === "object" && !seen.has(current)) {
     seen.add(current);
     const known = knownOutcome(current);
-    if (known !== undefined) return known;
+    if (known !== undefined) return known ? current : undefined;
     current = (current as { cause?: unknown }).cause;
   }
-  return false;
+  return undefined;
+}
+
+export function isServerReportedQueryError(error: unknown): boolean {
+  return findServerReportedQueryError(error) !== undefined;
 }

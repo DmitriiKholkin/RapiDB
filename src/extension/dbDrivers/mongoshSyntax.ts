@@ -45,6 +45,40 @@ const ARITHMETIC_OPERATORS = new Set([
 type HandleKind = "database" | "collection" | "operation";
 type Handle = HandleKind | { owner: HandleKind; name: string };
 
+// TypeScript's own kind names (FirstStatement for a variable declaration and
+// the like) mean nothing to the person who wrote the text.
+function describeSyntax(node: ts.Node): string {
+  if (ts.isVariableStatement(node) || ts.isVariableDeclarationList(node))
+    return "a variable declaration (const, let or var)";
+  if (ts.isIfStatement(node)) return "an if statement";
+  if (ts.isIterationStatement(node, false)) return "a loop";
+  if (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node)
+  )
+    return "a function";
+  if (ts.isClassDeclaration(node) || ts.isClassExpression(node))
+    return "a class";
+  if (ts.isTryStatement(node)) return "a try statement";
+  if (ts.isReturnStatement(node)) return "a return statement";
+  if (ts.isThrowStatement(node)) return "a throw statement";
+  if (ts.isBlock(node)) return "a block";
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+    return "an import or export";
+  if (ts.isIdentifier(node)) return `the name ${node.text}`;
+  if (ts.isAwaitExpression(node)) return "await";
+  if (ts.isConditionalExpression(node)) return "a conditional (?:)";
+  if (ts.isBinaryExpression(node)) return "an expression with an operator";
+  if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    return "an expression with an operator";
+  if (ts.isRegularExpressionLiteral(node)) return "a regular expression";
+  if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node))
+    return "a spread (...)";
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+    return "a property access";
+  return "this JavaScript construct";
+}
 function unsupported(reason: string): never {
   throw new Error(
     `[RapiDB] Unsupported mongosh JavaScript: ${reason}. Only standalone db operations/cursor chains with literal data and BSON constructors are supported. MongoDB operation results and db/collection handles cannot be used as values; variables, conditions, spreads, functions and reflection are not supported. No operations were submitted.`,
@@ -184,13 +218,13 @@ export function assertMongoshSupportedSyntax(text: string): void {
         (ts.isCallExpression(node) && node.questionDotToken)
       ) {
         unsupported(
-          `only BSON constructor calls are data (${ts.isIdentifier(node.expression) ? node.expression.text : ts.SyntaxKind[node.expression.kind]})`,
+          `only BSON constructor calls are data (${ts.isIdentifier(node.expression) ? node.expression.text : describeSyntax(node.expression)})`,
         );
       }
       for (const argument of node.arguments ?? []) data(argument, depth + 1);
       return;
     }
-    unsupported(`${ts.SyntaxKind[node.kind]} is not literal data`);
+    unsupported(`${describeSyntax(node)} is not literal data`);
   };
   const handle = (node: ts.Expression, depth = 0): Handle => {
     checkDepth(depth);
@@ -234,13 +268,13 @@ export function assertMongoshSupportedSyntax(text: string): void {
       }
       return "operation";
     }
-    unsupported(`${ts.SyntaxKind[node.kind]} is not a standalone db operation`);
+    unsupported(`${describeSyntax(node)} is not a standalone db operation`);
   };
   for (const statement of source.statements) {
     if (ts.isEmptyStatement(statement)) continue;
     if (!ts.isExpressionStatement(statement)) {
       unsupported(
-        `${ts.SyntaxKind[statement.kind]} statements are not supported`,
+        `${describeSyntax(statement)} is not supported; send one db operation per statement, such as db.items.insertOne({ a: 1 })`,
       );
     }
     if (handle(statement.expression) !== "operation") {

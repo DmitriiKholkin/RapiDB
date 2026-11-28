@@ -6,6 +6,7 @@ import type {
   ReadOnlyQueryGuard,
 } from "../dbDrivers/types";
 import { splitMySQLScript } from "./mysqlScriptSplit";
+import { splitSQLiteScript } from "./sqliteScriptSplit";
 import {
   hasPostgresDollarQuoteTag,
   isAmbiguousMysqlDashComment,
@@ -370,7 +371,123 @@ const SQL_MUTATING_FUNCTIONS = new Set([
   "lowrite",
   "lo_truncate",
   "lo_lseek",
+  // adminpack: these write, rename and delete files of the server host.
+  "pg_file_write",
+  "pg_file_sync",
+  "pg_file_rename",
+  "pg_file_unlink",
+  "pg_logfile_rotate",
+  // Functions that run SQL given to them as text outside the calling
+  // transaction (another session, another server). The classifier only sees
+  // a string literal there, so whatever that text does would pass unseen.
+  "pg_background_launch",
+  "run_command_on_workers",
+  "run_command_on_shards",
+  "run_command_on_placements",
+  "run_command_on_colocated_placements",
+  "run_command_on_all_nodes",
+  "run_command_on_coordinator",
+  "master_run_on_worker",
+  "query_export_to_s3",
+  "openrowset",
+  "openquery",
+  "opendatasource",
 ]);
+
+// Functions that run SQL given to them as text in the calling transaction,
+// so the READ ONLY transaction of a read-only connection holds for that SQL
+// as well. Like pgRouting (below), the query editor allows them there; a
+// caller that must not run SQL it cannot check asks for them separately.
+const SQL_TEXT_SESSION_FUNCTIONS = new Set([
+  "query_to_xml",
+  "query_to_xmlschema",
+  "query_to_xml_and_xmlschema",
+  "cursor_to_xml",
+  "cursor_to_xmlschema",
+  "ts_stat",
+  "xpath_table",
+  "crosstab",
+  "crosstab2",
+  "crosstab3",
+  "crosstab4",
+  "connectby",
+]);
+
+// ts_rewrite(query, 'select …') runs its second argument as SQL. Only the
+// three-argument form, which substitutes values, is harmless.
+const SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS: Readonly<Record<string, number>> =
+  { ts_rewrite: 3 };
+
+// Functions that read or write files of the database server host, and the
+// SQLite names that return the path of the open file. Those that only read
+// are no writes to the database, so a read-only connection in the query
+// editor may use them (the ones that write are in the list above as well);
+// a caller that must not learn about the host asks for them separately.
+const SQL_SERVER_FILE_FUNCTIONS = new Set([
+  "pg_read_file",
+  "pg_read_binary_file",
+  "pg_stat_file",
+  "pg_current_logfile",
+  "pg_file_read",
+  "pg_file_length",
+  "pg_file_write",
+  "pg_file_rename",
+  "pg_file_unlink",
+  "pg_file_sync",
+  "pg_logdir_ls",
+  "lo_import",
+  "lo_export",
+  "load_file",
+  "readfile",
+  "writefile",
+  "fsdir",
+  "load_extension",
+]);
+// pg_ls_dir and the functions that list one server directory each
+// (pg_ls_waldir, pg_ls_logdir, …): every PostgreSQL release adds some.
+const SQL_SERVER_FILE_FUNCTION_PREFIXES = ["pg_ls_"];
+const SQLITE_FILE_PATH_PRAGMA = "database_list";
+const SQLITE_FILE_PATH_TABLE = "pragma_database_list";
+
+function isServerFileFunctionName(keyword: string): boolean {
+  return (
+    SQL_SERVER_FILE_FUNCTIONS.has(keyword) ||
+    SQL_SERVER_FILE_FUNCTION_PREFIXES.some((prefix) =>
+      keyword.startsWith(prefix),
+    )
+  );
+}
+
+function isServerFileAccessName(keyword: string): boolean {
+  return (
+    isServerFileFunctionName(keyword) || keyword === SQLITE_FILE_PATH_TABLE
+  );
+}
+
+// pgRouting: its functions take their graph as a SQL text and run it. That
+// is what a routing query is, so the query editor allows them on a read-only
+// connection; a caller that must not run SQL it cannot check asks for them
+// separately. The public functions are named pgr_…, the internal ones they
+// call _pgr_…, and two internal ones _trsp and _v4trsp (the signature list
+// of pgRouting 3.6).
+const SQL_TEXT_EXTENSION_FUNCTION = /^(?:_*pgr_|_(?:v4)?trsp$)/;
+
+function isSqlTextExtensionFunctionName(keyword: string): boolean {
+  return (
+    SQL_TEXT_EXTENSION_FUNCTION.test(keyword) ||
+    SQL_TEXT_SESSION_FUNCTIONS.has(keyword) ||
+    Object.hasOwn(SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS, keyword)
+  );
+}
+
+// Quoted names that are kept as written for findServerFileAccess and
+// findUncheckedSqlTextCall. To the read-only classification they are
+// identifiers like any other.
+function isSeparatelyCheckedName(keyword: string): boolean {
+  return (
+    isServerFileAccessName(keyword) || isSqlTextExtensionFunctionName(keyword)
+  );
+}
 
 const SQL_MUTATING_FUNCTION_PREFIXES = [
   "dblink_",
@@ -384,11 +501,9 @@ const MYSQL_SESSION_MUTATING_FUNCTIONS = new Set([
   "release_all_locks",
 ]);
 
-function isMutatingFunctionCall(
-  keyword: string,
-  nextToken: string | undefined,
-): boolean {
-  if (nextToken !== "(") {
+function isMutatingFunctionCall(tokens: string[], index: number): boolean {
+  const keyword = tokens[index]?.toLowerCase() ?? "";
+  if (tokens[index + 1] !== "(") {
     return false;
   }
   if (SQL_MUTATING_FUNCTIONS.has(keyword)) {
@@ -396,6 +511,64 @@ function isMutatingFunctionCall(
   }
   return SQL_MUTATING_FUNCTION_PREFIXES.some((prefix) =>
     keyword.startsWith(prefix),
+  );
+}
+
+// The number of arguments of the call whose "(" is at `openIndex`, or
+// undefined when the list cannot be followed to its end with every bracket
+// matched and every argument present. Tokens that keep "[" and "]" are
+// needed for an answer that can be relied on (see isUnsafeSqlTextCall).
+function countCallArguments(
+  tokens: string[],
+  openIndex: number,
+): number | undefined {
+  const closers: string[] = [];
+  let separators = 0;
+  let argumentStarted = false;
+  for (let index = openIndex; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === "(" || token === "[") {
+      if (closers.length > 0) argumentStarted = true;
+      closers.push(token === "(" ? ")" : "]");
+    } else if (token === ")" || token === "]") {
+      if (closers.pop() !== token) return undefined;
+      if (closers.length === 0) {
+        if (argumentStarted) return separators + 1;
+        return separators === 0 ? 0 : undefined;
+      }
+    } else if (token === "{" || token === "}") {
+      return undefined;
+    } else if (token === "," && closers.length === 1) {
+      if (!argumentStarted) return undefined;
+      separators += 1;
+      argumentStarted = false;
+    } else {
+      argumentStarted = true;
+    }
+  }
+  return undefined;
+}
+
+// Whether the token at `index` calls a function that runs SQL passed to it
+// as text. `tokens` keep "[" and "]": a comma inside ARRAY[…] must not pass
+// for an argument separator, or a two-argument ts_rewrite for the
+// three-argument one. Anything that is not positively ts_rewrite's safe form
+// is treated as the unsafe one.
+function isUnsafeSqlTextCall(tokens: string[], index: number): boolean {
+  const keyword = tokens[index].toLowerCase();
+  if (!isSqlTextExtensionFunctionName(keyword)) {
+    return false;
+  }
+  let open = index + 1;
+  while (tokens[open] === "[" || tokens[open] === "]") open += 1;
+  if (tokens[open] !== "(") {
+    return false;
+  }
+  return (
+    !Object.hasOwn(SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS, keyword) ||
+    open !== index + 1 ||
+    countCallArguments(tokens, open) !==
+      SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS[keyword]
   );
 }
 
@@ -510,8 +683,12 @@ export function decideReadOnlyQueryExecution(
   connectionManager: ConnectionManagerLike,
   connectionId: string,
   queryText: string,
+  options: { forceReadOnly?: boolean } = {},
 ): ReadOnlyQueryDecision {
-  if (!isConnectionReadOnly(connectionManager, connectionId)) {
+  if (
+    options.forceReadOnly !== true &&
+    !isConnectionReadOnly(connectionManager, connectionId)
+  ) {
     return allowReadOnlyQuery();
   }
 
@@ -560,6 +737,456 @@ function readOnlyClassifiedStatements(
     statements.every((statement) => isReadOnlySqlStatement(statement, dialect))
     ? statements
     : undefined;
+}
+
+// Words a SQL statement of any of the engines can start with, reads and
+// writes alike: a refused statement that starts otherwise was not classified.
+const SQL_STATEMENT_START_WORDS = new Set([
+  "abort",
+  "alter",
+  "analyse",
+  "analyze",
+  "attach",
+  "backup",
+  "begin",
+  "call",
+  "checkpoint",
+  "close",
+  "cluster",
+  "comment",
+  "commit",
+  "copy",
+  "create",
+  "deallocate",
+  "declare",
+  "delete",
+  "desc",
+  "describe",
+  "detach",
+  "discard",
+  "do",
+  "drop",
+  "end",
+  "exec",
+  "execute",
+  "explain",
+  "fetch",
+  "flush",
+  "grant",
+  "handler",
+  "import",
+  "insert",
+  "kill",
+  "listen",
+  "load",
+  "lock",
+  "merge",
+  "move",
+  "notify",
+  "optimize",
+  "pragma",
+  "prepare",
+  "print",
+  "purge",
+  "reindex",
+  "release",
+  "rename",
+  "repair",
+  "replace",
+  "reset",
+  "revoke",
+  "rollback",
+  "savepoint",
+  "security",
+  "select",
+  "set",
+  "show",
+  "start",
+  "table",
+  "truncate",
+  "unlisten",
+  "unlock",
+  "update",
+  "upsert",
+  "use",
+  "vacuum",
+  "values",
+  "with",
+  "xa",
+]);
+
+/**
+ * Why a SQL text the read-only guard refused could not be classified at all,
+ * or undefined when it was classified (as a write) or looks like SQL. Used
+ * only to word a refusal: it never lets anything through.
+ */
+export function describeUnclassifiableSql(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): string | undefined {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  if (sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)) {
+    return "it has an unterminated string, quoted name or comment, or quoting RapiDB cannot read reliably";
+  }
+  if (sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL)) return undefined;
+  const statements = sanitized
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+  if (statements.length === 0) {
+    return "it holds no statement, only spaces or comments";
+  }
+  for (const [index, statement] of statements.entries()) {
+    const first = tokenizeSql(statement, dialect)[0];
+    if (first === undefined || first === "(") continue;
+    if (!SQL_STATEMENT_START_WORDS.has(first.toLowerCase())) {
+      return `${statements.length > 1 ? `statement ${index + 1}` : "it"} starts with ${JSON.stringify(first.length > 40 ? `${first.slice(0, 40)}…` : first)}, which is not a SQL statement keyword`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Names the first thing in a SQL text that reads or writes files of the
+ * database server host, or returns the path of the open SQLite file. Text
+ * that cannot be scanned reliably answers as if it did.
+ */
+export function findServerFileAccess(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): string | undefined {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  if (
+    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
+    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
+  ) {
+    return "text that cannot be classified";
+  }
+  for (const statement of sanitized.split(";")) {
+    const tokens = tokenizeSql(statement, dialect);
+    for (const [index, token] of tokens.entries()) {
+      const keyword = token.toLowerCase();
+      if (isServerFileFunctionName(keyword) && tokens[index + 1] === "(") {
+        return `${keyword}()`;
+      }
+      if (dialect !== "sqlite") continue;
+      if (keyword === SQLITE_FILE_PATH_TABLE) return keyword;
+      // The name of the pragma, after an optional schema; the same word as
+      // an argument, as in PRAGMA table_info(database_list), is a table.
+      if (
+        index === 0 &&
+        keyword === "pragma" &&
+        (tokens[2] === "." ? tokens[3] : tokens[1])?.toLowerCase() ===
+          SQLITE_FILE_PATH_PRAGMA
+      ) {
+        return `PRAGMA ${SQLITE_FILE_PATH_PRAGMA}`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Names the first call of a function that runs SQL passed to it as text and
+ * that the read-only guard itself lets through (pgRouting, query_to_xml,
+ * crosstab, ts_rewrite other than its three-argument form and the like).
+ * Text that cannot be scanned reliably answers as if it had one.
+ */
+export function findUncheckedSqlTextCall(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): string | undefined {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  if (
+    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
+    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
+  ) {
+    return "text that cannot be classified";
+  }
+  const tokens = tokenizeSql(sanitized, dialect, true);
+  const index = tokens.findIndex((_, position) =>
+    isUnsafeSqlTextCall(tokens, position),
+  );
+  return index < 0 ? undefined : `${tokens[index].toLowerCase()}()`;
+}
+
+// Words that can stand before "(" without calling a routine that could
+// write: SQL keywords and common built-in functions of the SQL engines.
+const SQL_NON_ROUTINE_CALL_WORDS = new Set([
+  // keywords
+  "all",
+  "and",
+  "any",
+  "array",
+  "as",
+  "between",
+  "by",
+  "case",
+  "cast",
+  "convert",
+  "cube",
+  "distinct",
+  "else",
+  "except",
+  "exists",
+  "extract",
+  "filter",
+  "from",
+  "grouping",
+  "having",
+  "if",
+  "in",
+  "intersect",
+  "interval",
+  "is",
+  "join",
+  "lateral",
+  "like",
+  "not",
+  "on",
+  "or",
+  "over",
+  "overlay",
+  "partition",
+  "position",
+  "rollup",
+  "row",
+  "select",
+  "sets",
+  "some",
+  "substring",
+  "table",
+  "then",
+  "top",
+  "trim",
+  "try_cast",
+  "union",
+  "unnest",
+  "using",
+  "values",
+  "when",
+  "where",
+  "with",
+  "within",
+  // aggregates and window functions
+  "array_agg",
+  "avg",
+  "count",
+  "count_big",
+  "dense_rank",
+  "first_value",
+  "group_concat",
+  "json_agg",
+  "jsonb_agg",
+  "lag",
+  "last_value",
+  "lead",
+  "listagg",
+  "max",
+  "min",
+  "ntile",
+  "rank",
+  "row_number",
+  "stddev",
+  "string_agg",
+  "sum",
+  "variance",
+  // scalar functions
+  "abs",
+  "ceil",
+  "ceiling",
+  "char_length",
+  "character_length",
+  "coalesce",
+  "concat",
+  "concat_ws",
+  "date",
+  "date_part",
+  "date_trunc",
+  "datediff",
+  "datetime",
+  "decode",
+  "floor",
+  "format",
+  "greatest",
+  "hex",
+  "ifnull",
+  "iif",
+  "instr",
+  "isnull",
+  "json_array",
+  "json_extract",
+  "json_object",
+  "julianday",
+  "least",
+  "left",
+  "len",
+  "length",
+  "lower",
+  "lpad",
+  "ltrim",
+  "md5",
+  "mod",
+  "nullif",
+  "nvl",
+  "nvl2",
+  "power",
+  "printf",
+  "quote",
+  "replace",
+  "reverse",
+  "right",
+  "round",
+  "rpad",
+  "rtrim",
+  "sign",
+  "sqrt",
+  "strftime",
+  "substr",
+  "to_char",
+  "to_date",
+  "to_number",
+  "to_timestamp",
+  "trunc",
+  "typeof",
+  "unhex",
+  "upper",
+  // built-in date, time, session and text functions of the SQL engines,
+  // which read and write nothing in the database
+  "add_months",
+  "app_name",
+  "ascii",
+  "charindex",
+  "choose",
+  "clock_timestamp",
+  "connection_id",
+  "curdate",
+  "current_database",
+  "current_date",
+  "current_schema",
+  "current_time",
+  "current_timestamp",
+  "current_user",
+  "curtime",
+  "database",
+  "date_add",
+  "date_format",
+  "date_sub",
+  "dateadd",
+  "datefromparts",
+  "datename",
+  "datepart",
+  "datetime2fromparts",
+  "day",
+  "db_id",
+  "db_name",
+  "eomonth",
+  "from_tz",
+  "from_unixtime",
+  "gen_random_uuid",
+  "getdate",
+  "getutcdate",
+  "host_name",
+  "initcap",
+  "isjson",
+  "json_query",
+  "json_value",
+  "last_day",
+  "localtimestamp",
+  "make_date",
+  "make_timestamp",
+  "month",
+  "months_between",
+  "newid",
+  "next_day",
+  "now",
+  "numtodsinterval",
+  "numtoyminterval",
+  "object_id",
+  "object_name",
+  "patindex",
+  "rand",
+  "random",
+  "regexp_instr",
+  "regexp_like",
+  "regexp_replace",
+  "regexp_substr",
+  "replicate",
+  "schema_name",
+  "space",
+  "split_part",
+  "statement_timestamp",
+  "str_to_date",
+  "strpos",
+  "stuff",
+  "suser_name",
+  "suser_sname",
+  "sys_context",
+  "sys_extract_utc",
+  "sys_guid",
+  "sysdate",
+  "sysdatetime",
+  "sysdatetimeoffset",
+  "systimestamp",
+  "sysutcdatetime",
+  "timestampdiff",
+  "to_json",
+  "to_jsonb",
+  "to_timestamp_tz",
+  "transaction_timestamp",
+  "translate",
+  "try_convert",
+  "unix_timestamp",
+  "user_name",
+  "utc_timestamp",
+  "uuid",
+  "version",
+  "year",
+  // type names that take a length or precision in CAST and CONVERT
+  "binary",
+  "char",
+  "datetime2",
+  "datetimeoffset",
+  "dec",
+  "decimal",
+  "float",
+  "nchar",
+  "number",
+  "numeric",
+  "nvarchar",
+  "nvarchar2",
+  "raw",
+  "time",
+  "timestamp",
+  "varbinary",
+  "varchar",
+  "varchar2",
+]);
+
+/**
+ * Whether a SQL text calls a function or procedure other than the common
+ * built-ins: such a routine can write, even inside a statement the read-only
+ * guard accepts. Text that cannot be scanned reliably answers as if it did.
+ */
+export function callsSqlRoutine(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): boolean {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  if (
+    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
+    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
+  ) {
+    return true;
+  }
+  const tokens = tokenizeSql(sanitized, dialect);
+  return tokens.some((token, index) => {
+    if (tokens[index + 1] !== "(") return false;
+    if (!/^[\p{L}\p{Nl}_]/u.test(token)) return false;
+    // A qualified name (schema.function) is never a plain built-in.
+    if (tokens[index - 1] === ".") return true;
+    return !SQL_NON_ROUTINE_CALL_WORDS.has(token.toLowerCase());
+  });
 }
 
 function matchesMysqlDriverStatements(
@@ -812,6 +1439,8 @@ function sanitizeSqlForReadOnlyClassification(
         queryText[lookahead] === "("
       ) {
         sanitized += ` ${lowered} (`;
+      } else if (isSeparatelyCheckedName(lowered)) {
+        sanitized += ` ${lowered} `;
       } else if (dialect === "plsql") {
         sanitized +=
           inner === "NEXTVAL" ? " NEXTVAL " : " __rapidb_quoted_identifier__ ";
@@ -851,6 +1480,8 @@ function sanitizeSqlForReadOnlyClassification(
         queryText[lookahead] === "("
       ) {
         sanitized += ` ${lowered} (`;
+      } else if (isSeparatelyCheckedName(lowered)) {
+        sanitized += ` ${lowered} `;
       } else {
         sanitized += " __rapidb_quoted_identifier__ ";
       }
@@ -922,6 +1553,86 @@ export function mayChangeDatabaseSchema(
   );
 }
 
+// Transaction control a script runs itself, as a statement or inside a
+// block, and calls of code that can run it (a procedure, a PL/SQL block, a
+// batch run with EXEC). Strings and comments do not count; a text that
+// cannot be read with certainty does. Erring this way only withholds a row
+// count. PostgreSQL is not here: its driver reads the statements the server
+// reports instead.
+const TRANSACTION_CONTROL: Partial<Record<QueryEditorSqlDialect, RegExp>> = {
+  mysql:
+    /\b(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|XA|CALL|EXECUTE|AUTOCOMMIT)\b/i,
+  transactsql:
+    /\b(?:BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?|COMMIT|ROLLBACK|SAVE\s+TRAN(?:SACTION)?|EXEC(?:UTE)?|IMPLICIT_TRANSACTIONS)\b/i,
+  plsql: /\b(?:COMMIT|ROLLBACK|SAVEPOINT|BEGIN|DECLARE|CALL|EXEC(?:UTE)?)\b/i,
+};
+// SQLite's END also closes CASE and trigger bodies: only a statement that
+// starts with one of these counts.
+const SQLITE_TRANSACTION_STATEMENT =
+  /^\s*(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+
+// SQL Server permits omitting EXEC for a procedure at the start of a batch.
+// If its first token is not a known SQL statement starter, don't assume it
+// is harmless (including a quoted name). False positives only cost a count.
+function mayInvokeBareMssqlProcedure(sanitized: string): boolean {
+  return sanitized.split(/^[\t ]*GO(?:\s+\d+)?[\t \r]*$/im).some((batch) => {
+    const first = /^[\s;]*(\S+)/.exec(batch)?.[1];
+    if (!first) return false;
+    return !/^(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|SET|DECLARE|USE|BEGIN|COMMIT|ROLLBACK|SAVE|IF|WHILE|PRINT|THROW|RAISERROR|GRANT|DENY|REVOKE|DBCC|WAITFOR|RETURN|BACKUP|RESTORE|CHECKPOINT|BULK)(?![\w$#.\u0080-\uffff])/i.test(
+      first,
+    );
+  });
+}
+
+/** Opaque invocations for which MCP cannot check the actual DDL. */
+export function mayRunSchemaChangingCode(
+  sql: string,
+  dialect: QueryEditorSqlDialect,
+): boolean {
+  const sanitized = sanitizeSqlForReadOnlyClassification(sql, dialect);
+  switch (dialect) {
+    case "mysql":
+      return /\b(?:CALL|EXECUTE)\b/i.test(sanitized);
+    case "postgresql":
+      return /\b(?:CALL|DO|EXECUTE)\b/i.test(sanitized);
+    case "plsql":
+      return /\b(?:BEGIN|DECLARE|CALL|EXEC(?:UTE)?)\b/i.test(sanitized);
+    case "transactsql":
+      return (
+        /\bEXEC(?:UTE)?\b/i.test(sanitized) ||
+        mayInvokeBareMssqlProcedure(sanitized)
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a script may begin, commit or roll back a transaction of its own,
+ * so that the rows its statements report changed can include rows it later
+ * rolled back.
+ */
+export function mayControlTransactions(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): boolean {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  if (
+    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
+    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
+  ) {
+    return true;
+  }
+  if (dialect === "sqlite") {
+    return splitSQLiteScript(sanitized).some((statement) =>
+      SQLITE_TRANSACTION_STATEMENT.test(statement),
+    );
+  }
+  if (dialect === "transactsql" && mayInvokeBareMssqlProcedure(sanitized))
+    return true;
+  return TRANSACTION_CONTROL[dialect]?.test(sanitized) ?? false;
+}
+
 function createsTableFromSelect(tokens: string[]): boolean {
   let statementKeyword: string | undefined;
   for (const token of tokens) {
@@ -935,15 +1646,23 @@ function createsTableFromSelect(tokens: string[]): boolean {
   return false;
 }
 
+// "[" and "]" are left out unless asked for: quoted identifiers that use
+// them are gone by now, and what remains (array subscripts and constructors)
+// plays no part in telling statements apart.
 function tokenizeSql(
   statement: string,
   dialect: QueryEditorSqlDialect,
+  keepBrackets = false,
 ): string[] {
   const pattern =
     dialect === "transactsql" || dialect === "plsql"
       ? /[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{N}\p{M}_$#]*|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|[(),.]|[^\s[\]]/gu
       : /[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{N}\p{M}_$]*|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|[(),.]|[^\s[\]]/gu;
-  return statement.match(pattern) ?? [];
+  return (
+    statement.match(
+      keepBrackets ? new RegExp(`${pattern.source}|[[\\]]`, "gu") : pattern,
+    ) ?? []
+  );
 }
 
 function isReadOnlySqlStatement(
@@ -1215,11 +1934,10 @@ function isReadOnlyValuesTokens(
       continue;
     }
 
-    const keyword = token.toLowerCase();
     if (isSqlMutationKeywordAt(tokens, index, dialect)) {
       return false;
     }
-    if (isMutatingFunctionCall(keyword, tokens[index + 1])) {
+    if (isMutatingFunctionCall(tokens, index)) {
       return false;
     }
   }
@@ -1443,7 +2161,7 @@ function isReadOnlySelectTokens(
     if (isSqlMutationKeywordAt(tokens, index, dialect)) {
       return false;
     }
-    if (isMutatingFunctionCall(keyword, tokens[index + 1])) {
+    if (isMutatingFunctionCall(tokens, index)) {
       return false;
     }
   }

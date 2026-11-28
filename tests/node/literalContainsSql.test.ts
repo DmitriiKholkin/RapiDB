@@ -245,8 +245,8 @@ describe("H1 shared builders and dialect edge cases", () => {
         1,
       ),
     ).toEqual({
-      sql: `CAST(${driver.quoteIdentifier("value")} AS CHAR) ${operator === "eq" ? "LIKE" : "NOT LIKE"} ? ESCAPE '!'`,
-      params: [literalContainsPattern(value)],
+      sql: `${driver.quoteIdentifier("value")} ${operator === "eq" ? "=" : "<>"} ?`,
+      params: [value],
     });
   });
 
@@ -259,7 +259,9 @@ describe("H1 shared builders and dialect edge cases", () => {
         [{ column: "value", operator: "in", value: "%, _, \\" }],
         [meta],
       );
-      expect(result.params).toEqual(["%", "_", "\\"]);
+      expect(result.params).toEqual(
+        result.clause.includes("UNHEX") ? ["25", "5f", "5c"] : ["%", "_", "\\"],
+      );
       expect(result.clause).not.toContain("ESCAPE");
     }
   });

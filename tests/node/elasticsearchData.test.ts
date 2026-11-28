@@ -347,6 +347,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     const { driver, search } = createDriver();
     search.mockResolvedValue({
       hits: {
+        total: { value: 10_000, relation: "gte" },
         hits: [
           {
             _id: "doc-9",
@@ -370,6 +371,10 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     });
     expect(result.columns).toEqual(["_id", "_source"]);
     expect(result.rowCount).toBe(1);
+    expect(result.responseMetadata).toEqual([
+      { hits: { total: { value: 10_000, relation: "gte" } } },
+    ]);
+    expect(result.truncated).toBeUndefined();
     expect(result.rows).toEqual([
       {
         __col_0: "doc-9",
@@ -626,6 +631,140 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       index: "users",
       id: "doc-3",
       querystring: { refresh: "wait_for" },
+    });
+  });
+
+  it("counts an update that changed nothing as 0 rows, also in a script", async () => {
+    const { driver, update } = createDriver();
+    update.mockResolvedValue({ result: "noop" });
+
+    await expect(
+      driver.query('POST /users/_update/doc-3\n{"doc":{"email":"same"}}'),
+    ).resolves.toEqual(expect.objectContaining({ affectedRows: 0 }));
+    const script = await driver.query(
+      'POST /users/_update/doc-3\n{"doc":{"email":"same"}}\n\nPOST /users/_update/doc-4\n{"doc":{"email":"same"}}',
+    );
+    expect(script.affectedRows).toBe(0);
+  });
+
+  it("reports no row count for an alias change, and the actions an alias reply lists as failed", async () => {
+    const { driver } = createDriver();
+    const updateAliases = (
+      driver as unknown as {
+        client: { indices: { updateAliases: ReturnType<typeof vi.fn> } };
+      }
+    ).client.indices.updateAliases;
+    const body =
+      'POST /_aliases\n{"actions":[{"add":{"index":"a","alias":"x"}},{"remove":{"index":"a","alias":"gone","must_exist":false}}]}';
+
+    const plain = await driver.query(body);
+    expect(plain.affectedRows).toBeUndefined();
+    expect(plain.writeReport).toBeUndefined();
+
+    updateAliases.mockResolvedValueOnce({
+      acknowledged: true,
+      errors: true,
+      action_results: [
+        { action: { type: "add" }, status: 200 },
+        {
+          action: { type: "remove" },
+          status: 404,
+          error: {
+            type: "aliases_not_found_exception",
+            reason: "aliases [gone] missing",
+          },
+        },
+      ],
+    });
+    const partial = await driver.query(body);
+    expect(partial.affectedRows).toBeUndefined();
+    expect(partial.writeReport).toEqual({
+      status: "partial",
+      summary:
+        "Elasticsearch reported that 1 of the 2 listed alias action(s) failed; the others were applied.",
+      counts: { actions: 2, failedActions: 1 },
+      itemErrors: [
+        {
+          engine: "elasticsearch",
+          index: 1,
+          code: 404,
+          codeName: "aliases_not_found_exception",
+          message: "aliases [gone] missing",
+        },
+      ],
+    });
+  });
+
+  it("does not invent document counts for metadata acknowledgements", async () => {
+    const { driver } = createDriver();
+    const indices = (
+      driver as unknown as {
+        client: {
+          indices: {
+            putMapping: ReturnType<typeof vi.fn>;
+            putSettings: ReturnType<typeof vi.fn>;
+          };
+        };
+      }
+    ).client.indices;
+    indices.putMapping.mockResolvedValueOnce({ acknowledged: false });
+    const mapping = await driver.query(
+      'PUT /notes/_mapping\n{"properties":{"tag":{"type":"keyword"}}}',
+    );
+    expect(mapping.affectedRows).toBeUndefined();
+    expect(mapping.writeReport).toMatchObject({
+      status: "unknown",
+      summary: expect.stringContaining("did not acknowledge"),
+    });
+    const settings = await driver.query(
+      'PUT /notes/_settings\n{"index":{"number_of_replicas":0}}',
+    );
+    expect(settings.affectedRows).toBeUndefined();
+    expect(settings.writeReport).toBeUndefined();
+  });
+
+  it("does not convert missing alias diagnostics or an earlier read into applied work", async () => {
+    const { driver } = createDriver();
+    const updateAliases = (
+      driver as unknown as {
+        client: { indices: { updateAliases: ReturnType<typeof vi.fn> } };
+      }
+    ).client.indices.updateAliases;
+    const aliases =
+      'POST /_aliases\n{"actions":[{"add":{"index":"notes","alias":"x"}}]}';
+    updateAliases.mockResolvedValueOnce({ acknowledged: true, errors: true });
+    const incomplete = await driver.query(aliases);
+    expect(incomplete.writeReport).toMatchObject({
+      status: "unknown",
+      summary: expect.stringContaining("without details"),
+    });
+    expect(incomplete.writeReport?.counts).toBeUndefined();
+    const failed = Array.from({ length: 25 }, () => ({
+      status: 404,
+      error: { type: "alias_missing" },
+    }));
+    updateAliases.mockResolvedValueOnce({
+      acknowledged: true,
+      errors: true,
+      action_results: failed,
+    });
+    const script = await driver.query(`GET /notes/_settings;\n${aliases}`);
+    expect(script.affectedRows).toBeUndefined();
+    expect(script.writeReport).toMatchObject({
+      status: "failed",
+      counts: { actions: 25, failedActions: 25 },
+      statements: [
+        {
+          statement: 2,
+          status: "failed",
+          counts: { actions: 25, failedActions: 25 },
+        },
+      ],
+      diagnosticsTruncated: true,
+    });
+    expect(script.writeReport?.itemErrors?.[0]).toMatchObject({
+      statement: 2,
+      index: 0,
     });
   });
 

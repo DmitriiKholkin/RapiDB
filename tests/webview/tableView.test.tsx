@@ -15,6 +15,51 @@ import {
   type MongoValueTypeHint,
   NULL_SENTINEL,
 } from "../../src/shared/tableTypes";
+import { ColumnFilterControl } from "../../src/webview/components/table/ColumnFilterControl";
+
+it.each([
+  "text",
+  "enum",
+] as const)("emits multiline %s equality values unchanged", (category) => {
+  const onChange = vi.fn();
+  const value = " a\nb ";
+  const column: ColumnTypeMeta = {
+    name: "label",
+    type: category,
+    nativeType: category,
+    category,
+    nullable: false,
+    isPrimaryKey: false,
+    isForeignKey: false,
+    filterable: true,
+    valueSemantics: "plain",
+    filterOperators: ["eq", "neq"],
+  };
+  const { rerender } = render(
+    <ColumnFilterControl
+      column={column}
+      draft={{ operator: "eq", value: "" }}
+      onChange={onChange}
+    />,
+  );
+  const input = screen.getByRole("textbox", { name: "label filter value" });
+  fireEvent.change(input, { target: { value } });
+  expect(onChange).toHaveBeenLastCalledWith({ operator: "eq", value });
+  rerender(
+    <ColumnFilterControl
+      column={column}
+      draft={{ operator: "eq", value }}
+      onChange={onChange}
+    />,
+  );
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(onChange).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onChange).toHaveBeenLastCalledWith(
+    { operator: "eq", value },
+    { applyImmediately: true },
+  );
+});
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -2241,6 +2286,35 @@ describe("TableView", () => {
             primaryKeys: { key: "users:1" },
             changes: { key: "users:2", value: "pending value" },
             originalValues: { key: "users:1", value: "old value" },
+          },
+        ],
+      },
+    });
+  });
+
+  it("sends the loaded Redis type with a value edit, even though type is not edited", async () => {
+    const user = userEvent.setup();
+    await initializeCommittedTableData({
+      columnDefs: redisKeyColumns.map((column) =>
+        column.name === "value" ? { ...column, redisValue: true } : column,
+      ),
+      primaryKeyColumns: ["key"],
+      dataRows: [{ key: "users:1", type: "string", value: '["a"]' }],
+    });
+    await user.dblClick(getBodyCell("value"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "[]" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(getLastPostedMessage()).toMatchObject({
+      type: "applyChanges",
+      payload: {
+        updates: [
+          {
+            primaryKeys: { key: "users:1" },
+            changes: { value: "[]" },
+            originalValues: { type: "string", value: '["a"]' },
           },
         ],
       },
@@ -5693,6 +5767,44 @@ describe("TableView", () => {
     ).toBe(true);
   });
 
+  it("labels a failed count as a lower bound, including in export, and retains an empty later page", async () => {
+    await initializeCommittedTableData({ totalCount: 100 });
+    fireEvent.click(screen.getByRole("button", { name: "Next →" }));
+    await waitFor(() => expect(lastFetchPayload().page).toBe(2));
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: 27,
+        totalCountIsLowerBound: true,
+      });
+    });
+    expect(screen.getByText("At least 27 rows")).toBeTruthy();
+    expect(screen.getByText("Page 2")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
+    expect(screen.getByText("at least 27 rows")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Export full table/ }).textContent,
+    ).not.toContain("27");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(3),
+    );
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+        totalCountIsLowerBound: true,
+      });
+    });
+    expect(screen.getByText("Total unavailable")).toBeTruthy();
+    expect(screen.getByText("Page 2")).toBeTruthy();
+    expect(lastFetchPayload().page).toBe(2);
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(3);
+  });
+
   it("requests pages, debounces filter application, and renders filter errors", async () => {
     renderTableView();
 
@@ -5904,6 +6016,125 @@ describe("TableView", () => {
       { column: "id", operator: "is_null" },
       { column: "name", operator: "is_null" },
     ]);
+  });
+
+  it("offers exact text operators beside Contains and sends Equals as typed", async () => {
+    const textColumn: ColumnTypeMeta = {
+      ...columns[1],
+      filterOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    };
+    await initializeCommittedTableData({
+      columnDefs: [columns[0], textColumn],
+    });
+    const trigger = screen.getByRole("button", {
+      name: "name filter operator",
+    });
+    expect(trigger.textContent).toBe("~");
+    fireEvent.click(trigger);
+    expect(
+      within(screen.getByRole("menu", { name: "name filter operators" }))
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "xNo filter",
+      "~Contains",
+      "=Equals",
+      "!=Not equal",
+      "inIn list",
+      "NIs NULL",
+      "!NIs NOT NULL",
+    ]);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Equals/ }));
+    clearPostedMessages();
+    const input = screen.getByLabelText("name filter value");
+    fireEvent.change(input, { target: { value: " 100 " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "eq", value: " 100 " },
+    ]);
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+      });
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "name filter operator" }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /In list/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("name filter value").getAttribute("placeholder"),
+      ).toBe("filter, filter"),
+    );
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "in", value: "100" },
+    ]);
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+      });
+    });
+    fireEvent.change(screen.getByLabelText("name filter value"), {
+      target: { value: "100, 2100" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("name filter value"), {
+      key: "Enter",
+    });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "in", value: "100, 2100" },
+    ]);
+  });
+
+  it("keeps a restored Contains filter on a text column that now offers Equals", async () => {
+    if (!window.__vscode) throw new Error("VS Code API is unavailable");
+    vi.mocked(window.__vscode.getState).mockReturnValue({
+      tableView: {
+        tableKey: JSON.stringify(["conn-1", "main", "public", "users"]),
+        page: 1,
+        pageSize: 25,
+        sort: null,
+        filters: { name: { operator: "like", value: "Al" } },
+      },
+    });
+    renderTableView();
+    dispatchIncomingMessage("tableInit", {
+      columns: [
+        columns[0],
+        {
+          ...columns[1],
+          filterOperators: [
+            "like",
+            "eq",
+            "neq",
+            "in",
+            "is_null",
+            "is_not_null",
+          ],
+        },
+      ],
+      primaryKeyColumns: ["id"],
+    });
+    await waitFor(() =>
+      expect(lastFetchPayload().filters).toEqual([
+        { column: "name", operator: "like", value: "Al" },
+      ]),
+    );
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [rows[0]],
+        totalCount: 1,
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("table")).toBeTruthy());
+    expect(
+      screen.getByRole("button", { name: "name filter operator" }).textContent,
+    ).toBe("~");
   });
 
   it("dismisses the displayed draft error without hiding a batched newer error", async () => {

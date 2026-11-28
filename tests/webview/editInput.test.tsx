@@ -52,6 +52,40 @@ describe("EditInput", () => {
     expect(onCommit).toHaveBeenCalledExactlyOnceWith(NULL_SENTINEL);
   });
 
+  it("edits a PostgreSQL enum label over several lines, and other enums on one", () => {
+    const onCommit = vi.fn();
+    const { unmount } = render(
+      <EditInput
+        initial={"line one\nline two"}
+        nullable
+        category="enum"
+        postgresEnum
+        onCommit={onCommit}
+        onCancel={vi.fn()}
+      />,
+    );
+    const label = screen.getByLabelText("Cell value");
+    expect(label.tagName).toBe("TEXTAREA");
+    expect((label as HTMLTextAreaElement).value).toBe("line one\nline two");
+    // Shift+Enter adds a line instead of committing; Enter commits.
+    fireEvent.keyDown(label, { key: "Enter", shiftKey: true });
+    expect(onCommit).not.toHaveBeenCalled();
+    fireEvent.keyDown(label, { key: "Enter" });
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith("line one\nline two");
+    unmount();
+
+    render(
+      <EditInput
+        initial="a"
+        nullable
+        category="enum"
+        onCommit={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("Cell value").tagName).toBe("INPUT");
+  });
+
   it("commits marker text typed into a NULL cell as text, not NULL", () => {
     const onCommit = vi.fn();
     render(

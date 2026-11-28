@@ -1,13 +1,17 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { join } from "node:path";
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
-import type { ConnectionConfig } from "../connectionManager";
 import { ensureSQLiteRuntimeInstalled } from "../utils/sqliteInstaller";
+import {
+  markQueryNoEffect,
+  OpenTransactionRolledBackError,
+} from "./queryOutcomeMarks";
 import {
   resolveBetterSqlite3LoadTargets,
   sqliteDevelopmentRuntimeAllowed,
 } from "./sqliteRuntime";
 import {
+  type SQLiteWorkerConfig,
   type SQLiteWorkerRequest,
   type SQLiteWorkerResponse,
   sqliteConnectionNow,
@@ -15,6 +19,10 @@ import {
 } from "./sqliteWorkerProtocol";
 import { DriverTimeoutError } from "./timeout";
 import { TransactionVerificationError } from "./transactionVerification";
+
+function markQueryNoEffectIf(error: Error, reason: string | undefined) {
+  return reason === undefined ? error : markQueryNoEffect(error, reason);
+}
 
 interface Pending {
   request: SQLiteWorkerRequest;
@@ -128,7 +136,7 @@ export class SQLiteWorkerClient {
     return this.memoryLost;
   }
 
-  async open(config: ConnectionConfig, timeoutMs: number): Promise<void> {
+  async open(config: SQLiteWorkerConfig, timeoutMs: number): Promise<void> {
     const epoch = ++this.epoch;
     this.opening?.abort();
     const opening = new AbortController();
@@ -181,7 +189,7 @@ export class SQLiteWorkerClient {
   }
 
   private connectWorker(
-    config: ConnectionConfig,
+    config: SQLiteWorkerConfig,
     timeoutMs: number,
     deadline: number,
     targets: readonly string[],
@@ -420,15 +428,26 @@ export class SQLiteWorkerClient {
                   rollbackConfirmed: response.error.rollbackConfirmed === true,
                 },
               )
-            : Object.assign(new Error(response.error.message), {
-                name: response.error.name,
-                ...(response.error.executionState
-                  ? { executionState: response.error.executionState }
-                  : {}),
-                ...(response.error.executionState === "not-executed"
-                  ? { code: "NOT_EXECUTED" }
-                  : {}),
-              })
+            : response.error.openTransactionRollback
+              ? new OpenTransactionRolledBackError(
+                  response.error.message,
+                  response.error.openTransactionRollback,
+                )
+              : (markQueryNoEffectIf(
+                  Object.assign(new Error(response.error.message), {
+                    name: response.error.name,
+                    ...(response.error.executionState
+                      ? { executionState: response.error.executionState }
+                      : {}),
+                    ...(response.error.executionState === "not-executed"
+                      ? { code: "NOT_EXECUTED" }
+                      : {}),
+                    ...(response.error.engineReported === true
+                      ? { sqliteEngineReported: true }
+                      : {}),
+                  }),
+                  response.error.noEffectReason,
+                ) as Error)
           : undefined,
         response.value,
       );

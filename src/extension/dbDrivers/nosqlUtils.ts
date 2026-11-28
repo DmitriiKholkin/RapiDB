@@ -89,13 +89,7 @@ export function inferColumnsFromRows(
           .filter((row) => ownField(row, name) != null)
           .map((row) => ownField(row, name))
       : [ownField(rows.find((row) => ownField(row, name) != null) ?? {}, name)];
-    const categories = new Set(
-      samples.map(
-        (sample) =>
-          inferValueCategory(sample) ??
-          (typeof sample === "string" && sample.trim() ? "text" : "other"),
-      ),
-    );
+    const categories = new Set(samples.map(sampledValueCategory));
     const category =
       categories.size === 1
         ? [...categories][0]
@@ -135,6 +129,30 @@ type ValueCategory = (
   row: Record<string, unknown>,
   column: string,
 ) => TypeCategory | undefined;
+
+// The category inferColumnsFromRows gives one sampled value.
+function sampledValueCategory(value: unknown): TypeCategory {
+  return (
+    inferValueCategory(value) ??
+    (typeof value === "string" && value.trim() ? "text" : "other")
+  );
+}
+
+/** Whether gt, lt and between compare values of this category in order. */
+export function isRangeCategory(category: TypeCategory | undefined): boolean {
+  return isNumericCategory(category) || isTemporalCategory(category);
+}
+
+/** Whether a value can be compared as a value of the category. */
+export function isComparableAs(
+  category: TypeCategory | undefined,
+  value: unknown,
+): boolean {
+  return (
+    compatibleCategory(category, sampledValueCategory(value)) &&
+    (!isRangeCategory(category) || compareValues(value, value, category) === 0)
+  );
+}
 
 function isNumericCategory(category: TypeCategory | undefined): boolean {
   return (
@@ -191,13 +209,15 @@ function compareValues(
     }
     const timestamp = (value: unknown) => {
       if (value instanceof Date) return value.getTime();
-      if (category === "time") return Date.parse(`1970-01-01T${value}Z`);
-      const text = String(value);
-      const zoneless =
-        /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/.exec(
+      const text = String(value).trim();
+      if (category === "time") return Date.parse(`1970-01-01T${text}Z`);
+      const datetime =
+        /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?) *(Z|[+-]\d{2}:\d{2})?$/i.exec(
           text,
         );
-      return Date.parse(zoneless ? `${zoneless[1]}T${zoneless[2]}Z` : text);
+      return Date.parse(
+        datetime ? `${datetime[1]}T${datetime[2]}${datetime[3] ?? "Z"}` : text,
+      );
     };
     const a = timestamp(left);
     const b = timestamp(right);
@@ -250,6 +270,40 @@ export function splitInFilterValues(value: string): string[] {
   return entries;
 }
 
+// The values of an in filter a driver does not parse itself: whole values
+// separated by commas, each trimmed.
+export function splitPlainInFilterValues(value: string): string[] {
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+// The only values the eq and in filters on the column let through together
+// (distinct values every one of them allows), for a driver that fetches them
+// directly instead of reading everything; applyFilters still decides on what
+// it fetched. A caller's limit applies to this list.
+export function exactFilterValues(
+  filters: readonly FilterExpression[],
+  column: string,
+): string[] | undefined {
+  let values: Set<string> | undefined;
+  for (const filter of filters) {
+    if (filter.column !== column) continue;
+    const allowed =
+      filter.operator === "eq"
+        ? new Set([filter.value])
+        : filter.operator === "in"
+          ? new Set(splitPlainInFilterValues(filter.value))
+          : undefined;
+    if (!allowed) continue;
+    values = values
+      ? new Set([...values].filter((value) => allowed.has(value)))
+      : allowed;
+  }
+  return values && [...values];
+}
+
 function evaluateScalarOperator(
   operator: ScalarFilterOperator,
   rawValue: unknown,
@@ -296,12 +350,7 @@ function evaluateScalarOperator(
         : haystack.includes(needle);
     }
     case "in": {
-      const candidates =
-        inCandidates ??
-        inputValue
-          .split(",")
-          .map((entry) => entry.trim())
-          .filter(Boolean);
+      const candidates = inCandidates ?? splitPlainInFilterValues(inputValue);
       return numericEquality
         ? candidates.some(
             (candidate) => compareValues(rawValue, candidate, category) === 0,

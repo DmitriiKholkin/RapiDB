@@ -1,4 +1,8 @@
 import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  openTransactionRollbackOf,
+  queryNoEffectReason,
+} from "./queryOutcomeMarks";
 import { SQLiteCoreDriver } from "./sqliteCore";
 import {
   SQLITE_WORKER_METHODS,
@@ -7,6 +11,18 @@ import {
   sqliteWorkerRequestExpired,
 } from "./sqliteWorkerProtocol";
 import { TransactionVerificationError } from "./transactionVerification";
+
+// The engine's own error keeps this name; wrappers carry it as their cause.
+function raisedBySqlite(error: unknown): boolean {
+  for (
+    let current = error, depth = 0;
+    current instanceof Error && depth < 8;
+    current = current.cause, depth += 1
+  ) {
+    if (current.name === "SqliteError") return true;
+  }
+  return false;
+}
 
 let driver: SQLiteCoreDriver | undefined;
 let queue = Promise.resolve();
@@ -72,6 +88,15 @@ process.on("message", (request: SQLiteWorkerRequest) => {
             ? {
                 executionState,
               }
+            : {}),
+          ...(request.method !== "connect" && raisedBySqlite(error)
+            ? { engineReported: true }
+            : {}),
+          ...(openTransactionRollbackOf(error)
+            ? { openTransactionRollback: openTransactionRollbackOf(error) }
+            : {}),
+          ...(queryNoEffectReason(error) !== undefined
+            ? { noEffectReason: queryNoEffectReason(error) }
             : {}),
         };
       }

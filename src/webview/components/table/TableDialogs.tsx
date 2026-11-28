@@ -97,6 +97,7 @@ interface ExportChoiceDialogProps {
   format: "csv" | "json";
   visibleCount: number;
   totalCount: number;
+  totalCountIsLowerBound: boolean;
   onCancel: () => void;
   onExportAll: () => void;
   onExportVisible: () => void;
@@ -106,6 +107,7 @@ function ExportChoiceDialog({
   format,
   visibleCount,
   totalCount,
+  totalCountIsLowerBound,
   onCancel,
   onExportAll,
   onExportVisible,
@@ -198,8 +200,21 @@ function ExportChoiceDialog({
             id={descriptionId}
             style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}
           >
-            The table has <strong>{totalCount.toLocaleString()} rows</strong> in
-            total, but only{" "}
+            {totalCountIsLowerBound ? (
+              totalCount > 0 ? (
+                <>
+                  The table has{" "}
+                  <strong>at least {totalCount.toLocaleString()} rows</strong>.{" "}
+                </>
+              ) : (
+                "Total row count unavailable. "
+              )
+            ) : (
+              <>
+                The table has{" "}
+                <strong>{totalCount.toLocaleString()} rows</strong> in total.{" "}
+              </>
+            )}
             <strong>{visibleCount.toLocaleString()} rows</strong> are currently
             visible on this page. Choose what to export:
           </p>
@@ -228,7 +243,10 @@ function ExportChoiceDialog({
               }}
               onClick={onExportAll}
             >
-              Export full table ({totalCount.toLocaleString()} rows)
+              Export full table
+              {totalCountIsLowerBound
+                ? ""
+                : ` (${totalCount.toLocaleString()} rows)`}
               <span style={{ opacity: 0.65, fontSize: 11, marginLeft: 6 }}>
                 ⚠ may be a heavy operation
               </span>
@@ -615,6 +633,7 @@ interface TableDialogsProps {
   structuredCellDialog: StructuredCellDialogState | null;
   rowsLength: number;
   totalCount: number;
+  totalCountIsLowerBound?: boolean;
   onCancelExport: () => void;
   onCancelMutationPreview: () => void;
   onCancelStructuredCellDialog: () => void;
@@ -633,6 +652,7 @@ export function TableDialogs({
   structuredCellDialog,
   rowsLength,
   totalCount,
+  totalCountIsLowerBound = false,
   onCancelExport,
   onCancelMutationPreview,
   onCancelStructuredCellDialog,
@@ -668,6 +688,7 @@ export function TableDialogs({
           format={exportChoice.format}
           visibleCount={rowsLength}
           totalCount={totalCount}
+          totalCountIsLowerBound={totalCountIsLowerBound}
           onExportVisible={onExportVisible}
           onExportAll={onExportAll}
           onCancel={onCancelExport}

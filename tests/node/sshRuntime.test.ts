@@ -324,7 +324,8 @@ describe("sshRuntime", () => {
       await vi.waitFor(() => expect(finish).toBeDefined());
       await Promise.all([runtime.dispose(), runtime.dispose()]);
       const late = new PassThrough();
-      finish!(undefined, late);
+      if (!finish) throw new Error("forwardOut was not called.");
+      finish(undefined, late);
       expect(late.destroyed).toBe(true);
       expect(() =>
         late.emit("error", new Error("late channel error")),
@@ -363,7 +364,8 @@ describe("sshRuntime", () => {
     await runtime.dispose();
     await rejected;
     const late = new PassThrough();
-    finish!(undefined, late);
+    if (!finish) throw new Error("forwardOut was not called.");
+    finish(undefined, late);
     expect(late.destroyed).toBe(true);
     await runtime.dispose();
     expect(client.endCalls).toBe(1);

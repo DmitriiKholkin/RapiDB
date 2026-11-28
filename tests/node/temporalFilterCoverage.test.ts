@@ -837,7 +837,7 @@ describe("temporal filter operator coverage", () => {
     } as ConnectionConfig);
     const dateColumn = column("event_date", "DATE", "date");
     const message =
-      "[RapiDB Filter] Column event_date expects a valid Oracle temporal value.";
+      "[RapiDB Filter] Column event_date expects a valid Oracle temporal value";
 
     expect(() =>
       driver.buildFilterCondition(dateColumn, "eq", "not-a-date", 1),

@@ -5,7 +5,6 @@ import {
   type SortingFn,
 } from "@tanstack/react-table";
 import * as vscode from "vscode";
-import type { ConnectionType } from "../../shared/connectionTypes";
 import { compareExactNumericValues } from "../../shared/exactNumericComparison";
 import {
   type QueryDatabaseScope,
@@ -21,7 +20,6 @@ import {
   type BookmarkSavedPayload,
   parseQueryPanelMessage,
   type QueryBookmarkPayload,
-  type QueryEditorSqlDialect,
   type QueryOperationIdentity,
   type QueryResultExportPayload,
   type QueryRunIdentity,
@@ -54,6 +52,11 @@ import {
 } from "../utils/exportService";
 import { logger } from "../utils/logger";
 import {
+  boundQueryToRowLimit,
+  getQueryExecutionBlockReason,
+  mayQueryChangeSchema,
+} from "../utils/queryPreflight";
+import {
   type FormattedQueryResultSet,
   formatQueryResult,
 } from "../utils/queryResultFormatting";
@@ -61,20 +64,10 @@ import {
   POSTGRES_QUERY_RESULT_IPC_BYTES,
   queryResultJsonFits,
 } from "../utils/queryResultSize";
-import {
-  decideReadOnlyQueryExecution,
-  mayChangeDatabaseSchema,
-} from "../utils/readOnlyGuards";
-import { applyHardCapToSqlQuery } from "../utils/sqlHardCap";
-import { hasExecutableMysqlComment } from "../utils/sqlStatementScan";
 
 const SUPERSEDED_QUERY_REJECTED_MESSAGE =
   "[RapiDB] Cannot execute query while a previous query is still running for this connection.";
 const SUPERSEDED_QUERY_CANCEL_TIMEOUT_MS = 1_500;
-const MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE =
-  "[RapiDB] Read-only MSSQL queries require database-enforced read permissions; client-side SQL classification is not sufficient.";
-const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
-  "[RapiDB] MySQL/MariaDB executable comments are blocked because the server executes their contents. Remove the `/*!...*/` or `/*M!...*/` wrapper and run the intended statement explicitly.";
 const QUERY_TARGET_CHANGED_MESSAGE =
   "[RapiDB] The query target changed or could not be verified. Review and confirm the target before running again.";
 const QUERY_TARGET_CHANGE_PENDING_MESSAGE =
@@ -82,20 +75,6 @@ const QUERY_TARGET_CHANGE_PENDING_MESSAGE =
 const QUERY_SESSION_ENDED_MESSAGE =
   "[RapiDB] The connection attempt was interrupted. Run the query again after reconnecting.";
 const MAX_TRACKED_QUERY_RUNS = 32;
-const CONNECTION_TYPE_TO_SCHEMA_DIALECT: Record<
-  ConnectionType,
-  QueryEditorSqlDialect
-> = {
-  pg: "postgresql",
-  mysql: "mysql",
-  sqlite: "sqlite",
-  mssql: "transactsql",
-  oracle: "plsql",
-  mongodb: "sql",
-  redis: "sql",
-  elasticsearch: "sql",
-  dynamodb: "sql",
-};
 let nextQueryRequestToken = 0;
 
 export function currentQueryTargetSessionKey(
@@ -678,33 +657,13 @@ export class QueryPanelController {
       );
       return;
     }
-    if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
-      this.postQueryError(
-        MYSQL_EXECUTABLE_COMMENT_MESSAGE,
-        requestToken,
-        resultIdentity,
-      );
-      return;
-    }
-    const readOnlyDecision = decideReadOnlyQueryExecution(
+    const blockReason = getQueryExecutionBlockReason(
       this.connectionManager,
       connectionId,
       queryText,
     );
-    if (!readOnlyDecision.allowed) {
-      this.postQueryError(
-        readOnlyDecision.reason,
-        requestToken,
-        resultIdentity,
-      );
-      return;
-    }
-    if (connection?.readOnly === true && connection.type === "mssql") {
-      this.postQueryError(
-        MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE,
-        requestToken,
-        resultIdentity,
-      );
+    if (blockReason) {
+      this.postQueryError(blockReason, requestToken, resultIdentity);
       return;
     }
 
@@ -717,18 +676,21 @@ export class QueryPanelController {
       this.connectionManager.getQueryRowLimit(),
       QUERY_LIMIT_POLICY.hardCap,
     );
-    const hardCapProbeLimit = effectiveRowLimit + 1;
-    const driverBounded =
-      this.connectionManager.getDriverCapabilities?.(connectionId)
-        ?.boundedQueryResults === true;
-    const rewrite = driverBounded
-      ? { queryText }
-      : applyHardCapToSqlQuery(queryText, connectionType, hardCapProbeLimit);
-    if ("error" in rewrite && rewrite.error) {
-      this.postQueryError(rewrite.error, requestToken, resultIdentity);
+    const bounded = boundQueryToRowLimit(
+      this.connectionManager,
+      connectionId,
+      queryText,
+      effectiveRowLimit,
+    );
+    if ("error" in bounded) {
+      this.postQueryError(bounded.error, requestToken, resultIdentity);
       return;
     }
-    const cappedQueryText = rewrite.queryText;
+    const {
+      queryText: cappedQueryText,
+      hardCapProbeLimit,
+      driverBounded,
+    } = bounded;
 
     const pendingExecution: ActiveQueryExecution = {
       requestToken,
@@ -810,23 +772,17 @@ export class QueryPanelController {
         connectionId,
         driver,
       ) ?? executionConnection;
-    const executionDecision = decideReadOnlyQueryExecution(
-      this.connectionManager,
-      connectionId,
-      queryText,
-    );
     const executionBlock =
       executionConnection?.type !== connectionType
         ? "[RapiDB] Connection type changed while preparing the query. Execute it again."
         : (this.connectionManager.getAutomaticReconnectBlockReason?.(
             connectionId,
           ) ??
-          (!executionDecision.allowed
-            ? executionDecision.reason
-            : executionConnection?.readOnly === true &&
-                executionConnection.type === "mssql"
-              ? MSSQL_READ_ONLY_ENFORCEMENT_MESSAGE
-              : undefined));
+          getQueryExecutionBlockReason(
+            this.connectionManager,
+            connectionId,
+            queryText,
+          ));
     if (executionBlock) {
       this.removeExecution(connectionId, requestToken);
       this.postQueryError(executionBlock, requestToken, resultIdentity);
@@ -860,16 +816,11 @@ export class QueryPanelController {
         logger.error("Failed to save query history", error);
       });
 
-    const driverCapabilities =
-      this.connectionManager.getDriverCapabilities?.(connectionId);
-    const schemaDialect: QueryEditorSqlDialect =
-      driverCapabilities?.editorPresentation?.sqlDialect ??
-      (connectionType
-        ? CONNECTION_TYPE_TO_SCHEMA_DIALECT[connectionType]
-        : "sql");
-    const changesDiscoverableSchema =
-      driverCapabilities?.schemaMutationGuard?.(cappedQueryText) ??
-      mayChangeDatabaseSchema(cappedQueryText, schemaDialect);
+    const changesDiscoverableSchema = mayQueryChangeSchema(
+      this.connectionManager,
+      connectionId,
+      cappedQueryText,
+    );
     let queryStarted = false;
 
     try {
@@ -931,6 +882,7 @@ export class QueryPanelController {
       });
       const webviewResult = { ...formattedResult };
       delete webviewResult.serverReportedError;
+      delete webviewResult.batchRolledBack;
       delete webviewResult.exportRows;
       delete webviewResult.serializeJsonExportRow;
       delete webviewResult.jsonExportCellOverrides;
@@ -1336,7 +1288,7 @@ export class QueryPanelController {
   }
 
   private async pushSchema(connectionIdOverride?: string): Promise<void> {
-    if (this.rejectsTarget(connectionIdOverride)) return;
+    if (this.disposed || this.rejectsTarget(connectionIdOverride)) return;
     const requestToken = ++this.schemaRequestToken;
     const connectionId = this.resolveConnectionId(connectionIdOverride);
     const targetSessionKey = this.targetBinding?.sessionKey;
@@ -1432,7 +1384,7 @@ export class QueryPanelController {
   }
 
   private isCurrentSchemaRequest(requestToken: number): boolean {
-    return requestToken === this.schemaRequestToken;
+    return !this.disposed && requestToken === this.schemaRequestToken;
   }
 
   private isCurrentQueryRequest(requestToken: number): boolean {

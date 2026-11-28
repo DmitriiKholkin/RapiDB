@@ -174,6 +174,21 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
       { timeout: 5000 },
     );
   };
+  const expectRoutineResult = async (
+    panel: BridgeSession,
+    database: string | undefined,
+    value: number,
+  ) => {
+    const result = await runInUi(panel);
+    expect(result.error).toBeUndefined();
+    // PostgreSQL's bounded execution uses result sets even for one SELECT.
+    expect(result.resultSets).toEqual([
+      expect.objectContaining({
+        columns: ["db", "value"],
+        rows: [{ [colKey(0)]: database, [colKey(1)]: value }],
+      }),
+    ]);
+  };
 
   let adminConnected = false;
   let createdDatabase = false;
@@ -284,9 +299,7 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
       screen.getByRole("textbox", { name: "SQL fixture editor" }),
       { target: { value: sql } },
     );
-    expect((await runInUi(routinePanel)).rows).toEqual([
-      { [colKey(0)]: target, [colKey(1)]: 2 },
-    ]);
+    await expectRoutineResult(routinePanel, target, 2);
     await routinePanel.user.click(
       screen.getByRole("button", { name: "Bookmark" }),
     );
@@ -303,9 +316,7 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
       ["rapidb.openBookmarkEntry", bookmark],
     ] as const) {
       const reopened = await loadPanel(command, entry);
-      expect((await runInUi(reopened)).rows).toEqual([
-        { [colKey(0)]: target, [colKey(1)]: 2 },
-      ]);
+      await expectRoutineResult(reopened, target, 2);
     }
 
     const regular = await loadPanel("rapidb.newQuery", profileNode);
@@ -316,9 +327,7 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
       screen.getByRole("textbox", { name: "SQL fixture editor" }),
       { target: { value: sql } },
     );
-    expect((await runInUi(regular)).rows).toEqual([
-      { [colKey(0)]: connection.database, [colKey(1)]: 1 },
-    ]);
+    await expectRoutineResult(regular, connection.database, 1);
     expect(connectionManager.getHistory().slice(0, 2)).toEqual([
       expect.objectContaining({ sql }),
       expect.objectContaining({ sql, postgresDatabase: target }),
@@ -384,9 +393,7 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
     expect(screen.getByText(/Pinned target/).textContent).toContain(
       JSON.stringify(target),
     );
-    expect((await runInUi(reviewed)).rows).toEqual([
-      { [colKey(0)]: target, [colKey(1)]: 2 },
-    ]);
+    await expectRoutineResult(reviewed, target, 2);
     expect(connectionManager.getHistory()[0]).toMatchObject({
       sql,
       postgresDatabase: target,

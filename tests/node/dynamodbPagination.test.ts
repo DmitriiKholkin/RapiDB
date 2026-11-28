@@ -783,7 +783,16 @@ describe("B03 DynamoDB logical pages and service export", () => {
     }
     if (path === "materialize")
       req.sort = { column: "email", direction: "asc" };
-    await expect(driver.readTablePage(req)).rejects.toThrow(/cursor repeated/i);
+    if (path === "count") {
+      await expect(driver.readTablePage(req)).resolves.toMatchObject({
+        totalCount: 1,
+        totalCountIsLowerBound: true,
+      });
+    } else {
+      await expect(driver.readTablePage(req)).rejects.toThrow(
+        /cursor repeated/i,
+      );
+    }
     expect(calls).toBeGreaterThan(700);
     expect(calls).toBeLessThan(5000);
     expect(memory().maxRecent).toBe(256);
@@ -816,7 +825,9 @@ describe("B03 DynamoDB logical pages and service export", () => {
     }
   });
 
-  it.each(modes)("rejects %s cycles in the browsing count", async (mode) => {
+  it.each(
+    modes,
+  )("stops %s browsing count cycles and keeps the page", async (mode) => {
     const { driver, reads } = createHarness([
       response("row", false),
       { Count: 0, LastEvaluatedKey: key("a") },
@@ -825,7 +836,7 @@ describe("B03 DynamoDB logical pages and service export", () => {
     ]);
     await expect(
       driver.readTablePage({ ...request(mode), skipCount: false }),
-    ).rejects.toThrow(/cursor repeated/i);
+    ).resolves.toMatchObject({ totalCount: 1, totalCountIsLowerBound: true });
     expect(reads()).toHaveLength(4);
   });
 
@@ -1060,6 +1071,38 @@ describe("DynamoDB cursor cache refresh", () => {
     await driver.readTablePage(req);
     const second = await driver.readTablePage({ ...req, page: 2 });
     expect(second.rows.map((row) => row.user_id)).toEqual(["2"]);
+  });
+
+  it("does not count deleted rows from a cached page when a fresh count fails", async () => {
+    const afterB = key("b");
+    const { driver, reads } = createHarness((input) => {
+      if (input.Select === "COUNT") throw new Error("Count unavailable");
+      if (input.ExclusiveStartKey) {
+        expect(input.ExclusiveStartKey).toEqual(afterB);
+        return response("c", false);
+      }
+      return {
+        Items: [...(response("a").Items ?? []), ...(response("b").Items ?? [])],
+        LastEvaluatedKey: afterB,
+      };
+    });
+    const req = request("Scan", 2);
+    const first = await driver.readTablePage(req);
+    expect(first.rows.map((row) => row.user_id)).toEqual(["a", "b"]);
+
+    // The cached key still marks the position after b even though a and b
+    // were removed before this read.
+    const second = await driver.readTablePage({
+      ...req,
+      page: 2,
+      skipCount: false,
+    });
+    expect(reads()).toHaveLength(3);
+    expect(second.rows.map((row) => row.user_id)).toEqual(["c"]);
+    expect(second).toMatchObject({
+      totalCount: 1,
+      totalCountIsLowerBound: true,
+    });
   });
 
   it("forgets later-page cursors and the count when an earlier page changes", async () => {

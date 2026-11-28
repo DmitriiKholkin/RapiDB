@@ -125,6 +125,7 @@ interface TableDataReply {
   sqlDeleteObservations?: Array<SqlDeleteObservation | null>;
   noSqlDeleteObservationIds?: Array<string | null>;
   totalCount: number;
+  totalCountIsLowerBound?: true;
   executionTimeMs?: number;
 }
 
@@ -152,6 +153,8 @@ function isTableDataReply(
     typeof payload.totalCount === "number" &&
     Number.isFinite(payload.totalCount) &&
     payload.totalCount >= 0 &&
+    (payload.totalCountIsLowerBound === undefined ||
+      payload.totalCountIsLowerBound === true) &&
     (payload.executionTimeMs === undefined ||
       Number.isFinite(payload.executionTimeMs)) &&
     (payload.pageScopedExtraColumns === undefined ||
@@ -334,6 +337,7 @@ export function useTableDataController({
     useState<string | null>(null);
   const [rows, setRows] = useState<Row[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [totalCountIsLowerBound, setTotalCountIsLowerBound] = useState(false);
   const [loading, setLoading] = useState(true);
   const loadingRef = useRef(true);
   const [hasCommittedData, setHasCommittedData] = useState(false);
@@ -876,6 +880,7 @@ export function useTableDataController({
         rowValueTypesRef.current = [];
         committedColumnNamesRef.current = new Set();
         setTotalCount(0);
+        setTotalCountIsLowerBound(false);
         clearErrors();
         const restoredView = preserveRestoredViewRef.current
           ? initialView
@@ -1187,6 +1192,7 @@ export function useTableDataController({
         mongoIdTypesRef.current = nextMongoIdTypes;
         rowValueTypesRef.current = nextRowValueTypes;
         setTotalCount(nextTotalCount);
+        setTotalCountIsLowerBound(payload.totalCountIsLowerBound === true);
         setExecutionTimeMs(nextExecutionTimeMs);
         setPage(snapshot.page);
         setPageSize(snapshot.pageSize);
@@ -1273,6 +1279,7 @@ export function useTableDataController({
           pasteStructureEpochRef.current++;
           setRows([]);
           setTotalCount(0);
+          setTotalCountIsLowerBound(false);
           setExecutionTimeMs(undefined);
           if (requestedPageRef.current !== 1) {
             skipNextFetchRef.current = true;
@@ -1344,6 +1351,7 @@ export function useTableDataController({
   useEffect(() => {
     if (
       loading ||
+      totalCountIsLowerBound ||
       !hasCommittedData ||
       rows.length > 0 ||
       page <= 1 ||
@@ -1363,6 +1371,7 @@ export function useTableDataController({
     requestedPageSize,
     rows,
     totalCount,
+    totalCountIsLowerBound,
   ]);
 
   useEffect(() => {
@@ -1490,6 +1499,7 @@ export function useTableDataController({
     rows,
     sort,
     totalCount,
+    totalCountIsLowerBound,
     handleSort,
     setFilterError,
     clearFilterError,

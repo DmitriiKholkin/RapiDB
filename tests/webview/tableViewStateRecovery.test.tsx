@@ -55,7 +55,7 @@ const idColumn: ColumnTypeMeta = {
   filterOperators: ["eq", "gt", "between"],
 };
 const rejectedSortMessage =
-  "Sorting DynamoDB data with the current request requires materializing up to 5000 rows. Narrow the filters or sort by the key-compatible order instead.";
+  "Sorting DynamoDB data with the current request was refused: it would read more than 5000 candidate items into RapiDB. Narrow the filters or sort by the key-compatible order instead.";
 
 function persistView(view: Omit<PersistedTableViewState, "tableKey">) {
   return persistState({

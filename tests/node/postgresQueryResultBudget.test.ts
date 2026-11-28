@@ -28,6 +28,18 @@ function startQuery(cellBytes: number, totalBytes: number) {
 }
 
 describe("PostgreSQL Query Editor byte limits", () => {
+  it.each([
+    ["PREPARE", false],
+    ["PREPARE TRANSACTION", true],
+    ["COMMIT PREPARED", true],
+  ] as const)("classifies the complete PostgreSQL tag %s", (tag, transactionControl) => {
+    const { query, complete } = startQuery(160, 2000);
+    complete(tag);
+    complete("INSERT 0 1");
+    expect(query.transactionControl).toBe(transactionControl);
+    expect(query.affectedRows).toBe(1);
+  });
+
   it("keeps a prefix, skips type decoding after a large wire cell, and drains later statements", () => {
     const { query, done, fields, row, complete } = startQuery(160, 2000);
     fields("text");

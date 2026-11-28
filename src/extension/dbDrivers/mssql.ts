@@ -48,7 +48,81 @@ import {
   mssqlSqlVariantPrimaryKeyExpression,
 } from "./mssqlSqlVariantIdentity";
 import { MutationNotExecutedError } from "./mutationExecutionState";
-import { isServerReportedQueryError } from "./queryErrorOutcome";
+import {
+  isServerReportedQueryError,
+  markQueryNotSent,
+  OpenTransactionRolledBackError,
+  reportedQueryErrorOf,
+  withReportedQueryError,
+} from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
+
+/**
+ * What an own-session write kept, by the statements SQL Server completed:
+ * DML that changed rows ("some"), statements it does not identify as reads
+ * or DML, such as DDL or EXEC ("possible"), each outside a transaction or in
+ * one that ended other than by rollback. Work of a transaction SQL Server
+ * rolled back (or that RapiDB's session reset rolls back) is not kept.
+ */
+// CurCmd values SQL Server sends for statements that change no data, as
+// observed: a SET of a session option (0xB9), an IF condition (0xC0), USE
+// (0xE2) and PRINT (0xF7). Only for telling what a write kept.
+const MSSQL_NON_WRITING_COMMANDS = new Set([0xb9, 0xc0, 0xe2, 0xf7]);
+
+class MssqlWriteWork {
+  private keptDml = false;
+  private keptOther = false;
+  private pendingDml = false;
+  private pendingOther = false;
+  private wasInTransaction = false;
+  private rolledBackSince = false;
+  rolledBackTransaction = false;
+
+  constructor(private readonly inTransaction: () => boolean) {}
+
+  rolledBack(): void {
+    this.pendingDml = false;
+    this.pendingOther = false;
+    this.rolledBackSince = true;
+    this.rolledBackTransaction = true;
+  }
+
+  completed(metadata: MssqlStatementCompletionMetadata | undefined): void {
+    const nowInTransaction = this.inTransaction();
+    this.settle(nowInTransaction);
+    const dml = isMssqlDmlCompletion(metadata);
+    const changed = dml
+      ? metadata?.rowCount !== 0
+      : !isMssqlNonDmlCompletion(metadata) &&
+        !MSSQL_NON_WRITING_COMMANDS.has(metadata?.curCmd ?? -1);
+    if (changed) {
+      if (nowInTransaction) {
+        if (dml) this.pendingDml = true;
+        else this.pendingOther = true;
+      } else if (dml) this.keptDml = true;
+      else this.keptOther = true;
+    }
+  }
+
+  // A transaction that ended without SQL Server rolling it back committed.
+  private settle(nowInTransaction: boolean): void {
+    if (this.wasInTransaction && !nowInTransaction && !this.rolledBackSince) {
+      this.keptDml ||= this.pendingDml;
+      this.keptOther ||= this.pendingOther;
+      this.pendingDml = false;
+      this.pendingOther = false;
+    }
+    this.wasInTransaction = nowInTransaction;
+    this.rolledBackSince = false;
+  }
+
+  kept(): "none" | "some" | "possible" {
+    this.settle(this.inTransaction());
+    return this.keptDml ? "some" : this.keptOther ? "possible" : "none";
+  }
+}
+
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   type QuestionMarkPlaceholderOptions,
   questionMarkPlaceholderOffsets,
@@ -1439,14 +1513,28 @@ function mssqlCharindexContains(
   value: string,
 ): FilterConditionResult {
   if (value.length > MSSQL_CHARINDEX_MAX_NVARCHAR_CHARS) {
-    throw new TypeError(
-      "[RapiDB Filter] SQL Server Contains supports at most 4000 UTF-16 code units. Shorten the search value.",
+    throw markRequestRefusal(
+      new TypeError(
+        "[RapiDB Filter] SQL Server Contains supports at most 4000 UTF-16 code units. Shorten the search value.",
+      ),
     );
   }
   return {
     sql: `CHARINDEX(CAST(? AS NVARCHAR(MAX)), CAST(${columnSql} AS NVARCHAR(MAX))) > 0`,
     params: [value],
   };
+}
+// Parameters bind as nvarchar, which converts a char or varchar column and can
+// cost its index. ASCII text is the same in every code page, so it is cast to
+// varchar instead; other text keeps nvarchar so it is never changed to "?".
+const MSSQL_UNIQUEIDENTIFIER_RE =
+  /^(?:\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+function mssqlTextParamExpr(column: ColumnTypeMeta, value: string): string {
+  return column.category === "text" &&
+    ["char", "varchar"].includes(baseTypeName(column.nativeType)) &&
+    /^\p{ASCII}*$/u.test(value)
+    ? `CAST(? AS VARCHAR(${value.length > 8000 ? "MAX" : "8000"}))`
+    : "?";
 }
 function mssqlLiteralContainsPattern(value: string): string {
   return literalContainsPattern(value).replace(/\[/g, "[[]");
@@ -2425,6 +2513,7 @@ export class MSSQLDriver extends BaseDBDriver {
     this.querySessions.add(session);
     let failedResult: QueryResult | undefined;
     let resultError: Error | undefined;
+    let dispatched = false;
     try {
       return await session.run(async () => {
         if (database !== undefined) {
@@ -2459,76 +2548,160 @@ export class MSSQLDriver extends BaseDBDriver {
         let affectedRowsUnknown = false;
         let resultSetsTruncated = false;
         let stopBatches = false;
-        for (const { sql: batch, repeatCount } of batches) {
-          const currentParams = batches.length === 1 ? params : undefined;
-          for (let repetition = 0; repetition < repeatCount; repetition++) {
-            const remainingHardCap =
-              hardCap === undefined
+        let submittedBatches = 0;
+        const totalBatches = batches.reduce(
+          (total, batch) => total + batch.repeatCount,
+          0,
+        );
+        let earlierWork = false;
+        let countedAny = false;
+        // What a write did, by the statements SQL Server completed and the
+        // transactions it rolled back (writes run with XACT_ABORT ON).
+        const work = operationContext?.ownSession
+          ? new MssqlWriteWork(() => session.hasOpenTransaction())
+          : undefined;
+        const stopWatchingRollback = work
+          ? session.onTransactionRollback(() => work.rolledBack())
+          : () => {};
+        try {
+          for (const { sql: batch, repeatCount } of batches) {
+            const currentParams = batches.length === 1 ? params : undefined;
+            for (let repetition = 0; repetition < repeatCount; repetition++) {
+              const remainingHardCap =
+                hardCap === undefined
+                  ? undefined
+                  : Math.max(0, hardCap - retainedRows);
+              let batchResult: QueryResult;
+              let batchDmlCompleted = false;
+              submittedBatches++;
+              try {
+                batchResult = await this._executeBatch(
+                  session,
+                  batch,
+                  currentParams,
+                  start,
+                  remainingHardCap,
+                  resultBudget,
+                  operationContext?.ownSession,
+                  {
+                    onDispatch: () => {
+                      dispatched = true;
+                    },
+                    onDmlComplete: () => {
+                      batchDmlCompleted = true;
+                    },
+                    onStatementComplete: (metadata) =>
+                      work?.completed(metadata),
+                  },
+                );
+              } catch (error) {
+                if (
+                  (!earlierWork &&
+                    resultSets.length === 0 &&
+                    !resultSetsTruncated) ||
+                  session.hasStopped()
+                )
+                  throw error;
+                batchResult = withReportedQueryError(
+                  {
+                    columns: [],
+                    rows: [],
+                    rowCount: 0,
+                    executionTimeMs: Date.now() - start,
+                    error: normalizeUnknownError(error, this.config).message,
+                    ...(isServerReportedQueryError(error)
+                      ? { serverReportedError: true }
+                      : {}),
+                  },
+                  error,
+                );
+              }
+              const priorAffectedRows = affectedRowsUnknown
                 ? undefined
-                : Math.max(0, hardCap - retainedRows);
-            let batchResult: QueryResult;
-            try {
-              batchResult = await this._executeBatch(
-                session,
-                batch,
-                currentParams,
-                start,
-                remainingHardCap,
-                resultBudget,
+                : affectedRows;
+              resultSetsTruncated ||= batchResult.resultSetsTruncated === true;
+              affectedRowsUnknown ||= batchResult.affectedRowsUnknown === true;
+              countedAny ||= batchResult.affectedRows !== undefined;
+              affectedRows += batchResult.affectedRows ?? 0;
+              for (const resultSet of batchResult.resultSets ?? []) {
+                retainedRows += resultSet.rows.length;
+                resultRowCount += resultSet.rowCount;
+                resultSets.push({
+                  ...resultSet,
+                  id: `result-${resultSets.length + 1}`,
+                });
+              }
+              lastResult =
+                resultSets.length > 0
+                  ? {
+                      ...batchResult,
+                      columns: resultSets[0].columns,
+                      columnMeta: resultSets[0].columnMeta,
+                      rows: resultSets[0].rows,
+                      rowCount: resultRowCount,
+                      resultSets,
+                    }
+                  : {
+                      ...batchResult,
+                      rowCount: affectedRowsUnknown ? 0 : affectedRows,
+                    };
+              lastResult.affectedRows = affectedRowsUnknown
+                ? undefined
+                : // Own-session writes: no count is not a count of 0 (DDL).
+                  work && !countedAny
+                  ? undefined
+                  : affectedRows;
+              if (affectedRowsUnknown) lastResult.affectedRowsUnknown = true;
+              if (resultSetsTruncated) lastResult.resultSetsTruncated = true;
+              withReportedQueryError(
+                lastResult,
+                reportedQueryErrorOf(batchResult),
               );
-            } catch (error) {
-              if (
-                (resultSets.length === 0 && !resultSetsTruncated) ||
-                session.hasStopped()
-              )
-                throw error;
-              batchResult = {
-                columns: [],
-                rows: [],
-                rowCount: 0,
-                executionTimeMs: Date.now() - start,
-                error: normalizeUnknownError(error, this.config).message,
-                ...(isServerReportedQueryError(error)
-                  ? { serverReportedError: true }
-                  : {}),
-              };
-            }
-            resultSetsTruncated ||= batchResult.resultSetsTruncated === true;
-            affectedRowsUnknown ||= batchResult.affectedRowsUnknown === true;
-            affectedRows += batchResult.affectedRows ?? 0;
-            for (const resultSet of batchResult.resultSets ?? []) {
-              retainedRows += resultSet.rows.length;
-              resultRowCount += resultSet.rowCount;
-              resultSets.push({
-                ...resultSet,
-                id: `result-${resultSets.length + 1}`,
-              });
-            }
-            lastResult =
-              resultSets.length > 0
-                ? {
-                    ...batchResult,
-                    columns: resultSets[0].columns,
-                    columnMeta: resultSets[0].columnMeta,
-                    rows: resultSets[0].rows,
-                    rowCount: resultRowCount,
-                    resultSets,
-                  }
-                : {
-                    ...batchResult,
-                    rowCount: affectedRowsUnknown ? 0 : affectedRows,
+              if (batchResult.error) {
+                if (
+                  operationContext?.ownSession &&
+                  batchResult.serverReportedError &&
+                  work
+                ) {
+                  const priorBatches =
+                    submittedBatches === 1
+                      ? ""
+                      : ` Prior ${submittedBatches === 2 ? "batch 1" : `batches 1–${submittedBatches - 1}`} completed: ${priorAffectedRows === undefined ? "affected row count unavailable" : `${priorAffectedRows} ${priorAffectedRows === 1 ? "row" : "rows"} affected`}.`;
+                  // A transaction still open after the error is rolled back
+                  // when RapiDB resets the session; a failed reset reports an
+                  // unknown outcome instead of this result.
+                  const open = session.hasOpenTransaction();
+                  const kept = work.kept();
+                  lastResult.affectedRows = undefined;
+                  lastResult.writeReport = {
+                    status: kept === "none" ? "failed" : "partial",
+                    summary: `SQL Server reported an error in submitted batch ${submittedBatches} of ${totalBatches}.${priorBatches} ${
+                      kept === "none"
+                        ? "Nothing took effect: no statement of the script changed data outside a transaction that was rolled back."
+                        : kept === "some"
+                          ? "Statements of the script changed data that no rollback undid (outside a transaction, or in one that was committed), and that stays."
+                          : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like) may have taken effect."
+                    }${work.rolledBackTransaction ? " SQL Server rolled back the open transaction at the error." : ""}${/\bSET\s+XACT_ABORT\s+OFF\b/i.test(sql) ? " The script sets XACT_ABORT OFF: after a run-time error SQL Server went on with the batch, and a transaction stayed open until the script ended it." : ""}${open ? " The transaction the batch left open was rolled back when RapiDB reset the session." : ""}${submittedBatches < totalBatches ? " Later GO batches were not submitted." : ""}`,
                   };
-            lastResult.affectedRows = affectedRowsUnknown
-              ? undefined
-              : affectedRows;
-            if (affectedRowsUnknown) lastResult.affectedRowsUnknown = true;
-            if (resultSetsTruncated) lastResult.resultSetsTruncated = true;
-            if (batchResult.error) {
-              stopBatches = true;
-              break;
+                }
+                stopBatches = true;
+                break;
+              }
+              earlierWork ||= batchDmlCompleted;
             }
+            if (stopBatches) break;
           }
-          if (stopBatches) break;
+        } finally {
+          stopWatchingRollback();
+        }
+        if (work && !lastResult.error && session.hasOpenTransaction()) {
+          // Rolled back when the session is reset: a failed reset reports
+          // the outcome as unknown instead.
+          const kept = work.kept();
+          throw new OpenTransactionRolledBackError(
+            "MSSQL script ended with an open transaction; it cannot be reported as successful.",
+            { earlierWork: kept },
+          );
         }
         lastResult.executionTimeMs = Date.now() - start;
         if (lastResult.error) {
@@ -2555,7 +2728,7 @@ export class MSSQLDriver extends BaseDBDriver {
           );
         }
       }
-      throw error;
+      throw dispatched ? error : markQueryNotSent(error);
     } finally {
       this.querySessions.delete(session);
     }
@@ -2569,6 +2742,14 @@ export class MSSQLDriver extends BaseDBDriver {
     resultBudget: MssqlResultBudget = {
       remainingSets: MSSQL_MAX_RETAINED_RESULT_SETS,
       remainingColumns: MSSQL_MAX_RETAINED_RESULT_COLUMNS,
+    },
+    reportWrite = false,
+    telemetry?: {
+      onDispatch: () => void;
+      onDmlComplete: () => void;
+      onStatementComplete?: (
+        metadata: MssqlStatementCompletionMetadata | undefined,
+      ) => void;
     },
   ): Promise<QueryResult> {
     const req = session.request();
@@ -2594,6 +2775,10 @@ export class MSSQLDriver extends BaseDBDriver {
       let pendingCount: Omit<MssqlCompletionCount, "command"> | undefined;
       const statementAffectedRows = new MssqlAffectedRows();
       let unclassifiedCountSeen = false;
+      let omittedDmlCount = false;
+      // A count of DML completed at the top level: without one, an own
+      // session's batch (DDL alone) reports no count rather than 0.
+      let dmlCounted = false;
 
       const onRecordset = (columnsMeta: MssqlArrayColumnMeta[]) => {
         if (activeResultSet) activeResultSet.completed = true;
@@ -2661,18 +2846,32 @@ export class MSSQLDriver extends BaseDBDriver {
         const pending = pendingCount;
         pendingCount = undefined;
         recordsetOpen = false;
+        if (metadata?.sqlError !== true) {
+          telemetry?.onStatementComplete?.(metadata);
+        }
+        if (event === "done" && pending && isMssqlDmlCompletion(metadata)) {
+          dmlCounted = true;
+        }
+        if (metadata?.sqlError === false && isMssqlDmlCompletion(metadata)) {
+          // Preserve the legacy Query Editor count; own-session write
+          // reports must distinguish a suppressed count from a counted zero.
+          omittedDmlCount ||= reportWrite && metadata.rowCount === undefined;
+          if (metadata.rowCount !== 0) telemetry?.onDmlComplete();
+        }
         // A SELECT assignment has DONE_COUNT but no recordset. Only the
         // server's CurCmd can distinguish it from DML (including inside RPC).
         statementAffectedRows.complete(
           event,
-          pending && {
-            ...pending,
-            command: isMssqlDmlCompletion(metadata)
-              ? "dml"
-              : isMssqlNonDmlCompletion(metadata)
-                ? "nonDml"
-                : "unknown",
-          },
+          pending && metadata?.sqlError !== true
+            ? {
+                ...pending,
+                command: isMssqlDmlCompletion(metadata)
+                  ? "dml"
+                  : isMssqlNonDmlCompletion(metadata)
+                    ? "nonDml"
+                    : "unknown",
+              }
+            : undefined,
         );
       };
       const onError = (error: Error) => {
@@ -2698,11 +2897,15 @@ export class MSSQLDriver extends BaseDBDriver {
       };
       const createResult = (error?: unknown): QueryResult => {
         const firstResultSet = resultSets[0];
-        const scriptAffectedRows = completionTracked
-          ? statementAffectedRows.value
-          : unclassifiedCountSeen
-            ? undefined
-            : 0;
+        const counted = omittedDmlCount
+          ? undefined
+          : completionTracked
+            ? statementAffectedRows.value
+            : unclassifiedCountSeen
+              ? undefined
+              : 0;
+        const scriptAffectedRows =
+          reportWrite && counted === 0 && !dmlCounted ? undefined : counted;
         const rowCount = firstResultSet
           ? resultSets.reduce(
               (total, resultSet) => total + resultSet.rowCount,
@@ -2745,6 +2948,7 @@ export class MSSQLDriver extends BaseDBDriver {
         let response: MssqlArrayResult | undefined;
         let executionError: unknown;
         try {
+          telemetry?.onDispatch();
           response = (await (params?.length
             ? trackedReq.query(finalSql)
             : trackedReq.batch(finalSql))) as MssqlArrayResult;
@@ -2777,12 +2981,19 @@ export class MSSQLDriver extends BaseDBDriver {
         }
 
         if (executionError !== undefined) {
-          if (resultSets.length === 0 && !resultSetsTruncated)
+          if (
+            resultSets.length === 0 &&
+            !resultSetsTruncated &&
+            !(reportWrite && isServerReportedQueryError(executionError))
+          )
             throw toFormattedError(executionError);
           if (activeResultSet && !activeResultSet.completed) {
             activeResultSet.output.partial = true;
           }
-          return createResult(toFormattedError(executionError));
+          return withReportedQueryError(
+            createResult(toFormattedError(executionError)),
+            executionError,
+          );
         }
         return createResult();
       } finally {
@@ -2841,6 +3052,21 @@ export class MSSQLDriver extends BaseDBDriver {
     table: string,
     indexName: string,
   ): Promise<string> {
+    return this.indexDdl(
+      database,
+      schema,
+      table,
+      indexName,
+      this.qualifiedTableName(database, schema, table),
+    );
+  }
+  private async indexDdl(
+    database: string,
+    schema: string,
+    table: string,
+    indexName: string,
+    qualifiedTableName: string,
+  ): Promise<string> {
     const res = await this.requirePool()
       .request()
       .input("schema", mssql.NVarChar, schema)
@@ -2868,7 +3094,6 @@ export class MSSQLDriver extends BaseDBDriver {
     if (![1, 2, 5, 6].includes(indexType)) {
       return super.getIndexDDL(database, schema, table, indexName);
     }
-    const qualifiedTableName = this.qualifiedTableName(database, schema, table);
     const quotedName = this.quoteIdentifier(indexName);
     const clustering =
       indexType === 1 || indexType === 5 ? "CLUSTERED" : "NONCLUSTERED";
@@ -3201,6 +3426,11 @@ export class MSSQLDriver extends BaseDBDriver {
           (right.PK_ORDINAL ?? Number.MAX_SAFE_INTEGER),
       )
       .map((row) => this.quoteIdentifier(row.COLUMN_NAME));
+    // The primary key with its own name, and the table's other indexes and
+    // unique constraints after the table, as SQL Server stores them.
+    const qualifiedName = this.qualifiedTableName("", schema, table);
+    const indexes = await this.getIndexes(database, schema, table);
+    const primary = indexes.find((index) => index.primary);
     const colDefs = cols.recordset.map((row) => {
       if (isSetFlag(row.is_computed) && row.COMPUTED_DEFINITION) {
         const persisted = isSetFlag(row.is_persisted) ? " PERSISTED" : "";
@@ -3221,13 +3451,47 @@ export class MSSQLDriver extends BaseDBDriver {
         ? ` IDENTITY(${row.IDENTITY_SEED ?? 1},${row.IDENTITY_INCREMENT ?? 1})`
         : "";
       const def = row.COLUMN_DEFAULT ? ` DEFAULT ${row.COLUMN_DEFAULT}` : "";
-      const pk = pkCols.length === 1 && row.IS_PK === 1 ? " PRIMARY KEY" : "";
+      const pk =
+        !primary && pkCols.length === 1 && row.IS_PK === 1
+          ? " PRIMARY KEY"
+          : "";
       return `  ${this.quoteIdentifier(row.COLUMN_NAME)} ${typ}${collation}${identity}${nullable}${def}${pk}`;
     });
-    if (pkCols.length > 1) {
+    if (primary && pkCols.length > 0) {
+      const primaryDdl = await this.indexDdl(
+        database,
+        schema,
+        table,
+        primary.name,
+        qualifiedName,
+      ).catch(() => undefined);
+      const clustering = /\bNONCLUSTERED\b/.test(primaryDdl ?? "")
+        ? " NONCLUSTERED"
+        : /\bCLUSTERED\b/.test(primaryDdl ?? "")
+          ? " CLUSTERED"
+          : "";
+      colDefs.push(
+        `  CONSTRAINT ${this.quoteIdentifier(primary.name)} PRIMARY KEY${clustering} (${pkCols.join(", ")})`,
+      );
+    } else if (pkCols.length > 1) {
       colDefs.push(`  PRIMARY KEY (${pkCols.join(", ")})`);
     }
-    return `CREATE TABLE ${this.qualifiedTableName("", schema, table)} (\n${colDefs.join(",\n")}\n);`;
+    const indexDdl: string[] = [];
+    for (const index of indexes) {
+      if (index.primary) continue;
+      const ddl = await this.indexDdl(
+        database,
+        schema,
+        table,
+        index.name,
+        qualifiedName,
+      ).catch(() => undefined);
+      if (ddl) indexDdl.push(ddl);
+    }
+    return [
+      `CREATE TABLE ${qualifiedName} (\n${colDefs.join(",\n")}\n);`,
+      ...indexDdl,
+    ].join("\n");
   }
   async getObjectDefinition(
     database: string,
@@ -3972,6 +4236,16 @@ export class MSSQLDriver extends BaseDBDriver {
           ? "nvarchar(128)"
           : column.type),
     });
+    // A bit is 0 or 1: an order adds nothing to eq and neq.
+    if (enriched.valueSemantics === "bit") {
+      return {
+        ...enriched,
+        type: column.type,
+        filterOperators: enriched.filterOperators.filter((operator) =>
+          ["eq", "neq", "is_null", "is_not_null"].includes(operator),
+        ),
+      };
+    }
     return { ...enriched, type: column.type };
   }
   protected getValueSemantics(
@@ -4000,6 +4274,10 @@ export class MSSQLDriver extends BaseDBDriver {
       super.isFilterable(nativeType, category) &&
       !MSSQL_FILTER_DENYLIST.has(baseTypeName(nativeType))
     );
+  }
+  protected override supportsExactTextFilter(nativeType: string): boolean {
+    // SQL Server has no = for the legacy LOB types or xml.
+    return !["text", "ntext", "xml"].includes(baseTypeName(nativeType));
   }
   override quoteIdentifier(name: string): string {
     return `[${name.replace(/]/g, "]]")}]`;
@@ -4758,8 +5036,10 @@ export class MSSQLDriver extends BaseDBDriver {
         value[0].trim() === "" ||
         value[1].trim() === "")
     ) {
-      throw new TypeError(
-        `[RapiDB Filter] Column ${column.name} expects two nonempty string values for between filters.`,
+      throw markRequestRefusal(
+        new TypeError(
+          `[RapiDB Filter] Column ${column.name} expects two nonempty string values for between filters.`,
+        ),
       );
     }
     const preamble = this.createFilterConditionPreamble(
@@ -4777,6 +5057,22 @@ export class MSSQLDriver extends BaseDBDriver {
       }
       const arrayValue = typeof val === "string" ? val : val[0];
       return mssqlCharindexContains(col, arrayValue);
+    }
+    if (
+      column.category === "uuid" &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      // SQL Server converts only the first 36 characters of a longer string,
+      // so a UUID with extra characters would match the stored one.
+      const entries = operator === "in" ? splitSqlFilterList(val) : [val];
+      if (entries.some((entry) => !MSSQL_UNIQUEIDENTIFIER_RE.test(entry))) {
+        throw markRequestRefusal(
+          new Error(
+            `[RapiDB Filter] Column ${column.name} expects a uniqueidentifier: 32 hexadecimal digits as 8-4-4-4-12, optionally in braces.`,
+          ),
+        );
+      }
     }
     if (
       column.category === "binary" &&
@@ -4845,7 +5141,7 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     if (isNumeric && typeof val === "string") {
       if (operator === "in") {
-        const tokens = val.split(",").map((part) => part.trim());
+        const tokens = splitSqlFilterList(val);
         const parts = tokens.map((part) =>
           mssqlNumericFilterParam(column, part),
         );
@@ -4906,7 +5202,7 @@ export class MSSQLDriver extends BaseDBDriver {
         };
       }
       if (operator === "in") {
-        const parts = v.split(",").map((part) => part.trim());
+        const parts = splitSqlFilterList(v);
         return {
           sql: `${col} IN (${parts.map(() => "CAST(? AS date)").join(", ")})`,
           params: parts,
@@ -4933,7 +5229,7 @@ export class MSSQLDriver extends BaseDBDriver {
         };
       }
       if (operator === "in") {
-        const parts = v.split(",").map((part) => part.trim());
+        const parts = splitSqlFilterList(v);
         return {
           sql: `CAST(${col} AS time) IN (${parts.map(() => "CAST(? AS time)").join(", ")})`,
           params: parts,
@@ -4981,9 +5277,7 @@ export class MSSQLDriver extends BaseDBDriver {
         };
       }
       if (operator === "in") {
-        const parts = v
-          .split(",")
-          .map((part) => datetimeFilterLiteral(part.trim()));
+        const parts = splitSqlFilterList(v).map(datetimeFilterLiteral);
         return {
           sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
           params: parts,
@@ -5047,9 +5341,9 @@ export class MSSQLDriver extends BaseDBDriver {
       return { sql: `${col} BETWEEN ? AND ?`, params: [val[0], val[1]] };
     }
     if (operator === "in" && typeof val === "string") {
-      const parts = val.split(",").map((part) => part.trim());
+      const parts = splitSqlFilterList(val);
       return {
-        sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
+        sql: `${col} IN (${parts.map((part) => mssqlTextParamExpr(column, part)).join(", ")})`,
         params: parts,
       };
     }
@@ -5066,7 +5360,10 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     if (operator === "eq" || operator === "neq") {
       const sqlOp = operator === "neq" ? "<>" : "=";
-      return { sql: `${col} ${sqlOp} ?`, params: [v] };
+      return {
+        sql: `${col} ${sqlOp} ${mssqlTextParamExpr(column, v)}`,
+        params: [v],
+      };
     }
     return {
       sql: `CAST(${col} AS NVARCHAR(MAX)) LIKE ?`,

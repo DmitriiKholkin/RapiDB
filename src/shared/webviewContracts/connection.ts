@@ -1,6 +1,8 @@
 import {
+  CONNECTION_MCP_ACCESS_MODES,
   CONNECTION_TLS_MODES,
   type ConnectionConfig,
+  type ConnectionMcpAccess,
   type ConnectionSshConfig,
   type ConnectionTlsMode,
 } from "../connectionConfig";
@@ -76,6 +78,8 @@ export type ConnectionFormBrowseTarget =
 export interface ConnectionFormInitialState extends PanelRetentionState {
   view: "connection";
   existing: ConnectionFormExistingState | null;
+  /** Set when MCP access cannot take effect where connections are stored. */
+  mcpAccessUnavailable?: boolean;
 }
 
 const CONNECTION_FORM_BROWSE_TARGETS: ReadonlySet<ConnectionFormBrowseTarget> =
@@ -88,6 +92,12 @@ const SSH_AUTH_METHODS: ReadonlySet<
 const SSH_HOST_VERIFICATION_MODES: ReadonlySet<
   NonNullable<ConnectionSshConfig["hostVerificationMode"]>
 > = new Set(["manual", "trustOnFirstUse"]);
+
+function readConnectionMcpAccess(
+  value: unknown,
+): ConnectionMcpAccess | undefined {
+  return CONNECTION_MCP_ACCESS_MODES.find((mode) => mode === value);
+}
 
 function readConnectionSshAuthMethod(
   value: unknown,
@@ -228,6 +238,7 @@ function parseConnectionBase(input: unknown): SanitizedConnectionConfig | null {
     name,
     type,
     readOnly: readOptionalBoolean(input, "readOnly"),
+    mcpAccess: readConnectionMcpAccess(input.mcpAccess),
     host: readOptionalString(input, "host"),
     port: readOptionalNumber(input, "port"),
     database: type === "oracle" ? undefined : database,
@@ -372,15 +383,17 @@ export function parseConnectionFormSubmission(
 export function parseConnectionFormInitialState(
   input: Record<string, unknown>,
 ): ConnectionFormInitialState | null {
+  const mcpAccess =
+    input.mcpAccessUnavailable === true ? { mcpAccessUnavailable: true } : {};
   const existing = input.existing;
   if (existing !== null && existing !== undefined) {
     const parsed = parseConnectionFormExistingState(existing);
     if (!parsed) {
       return null;
     }
-    return { view: "connection", existing: parsed };
+    return { view: "connection", existing: parsed, ...mcpAccess };
   }
-  return { view: "connection", existing: null };
+  return { view: "connection", existing: null, ...mcpAccess };
 }
 
 export interface ConnectionFormTestRequest extends ConnectionFormSubmission {

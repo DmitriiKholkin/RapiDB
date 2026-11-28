@@ -4,6 +4,9 @@ import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import {
+  type ConnectionsSource,
+  connectionRequestsMcpAccess,
+  connectionRequestsMcpWrites,
   hasAwsCredentialMaterial,
   isConnectionTlsEnabled,
   resolveAwsCredentialMode,
@@ -103,6 +106,7 @@ import { OracleDriver } from "./dbDrivers/oracle";
 import { PostgresDriver } from "./dbDrivers/postgres";
 import { RedisDriver } from "./dbDrivers/redis";
 import { SQLiteDriver } from "./dbDrivers/sqlite";
+import { sqliteFileIdentity } from "./dbDrivers/sqliteFileIdentity";
 import { createTimeoutAwareDriver } from "./dbDrivers/timeout";
 import {
   DEFAULT_DRIVER_ENTITY_MANIFEST,
@@ -817,6 +821,20 @@ interface ConnectionManagerDependencies {
   createSshRuntime?: typeof createSshRuntime;
 }
 
+/**
+ * Something that holds handles of its own on the databases of connections,
+ * for example a second process that has a SQLite file open. It is asked to
+ * let go before a driver here is closed.
+ */
+export type ConnectionReleaseParticipant = (
+  /** The connection whose driver is about to close; none means all. */
+  connectionId: string | undefined,
+  /** Settles once the driver has been closed: nothing is reopened before. */
+  closed: Promise<void>,
+  /** The identity of the file the outgoing driver opened. */
+  sqliteFile?: string,
+) => Promise<void>;
+
 export class ConnectionManager
   implements
     ScopeAwareConnectionManagerApi,
@@ -834,6 +852,7 @@ export class ConnectionManager
     IDBDriver,
     readonly ConnectionConfig[]
   >();
+  private readonly sqliteDriverFiles = new WeakMap<IDBDriver, string>();
   private readonly driverTargetSessions = new WeakMap<
     IDBDriver,
     { key: string | null; generation: number }
@@ -890,6 +909,12 @@ export class ConnectionManager
   >();
   private readonly credentialChangeSubscription: vscode.Disposable | undefined;
   private _connectionsCache: ConnectionConfig[] | null = null;
+  private _connectionsSource: ConnectionsSource = "unknown";
+  private readonly releaseParticipants =
+    new Set<ConnectionReleaseParticipant>();
+  // For each disconnectAll() under way, the connections it has asked them
+  // for and has not finished disconnecting yet.
+  private readonly releasedForAll = new Set<Set<string>>();
   private readonly _driverStaticMetadataCache = new Map<
     string,
     DriverStaticMetadata
@@ -1609,6 +1634,9 @@ export class ConnectionManager
 
     this._scheduleSecretMigration();
 
+    // Read around the list: if the settings changed in between, the list is
+    // not taken to be the user's own.
+    const sourceBefore = this.store.getConnectionsSource();
     this._connectionsCache = this.store.getConnections().map((c) => ({
       ...canonicalizeOracleServiceName({
         ...c,
@@ -1616,8 +1644,36 @@ export class ConnectionManager
         username: c.username ?? c.user,
       }),
     }));
+    const sourceAfter = this.store.getConnectionsSource();
+    this._connectionsSource =
+      sourceBefore === sourceAfter ? sourceBefore : "unknown";
     this.lastKnownConnections = structuredClone(this._connectionsCache);
     return this._connectionsCache;
+  }
+  /** Where the connections returned by getConnections() are stored. */
+  getConnectionsSource(): ConnectionsSource {
+    this.getConnections();
+    return this._connectionsSource;
+  }
+  // A workspace can carry its own connection list, pointing at any host or
+  // local file. Only a connection the user saved in their own settings can
+  // be offered to MCP clients, whatever the profile itself asks for.
+  isConnectionExposedToMcp(
+    connection: Pick<ConnectionConfig, "mcpAccess"> | undefined,
+  ): boolean {
+    return (
+      connectionRequestsMcpAccess(connection) &&
+      this.getConnectionsSource() === "user"
+    );
+  }
+  /** Whether MCP may ask the user to confirm a write on this connection. */
+  isConnectionWritableByMcp(
+    connection: Pick<ConnectionConfig, "mcpAccess" | "readOnly"> | undefined,
+  ): boolean {
+    return (
+      this.isConnectionExposedToMcp(connection) &&
+      connectionRequestsMcpWrites(connection)
+    );
   }
   private invalidateDriverStaticMetadata(connectionId: string): void {
     this._driverStaticMetadataCache.delete(connectionId);
@@ -2218,8 +2274,12 @@ export class ConnectionManager
       ),
     );
   }
+  getDriverTimeoutSettings() {
+    return this.store.getTimeoutSettings();
+  }
+
   private createDriver(config: ConnectionConfig): IDBDriver {
-    const timeoutSettingsProvider = () => this.store.getTimeoutSettings();
+    const timeoutSettingsProvider = () => this.getDriverTimeoutSettings();
 
     const driver = (() => {
       switch (config.type) {
@@ -2829,6 +2889,15 @@ export class ConnectionManager
       await Promise.race([pendingConnect, abortPromise]);
       signal.throwIfAborted();
       if (tunnelClosedError) throw tunnelClosedError;
+      const filePath = prepared.config.filePath;
+      if (
+        prepared.config.type === "sqlite" &&
+        filePath &&
+        filePath !== ":memory:"
+      ) {
+        const file = sqliteFileIdentity(filePath);
+        if (file) this.sqliteDriverFiles.set(driver, file);
+      }
       return { driver, runtime: prepared.runtime };
     } catch (err) {
       await this.disposeUnboundConnectionResources(driver, prepared.runtime);
@@ -2900,6 +2969,47 @@ export class ConnectionManager
     this._onDidChangeConnections.fire();
   }
 
+  registerConnectionReleaseParticipant(
+    participant: ConnectionReleaseParticipant,
+  ): vscode.Disposable {
+    this.releaseParticipants.add(participant);
+    return {
+      dispose: () => {
+        this.releaseParticipants.delete(participant);
+      },
+    };
+  }
+
+  // SQLite folds a write-ahead log back into the database file only when the
+  // last handle to close is one that can write. So every other holder lets
+  // go first, within the cleanup budget: a slow or failing one does not hold
+  // up the disconnect. Call the returned function once the driver is closed.
+  private async releaseOtherHandles(
+    id: string | undefined,
+    sqliteFile?: string,
+  ): Promise<() => void> {
+    let finish!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const label = `Release of other database handles${id === undefined ? "" : ` for ${id}`}`;
+    await awaitBoundedCleanup(label, async () => {
+      // Every participant is asked and waited for, also when one of them
+      // throws or rejects, and every failure is reported.
+      const results = await Promise.allSettled(
+        [...this.releaseParticipants].map(async (release) =>
+          release(id, closed, sqliteFile),
+        ),
+      );
+      for (const result of results) {
+        if (result.status === "rejected") {
+          logger.error(`${label} failed during cleanup`, result.reason);
+        }
+      }
+    });
+    return finish;
+  }
+
   private async disconnectRegisteredDriver(
     id: string,
     preserveConnectingAttempt = false,
@@ -2911,12 +3021,30 @@ export class ConnectionManager
       driver,
       runtime: this.sshRuntimeMap.get(id),
     };
-    if (driver) {
-      await awaitBoundedCleanup(
-        `Driver disconnect for ${id}`,
-        () => driver.disconnect(),
-        this.getConnectionDiagnosticContext(id, driver),
-      );
+    // Not asked again for a connection that disconnectAll() is closing: the
+    // participants were asked once for all of those, and hold until the end.
+    // Any other connection, such as one opened meanwhile, is asked for here.
+    let releasedForAll = false;
+    for (const ids of this.releasedForAll) {
+      if (ids.has(id)) releasedForAll = true;
+    }
+    const driverClosed =
+      this.releaseParticipants.size > 0 && !releasedForAll
+        ? await this.releaseOtherHandles(
+            id,
+            driver && this.sqliteDriverFiles.get(driver),
+          )
+        : undefined;
+    try {
+      if (driver) {
+        await awaitBoundedCleanup(
+          `Driver disconnect for ${id}`,
+          () => driver.disconnect(),
+          this.getConnectionDiagnosticContext(id, driver),
+        );
+      }
+    } finally {
+      driverClosed?.();
     }
 
     await this._cleanupConnectionRuntimeState(
@@ -4658,7 +4786,28 @@ export class ConnectionManager
       ...this._connectAbortControllerMap.keys(),
       ...this._disconnectingMap.keys(),
     ]);
-    await Promise.allSettled([...ids].map((id) => this.disconnectFrom(id)));
+    // Also for connections that have no driver here but a handle elsewhere.
+    const driversClosed =
+      this.releaseParticipants.size > 0
+        ? await this.releaseOtherHandles(undefined)
+        : undefined;
+    const askedFor = new Set(driversClosed ? ids : []);
+    this.releasedForAll.add(askedFor);
+    try {
+      await Promise.allSettled(
+        [...ids].map(async (id) => {
+          try {
+            await this.disconnectFrom(id);
+          } finally {
+            // A later disconnect of the same connection asks for itself.
+            askedFor.delete(id);
+          }
+        }),
+      );
+    } finally {
+      this.releasedForAll.delete(askedFor);
+      driversClosed?.();
+    }
   }
 
   async dispose(): Promise<void> {
@@ -4687,6 +4836,7 @@ export class ConnectionManager
     this._connectAbortControllerMap.clear();
 
     await this.disconnectAll();
+    this.releaseParticipants.clear();
     this.driverMap.clear();
     this.automaticReconnectBlocks.clear();
     this.sshRuntimeMap.clear();

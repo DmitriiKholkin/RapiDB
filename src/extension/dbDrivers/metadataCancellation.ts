@@ -13,6 +13,13 @@ export async function runWithMetadataCancellation<T>(
   deadline: number,
   run: () => Promise<T>,
 ): Promise<T> {
+  // A caller that already bounds this work stays in charge: its cancellation
+  // and deadline also apply to the operation started inside it.
+  const outer = metadataContext.getStore();
+  if (outer) {
+    signal = AbortSignal.any([outer.signal, signal]);
+    deadline = Math.min(outer.deadline, deadline);
+  }
   const context: MetadataContext = { signal, deadline, cleanups: new Set() };
   const cleanup = () => {
     for (const close of context.cleanups) {

@@ -12,6 +12,7 @@ import {
 import {
   registerConnectionCommands,
   registerExplorerCommands,
+  registerMcpCommands,
   registerSavedEntryCommands,
   registerUtilityCommands,
 } from "./commands";
@@ -19,6 +20,9 @@ import type { ExplorerSchemaScope } from "./connectionManager";
 import { ConnectionManager } from "./connectionManager";
 import { allowSQLiteDevelopmentRuntime } from "./dbDrivers/sqliteRuntime";
 import { maybeShowFeedbackPrompt } from "./feedbackPrompt";
+import { McpService } from "./mcp/mcpService";
+import { setMcpWriteConfirmation } from "./mcp/mcpWriteConfirmation";
+import { createMcpWriteDialog } from "./mcp/mcpWriteDialog";
 import { ErdPanel } from "./panels/erdPanel";
 import { QueryPanel } from "./panels/queryPanel";
 import { TablePanel } from "./panels/tablePanel";
@@ -40,7 +44,13 @@ function registerAllCommands(
   services: ActivationServices,
   registrar: ReturnType<typeof createCommandRegistrar>,
 ): void {
-  const { context, connectionManager, connectionProvider, refresh } = services;
+  const {
+    context,
+    connectionManager,
+    connectionProvider,
+    mcpService,
+    refresh,
+  } = services;
   const reg = registrar.register;
 
   registerConnectionCommands({ context, connectionManager, refresh }, reg);
@@ -50,6 +60,7 @@ function registerAllCommands(
     { connectionManager, connectionProvider, refresh },
     reg,
   );
+  registerMcpCommands({ mcpService }, reg);
 }
 
 function trackExplorerTreeView(
@@ -238,10 +249,25 @@ function activateOnce(context: vscode.ExtensionContext): void {
   );
   disposables.push(bookmarksView, bookmarksProvider.disposable);
 
+  // An MCP problem must never keep the rest of the extension from loading.
+  let mcpService: McpService | undefined;
+  try {
+    mcpService = new McpService(context, connectionManager);
+    // Without it, every MCP write is refused.
+    const mcpWriteDialog = createMcpWriteDialog();
+    disposables.push(mcpWriteDialog, {
+      dispose: () => setMcpWriteConfirmation(undefined),
+    });
+    setMcpWriteConfirmation(mcpWriteDialog.confirm, mcpWriteDialog.notRun);
+  } catch (error) {
+    logger.error("RapiDB MCP server could not be set up", error);
+  }
+
   const services: ActivationServices = {
     context,
     connectionManager,
     connectionProvider,
+    mcpService,
     refresh: () => connectionProvider.refresh(),
   };
 
@@ -258,7 +284,7 @@ function activateOnce(context: vscode.ExtensionContext): void {
     context.subscriptions.push(d);
   }
 
-  setActiveState({ services, disposables, connectionManager });
+  setActiveState({ services, disposables, connectionManager, mcpService });
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -275,6 +301,16 @@ export async function deactivate(): Promise<void> {
   if (state) {
     for (const d of state.disposables) {
       d.dispose();
+    }
+  }
+
+  // Stopped first: its requests are aborted and given a moment to end before
+  // the drivers they use are closed.
+  if (state?.mcpService) {
+    try {
+      await state.mcpService.stop();
+    } catch (e) {
+      logger.error("Failed to stop the MCP server", e);
     }
   }
 

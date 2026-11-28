@@ -21,8 +21,12 @@ import {
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import {
+  assertFilterBetweenOrder,
   BaseDBDriver,
+  DATETIME_FILTER_FORMAT,
   formatDatetimeForDisplay,
+  invalidTypedFilterValueError,
+  isHexLike,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { BoundedQueryRows, queryCollectionLimit } from "./boundedQueryRows";
@@ -37,7 +41,14 @@ import {
   oracleTemporalIdentityKind,
   oracleTemporalIdentityProjection,
 } from "./oracleTemporalIdentity";
-import { isServerReportedQueryError } from "./queryErrorOutcome";
+import {
+  isServerReportedQueryError,
+  markQueryNoEffect,
+  markQueryNotSent,
+  withReportedQueryError,
+} from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   indexedPlaceholderOffsets,
   replaceIndexedPlaceholders,
@@ -70,6 +81,7 @@ import type {
   PersistedEditCheckOptions,
   PersistedEditCheckResult,
   QueryColumnMeta,
+  QueryExecutionOptions,
   QueryResult,
   SchemaInfo,
   TableInfo,
@@ -80,6 +92,7 @@ import {
   assertTransactionAffectedRows,
   DATETIME_SQL_RE,
   GuardedDeleteConflictError,
+  resolveFilterOperators,
 } from "./types";
 
 const ORACLE_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -348,6 +361,7 @@ const ORACLE_TYPED_BIND_TYPES = new Set<unknown>([
   oracledb.DB_TYPE_CLOB,
   oracledb.DB_TYPE_NCLOB,
   oracledb.DB_TYPE_BLOB,
+  oracledb.DB_TYPE_CHAR,
   oracledb.DB_TYPE_NCHAR,
   oracledb.DB_TYPE_NVARCHAR,
 ]);
@@ -753,11 +767,17 @@ function parseOracleNumberScale(nativeType: string): number | null {
   if (!match) return null;
   return Number(match[1]);
 }
+// A physical rowid is 18 base-64 characters (or the restricted
+// BBBBBBBB.RRRR.FFFF form); a logical rowid of an index-organized table,
+// which only UROWID holds, starts with "*". Oracle still decodes the value.
+const ORACLE_ROWID_RE =
+  /^(?:[A-Za-z0-9+/]{18}|[0-9A-Fa-f]{8}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$/;
+const ORACLE_LOGICAL_ROWID_RE = /^\*[A-Za-z0-9+/]+$/;
 function oracleTypeName(nativeType: string): string {
   return nativeType
     .toUpperCase()
     .replace(/\s+IS\s+(?:JSON|XML)\s*$/, "")
-    .replace(/\(\s*(?:\d+|\*)(?:\s*,\s*-?\d+)?\s*\)/g, "")
+    .replace(/\(\s*(?:\d+|\*)(?:\s*,\s*-?\d+|\s+(?:BYTE|CHAR))?\s*\)/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -1169,6 +1189,38 @@ interface OracleTemporalQueryProjection {
   sql: string;
   columnNames: Map<string, string>;
   datetimeColumns: Set<string>;
+  /** Number of leading projected columns that belong to the caller's query. */
+  visibleColumns: number;
+  /**
+   * LOB columns (by index) and the index of their empty-LOB indicator. The
+   * thin driver fetches a LOB as text/bytes over the LONG protocol, where a
+   * zero-length value is sent as NULL, so an empty LOB (which Oracle treats
+   * as NOT NULL) would otherwise read as null.
+   */
+  emptyLobFlags: Map<number, { flagIndex: number; binary: boolean }>;
+}
+function isOracleLobDbType(dbType: unknown): boolean {
+  return (
+    dbType === oracledb.DB_TYPE_CLOB ||
+    dbType === oracledb.DB_TYPE_NCLOB ||
+    dbType === oracledb.DB_TYPE_BLOB
+  );
+}
+/** Restores an empty LOB that the driver delivered as null. */
+export function applyOracleEmptyLobFlags(
+  row: readonly unknown[],
+  projection: Pick<
+    OracleTemporalQueryProjection,
+    "visibleColumns" | "emptyLobFlags"
+  >,
+): unknown[] {
+  const values = row.slice(0, projection.visibleColumns);
+  for (const [index, flag] of projection.emptyLobFlags) {
+    if (values[index] == null && Number(row[flag.flagIndex]) === 1) {
+      values[index] = flag.binary ? Buffer.alloc(0) : "";
+    }
+  }
+  return values;
 }
 function oracleSelectCandidateKeyword(sql: string): "SELECT" | "WITH" | null {
   const keyword =
@@ -1238,8 +1290,10 @@ function normalizeOracleTemporalFilterValue(
 ): string {
   const normalized = oracleTemporalBindText(value, column);
   if (normalized === null) {
-    throw new TypeError(
-      `[RapiDB Filter] Column ${column.name} expects a valid Oracle temporal value.`,
+    throw markRequestRefusal(
+      new TypeError(
+        `[RapiDB Filter] Column ${column.name} expects a valid Oracle temporal value, ${DATETIME_FILTER_FORMAT}; ${JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value)} is not one.`,
+      ),
     );
   }
   return normalized;
@@ -2138,6 +2192,7 @@ export class OracleDriver extends BaseDBDriver {
       await conn.close();
     }
   }
+  readonly rowIdentityOrderIsUnique = true;
   async getTableRowIdentityOrderExpressions(
     _database: string,
     schema: string,
@@ -3067,12 +3122,7 @@ export class OracleDriver extends BaseDBDriver {
   async query(
     sql: string,
     params?: unknown[],
-    operationContext?: {
-      requestToken?: number;
-      readOnly?: boolean;
-      hardCap?: number;
-      signal?: AbortSignal;
-    },
+    operationContext?: QueryExecutionOptions,
   ): Promise<QueryResult> {
     if (operationContext?.readOnly) {
       throw new Error(ORACLE_READ_ONLY_ENFORCEMENT_MESSAGE);
@@ -3101,17 +3151,53 @@ export class OracleDriver extends BaseDBDriver {
     };
     let resultSetsTruncated = false;
     let totalAffected = 0;
+    let dispatched = false;
+    let statementCount = 0;
+    let completedStatements = 0;
+    let pendingWork = false;
+    let committedWork = false;
+    let mayCommitIndependently = false;
+    // The last statement that committed (COMMIT, or DDL, which commits on its
+    // own), and whether the failing one may commit work of its own.
+    let lastCommitted = 0;
+    let failingMayCommit = false;
+    let failingHead: string | undefined;
+    let countedDml = false;
+    // Whether the script controls a transaction of its own (SET TRANSACTION,
+    // SAVEPOINT, COMMIT, ROLLBACK) and leaves it open: RapiDB commits it.
+    let controlsTransactions = false;
     try {
       conn = await this.getConnection();
       operation.connection = conn;
       signal?.throwIfAborted();
       const statements =
         params && params.length > 0 ? [sql] : splitOracleStatements(sql.trim());
+      statementCount = statements.length;
       for (const stmt of statements) {
         signal?.throwIfAborted();
         if (operation.cancelled) {
           throw new Error("Oracle query cancelled before execution completed.");
         }
+        dispatched = true;
+        let head: string | undefined;
+        try {
+          head = scanSqlForCap(stmt, "oracle")[0]?.text.toUpperCase();
+        } catch {
+          // Unclassified text might do work outside our transaction.
+        }
+        const ddl =
+          /^(CREATE|ALTER|DROP|TRUNCATE|RENAME|GRANT|REVOKE|COMMENT)$/.test(
+            head ?? "",
+          );
+        failingHead = head;
+        failingMayCommit =
+          operationContext?.ownSession === true &&
+          !ddl &&
+          !/^(SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|COMMIT|ROLLBACK|SAVEPOINT)$/.test(
+            head ?? "",
+          );
+        mayCommitIndependently ||=
+          operationContext?.ownSession === true && (ddl || failingMayCommit);
         const result = await this._execOne(
           conn,
           stmt,
@@ -3121,6 +3207,22 @@ export class OracleDriver extends BaseDBDriver {
           operation,
           budget,
         );
+        completedStatements++;
+        if (operationContext?.ownSession) {
+          controlsTransactions ||=
+            /^(SET|SAVEPOINT|COMMIT|ROLLBACK)$/.test(head ?? "") &&
+            (head !== "SET" || /^\s*SET\s+TRANSACTION\b/i.test(stmt));
+          if (head === "ROLLBACK") pendingWork = false;
+          if (head === "COMMIT" || ddl) {
+            committedWork ||= pendingWork || ddl;
+            pendingWork = false;
+            lastCommitted = completedStatements;
+          }
+          pendingWork ||= (result.affectedRows ?? 0) > 0;
+        }
+        countedDml ||=
+          result.affectedRows !== undefined &&
+          /^(INSERT|UPDATE|DELETE|MERGE)$/.test(head ?? "");
         totalAffected += result.affectedRows ?? 0;
         resultSetsTruncated ||= result.resultSetsTruncated === true;
         for (const set of result.resultSets ?? []) {
@@ -3132,7 +3234,18 @@ export class OracleDriver extends BaseDBDriver {
         throw new Error("Oracle query cancelled before commit.");
       }
       await conn.commit();
+      const committedOpenTransaction =
+        operationContext?.ownSession === true &&
+        controlsTransactions &&
+        pendingWork;
       return {
+        ...(committedOpenTransaction
+          ? {
+              warnings: [
+                "The script left a transaction open (its last changes were not followed by COMMIT or ROLLBACK). Oracle scripts are committed at the end, so RapiDB committed them.",
+              ],
+            }
+          : {}),
         columns: resultSets[0]?.columns ?? [],
         columnMeta: resultSets[0]?.columnMeta ?? [],
         rows: resultSets[0]?.rows ?? [],
@@ -3149,7 +3262,7 @@ export class OracleDriver extends BaseDBDriver {
           ? { truncated: true }
           : {}),
         ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
-        ...(resultSets.length === 0 && totalAffected > 0
+        ...(resultSets.length === 0 && (totalAffected > 0 || countedDml)
           ? { affectedRows: totalAffected }
           : {}),
       };
@@ -3160,6 +3273,84 @@ export class OracleDriver extends BaseDBDriver {
         rollbackError = rollbackFailure;
       });
       if (signal?.aborted) throw signal.reason;
+      const answered =
+        operationContext?.ownSession === true &&
+        completedStatements < statementCount &&
+        !operation.cancelled &&
+        rollbackError === undefined &&
+        isServerReportedQueryError(error);
+      // ORA-06550: the PL/SQL block did not compile, so none of it ran.
+      const compileError =
+        (error as { errorNum?: unknown } | null)?.errorNum === 6550;
+      // A block or procedure call that failed can have committed work of
+      // its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE,
+      // autonomous transactions): RapiDB rolled back only what it left.
+      const blockMayHaveCommitted = failingMayCommit && !compileError;
+      if (answered && (completedStatements > 0 || blockMayHaveCommitted)) {
+        const status =
+          committedWork || blockMayHaveCommitted
+            ? "partial"
+            : mayCommitIndependently
+              ? "unknown"
+              : "failed";
+        const failed = `statement ${completedStatements + 1}${failingHead ? ` (${failingHead})` : ""}`;
+        return withReportedQueryError(
+          {
+            columns: [],
+            rows: [],
+            rowCount: 0,
+            executionTimeMs: Date.now() - start,
+            error: normalizeUnknownError(error, this.config).message,
+            serverReportedError: true,
+            failedStatement: {
+              number: completedStatements + 1,
+              of: statementCount,
+            },
+            writeReport: {
+              status,
+              summary: `Oracle stopped after ${completedStatements} of ${statementCount} statements completed: ${failed} failed. ${
+                committedWork
+                  ? `Statements 1–${lastCommitted} were committed (by COMMIT, or by DDL, which commits on its own); RapiDB rolled back the uncommitted work after them.`
+                  : mayCommitIndependently && !blockMayHaveCommitted
+                    ? "Work that committed independently may have taken effect."
+                    : blockMayHaveCommitted
+                      ? ""
+                      : "Oracle rolled back the transaction."
+              }${
+                blockMayHaveCommitted
+                  ? `${committedWork ? " " : ""}The failing PL/SQL block or procedure call may have committed work of its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE, autonomous transactions); that work stays. RapiDB rolled back the rest.`
+                  : ""
+              }`,
+              counts: { completedStatements },
+            },
+          },
+          error,
+        );
+      }
+      if (
+        completedStatements === 0 &&
+        rollbackError === undefined &&
+        (error as { code?: unknown } | null)?.code === "NJS-098"
+      ) {
+        // node-oracledb counts the bind placeholders before it sends the
+        // statement: none was sent.
+        throw markRequestRefusal(
+          markQueryNotSent(
+            new Error(
+              "it has bind placeholders (such as :name), and RapiDB binds no values. Write the values as literals; for RETURNING … INTO, use a PL/SQL block with variables of its own.",
+            ),
+          ) as Error,
+        );
+      }
+      if (answered && completedStatements === 0) {
+        // Nothing before it ran, and RapiDB rolled back what it did.
+        markQueryNoEffect(
+          error,
+          compileError
+            ? "Oracle could not compile the PL/SQL block, so it did not run."
+            : "Oracle rolled the statement back, and nothing ran before it.",
+        );
+      }
       if (resultSets.length > 0 && !operation.cancelled) {
         if (rollbackError !== undefined) {
           const queryErrorMessage = normalizeUnknownError(
@@ -3195,7 +3386,7 @@ export class OracleDriver extends BaseDBDriver {
             : {}),
         };
       }
-      throw error;
+      throw dispatched ? error : markQueryNotSent(error);
     } finally {
       signal?.removeEventListener("abort", abort);
       this.activeQueryOperations.delete(operation);
@@ -3292,6 +3483,8 @@ END;`,
           [181, oracledb.DB_TYPE_TIMESTAMP_TZ],
           [231, oracledb.DB_TYPE_TIMESTAMP_LTZ],
           [109, oracledb.DB_TYPE_OBJECT],
+          [112, oracledb.DB_TYPE_CLOB],
+          [113, oracledb.DB_TYPE_BLOB],
         ]);
         statementInfo = {
           statementType: oracledb.STMT_TYPE_SELECT,
@@ -3306,11 +3499,13 @@ END;`,
         (statementInfo.statementType !== oracledb.STMT_TYPE_SELECT &&
           !(candidateKeyword === "WITH" && !statementInfo.statementType)) ||
         columns.length === 0 ||
-        !columns.some((column) =>
-          oracleTemporalProjectionExpression(
-            column,
-            '"__RAPIDB_TEMPORAL_OUTER"',
-          ),
+        !columns.some(
+          (column) =>
+            isOracleLobDbType(column.dbType) ||
+            oracleTemporalProjectionExpression(
+              column,
+              '"__RAPIDB_TEMPORAL_OUTER"',
+            ),
         )
       ) {
         return undefined;
@@ -3348,6 +3543,22 @@ END;`,
         }
         return `${expression} AS ${outputAlias}`;
       });
+      const emptyLobFlags = new Map<
+        number,
+        { flagIndex: number; binary: boolean }
+      >();
+      columns.forEach((column, index) => {
+        if (!isOracleLobDbType(column.dbType)) return;
+        const value = `${outerAlias}."${column.name.replace(/"/g, '""')}"`;
+        const flagIndex = selectList.length;
+        selectList.push(
+          `CASE WHEN ${value} IS NOT NULL AND DBMS_LOB.GETLENGTH(${value}) = 0 THEN 1 END AS "__RAPIDB_Q_COL_${flagIndex}"`,
+        );
+        emptyLobFlags.set(index, {
+          flagIndex,
+          binary: column.dbType === oracledb.DB_TYPE_BLOB,
+        });
+      });
       const projectedSql =
         `SELECT ${selectList.join(", ")} ` +
         `FROM (SELECT ${innerAlias}.*, ROWNUM AS ${rowOrderAlias} ` +
@@ -3358,7 +3569,7 @@ END;`,
       const projectedColumns = projectedInfo.metaData ?? [];
       if (
         projectedInfo.statementType !== oracledb.STMT_TYPE_SELECT ||
-        projectedColumns.length !== columns.length ||
+        projectedColumns.length !== selectList.length ||
         projectedColumns.some(
           (column, index) => column.name !== `__RAPIDB_Q_COL_${index}`,
         )
@@ -3369,6 +3580,8 @@ END;`,
         sql: projectedSql,
         columnNames: outputNames,
         datetimeColumns,
+        visibleColumns: columns.length,
+        emptyLobFlags,
       };
     } catch {
       return undefined;
@@ -3440,7 +3653,15 @@ END;`,
     let closeError: unknown;
     try {
       for (const cursor of cursors) {
-        const metadata = cursor.metaData;
+        const lobProjection =
+          temporalProjection &&
+          cursor === res.resultSet &&
+          temporalProjection.visibleColumns < cursor.metaData.length
+            ? temporalProjection
+            : undefined;
+        const metadata = lobProjection
+          ? cursor.metaData.slice(0, lobProjection.visibleColumns)
+          : cursor.metaData;
         const retain = budget.sets > 0 && metadata.length <= budget.columns;
         if (retain) {
           budget.sets--;
@@ -3460,9 +3681,12 @@ END;`,
           if (batch.length === 0) break;
           for (const row of batch) {
             if (collected.rows.length < collected.limit) {
+              const values = lobProjection
+                ? applyOracleEmptyLobFlags(row, lobProjection)
+                : row;
               collected.add(
                 Object.fromEntries(
-                  row.map((value, index) => [
+                  values.map((value, index) => [
                     `__col_${index}`,
                     formatOracleQueryValue(value, metadata[index]),
                   ]),
@@ -3818,9 +4042,17 @@ END;`,
       col.objectTypeName ||
       col.objectAttributes?.length
     ) {
+      // The catalog names an object type: one named like a scalar type
+      // (CHAR_LABEL, INTERVAL_T) must not keep that type's operators.
+      const filterable = this.isFilterable(enriched.nativeType, "json");
       return {
         ...enriched,
         category: "json",
+        filterable,
+        filterOperators: resolveFilterOperators("json", {
+          filterable,
+          nullable: enriched.nullable,
+        }),
       };
     }
 
@@ -3891,6 +4123,10 @@ END;`,
       super.isFilterable(nativeType, category) &&
       !ORACLE_FILTER_DENYLIST.has(oracleTypeName(nativeType).toLowerCase())
     );
+  }
+  protected override supportsExactTextFilter(nativeType: string): boolean {
+    // XMLType has no = (ORA-22950); CLOB and NCLOB compare with DBMS_LOB.
+    return oracleTypeName(nativeType.toUpperCase().trim()) !== "XMLTYPE";
   }
   override quoteIdentifier(name: string): string {
     return `"${name.replace(/"/g, '""')}"`;
@@ -4364,7 +4600,10 @@ END;`,
             converter: "TO_NCLOB",
             useNationalCharacterSet: true,
           })
-        : formatSqlPreviewStringLiteral(text, "N");
+        : formatSqlPreviewStringLiteral(
+            text,
+            value.type === oracledb.DB_TYPE_CHAR ? "" : "N",
+          );
     }
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
       return oracleTimestampPreviewLiteral(value);
@@ -4467,23 +4706,68 @@ END;`,
         return normalizeOracleTemporalFilterValue(rawValue, column);
       };
       if (operator === "between" && Array.isArray(value)) {
-        return [
+        const bounds: [string, string] = [
           normalizeTemporalValue(value[0]),
           normalizeTemporalValue(value[1]),
         ];
+        assertFilterBetweenOrder(
+          { name: column.name, category: "datetime" },
+          bounds,
+          [value[0].trim(), value[1].trim()],
+        );
+        return bounds;
       }
       if (operator === "in" && typeof value === "string") {
-        return value
-          .split(",")
-          .map((part) => normalizeTemporalValue(part.trim()))
-          .join(", ");
+        return splitSqlFilterList(value).map(normalizeTemporalValue).join(", ");
       }
       if (typeof value === "string") {
         return normalizeTemporalValue(value);
       }
       return value;
     }
+    // Oracle compares bytes only with bytes: other text fails at run time
+    // (ORA-06553 for a BLOB, ORA-01465 for a RAW).
+    const binaryType = oracleTypeName(column.nativeType);
+    if (
+      (binaryType === "BLOB" || binaryType === "RAW") &&
+      (operator === "eq" || operator === "neq") &&
+      typeof value === "string" &&
+      !isHexLike(value.trim()) &&
+      !(binaryType === "RAW" && /^(?:[0-9a-fA-F]{2})*$/.test(value.trim()))
+    ) {
+      throw invalidTypedFilterValueError(
+        column.name,
+        operator,
+        value.trim(),
+        "bytes as 0x followed by hexadecimal digits, two per byte (such as 0x48656c6c6f)",
+      );
+    }
     const normalized = super.normalizeFilterValue(column, operator, value);
+    const rowidType = oracleTypeName(column.nativeType);
+    if (
+      (rowidType === "ROWID" || rowidType === "UROWID") &&
+      (operator === "eq" || operator === "neq" || operator === "in") &&
+      typeof normalized === "string"
+    ) {
+      // Oracle rejects a malformed rowid with ORA-01410 only when it runs.
+      const rowids =
+        operator === "in"
+          ? splitSqlFilterList(normalized)
+          : [normalized.trim()];
+      const invalid = rowids.find(
+        (rowid) =>
+          !ORACLE_ROWID_RE.test(rowid) &&
+          !(rowidType === "UROWID" && ORACLE_LOGICAL_ROWID_RE.test(rowid)),
+      );
+      if (invalid !== undefined) {
+        throw markRequestRefusal(
+          new TypeError(
+            `[RapiDB Filter] Column ${column.name} expects ${operator === "in" ? "Oracle rowids separated by commas" : "an Oracle rowid"}, such as AAAR3sAAEAAAACXAAA; ${JSON.stringify(invalid)} is not one.`,
+          ),
+        );
+      }
+      return rowids.join(", ");
+    }
     if (
       isOracleIntervalType(column.nativeType) &&
       (operator === "eq" || operator === "neq") &&
@@ -4497,8 +4781,10 @@ END;`,
             normalized,
           );
       if (!valid) {
-        throw new TypeError(
-          `[RapiDB Filter] Column ${column.name} expects a valid Oracle interval value.`,
+        throw markRequestRefusal(
+          new TypeError(
+            `[RapiDB Filter] Column ${column.name} expects a valid Oracle interval value.`,
+          ),
         );
       }
     }
@@ -4864,6 +5150,19 @@ END;`,
     if (preamble.kind === "resolved") return preamble.condition;
     const col = preamble.columnSql;
     const val = preamble.value;
+    const buildInSql = (expression: string, count: number): string => {
+      const groups: string[] = [];
+      // Older Oracle versions allow at most 1,000 expressions per IN list.
+      const groupSize = 1000;
+      for (let offset = 0; offset < count; offset += groupSize) {
+        const placeholders = Array.from(
+          { length: Math.min(groupSize, count - offset) },
+          (_, index) => `:${paramIndex + offset + index}`,
+        );
+        groups.push(`${expression} IN (${placeholders.join(", ")})`);
+      }
+      return groups.length === 1 ? groups[0] : `(${groups.join(" OR ")})`;
+    };
     if (column.collectionKind === "varray") {
       if (
         !["CHAR", "NCHAR", "VARCHAR2", "NVARCHAR2"].includes(
@@ -4923,7 +5222,7 @@ END;`,
         return {
           sql:
             operator === "neq"
-              ? `NVL(DBMS_LOB.COMPARE(${col}, ${bind}), 1) != 0`
+              ? `(${col} IS NOT NULL AND NVL(DBMS_LOB.COMPARE(${col}, ${bind}), 1) != 0)`
               : `NVL(DBMS_LOB.COMPARE(${col}, ${bind}), 1) = 0`,
           params: [
             oracleBindValue(
@@ -4950,7 +5249,10 @@ END;`,
       const spatialExpr = `SDO_UTIL.TO_WKTGEOMETRY(${col})`;
       const compareExpr = `NVL(DBMS_LOB.COMPARE(${spatialExpr}, TO_CLOB(:${paramIndex})), 1)`;
       return {
-        sql: `${compareExpr} ${operator === "neq" ? "!=" : "="} 0`,
+        sql:
+          operator === "neq"
+            ? `(${col} IS NOT NULL AND ${compareExpr} != 0)`
+            : `${compareExpr} = 0`,
         params: [oracleBindValue(searchValue, "CLOB")],
       };
     }
@@ -5007,11 +5309,18 @@ END;`,
     if (typeof val === "string" && (operator === "eq" || operator === "neq")) {
       const typeName = oracleTypeName(column.nativeType);
       if (typeName === "CLOB" || typeName === "NCLOB") {
+        if (val === "") {
+          // An empty bind is NULL in Oracle; an empty LOB is not.
+          return {
+            sql: `DBMS_LOB.GETLENGTH(${col}) ${operator === "neq" ? ">" : "="} 0`,
+            params: [],
+          };
+        }
         const converter = typeName === "NCLOB" ? "TO_NCLOB" : "TO_CLOB";
         return {
           sql:
             operator === "neq"
-              ? `NVL(DBMS_LOB.COMPARE(${col}, ${converter}(:${paramIndex})), 1) != 0`
+              ? `(${col} IS NOT NULL AND NVL(DBMS_LOB.COMPARE(${col}, ${converter}(:${paramIndex})), 1) != 0)`
               : `NVL(DBMS_LOB.COMPARE(${col}, ${converter}(:${paramIndex})), 1) = 0`,
           params: [oracleBindValue(val, column.nativeType)],
         };
@@ -5078,13 +5387,13 @@ END;`,
         };
       }
       if (operator === "in") {
-        const inputParts = v.split(",").map((part) => part.trim());
+        const inputParts = splitSqlFilterList(v);
         inputParts.forEach((part) => {
           normalizeOracleTemporalFilterValue(part, column);
         });
         const parts = inputParts.map(normalizeComparable);
         return {
-          sql: `${temporalExpr} IN (${parts.map((_, index) => `:${paramIndex + index}`).join(", ")})`,
+          sql: buildInSql(temporalExpr, parts.length),
           params: parts,
         };
       }
@@ -5121,10 +5430,43 @@ END;`,
         params: [textBind(val[0]), textBind(val[1])],
       };
     }
-    if (operator === "in" && typeof val === "string") {
-      const parts = val.split(",").map((s) => s.trim());
+    if (
+      column.category === "text" &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      // A CHAR or NCHAR bind keeps Oracle's blank-padded comparison of
+      // fixed-width columns; a VARCHAR2 bind would not match their padding.
+      const typeName = oracleTypeName(column.nativeType);
+      const exactBind = (text: string): unknown =>
+        typeName === "CHAR"
+          ? { type: oracledb.DB_TYPE_CHAR, val: text }
+          : typeName === "NCHAR"
+            ? { type: oracledb.DB_TYPE_NCHAR, val: text }
+            : textBind(text);
+      if (operator !== "in") {
+        if (val === "") {
+          // Oracle stores an empty string as NULL, so no value equals it.
+          return {
+            sql: operator === "neq" ? `${col} IS NOT NULL` : "1 = 0",
+            params: [],
+          };
+        }
+        return {
+          sql: `${col} ${operator === "neq" ? "<>" : "="} :${paramIndex}`,
+          params: [exactBind(val)],
+        };
+      }
+      const parts = splitSqlFilterList(val);
       return {
-        sql: `${col} IN (${parts.map((_, i) => `:${paramIndex + i}`).join(", ")})`,
+        sql: buildInSql(col, parts.length),
+        params: parts.map(exactBind),
+      };
+    }
+    if (operator === "in" && typeof val === "string") {
+      const parts = splitSqlFilterList(val);
+      return {
+        sql: buildInSql(col, parts.length),
         params: parts.map(textBind),
       };
     }

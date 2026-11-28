@@ -24,16 +24,17 @@ const REDIS_VALUE_TYPES = new Set([
 ]);
 
 const REDIS_OVERSIZED_DISPLAY =
-  /^RedisValue(?:TooLarge|NotLoaded)\((?:string|hash|list|set|zset|stream), \d+ (?:bytes|entries)\)$/;
+  /^RedisValue(?:TooLarge|NotLoaded)\((?:string|hash|list|set|zset|stream), (?:more than )?\d+ (?:bytes|entries)\)$/;
 const REDIS_UNAVAILABLE_DISPLAY =
-  /^RedisValueUnavailable\(([\w-]+), (?:no byte-bounded read|bounded read denied or unsupported|value changed during read)\)$/;
+  /^RedisValueUnavailable\(([\w-]+), (?:no byte-bounded read|bounded read denied or unsupported|value changed during read|collection scan budget exhausted)\)$/;
 
 export function redisUnavailableValueSnapshot(
   redisType: string,
   reason:
     | "no byte-bounded read"
     | "bounded read denied or unsupported"
-    | "value changed during read",
+    | "value changed during read"
+    | "collection scan budget exhausted",
 ): RedisOversizedValueSnapshot {
   return {
     __rapidbRedisOversized: 1,
@@ -46,10 +47,12 @@ export function redisOversizedValueSnapshot(
   size: number,
   unit: "bytes" | "entries" = redisType === "string" ? "bytes" : "entries",
   budgetExhausted = false,
+  /** The read stopped at a limit: size is that limit, not the value's size. */
+  moreThan = false,
 ): RedisOversizedValueSnapshot {
   return {
     __rapidbRedisOversized: 1,
-    displayValue: `RedisValue${budgetExhausted ? "NotLoaded" : "TooLarge"}(${redisType}, ${size} ${unit})`,
+    displayValue: `RedisValue${budgetExhausted ? "NotLoaded" : "TooLarge"}(${redisType}, ${moreThan ? "more than " : ""}${size} ${unit})`,
   };
 }
 

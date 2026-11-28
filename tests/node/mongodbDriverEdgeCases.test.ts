@@ -380,7 +380,8 @@ describe("MongoDB table page server reads", () => {
     for (const sort of [null, { column: "a.b", direction: "desc" as const }]) {
       const { driver, find } = createHarness(documents, schemaDocuments);
       find.mockImplementation((criteria) => {
-        const regex = (criteria as { v?: { $regex?: string } }).v?.$regex;
+        const regex = (criteria as { $or?: [{ v: { $regex: string } }] })
+          .$or?.[0].v.$regex;
         // Model MongoDB $regex: BSON numbers do not match a string pattern.
         const rows =
           find.mock.calls.length === 1
@@ -407,7 +408,9 @@ describe("MongoDB table page server reads", () => {
           sort,
         }),
       );
-      expect(find.mock.calls[1][0]).toEqual({ v: { $regex: "12" } });
+      expect(find.mock.calls[1][0]).toMatchObject({
+        $or: [{ v: { $regex: "12" } }, { $expr: expect.anything() }],
+      });
       expect(page.rows.map((row) => row._id)).toEqual(
         sort ? ["3", "1"] : ["1", "3"],
       );

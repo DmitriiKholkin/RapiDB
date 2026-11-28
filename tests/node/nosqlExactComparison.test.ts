@@ -476,9 +476,12 @@ function mongo(documents: Record<string, unknown>[], emptySchema = false) {
   Object.assign(driver, {
     requireDb: () => ({ collection: () => ({ find }) }),
     isView: async () => false,
-    buildMongoFilterCriteria: () => {
-      throw new Error("server BSON coercion unavailable");
-    },
+    // No server criteria: the page filters in the extension.
+    planMongoTableRead: (localFilters: unknown) => ({
+      criteria: {},
+      localFilters,
+      requiresClientSideSort: true,
+    }),
   });
   return { driver, find };
 }

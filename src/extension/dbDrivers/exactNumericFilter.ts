@@ -1,3 +1,4 @@
+import { markRequestRefusal } from "./requestRefusal";
 export function exactNumericFilterLiteral(
   raw: string,
   columnName: string,
@@ -6,8 +7,10 @@ export function exactNumericFilterLiteral(
 ): { value: string; scale: number } {
   const match = /^([+-]?)(\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
   const invalid = () =>
-    new Error(
-      `[RapiDB Filter] Column ${columnName} expects a number representable as DECIMAL(${maxPrecision}, scale <= ${maxScale}).`,
+    markRequestRefusal(
+      new Error(
+        `[RapiDB Filter] Column ${columnName} expects a number representable as DECIMAL(${maxPrecision}, scale <= ${maxScale}).`,
+      ),
     );
   if (!match || (!match[2] && !match[3])) throw invalid();
   const significand = `${match[2]}${match[3] ?? ""}`;

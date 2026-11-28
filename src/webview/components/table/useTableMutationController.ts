@@ -677,6 +677,7 @@ export function useTableMutationController({
 
   const buildPendingUpdatesPayload = useCallback(
     (source: PendingEdits) => {
+      const isRedis = columnsRef.current.some((column) => column.redisValue);
       return [...source.entries()].map(([rowIdx, columnMap]) => ({
         primaryKeys: rowMutationPrimaryKeys(
           rowsRef.current[rowIdx],
@@ -685,14 +686,17 @@ export function useTableMutationController({
           mongoRowIdentity,
         ),
         changes: Object.fromEntries(columnMap),
-        originalValues: Object.fromEntries(
-          [...columnMap.keys()].map((columnName) => [
-            columnName,
-            Object.hasOwn(rowsRef.current[rowIdx], columnName)
-              ? rowsRef.current[rowIdx][columnName]
-              : undefined,
-          ]),
-        ),
+        originalValues: {
+          ...Object.fromEntries(
+            [...columnMap.keys()].map((columnName) => [
+              columnName,
+              Object.hasOwn(rowsRef.current[rowIdx], columnName)
+                ? rowsRef.current[rowIdx][columnName]
+                : undefined,
+            ]),
+          ),
+          ...(isRedis ? { type: rowsRef.current[rowIdx].type } : {}),
+        },
         ...(mongoRowIdentity || rowValueTypesRef.current[rowIdx]
           ? {
               originalTypes: Object.fromEntries(
@@ -711,7 +715,14 @@ export function useTableMutationController({
           : {}),
       }));
     },
-    [pkColsRef, rowsRef, mongoIdTypesRef, rowValueTypesRef, mongoRowIdentity],
+    [
+      columnsRef,
+      pkColsRef,
+      rowsRef,
+      mongoIdTypesRef,
+      rowValueTypesRef,
+      mongoRowIdentity,
+    ],
   );
 
   const clearApplyRequestState = useCallback(() => {

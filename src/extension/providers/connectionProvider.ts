@@ -293,6 +293,8 @@ type ConnectionProviderManager = ScopeAwareConnectionManagerApi & {
   ): vscode.Disposable;
   getConnection?(id: string): ConnectionConfig | undefined;
   getDriverEntityManifest?(id: string): DriverEntityManifest;
+  isConnectionExposedToMcp?(connection: ConnectionConfig): boolean;
+  isConnectionWritableByMcp?(connection: ConnectionConfig): boolean;
 };
 
 export class RapiDBNode extends vscode.TreeItem {
@@ -1827,7 +1829,10 @@ export class ConnectionProvider
 
     this._connectionNodes.set(config.id, node);
 
-    node.description = config.type;
+    const mcpAccess = this.mcpAccessLabel(config);
+    node.description = mcpAccess
+      ? `${config.type} · ${mcpAccess === "read-write" ? "MCP rw" : "MCP"}`
+      : config.type;
 
     if (config.color && kind !== "connectionNode_connecting") {
       const iconUri = getColoredServerIconUri(
@@ -1852,13 +1857,28 @@ export class ConnectionProvider
     return node;
   }
 
+  // The same answer the MCP server gives, so the mark never promises more.
+  private mcpAccessLabel(
+    config: ConnectionConfig,
+  ): "read-only" | "read-write" | undefined {
+    const manager = this.connectionManager;
+    if (manager.isConnectionExposedToMcp?.(config) !== true) return undefined;
+    return manager.isConnectionWritableByMcp?.(config) === true
+      ? "read-write"
+      : "read-only";
+  }
+
   private buildConnectionTooltip(
     config: ConnectionConfig,
   ): vscode.MarkdownString {
+    const mcpAccess = this.mcpAccessLabel(config);
     return new vscode.MarkdownString(
-      [`**${config.name}**`, "", ...this.connectionTooltipDetails(config)].join(
-        "\n\n",
-      ),
+      [
+        `**${config.name}**`,
+        "",
+        ...this.connectionTooltipDetails(config),
+        ...(mcpAccess ? [`MCP: \`${mcpAccess}\``] : []),
+      ].join("\n\n"),
     );
   }
 

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
+import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import {
   type ColumnTypeMeta,
   type FilterExpression,
@@ -40,6 +43,99 @@ function column(
   };
 }
 
+it("lists the allowed NULL operators for a non-filterable column", () => {
+  const long: ColumnTypeMeta = {
+    ...column("other", "LONG"),
+    filterable: false,
+    filterOperators: ["is_null", "is_not_null"],
+  };
+  const error = () =>
+    validateFilterExpressions(
+      [{ column: long.name, operator: "eq", value: "x" }],
+      [long],
+      { listAllowedOperators: true },
+    );
+  expect(error).toThrow(/Allowed operators: is_null, is_not_null/);
+});
+
+it("counts SQL Server filter and paging binds before running count or page SQL", async () => {
+  const config = { id: "ms-limit", name: "SQL Server", type: "mssql" as const };
+  const driver = new MSSQLDriver(config);
+  const query = vi.spyOn(driver, "query");
+  vi.spyOn(driver, "describeColumns").mockResolvedValue([
+    column("text", "varchar"),
+  ]);
+  const reader = new TableReadService({
+    getDriver: () => driver,
+    getConnection: () => config,
+  } as never);
+  const value = Array<string>(1049).fill("x").join(",");
+  const filter = { column: "value", operator: "in" as const, value };
+  await expect(
+    reader.getPage(config.id, "db", "dbo", "t", 1, 20, [filter, filter]),
+  ).rejects.toSatisfy(
+    (error: unknown) =>
+      isRequestRefusal(error) && /SQL Server.*2,100/.test(error.message),
+  );
+  expect(query).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["text", "VARCHAR2", "x", "y"],
+  ["integer", "NUMBER", "1", "2"],
+  ["datetime", "TIMESTAMP", "2024-01-01 00:00:00", "1900-01-01 00:00:00"],
+] as const)("groups Oracle %s membership in blocks of 1,000 after dropping empty entries", (category, nativeType, first, last) => {
+  const driver = new OracleDriver({
+    id: "ora-limit",
+    name: "Oracle",
+    type: "oracle",
+  });
+  const meta = column(category, nativeType);
+  const entries = Array<string>(1000).fill(first);
+  const limit = entries.join(",,");
+  const firstGroup = driver.buildFilterCondition(meta, "in", limit, 3);
+  const lastGroup = driver.buildFilterCondition(meta, "in", last, 1003);
+  expect(firstGroup?.params).toHaveLength(1000);
+  expect(firstGroup?.sql.match(/:\d+/g)).toEqual(
+    entries.map((_, index) => `:${index + 3}`),
+  );
+  // A standalone numeric argument can use equality internally.
+  const expression = firstGroup?.sql.split(" IN (")[0];
+  expect(
+    driver.buildFilterCondition(meta, "in", `${limit},${last}`, 3),
+  ).toEqual({
+    sql: `(${firstGroup?.sql} OR ${expression} IN (:1003))`,
+    params: [...(firstGroup?.params ?? []), ...(lastGroup?.params ?? [])],
+  });
+});
+
+it.each([
+  [
+    new MSSQLDriver({ id: "ms", name: "SQL Server", type: "mssql" }),
+    "datetime",
+  ],
+  [
+    new OracleDriver({ id: "ora", name: "Oracle", type: "oracle" }),
+    "TIMESTAMP",
+  ],
+] as const)("drops blanks before temporal filter normalization", (driver, type) => {
+  const meta = column("datetime", type);
+  const build = (value: string) =>
+    buildWhere(
+      driver,
+      [
+        {
+          column: meta.name,
+          operator: "in",
+          value,
+        },
+      ],
+      [meta],
+    );
+  expect(build("2024-01-01 00:00:00,, ")).toEqual(build("2024-01-01 00:00:00"));
+  expect(() => build(", , ")).toThrow(/expects a filter value/);
+});
+
 describe.each([
   [
     "PostgreSQL",
@@ -63,8 +159,6 @@ describe.each([
   });
 
   it.each([
-    "eq",
-    "neq",
     "gt",
     "gte",
     "lt",
@@ -77,10 +171,31 @@ describe.each([
     );
   });
 
+  it.each([
+    "eq",
+    "neq",
+  ] as const)("builds direct text %s as a whole-value comparison, not LIKE", (operator) => {
+    const result = createDriver().buildFilterCondition(
+      column(),
+      operator,
+      "needle",
+      3,
+    );
+    expect(result?.sql).not.toMatch(/LIKE/);
+    expect(result?.sql).toMatch(operator === "eq" ? / = / : /<>|NOT/);
+  });
+
   it("retains text search, null predicates, and the existing UI operator policy", () => {
     const driver = createDriver();
     const meta = column();
-    expect(meta.filterOperators).toEqual(["like", "is_null", "is_not_null"]);
+    expect(meta.filterOperators).toEqual([
+      "like",
+      "eq",
+      "neq",
+      "in",
+      "is_null",
+      "is_not_null",
+    ]);
     for (const operator of ["like", "ilike"] as const) {
       const result = driver.buildFilterCondition(meta, operator, "needle", 3);
       expect(result?.sql).toMatch(/I?LIKE/);
@@ -170,9 +285,9 @@ describe.each([
     ],
     [
       "unsupported",
-      { column: "value", operator: "neq", value: "x" },
+      { column: "value", operator: "gt", value: "x" },
       column(),
-      "Column value does not support neq filters.",
+      "Column value does not support gt filters.",
     ],
     [
       "empty value",
@@ -268,12 +383,12 @@ describe("native page filter validation", () => {
   it.each([
     { operator: "in" as const, value: "alpha,beta" },
     { operator: "eq" as const, value: "alpha" },
-  ])("rejects forged text $operator before MongoDB's native page reader is called", async ({
+  ])("rejects forged JSON $operator before MongoDB's native page reader is called", async ({
     operator,
     value,
   }) => {
     const driver = createMongoDriver();
-    const textColumn = { ...column(), name: "text" };
+    const textColumn = { ...column("json", "object"), name: "text" };
     const describeColumns = vi
       .spyOn(driver, "describeColumns")
       .mockResolvedValue([textColumn]);

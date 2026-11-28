@@ -78,7 +78,8 @@ describe.skipIf(!endpoint)(
       expect(page.rows[0]._identity).toEqual(expect.any(String));
     }, 30000);
 
-    it("fails closed above the full-index cap even for a one-row filter and a window of 3", async () => {
+    // eq and in on _id read only the documents they name, with an ids query.
+    it("fails closed above the full-index cap even for a narrow like filter and a window of 3", async () => {
       const { driver, index } = await fixture(10001, 3);
       await expect(
         driver.readTablePage({
@@ -88,10 +89,34 @@ describe.skipIf(!endpoint)(
           page: 1,
           pageSize: 1,
           skipCount: true,
-          filters: [{ column: "_id", operator: "eq", value: "doc-1" }],
+          filters: [{ column: "_id", operator: "like", value: "doc-10000" }],
           sort: null,
         }),
       ).rejects.toThrow("10000-row safety limit");
+    }, 30000);
+
+    it("counts candidate hits rather than distinct IDs in a filtered alias", async () => {
+      const { driver, index: first } = await fixture(5001, 10);
+      const { index: second } = await fixture(5001, 10);
+      const alias = `rapidb-duplicate-ids-${randomUUID()}`;
+      await client.indices.putAlias({
+        index: [first, second],
+        name: alias,
+        filter: { range: { ordinal: { gte: 0 } } },
+      });
+      const ids = Array.from({ length: 5001 }, (_, n) => `doc-${n}`).join(",");
+      await expect(
+        driver.readTablePage({
+          database: "default",
+          schema: "aliases",
+          table: alias,
+          page: 1,
+          pageSize: 2,
+          skipCount: true,
+          sort: null,
+          filters: [{ column: "_id", operator: "in", value: ids }],
+        }),
+      ).rejects.toThrow("10000-candidate-hit safety limit");
     }, 30000);
 
     it("keeps arbitrary viewer pages in one snapshot across document changes", async () => {
@@ -115,6 +140,7 @@ describe.skipIf(!endpoint)(
         });
       try {
         const first = await read(1);
+        expect(first.uniqueOrder).toBe(false);
         const removed = String(first.rows[0]._id);
         await client.delete({ index, id: removed, refresh: true });
         await client.index({

@@ -85,6 +85,7 @@ describe.each([
       unique: true,
       primary: false,
       partial: true,
+      predicate: "user_id IS NOT NULL",
     });
     expect(byName.get("profiles lower email")).toEqual({
       name: "profiles lower email",

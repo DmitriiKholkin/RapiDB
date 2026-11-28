@@ -175,6 +175,66 @@ describe.each(READ_METHODS)("MongoDB %s query budgets", (method) => {
     expect(result.truncated === true).toBe(count > 100);
   });
 
+  // A caller with a row limit of its own (MCP) names it; the query editor
+  // names none and keeps the default sample of 100 tested above.
+  it.each([
+    [249, 250],
+    [250, 250],
+    [251, 250],
+    [12_001, 250],
+    [12_001, 1],
+    [12_001, 1000],
+  ])("returns up to the sample size the caller asks for on %i documents (sampleRows %i)", async (count, sampleRows) => {
+    const harness = createHarness(makeDocuments(count));
+    const result = await harness.driver.query(readQuery(method), undefined, {
+      sampleRows,
+    });
+
+    expectFetchLimit(harness, method, sampleRows + 1);
+    expect(harness.fetched).toEqual([Math.min(count, sampleRows + 1)]);
+    expect(result.rows).toHaveLength(Math.min(count, sampleRows));
+    expect(result.rowCount).toBe(result.rows.length);
+    expect(result.truncated === true).toBe(count > sampleRows);
+  });
+
+  it("keeps the default sample of 100 for options that name no sample size", async () => {
+    const harness = createHarness(makeDocuments(300));
+    const result = await harness.driver.query(readQuery(method), undefined, {
+      readOnly: true,
+      hardCap: 1001,
+    });
+
+    expectFetchLimit(harness, method, 101);
+    expect(result.rows).toHaveLength(100);
+    expect(result.truncated).toBe(true);
+  });
+
+  it.each([
+    [50, 50],
+    [400, 400],
+  ])("lets an explicit limit(%i) win over the sample size", async (limit, retained) => {
+    const harness = createHarness(makeDocuments(12_001));
+    const result = await harness.driver.query(
+      readQuery(method, limit),
+      undefined,
+      { sampleRows: 250 },
+    );
+
+    expect(result.rows).toHaveLength(retained);
+    expect(result.truncated === true).toBe(false);
+  });
+
+  it("does not let the sample size pass the hard cap", async () => {
+    const harness = createHarness(makeDocuments(12_001));
+    const result = await harness.driver.query(readQuery(method), undefined, {
+      sampleRows: HARD_CAP + 500,
+    });
+
+    expectFetchLimit(harness, method, HARD_CAP + 1);
+    expect(result.rows).toHaveLength(HARD_CAP);
+    expect(result.truncated).toBe(true);
+  });
+
   it.each([
     1,
     100,

@@ -164,9 +164,39 @@ export function oracleAlternativeQuoteEnd(
   return end + 2;
 }
 
+export const SESSION_BACKSLASH_MESSAGE =
+  "A backslash inside a quoted string means different things depending on session settings (PostgreSQL standard_conforming_strings, MySQL/MariaDB NO_BACKSLASH_ESCAPES), so RapiDB cannot tell where the string ends. Write it without one: PostgreSQL E'…' or $$…$$ quoting, CHR(92) (PostgreSQL) or CHAR(92) (MySQL), or a hex literal (decode('…', 'hex'), X'…' or UNHEX('…')).";
+
+/**
+ * How backslashes in quoted strings are read where the session decides:
+ * "literal" where the session reads them as plain characters (PostgreSQL
+ * with standard_conforming_strings on, MySQL with NO_BACKSLASH_ESCAPES),
+ * "escape" where they escape the next character. Unset, such text is
+ * refused with SESSION_BACKSLASH_MESSAGE.
+ */
+export interface SqlScanOptions {
+  backslashes?: "literal" | "escape";
+}
+
+/** Whether the meaning of the text's quoted strings depends on the session. */
+export function hasSessionDependentBackslash(
+  rawSql: string,
+  dialect: ConnectionType,
+): boolean {
+  try {
+    scanSqlForCap(rawSql, dialect);
+    return false;
+  } catch (error) {
+    return (
+      error instanceof Error && error.message === SESSION_BACKSLASH_MESSAGE
+    );
+  }
+}
+
 export function scanSqlForCap(
   rawSql: string,
   dialect: ConnectionType,
+  options: SqlScanOptions = {},
 ): SqlCapToken[] {
   const sql = dialect === "pg" ? toPostgresWireText(rawSql) : rawSql;
   const tokens: SqlCapToken[] = [];
@@ -256,12 +286,11 @@ export function scanSqlForCap(
         if (
           sql[index] === "\\" &&
           ((char === "'" && (dialect === "mysql" || dialect === "pg")) ||
-            (char === '"' && dialect === "mysql"))
+            (char === '"' && dialect === "mysql")) &&
+          (escapeString || options.backslashes !== "literal")
         ) {
-          if (!escapeString) {
-            fail(
-              "Session-dependent backslash quoting is unsupported. Use doubled quotes (or PostgreSQL E/dollar quoting) and retry.",
-            );
+          if (!escapeString && options.backslashes !== "escape") {
+            fail(SESSION_BACKSLASH_MESSAGE);
           }
           index += 2;
         } else if (sql[index] === closer) {

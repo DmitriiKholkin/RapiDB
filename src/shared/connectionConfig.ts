@@ -79,11 +79,21 @@ export const CONNECTION_TLS_SUPPORT_BY_TYPE: Readonly<
 
 export type AwsCredentialMode = "static" | "profile" | "default";
 
+export const CONNECTION_MCP_ACCESS_MODES = [
+  "none",
+  "readOnly",
+  "readWrite",
+] as const;
+
+export type ConnectionMcpAccess = (typeof CONNECTION_MCP_ACCESS_MODES)[number];
+
 export interface ConnectionConfig {
   id: string;
   name: string;
   type: ConnectionType;
   readOnly?: boolean;
+  /** Exposure to MCP clients. Absent means "none". */
+  mcpAccess?: ConnectionMcpAccess;
   host?: string;
   port?: number;
   database?: string;
@@ -121,6 +131,27 @@ export interface ConnectionConfig {
   /** Internal link to the Secret Storage document for this saved profile. */
   secretStorageProfile?: string;
   color?: string;
+}
+
+/** Where the list of saved connections is read from. */
+export type ConnectionsSource = "user" | "workspace" | "unknown";
+
+// Only the exact opt-in values ask for exposure; anything else, including a
+// hand-written value this version does not know, keeps a connection hidden.
+// Whether the request is honoured also depends on where the connection is
+// stored: see ConnectionManager.isConnectionExposedToMcp.
+export function connectionRequestsMcpAccess(
+  config: Pick<ConnectionConfig, "mcpAccess"> | undefined,
+): boolean {
+  return config?.mcpAccess === "readOnly" || config?.mcpAccess === "readWrite";
+}
+
+// A connection opened read-only in RapiDB never takes writes from MCP,
+// whatever its MCP access says.
+export function connectionRequestsMcpWrites(
+  config: Pick<ConnectionConfig, "mcpAccess" | "readOnly"> | undefined,
+): boolean {
+  return config?.mcpAccess === "readWrite" && config.readOnly !== true;
 }
 
 export function hasAwsCredentialMaterial(

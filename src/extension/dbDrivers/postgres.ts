@@ -30,7 +30,11 @@ import {
   parsePostgresBooleanArrayElement,
 } from "../utils/postgresArrayParser";
 import { isEmptyPostgresIntervalObject } from "../utils/queryResultFormatting";
-import { scanSqlForCap } from "../utils/sqlStatementScan";
+import {
+  hasSessionDependentBackslash,
+  SESSION_BACKSLASH_MESSAGE,
+  scanSqlForCap,
+} from "../utils/sqlStatementScan";
 import {
   BaseDBDriver,
   canonicalizeApproximateNumericPersistedEditValue,
@@ -52,12 +56,21 @@ import {
 import {
   addPostgresAffectedRows,
   BoundedPostgresQuery,
+  isPostgresTransactionControlCommand,
 } from "./postgresBoundedQuery";
 import {
   isPostgresStatementRejection,
   PostgresStatementRejectedAndRolledBackError,
 } from "./postgresStatementRejection";
-import { isServerReportedQueryError } from "./queryErrorOutcome";
+import {
+  isServerReportedQueryError,
+  markQueryBatchRolledBack,
+  markQueryNotSent,
+  OpenTransactionRolledBackError,
+  withReportedQueryError,
+} from "./queryErrorOutcome";
+import { markRequestRefusal } from "./requestRefusal";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   type IndexedPlaceholderOptions,
   indexedPlaceholderOffsets,
@@ -97,6 +110,7 @@ import {
   assertTransactionAffectedRows,
   DATETIME_SQL_RE,
   ISO_DATETIME_RE,
+  resolveFilterOperators,
 } from "./types";
 
 const POSTGRES_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -202,24 +216,41 @@ const PG_ARRAY_OIDS = [
   1022, 1028, 1115, 1182, 1185, 1187, 1231, 3807,
 ];
 
-const POSTGRES_TRANSACTION_CONTROL_KEYWORDS = new Set([
-  "abort",
+// Statements that run inside the script's implicit transaction and cannot
+// commit anything on their own: when one of them fails, PostgreSQL rolls
+// the whole script back. CALL and DO can commit, as can the statements
+// that end a transaction; VACUUM, CLUSTER, REINDEX, CHECKPOINT and the
+// commands below that "cannot run inside a transaction block" commit their
+// own work. BEGIN turns the script's transaction into one that only an
+// ending statement commits; RapiDB rolls back what a query leaves open.
+const POSTGRES_IN_TRANSACTION_KEYWORDS = new Set([
   "begin",
-  "commit",
-  "end",
-  "prepare",
-  "release",
-  "rollback",
-  "savepoint",
   "start",
+  "select",
+  "insert",
+  "update",
+  "delete",
+  "merge",
+  "with",
+  "values",
+  "table",
+  "create",
+  "alter",
+  "drop",
+  "comment",
+  "grant",
+  "revoke",
+  "truncate",
+  "set",
+  "reset",
 ]);
-const POSTGRES_TRANSACTION_END_KEYWORDS = new Set([
-  "abort",
-  "commit",
-  "end",
-  "prepare",
-  "rollback",
+const POSTGRES_SELF_COMMITTING_DDL_TARGETS = new Set([
+  "database",
+  "subscription",
+  "system",
+  "tablespace",
 ]);
+const POSTGRES_DDL_KEYWORDS = new Set(["alter", "create", "drop"]);
 const POSTGRES_READ_STATEMENT_KEYWORDS = new Set([
   "explain",
   "select",
@@ -228,44 +259,143 @@ const POSTGRES_READ_STATEMENT_KEYWORDS = new Set([
   "values",
 ]);
 
-function postgresStatementKeywords(sql: string): string[] | undefined {
-  let tokens: ReturnType<typeof scanSqlForCap>;
-  try {
-    tokens = scanSqlForCap(sql, "pg");
-  } catch {
-    return undefined;
-  }
-  const keywords: string[] = [];
-  let statementStart = true;
-  for (const token of tokens) {
-    if (token.kind === "symbol" && token.text === ";") {
-      statementStart = true;
-    } else if (statementStart && token.kind === "word") {
-      keywords.push(token.text.toLowerCase());
-      statementStart = false;
+function postgresStatementWords(sql: string): string[][] | undefined {
+  const scan = (options?: { backslashes: "literal" | "escape" }) => {
+    try {
+      return statementWordsOf(scanSqlForCap(sql, "pg", options));
+    } catch {
+      return undefined;
     }
-  }
-  return keywords;
+  };
+  const words = scan();
+  if (words) return words;
+  // A backslash in a plain string: the statements are known when both ways
+  // the session can read it split them the same.
+  const literal = scan({ backslashes: "literal" });
+  const escaped = scan({ backslashes: "escape" });
+  return literal &&
+    escaped &&
+    JSON.stringify(literal) === JSON.stringify(escaped)
+    ? literal
+    : undefined;
 }
 
-function wasPostgresBatchRolledBack(
+function statementWordsOf(
+  tokens: ReturnType<typeof scanSqlForCap>,
+): string[][] {
+  const statements: string[][] = [];
+  let current: string[] | undefined;
+  for (const token of tokens) {
+    if (token.kind === "symbol" && token.text === ";" && token.depth === 0) {
+      current = undefined;
+    } else if (
+      token.depth === 0 &&
+      (token.kind === "word" || token.kind === "quoted" || token.text === ".")
+    ) {
+      if (!current) {
+        current = [];
+        statements.push(current);
+      }
+      current.push(
+        token.kind === "quoted" ? "<identifier>" : token.text.toLowerCase(),
+      );
+    }
+  }
+  return statements;
+}
+
+function isPostgresInTransactionStatement([
+  keyword,
+  ...words
+]: string[]): boolean {
+  if (!POSTGRES_IN_TRANSACTION_KEYWORDS.has(keyword)) return false;
+  if (!POSTGRES_DDL_KEYWORDS.has(keyword)) return true;
+  const targetIndex = keyword === "create" && words[0] === "unique" ? 1 : 0;
+  const target = words[targetIndex];
+  if (keyword === "alter" && target === "table") {
+    // ALTER TABLE [IF EXISTS] [ONLY] <table> DETACH PARTITION
+    // <partition> CONCURRENTLY. Qualified names occupy multiple tokens.
+    let index = words[1] === "if" && words[2] === "exists" ? 3 : 1;
+    if (words[index] === "only") index++;
+    index++;
+    while (words[index] === ".") index += 2;
+    if (words[index] === "detach" && words[index + 1] === "partition") {
+      index += 3;
+      while (words[index] === ".") index += 2;
+      if (words[index] === "concurrently") return false;
+    }
+  }
+  return (
+    !POSTGRES_SELF_COMMITTING_DDL_TARGETS.has(target) &&
+    !(target === "index" && words[targetIndex + 1] === "concurrently")
+  );
+}
+
+export const POSTGRES_ROLLBACK_NOTE =
+  "PostgreSQL rolled back the transactional changes. Non-transactional effects such as sequence advances or writes through dblink are not undone.";
+
+export function wasPostgresBatchRolledBack(
   sql: string,
   error: unknown,
-  transactionStatus: string | null | undefined,
 ): boolean {
-  if (!(error instanceof DatabaseError)) return false;
-  const keywords = postgresStatementKeywords(sql);
-  if (!keywords?.length) return false;
+  // A fatal or connection error ends the session without the server saying
+  // what became of the batch.
+  if (!(error instanceof DatabaseError) || !isServerReportedQueryError(error))
+    return false;
+  const statements = postgresStatementWords(sql);
+  if (!statements?.length) return false;
   if (
-    keywords.length === 1 &&
-    POSTGRES_READ_STATEMENT_KEYWORDS.has(keywords[0])
+    statements.length === 1 &&
+    POSTGRES_READ_STATEMENT_KEYWORDS.has(statements[0][0])
   )
     return false;
-  const controls =
-    transactionStatus === "E"
-      ? POSTGRES_TRANSACTION_END_KEYWORDS
-      : POSTGRES_TRANSACTION_CONTROL_KEYWORDS;
-  return !keywords.some((keyword) => controls.has(keyword));
+  return statements.every(isPostgresInTransactionStatement);
+}
+
+// Statements that, sent on their own, commit work of their own or run
+// outside a transaction: a failure of one of them can follow work it kept.
+const POSTGRES_SELF_COMMITTING_KEYWORDS = new Set([
+  "call",
+  "do",
+  "vacuum",
+  "cluster",
+  "reindex",
+  "checkpoint",
+  "copy",
+  "commit",
+  "end",
+  "prepare",
+  "rollback",
+]);
+
+/**
+ * Whether PostgreSQL rolled back everything a failed query did, when no
+ * statement of it settled a transaction (`transactionSettled`): a query of
+ * several statements runs in one transaction until a COMMIT, and so does a
+ * single statement that is not one of those that commit on their own.
+ */
+export function wasPostgresFailureRolledBack(
+  sql: string,
+  error: unknown,
+  transactionSettled: boolean,
+): boolean {
+  if (wasPostgresBatchRolledBack(sql, error)) return true;
+  if (
+    transactionSettled ||
+    !(error instanceof DatabaseError) ||
+    !isServerReportedQueryError(error)
+  )
+    return false;
+  const statements = postgresStatementWords(sql);
+  if (!statements?.length) return false;
+  if (statements.length > 1) return true;
+  // A keyword PostgreSQL does not know fails the parse: nothing ran.
+  const [statement] = statements;
+  return (
+    !POSTGRES_SELF_COMMITTING_KEYWORDS.has(statement[0]) &&
+    (!POSTGRES_IN_TRANSACTION_KEYWORDS.has(statement[0]) ||
+      isPostgresInTransactionStatement(statement))
+  );
 }
 
 type PostgresTransportOptions = Pick<
@@ -401,6 +531,7 @@ const PG_GEOMETRIC_TYPES = new Set([
   "polygon",
   "circle",
 ]);
+// A name value longer than this many bytes is truncated on conversion.
 
 function pgIdentityGenerationKind(
   identityKind: string | null | undefined,
@@ -1528,7 +1659,11 @@ export class PostgresDriver extends BaseDBDriver {
       is_partition: boolean;
       column_name: string | null;
       data_type: string;
+      server_encoding?: string | null;
       is_array_type: boolean | null;
+      is_enum?: boolean | null;
+      citext_schema?: string | null;
+      domain_enum_base?: string | null;
       interval_key_kind?: "scalar" | "array" | null;
       array_base_type: string | null;
       array_base_is_array?: boolean | number | string | null;
@@ -1553,8 +1688,15 @@ export class PostgresDriver extends BaseDBDriver {
            THEN pg_catalog.format('%I.%s[]', element_ns.nspname,
                   pg_catalog.format_type(element_type.oid, a.atttypmod))
            ELSE pg_catalog.format_type(a.atttypid, a.atttypmod)
-         END                                      AS data_type,
+          END                                      AS data_type,
+          pg_catalog.current_setting('server_encoding') AS server_encoding,
          array_type.typcategory = 'A'             AS is_array_type,
+         array_type.typtype = 'e'                 AS is_enum,
+         column_base.citext_schema                AS citext_schema,
+         CASE
+           WHEN array_type.typtype = 'd' AND column_base.base_is_enum
+           THEN column_base.base_type
+         END                                      AS domain_enum_base,
           interval_base.key_kind                   AS interval_key_kind,
          array_base.base_type                     AS array_base_type,
          array_base.base_is_array                 AS array_base_is_array,
@@ -1635,6 +1777,36 @@ export class PostgresDriver extends BaseDBDriver {
           SELECT CASE WHEN is_array THEN 'array' ELSE 'scalar' END AS key_kind
           FROM key_type WHERE oid = 'pg_catalog.interval'::pg_catalog.regtype
         ) interval_base ON TRUE
+        LEFT JOIN LATERAL (
+          WITH RECURSIVE base_chain(type_oid, depth) AS (
+            SELECT a.atttypid, 0
+            UNION ALL
+            SELECT chain_type.typbasetype, base_chain.depth + 1
+            FROM base_chain
+            JOIN pg_catalog.pg_type chain_type ON chain_type.oid = base_chain.type_oid
+            WHERE chain_type.typtype = 'd' AND base_chain.depth < 32
+          )
+          SELECT base_type.typtype = 'e' AS base_is_enum,
+                 pg_catalog.format('%I.%I', base_ns.nspname, base_type.typname) AS base_type,
+                 CASE
+                   WHEN base_type.typname = 'citext' AND EXISTS (
+                     SELECT 1
+                     FROM pg_catalog.pg_depend dep
+                     JOIN pg_catalog.pg_extension ext
+                       ON ext.oid = dep.refobjid AND ext.extname = 'citext'
+                     WHERE dep.classid = 'pg_catalog.pg_type'::pg_catalog.regclass
+                       AND dep.objid = base_type.oid
+                       AND dep.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                       AND dep.deptype = 'e'
+                   )
+                   THEN base_ns.nspname
+                 END AS citext_schema
+          FROM base_chain
+          JOIN pg_catalog.pg_type base_type ON base_type.oid = base_chain.type_oid
+          JOIN pg_catalog.pg_namespace base_ns ON base_ns.oid = base_type.typnamespace
+          WHERE base_type.typtype <> 'd'
+          LIMIT 1
+        ) column_base ON TRUE
          WHERE n.nspname = $1
           AND c.relname = $2
        ORDER BY a.attnum`,
@@ -1662,6 +1834,9 @@ export class PostgresDriver extends BaseDBDriver {
       columns.push({
         name: r.column_name,
         type: r.data_type as string,
+        ...(r.data_type === "name" && r.server_encoding
+          ? { characterSet: r.server_encoding }
+          : {}),
         // Domain-over-array elements arrive as nested array literals, so they
         // keep the generic comparison against the column's own type.
         baseType: isPgTrue(r.array_base_is_array)
@@ -1674,6 +1849,13 @@ export class PostgresDriver extends BaseDBDriver {
           typeof r.range_subtype === "string" && r.range_subtype.trim() !== ""
             ? r.range_subtype
             : undefined,
+        ...(isPgTrue(r.is_enum) ? { postgresEnum: true } : {}),
+        ...(typeof r.citext_schema === "string"
+          ? { postgresCitextSchema: r.citext_schema }
+          : {}),
+        ...(typeof r.domain_enum_base === "string"
+          ? { postgresDomainEnumBase: r.domain_enum_base }
+          : {}),
         nullable: isPgTrue(r.is_nullable),
         defaultValue,
         identityGeneration,
@@ -1750,6 +1932,13 @@ export class PostgresDriver extends BaseDBDriver {
     let rollbackError: unknown;
     let rollbackFailed = false;
     let unfinishedTransaction = false;
+    let dispatched = false;
+    // Whether a statement settled a transaction, for what an error or an
+    // open transaction at the end leaves (see wasPostgresFailureRolledBack).
+    let settledQuery: Pick<
+      BoundedPostgresQuery,
+      "transactionSettled" | "committedWork"
+    > = { transactionSettled: hardCap === undefined, committedWork: false };
     try {
       const pool = this.requirePool(operationContext?.database);
       client = await this.acquirePoolClient(operation, pool, () => {
@@ -1767,11 +1956,28 @@ export class PostgresDriver extends BaseDBDriver {
       if (operationContext?.readOnly) {
         await client.query("BEGIN READ ONLY");
       }
+      if (
+        operationContext?.ownSession &&
+        hasSessionDependentBackslash(sql, "pg")
+      ) {
+        // A backslash in a plain '…' string is a plain character only with
+        // standard_conforming_strings on, as this session must confirm.
+        const setting = await client.query<{
+          standard_conforming_strings?: unknown;
+        }>("SHOW standard_conforming_strings");
+        if (setting.rows[0]?.standard_conforming_strings !== "on") {
+          throw markRequestRefusal(
+            new Error(
+              `standard_conforming_strings is not on in this session. ${SESSION_BACKSLASH_MESSAGE}`,
+            ),
+          );
+        }
+      }
       const queryClient = client;
       let boundedQuery: BoundedPostgresQuery | undefined;
-      let boundedReadTimedOut = false;
       let res: PgArrayQueryResult | PgArrayQueryResult[];
       if (hardCap === undefined) {
+        dispatched = true;
         res = await client.query({
           text: sql,
           values: params ?? [],
@@ -1797,34 +2003,32 @@ export class PostgresDriver extends BaseDBDriver {
               },
             );
             boundedQuery = query;
+            settledQuery = query;
+            dispatched = true;
             queryClient.query(query);
           });
         } catch (error) {
-          if (operation.cancelled || !boundedQuery?.hasRecoverableResult)
+          // The local read deadline and the server's cancellation can race.
+          // Neither is a successful read, even if earlier rows were buffered.
+          // The failure path discards the session rather than queuing cleanup
+          // SQL on a client that might still be draining.
+          if (
+            operation.cancelled ||
+            !boundedQuery ||
+            !(
+              boundedQuery.hasRecoverableResult ||
+              (operationContext?.ownSession &&
+                boundedQuery.committedWork &&
+                isServerReportedQueryError(error))
+            ) ||
+            (error instanceof DatabaseError
+              ? error.code === "57014"
+              : error instanceof Error &&
+                error.message === "Query read timeout")
+          )
             throw error;
           boundedQuery.markIncompleteResultPartial();
-          // pg's local read timeout calls the callback before ReadyForQuery.
-          // It doesn't stop execution, and cleanup SQL must not be queued on
-          // a still-draining client. Return already collected rows as partial.
-          boundedReadTimedOut =
-            error instanceof Error &&
-            !(error instanceof DatabaseError) &&
-            error.message === "Query read timeout";
-          if (boundedReadTimedOut) {
-            operation.client = undefined;
-            if (this.activeQueryClients.delete(client)) client.release(true);
-          }
-          if (
-            wasPostgresBatchRolledBack(
-              sql,
-              error,
-              (
-                queryClient as PoolClient & {
-                  getTransactionStatus?: () => string | null;
-                }
-              ).getTransactionStatus?.(),
-            )
-          ) {
+          if (wasPostgresBatchRolledBack(sql, error)) {
             boundedQuery.markAllResultSetsPartial();
             batchRolledBack = true;
           }
@@ -1899,7 +2103,7 @@ export class PostgresDriver extends BaseDBDriver {
         fallbackRows.map((row) =>
           Object.fromEntries(row.map((value, i) => [`__col_${i}`, value])),
         );
-      const affectedRows =
+      const countedRows =
         partialQueryError !== undefined
           ? undefined
           : boundedQuery
@@ -1908,6 +2112,20 @@ export class PostgresDriver extends BaseDBDriver {
                 addPostgresAffectedRows,
                 undefined,
               );
+      // A count the script's own ROLLBACK may have undone is not reported.
+      const affectedRowsWithheld =
+        countedRows !== undefined &&
+        (boundedQuery
+          ? boundedQuery.transactionControl
+          : (Array.isArray(res) ? res : [res]).some((candidate) =>
+              isPostgresTransactionControlCommand(candidate.command),
+            ) ||
+            (postgresStatementWords(sql)?.some(
+              ([command, next]) =>
+                command === "prepare" && next === "transaction",
+            ) ??
+              true));
+      const affectedRows = affectedRowsWithheld ? undefined : countedRows;
       const rowCount =
         resultSets.length > 0
           ? resultSets.reduce(
@@ -1938,20 +2156,36 @@ export class PostgresDriver extends BaseDBDriver {
         ...(hardCap !== undefined && affectedRows !== undefined
           ? { affectedRows }
           : {}),
+        ...(hardCap !== undefined && affectedRowsWithheld
+          ? {
+              affectedRowsUnknown: true,
+              affectedRowsWithheld: "transaction-control" as const,
+            }
+          : {}),
         ...(partialQueryError !== undefined
           ? {
-              error: `${normalizeUnknownError(partialQueryError, this.config).message}${batchRolledBack ? " The transaction was rolled back; results returned before the error were not committed." : boundedReadTimedOut ? " Previously submitted statements may have committed; verify before retrying." : ""}`,
-              ...(!boundedReadTimedOut &&
-              isServerReportedQueryError(partialQueryError)
+              error: `${normalizeUnknownError(partialQueryError, this.config).message}${batchRolledBack ? ` ${POSTGRES_ROLLBACK_NOTE}` : ""}`,
+              ...(isServerReportedQueryError(partialQueryError)
                 ? { serverReportedError: true }
                 : {}),
+              ...(batchRolledBack ? { batchRolledBack: true } : {}),
             }
           : {}),
       };
-      output = queryResult;
+      output = withReportedQueryError(queryResult, partialQueryError);
     } catch (error) {
       queryFailed = true;
       queryError = error;
+      if (
+        client &&
+        wasPostgresFailureRolledBack(
+          sql,
+          error,
+          settledQuery.transactionSettled,
+        )
+      ) {
+        markQueryBatchRolledBack(error);
+      }
       if (client && this.activeQueryClients.delete(client))
         client.release(true);
     } finally {
@@ -1983,7 +2217,8 @@ export class PostgresDriver extends BaseDBDriver {
         }
         if (
           client &&
-          operationContext?.requestToken !== undefined &&
+          (operationContext?.requestToken !== undefined ||
+            operationContext?.ownSession === true) &&
           this.activeQueryClients.has(client)
         ) {
           let sessionReset = false;
@@ -2022,10 +2257,21 @@ export class PostgresDriver extends BaseDBDriver {
         "PostgreSQL query rollback failed; the connection was discarded.",
       );
     }
-    if (queryFailed) throw queryError;
+    if (queryFailed)
+      throw dispatched ? queryError : markQueryNotSent(queryError);
     if (unfinishedTransaction) {
-      throw new Error(
+      // The ROLLBACK above succeeded. Statements before the open
+      // transaction share it unless one settled a transaction first.
+      throw new OpenTransactionRolledBackError(
         "PostgreSQL query left an unfinished transaction; it was rolled back. Execute BEGIN and COMMIT in the same query script.",
+        {
+          earlierWork: settledQuery.committedWork
+            ? "some"
+            : settledQuery.transactionSettled
+              ? "possible"
+              : "none",
+          remark: "Non-transactional effects such as sequence advances stay.",
+        },
       );
     }
     return output as QueryResult;
@@ -2115,6 +2361,7 @@ export class PostgresDriver extends BaseDBDriver {
       }
     }
   }
+  readonly rowIdentityOrderIsUnique = true;
   async getTableRowIdentityOrderExpressions(
     database: string,
     schema: string,
@@ -2513,7 +2760,7 @@ export class PostgresDriver extends BaseDBDriver {
         def: string;
       }>(
         `SELECT 'CREATE MATERIALIZED VIEW ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' AS\n' ||
-                pg_get_viewdef(c.oid, true) || ';' AS def
+                regexp_replace(pg_get_viewdef(c.oid, true), ';[[:space:]]*$', '') || ';' AS def
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
@@ -3092,6 +3339,25 @@ export class PostgresDriver extends BaseDBDriver {
       return "text";
     return "other";
   }
+  protected override enrichColumn(column: ColumnMeta): ColumnTypeMeta {
+    const enriched = super.enrichColumn(column);
+    // Only the catalog tells an enum, or the citext extension's type (also
+    // under a domain or in a schema off search_path), from other named types.
+    const category = column.postgresEnum
+      ? "enum"
+      : column.postgresCitextSchema !== undefined
+        ? "text"
+        : undefined;
+    if (!category) return enriched;
+    return {
+      ...enriched,
+      category,
+      filterOperators: resolveFilterOperators(category, {
+        filterable: enriched.filterable,
+        nullable: enriched.nullable,
+      }),
+    };
+  }
   protected getValueSemantics(
     nativeType: string,
     _category: TypeCategory,
@@ -3111,6 +3377,14 @@ export class PostgresDriver extends BaseDBDriver {
       return true;
     }
     return super.isFilterable(nativeType, category);
+  }
+  protected override supportsExactTextFilter(nativeType: string): boolean {
+    // inet, macaddr, tsvector, tsquery and xml are text here but not strings.
+    const ct = nativeType.toLowerCase().split("(")[0].trim();
+    return (
+      ["text", "varchar", "char", "bpchar", "name"].includes(ct) ||
+      ct.startsWith("character")
+    );
   }
   isDatetimeWithTime(nativeType: string): boolean {
     const ct = nativeType.toLowerCase();
@@ -3136,7 +3410,7 @@ export class PostgresDriver extends BaseDBDriver {
     paramIndex: number,
   ): string {
     const parameter = `$${paramIndex}`;
-    if (column.category === "other") {
+    if (column.category === "other" || column.category === "enum") {
       return `${parameter}::${column.nativeType}`;
     }
     return parameter;
@@ -3191,6 +3465,12 @@ export class PostgresDriver extends BaseDBDriver {
     value: unknown,
     paramIndex: number,
   ): MutationSqlExpression | null {
+    if (column.postgresDomainEnumBase) {
+      return {
+        sql: this.buildOriginalValueComparison(column, paramIndex),
+        params: [value],
+      };
+    }
     if (column.postgresIntervalPrimaryKey) {
       const name = this.quoteIdentifier(column.name);
       // pg binds Buffer as a binary parameter, so the server receives the
@@ -3238,6 +3518,11 @@ export class PostgresDriver extends BaseDBDriver {
       type === "xml[]"
     ) {
       return `${name}::text = ($${paramIndex}::${column.nativeType})::text`;
+    }
+    if (column.postgresDomainEnumBase) {
+      // No = resolves for a domain over an enum; its base enum's does.
+      const base = column.postgresDomainEnumBase;
+      return `${name}::${base} = $${paramIndex}::${base}`;
     }
     return super.buildOriginalValueComparison(column, paramIndex);
   }
@@ -3605,6 +3890,24 @@ export class PostgresDriver extends BaseDBDriver {
     }
     return null;
   }
+  // PostgreSQL also reads its special values, named time zones, BC dates
+  // and many time forms; it answers anything else with its own error.
+  protected override acceptsTemporalFilterKeyword(
+    column: ColumnTypeMeta,
+    value: string,
+  ): boolean {
+    const text = value.trim();
+    if (/^(?:[+-]?infinity|epoch|now|today|tomorrow|yesterday)$/i.test(text)) {
+      return true;
+    }
+    if (column.category === "time") return true;
+    return (
+      column.category === "datetime" &&
+      /^\d{4,}-\d{1,2}-\d{1,2}(?:[ T][\d:.]+)?(?:\s*[+-]\d{1,2}(?::?\d{2}){0,2}|\s+[A-Za-z][\w+\-/]*)?(?:\s+BC)?$/i.test(
+        text,
+      )
+    );
+  }
   override buildFilterCondition(
     column: ColumnTypeMeta,
     operator: FilterOperator,
@@ -3620,6 +3923,17 @@ export class PostgresDriver extends BaseDBDriver {
     if (preamble.kind === "resolved") return preamble.condition;
     const col = preamble.columnSql;
     const val = preamble.value;
+    if (
+      (typeof val === "string" ? [val] : val).some((part) =>
+        part.includes("\u0000"),
+      )
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] Column ${column.name} cannot be compared with a value that contains a NUL character: PostgreSQL text cannot hold one.`,
+        ),
+      );
+    }
     if (
       column.rangeSubtype &&
       (operator === "like" || operator === "ilike") &&
@@ -3736,10 +4050,7 @@ export class PostgresDriver extends BaseDBDriver {
         };
       }
       if (operator === "in") {
-        const parts = val
-          .split(",")
-          .map((part) => part.trim())
-          .filter(Boolean);
+        const parts = splitSqlFilterList(val);
         const placeholders = parts
           .map((_, index) => `$${paramIndex + index}::date`)
           .join(", ");
@@ -3770,8 +4081,7 @@ export class PostgresDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = val
-          .split(",")
+        const parts = splitSqlFilterList(val)
           .map((part) => normalizePostgresTemporalValue(part))
           .filter(Boolean);
         const placeholders = parts
@@ -3805,6 +4115,7 @@ export class PostgresDriver extends BaseDBDriver {
     }
     if (
       this.isNumericCategory(column.category) &&
+      operator !== "in" &&
       typeof val === "string" &&
       !Number.isNaN(Number(val)) &&
       val !== ""
@@ -3849,8 +4160,73 @@ export class PostgresDriver extends BaseDBDriver {
         params: [val[0], val[1]],
       };
     }
+    const isName =
+      column.nativeType.toLowerCase().split("(")[0].trim() === "name";
+    const citextSchema = column.postgresCitextSchema;
+    if (
+      column.category === "text" &&
+      (isName || citextSchema !== undefined) &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      const entries = operator === "in" ? splitSqlFilterList(val) : [val];
+      if (isName) {
+        // Skip values PostgreSQL cannot convert to LATIN1 at bind time.
+        // Leave the identifier length limit to the server.
+        const matchingEntries = entries.filter(
+          (entry) =>
+            column.characterSet !== "LATIN1" ||
+            !/[\u0100-\u{10ffff}]/u.test(entry),
+        );
+        if (matchingEntries.length === 0) {
+          return {
+            sql: operator === "neq" ? `${col} IS NOT NULL` : "1 = 0",
+            params: [],
+          };
+        }
+
+        // Check the text's length in the database encoding before casting it
+        // to name, which silently truncates. Keep the indexed column bare.
+        const names = matchingEntries.map((_, index) => {
+          const text = `$${paramIndex + index}::pg_catalog.text`;
+          return `(CASE WHEN pg_catalog.octet_length(${text}) <= pg_catalog.current_setting('max_identifier_length')::integer THEN ${text}::pg_catalog.name END)`;
+        });
+        return {
+          sql:
+            operator === "neq"
+              ? `(${col} IS NOT NULL AND (${col} <> ${names[0]}) IS NOT FALSE)`
+              : operator === "eq"
+                ? `${col} = ${names[0]}`
+                : `${col} IN (${names.join(", ")})`,
+          params: matchingEntries,
+        };
+      }
+      const values = entries;
+      // citext's own = ignores case even when its schema is off search_path.
+      const operatorSchema =
+        citextSchema === undefined
+          ? undefined
+          : this.quoteIdentifier(citextSchema);
+      const eq = operatorSchema ? `OPERATOR(${operatorSchema}.=)` : "=";
+      if (operator === "neq") {
+        return {
+          sql: `${col} ${operatorSchema ? `OPERATOR(${operatorSchema}.<>)` : "<>"} $${paramIndex}`,
+          params: values,
+        };
+      }
+      const placeholders = values.map((_, index) => `$${paramIndex + index}`);
+      return {
+        sql:
+          placeholders.length === 1
+            ? `${col} ${eq} ${placeholders[0]}`
+            : operatorSchema
+              ? `(${placeholders.map((placeholder) => `${col} ${eq} ${placeholder}`).join(" OR ")})`
+              : `${col} IN (${placeholders.join(", ")})`,
+        params: values,
+      };
+    }
     if (operator === "in" && typeof val === "string") {
-      const parts = val.split(",").map((s) => s.trim());
+      const parts = splitSqlFilterList(val);
       const placeholders = parts
         .map(
           (part, i) =>
@@ -3859,9 +4235,24 @@ export class PostgresDriver extends BaseDBDriver {
         .join(", ");
       return { sql: `${col} IN (${placeholders})`, params: parts };
     }
+    if (
+      (column.category === "text" ||
+        column.category === "uuid" ||
+        column.category === "enum") &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq")
+    ) {
+      // The parameter takes the column's type, as in the IN list above.
+      return {
+        sql: `${col} ${operator === "neq" ? "<>" : "="} $${paramIndex}`,
+        params: [val],
+      };
+    }
     if (operator !== "like" && operator !== "ilike") {
-      throw new Error(
-        `[RapiDB Filter] Column ${column.name} does not support ${operator} filters for ${column.category} values.`,
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] Column ${column.name} does not support ${operator} filters for ${column.category} values.`,
+        ),
       );
     }
     const v = typeof val === "string" ? val : val[0];
