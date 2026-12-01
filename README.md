@@ -150,7 +150,7 @@ RapiDB's local **MCP server** lets AI agents browse schemas, read table data, an
 3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code.
 4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
 
-With **Read and write**, agents can request writes, but RapiDB runs them only after you review the exact statement and choose **Run**. Connections opened read-only never accept writes.
+With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
 
 See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for database support, limits, and security guidance.
 

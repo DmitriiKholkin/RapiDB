@@ -260,7 +260,7 @@ function activateOnce(context: vscode.ExtensionContext): void {
   try {
     mcpService = new McpService(context, connectionManager);
     // Without it, every MCP write is refused.
-    const mcpWriteDialog = createMcpWriteDialog();
+    const mcpWriteDialog = createMcpWriteDialog(context);
     disposables.push(mcpWriteDialog, {
       dispose: () => setMcpWriteConfirmation(undefined),
     });

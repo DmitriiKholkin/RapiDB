@@ -61,7 +61,7 @@ const MCP_ACCESS_HINT =
   "Lets MCP clients such as AI agents browse and read while rapidb.mcp.enabled is on. RapiDB blocks known direct write operations; PostgreSQL and MySQL/MariaDB read-only transactions block ordinary writes in that transaction. SQL Server and Oracle allow table reads without enforced read-only mode. Database-defined views, routines or separate sessions can still have effects. Use a least-privilege database role for this connection. Database content returned to an agent is untrusted input.";
 
 const MCP_WRITE_HINT =
-  "An MCP client can also ask to run a statement that changes data. RapiDB asks you in two steps, a dialog that describes it and then its exact text in an editor, and runs it once on this connection only after you choose Run; session handling varies by engine. An agent that read malicious content can ask for harmful writes: read every statement before you run it, and use a database account with only the rights the agent needs.";
+  "An MCP client can also ask to run a statement that changes data. RapiDB asks you in two steps, Review Request and then the full statement in a review tab, and runs it once on this connection only after you choose Run Once; session handling varies by engine. An agent that read malicious content can ask for harmful writes: read every statement before you run it, and use a database account with only the rights the agent needs.";
 
 const MCP_WRITE_READ_ONLY_HINT =
   "Writes from MCP are refused while this connection is opened as read-only.";

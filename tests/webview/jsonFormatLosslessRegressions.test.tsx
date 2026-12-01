@@ -46,13 +46,13 @@ vi.mock("monaco-editor", async (importOriginal) => {
   };
 });
 
+import { LargeMonacoDialog } from "../../src/webview/components/LargeMonacoDialog";
 import {
   formatJSONOrError,
   MonacoEditor,
   type MonacoEditorHandle,
 } from "../../src/webview/components/MonacoEditor";
 import { getStructuredCellDialogValue } from "../../src/webview/components/table/structuredCellDialog";
-import { LargeMonacoDialog } from "../../src/webview/components/table/TableDialogs";
 import { formatJsonPreservingTokens } from "../../src/webview/utils/jsonFormatting";
 import { __resetMockMonacoState } from "../mocks/monaco-editor";
 

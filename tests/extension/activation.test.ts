@@ -267,12 +267,10 @@ describe("extension activation", () => {
     extension.activate(context as never);
 
     expect(getMcpWriteConfirmation()).toBeTypeOf("function");
+    // The review opens as a webview tab, not a virtual text document.
     expect(
       vscodeState.registerTextDocumentContentProvider,
-    ).toHaveBeenCalledOnce();
-    expect(
-      vscodeState.registerTextDocumentContentProvider.mock.calls[0][0],
-    ).toBe("rapidb-mcp-statement");
+    ).not.toHaveBeenCalled();
     await extension.deactivate();
     expect(getMcpWriteConfirmation()).toBeUndefined();
   });

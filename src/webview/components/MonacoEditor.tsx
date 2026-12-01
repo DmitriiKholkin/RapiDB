@@ -265,6 +265,7 @@ interface Props {
   dialect?: string;
   language?: string;
   onChange?: (value: string) => void;
+  onReady?: () => void;
   onSelectionChange?: () => void;
   onExecute?: (value: string | null) => void;
   height?: string | number;
@@ -288,6 +289,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       dialect = "sql",
       language = "sql",
       onChange,
+      onReady,
       onSelectionChange,
       onExecute,
       height = "100%",
@@ -302,6 +304,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
     const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
     const initialValueRef = useRef(initialValue);
     const onChangeRef = useRef(onChange);
+    const onReadyRef = useRef(onReady);
     const onSelectionChangeRef = useRef(onSelectionChange);
     const onExecuteRef = useRef(onExecute);
     const readOnlyRef = useRef(readOnly);
@@ -339,6 +342,10 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
     useEffect(() => {
       onChangeRef.current = onChange;
     }, [onChange]);
+
+    useEffect(() => {
+      onReadyRef.current = onReady;
+    }, [onReady]);
 
     useEffect(() => {
       onSelectionChangeRef.current = onSelectionChange;
@@ -944,6 +951,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         attributes: true,
         attributeFilter: ["data-vscode-theme-kind", "class"],
       });
+
+      onReadyRef.current?.();
 
       return () => {
         observer.disconnect();

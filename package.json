@@ -204,14 +204,6 @@
         "icon": "$(key)"
       }
     ],
-    "languages": [
-      {
-        "id": "rapidb-mcp-statement",
-        "aliases": [
-          "RapiDB MCP Statement"
-        ]
-      }
-    ],
     "mcpServerDefinitionProviders": [
       {
         "id": "rapidb.mcpServer",
@@ -836,7 +828,7 @@
         "rapidb.mcp.enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Run a local MCP (Model Context Protocol) server inside the extension so AI agents can browse and read connections that opt in with \"mcpAccess\": \"readOnly\" or \"readWrite\". The server listens on 127.0.0.1 only, requires a secret bearer token, and never starts in an untrusted workspace. On \"readWrite\" connections an agent can also request writes. Each request requires two steps: review the dialog, then review the exact statement in an editor and choose Run. Database content returned to an agent is untrusted input to its model.",
+          "description": "Run a local MCP (Model Context Protocol) server inside the extension so AI agents can browse and read connections that opt in with \"mcpAccess\": \"readOnly\" or \"readWrite\". The server listens on 127.0.0.1 only, requires a secret bearer token, and never starts in an untrusted workspace. On \"readWrite\" connections an agent can also request writes. Each request requires two steps: choose Review Request, then read the full statement in its review tab and choose Run Once. Database content returned to an agent is untrusted input to its model.",
           "scope": "application"
         },
         "rapidb.mcp.port": {
@@ -853,11 +845,6 @@
           "description": "Skip command previews for Table Data Viewer mutations. Deleting multiple Redis keys still requires a brief confirmation because some keys can be deleted even if others fail.",
           "scope": "application"
         }
-      }
-    },
-    "configurationDefaults": {
-      "[rapidb-mcp-statement]": {
-        "editor.wordWrap": "on"
       }
     },
     "viewsWelcome": [

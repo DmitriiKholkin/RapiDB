@@ -107,6 +107,12 @@ describe("MCP server end to end against SQLite", () => {
         INSERT INTO customers VALUES
           (1, 'Ada', 'first'), (2, 'Brook', NULL), (3, 'Cy', '${"x".repeat(9000)}');
         INSERT INTO orders VALUES (10, 1, 12.5), (11, 1, 7), (12, 2, 99.25);
+        CREATE TABLE inline_desc_key (id INTEGER PRIMARY KEY DESC);
+        CREATE TABLE table_desc_key (id INTEGER, PRIMARY KEY (id DESC));
+        CREATE TABLE composite_key (id INTEGER, part INTEGER, PRIMARY KEY (id, part));
+        CREATE TABLE composite_without_rowid (
+          id INTEGER, part INTEGER, PRIMARY KEY (id, part)
+        ) WITHOUT ROWID;
       `);
       await seed.disconnect();
     }
@@ -248,7 +254,11 @@ describe("MCP server end to end against SQLite", () => {
     expect(described.isError).toBe(false);
     expect(described.data.columns).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ name: "id", primaryKey: true }),
+        expect.objectContaining({
+          name: "id",
+          primaryKey: true,
+          nullable: false,
+        }),
         expect.objectContaining({ name: "customer_id", foreignKey: true }),
       ]),
     );
@@ -262,6 +272,31 @@ describe("MCP server end to end against SQLite", () => {
     // All of it through MCP's own handle: the user's session was not opened.
     expect(manager.isConnected(exposed.id)).toBe(false);
     expect(tools.sqliteSessionCount).toBe(1);
+  });
+
+  it.each([
+    ["inline_desc_key", [true]],
+    ["table_desc_key", [false]],
+    ["composite_key", [true, true]],
+    ["composite_without_rowid", [false, false]],
+  ] as const)("reports stored primary-key nullability for %s", async (table, nullable) => {
+    const response = await call("describe_table", {
+      connectionId: exposed.id,
+      database: "main",
+      schema: "main",
+      table,
+    });
+
+    expect(response.isError).toBe(false);
+    expect(response.data.columns).toEqual(
+      nullable.map((flag, index) =>
+        expect.objectContaining({
+          name: index === 0 ? "id" : "part",
+          primaryKey: true,
+          nullable: flag,
+        }),
+      ),
+    );
   });
 
   it("reads a filtered, sorted table page and marks long values", async () => {

@@ -7,6 +7,7 @@ import { parseWebviewInitialState } from "../../shared/webviewContracts";
 import { ConnectionFormView } from "./ConnectionFormView";
 import { ErdView } from "./ErdView";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { McpWriteReviewView } from "./McpWriteReviewView";
 import { QueryView } from "./QueryView";
 import { TableView } from "./TableView";
 
@@ -73,6 +74,12 @@ export function App(): ReactElement {
             existing={state.existing}
             mcpAccessUnavailable={state.mcpAccessUnavailable}
           />
+        </ErrorBoundary>
+      );
+    case "mcpWriteReview":
+      return (
+        <ErrorBoundary context="McpWriteReviewView">
+          <McpWriteReviewView />
         </ErrorBoundary>
       );
 

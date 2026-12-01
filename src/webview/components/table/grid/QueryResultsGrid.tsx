@@ -31,6 +31,7 @@ import { isEditableElement } from "../../../utils/editableElement";
 import { postMessage } from "../../../utils/messaging";
 import { formatScalarValueForDisplay } from "../../../utils/valueFormatting";
 import { Icon } from "../../Icon";
+import { LargeMonacoDialog } from "../../LargeMonacoDialog";
 import { CellDisplay } from "../CellDisplay";
 import { EditInput, toEditValue } from "../EditInput";
 import { GridContextMenu } from "../GridContextMenu";
@@ -43,7 +44,6 @@ import {
   isCollapsedWidth,
   TopSpacerRow,
 } from "../gridSubComponents";
-import { LargeMonacoDialog } from "../TableDialogs";
 import { HEADER_H, ROW_H } from "../tableViewHelpers";
 import { useCellSelection } from "../useCellSelection";
 import { useColumnDragReorder } from "../useColumnDragReorder";

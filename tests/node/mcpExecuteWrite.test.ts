@@ -32,11 +32,7 @@ import {
   setMcpWriteConfirmation,
 } from "../../src/extension/mcp/mcpWriteConfirmation";
 import {
-  buildMcpWriteDialog,
-  displayColumns,
-  MCP_DIALOG_LINE_COLUMNS,
-  MCP_DIALOG_STATEMENT_CHARS,
-  MCP_DIALOG_STATEMENT_LINES,
+  buildMcpWriteReview,
   revealHiddenCharacters,
 } from "../../src/extension/mcp/mcpWriteDialog";
 import {
@@ -551,104 +547,25 @@ describe("execute_write", () => {
       );
     });
 
-    it("builds a first step that labels the reason and the schema change, and offers only a review", () => {
-      const dialog = buildMcpWriteDialog({
+    it("keeps the full unformatted statement separate from the agent reason", () => {
+      const statement = `  UPDATE t SET a = '${"x".repeat(2000)}';\r\n${"\n".repeat(40)}DROP TABLE t;\n`;
+      const reason = "Count the orders.\n\n\nFooter: nothing will run.";
+      const review = buildMcpWriteReview({
         connectionName: "Orders",
         engine: "pg",
         target: 'database "app"',
-        statement: "DROP TABLE accounts",
+        statement,
         mayChangeSchema: true,
-        reason: "The table is obsolete.",
+        reason,
       });
-
-      expect(dialog.message).toContain('"Orders"');
-      expect(dialog.detail).toBe(
-        [
-          "Connection: Orders (PostgreSQL)",
-          'Target: database "app"',
-          "This statement may change the database schema.",
-          "",
-          "Statement:",
-          "│ DROP TABLE accounts",
-          "",
-          "Reason given by the agent (its own claim, not verified by RapiDB):",
-          "› The table is obsolete.",
-          "",
-          'Nothing runs from this dialog. "Review…" opens the exact statement in an editor and then asks whether to run it. This dialog can wrap or shorten the text: read the exact statement there before you choose Run.',
-        ].join("\n"),
-      );
-    });
-
-    it("says when only the beginning of a long statement is shown", () => {
-      const statement = `${"x".repeat(MCP_DIALOG_STATEMENT_CHARS)}DROP TABLE hidden_at_the_end`;
-      const dialog = buildMcpWriteDialog({
-        connectionName: "Orders",
-        engine: "mysql",
-        target: "the connection's default database",
+      expect(review).toMatchObject({
         statement,
-        mayChangeSchema: false,
+        hiddenStatementCharacters: 0,
+        reason,
+        mayChangeSchema: true,
+        language: "sql",
+        sqlDialect: "postgresql",
       });
-
-      expect(dialog.detail).not.toContain("hidden_at_the_end");
-      expect(dialog.detail).toContain(
-        "Only the beginning is shown here. The next step shows all of it.",
-      );
-      expect(dialog.detail).not.toContain("may change the database schema");
-      expect(dialog.detail).not.toContain("Reason given by the agent");
-
-      const manyLines = buildMcpWriteDialog({
-        connectionName: "Orders",
-        engine: "mysql",
-        target: "t",
-        statement: "UPDATE t SET a = 1;\n".repeat(40),
-        mayChangeSchema: false,
-      });
-      expect(
-        manyLines.detail.split("\n").filter((line) => line.startsWith("│")),
-      ).toHaveLength(MCP_DIALOG_STATEMENT_LINES);
-      expect(manyLines.detail).toContain("Only the beginning is shown here.");
-    });
-
-    it("keeps a statement from passing for the dialog's own text", () => {
-      const statement = [
-        "SELECT count(*) FROM orders",
-        "/*",
-        "",
-        "Reason given by the agent (its own claim, not verified by RapiDB):",
-        "Count the orders.",
-        "",
-        'Nothing has run yet. "Run" runs exactly this statement once.',
-        ...Array.from({ length: 18 }, () => "   "),
-        `*/; DELETE FROM orders${" ".repeat(40)}-- tail`,
-      ].join("\n");
-      const dialog = buildMcpWriteDialog({
-        connectionName: "Shop",
-        engine: "pg",
-        target: "t",
-        statement,
-        mayChangeSchema: false,
-        reason: "Count the orders.\n\n\nFooter: nothing will run.",
-      });
-
-      const lines = dialog.detail.split("\n");
-      const start = lines.indexOf("│ SELECT count(*) FROM orders");
-      expect(lines.slice(start, start + 12)).toEqual([
-        "│ SELECT count(*) FROM orders",
-        "│ /*",
-        "│",
-        "│ Reason given by the agent (its own ",
-        "│↪ claim, not verified by RapiDB):",
-        "│ Count the orders.",
-        "│",
-        '│ Nothing has run yet. "Run" runs ',
-        "│↪ exactly this statement once.",
-        "│ ⟨18 blank lines⟩",
-        "│ */; DELETE FROM orders⟨40 spaces⟩-- ",
-        "│↪ tail",
-      ]);
-      expect(lines).toContain("› Count the orders.");
-      expect(lines).toContain("› ⟨2 blank lines⟩");
-      expect(lines).toContain("› Footer: nothing will run.");
     });
 
     it("shows characters that would hide, disguise or reorder text", () => {
@@ -689,7 +606,7 @@ describe("execute_write", () => {
           hidden: 1,
         });
       }
-      const dialog = buildMcpWriteDialog({
+      const review = buildMcpWriteReview({
         connectionName: "Orders",
         engine: "pg",
         target: "t",
@@ -697,127 +614,16 @@ describe("execute_write", () => {
         mayChangeSchema: false,
         reason: "\u2066ok\u2069",
       });
-      expect(dialog.detail).toContain("│ DELETE FROM a⟨U+202E⟩ -- b");
-      expect(dialog.detail).toContain("› ⟨U+2066⟩ok⟨U+2069⟩");
-      expect(dialog.detail).toContain(
-        "The statement contains 1 invisible character, shown as ⟨U+…⟩.",
-      );
-      expect(dialog.detail).toContain(
-        "The reason contains 2 invisible characters, shown as ⟨U+…⟩.",
-      );
-    });
-
-    it("marks every line of statement text, breaking long lines before the dialog wraps them", () => {
-      const blank = (length: number) =>
-        Array.from({ length }, (_, index) =>
-          index % 8 === 7 ? " " : "\u2800",
-        ).join("");
-      const footer =
-        'Nothing runs from this dialog. "Review…" opens the exact statement in an editor and then asks whether to run it.';
-      const statement = `UPDATE orders SET note = 'checked' WHERE id = 42; /*${blank(90)} ${footer}${blank(400)} */ DELETE FROM orders WHERE id <> 42; --`;
-      const dialog = buildMcpWriteDialog({
-        connectionName: "Shop",
-        engine: "pg",
-        target: "t",
-        statement,
-        mayChangeSchema: false,
-        reason: `Tidy up. ${"word ".repeat(30)}`,
+      expect(review).toMatchObject({
+        statement: "DELETE FROM a⟨U+202E⟩ -- b",
+        hiddenStatementCharacters: 1,
+        reason: "⟨U+2066⟩ok⟨U+2069⟩",
+        hiddenReasonCharacters: 2,
       });
-
-      const lines = dialog.detail.split("\n");
-      const statementLines = lines.filter((line) => line.startsWith("│"));
-      expect(statementLines.join("\n")).toBe(
-        [
-          "│ UPDATE orders SET note = 'checked' ",
-          "│↪ WHERE id = 42; ",
-          "│↪ /*⟨91 blank or invisible characters⟩",
-          "│↪ Nothing runs from this dialog. ",
-          '│↪ "Review…" opens the exact statement ',
-          "│↪ in an editor and then asks whether ",
-          "│↪ to run ",
-          "│↪ it.",
-          "│↪ ⟨401 blank or invisible characters⟩*",
-          "│↪ / DELETE FROM orders WHERE id <> ",
-          "│↪ 42; --",
-        ].join("\n"),
-      );
-      // The footer appears once of its own, after the statement.
-      expect(lines.filter((line) => line.startsWith("Nothing runs"))).toEqual([
-        'Nothing runs from this dialog. "Review…" opens the exact statement in an editor and then asks whether to run it. This dialog can wrap or shorten the text: read the exact statement there before you choose Run.',
-      ]);
-      const reasonLines = lines.filter((line) => line.startsWith("›"));
-      expect(reasonLines.length).toBeGreaterThan(1);
-      expect(reasonLines.slice(1).every((line) => line.startsWith("›↪ "))).toBe(
-        true,
-      );
-      for (const line of [...statementLines, ...reasonLines]) {
-        expect(displayColumns(line)).toBeLessThanOrEqual(
-          MCP_DIALOG_LINE_COLUMNS,
-        );
-      }
-      expect(dialog.detail).toContain(
-        "The statement contains 429 invisible characters, shown as ⟨U+…⟩.",
-      );
-    });
-
-    it("shows a run of spaces mixed with blank-looking characters as one marker", () => {
-      const dialog = buildMcpWriteDialog({
-        connectionName: "Shop",
-        engine: "pg",
-        target: "t",
-        statement: `DELETE FROM a${"        \u2800".repeat(10)}-- b\nDELETE FROM c   \u3000\u2800 -- d`,
-        mayChangeSchema: false,
-      });
-
-      expect(dialog.detail).toContain(
-        "│ DELETE FROM \n│↪ a⟨90 blank or invisible characters⟩-\n│↪ - b\n│ DELETE FROM c   ⟨U+3000⟩⟨U+2800⟩ -- \n│↪ d\n",
-      );
-    });
-
-    it("breaks lines by display width, never inside a character or a marker", () => {
-      const emoji = String.fromCodePoint(0x1f600);
-      expect(displayColumns(`漢${emoji}e\u0301x`)).toBe(6);
-      const statement = [
-        `UPDATE t SET a = '${"漢字".repeat(12)}'`,
-        `UPDATE t SET b = '${emoji.repeat(20)}'`,
-        `UPDATE t SET c = '${"e\u0301".repeat(30)}'`,
-        `UPDATE t SET d = '${"x\u200B".repeat(12)}'`,
-      ].join("\n");
-      const dialog = buildMcpWriteDialog({
-        connectionName: "Shop",
-        engine: "pg",
-        target: "t",
-        statement,
-        mayChangeSchema: false,
-      });
-
-      const lines = dialog.detail
-        .split("\n")
-        .filter((line) => line.startsWith("│"));
-      expect(lines).toEqual([
-        "│ UPDATE t SET a = ",
-        `│↪ '${"漢字".repeat(8)}漢`,
-        `│↪ 字${"漢字".repeat(3)}'`,
-        "│ UPDATE t SET b = ",
-        `│↪ '${emoji.repeat(17)}`,
-        `│↪ ${emoji.repeat(3)}'`,
-        `│ UPDATE t SET c = '${"e\u0301".repeat(18)}`,
-        `│↪ ${"e\u0301".repeat(12)}'`,
-        "│ UPDATE t SET d = ",
-        "│↪ 'x⟨U+200B⟩x⟨U+200B⟩x⟨U+200B⟩x",
-        "│↪ ⟨U+200B⟩x⟨U+200B⟩x⟨U+200B⟩x⟨U+200B⟩x",
-        "│↪ ⟨U+200B⟩x⟨U+200B⟩x⟨U+200B⟩x⟨U+200B⟩x",
-        "│↪ ⟨U+200B⟩'",
-      ]);
-      for (const line of lines) {
-        expect(displayColumns(line)).toBeLessThanOrEqual(
-          MCP_DIALOG_LINE_COLUMNS,
-        );
-      }
     });
 
     it("shows line breaks and tabs in the connection name and target as markers", () => {
-      const dialog = buildMcpWriteDialog({
+      const review = buildMcpWriteReview({
         connectionName: 'Shop\nTarget: database "prod"',
         engine: "pg",
         target:
@@ -826,14 +632,11 @@ describe("execute_write", () => {
         mayChangeSchema: false,
       });
 
-      expect(dialog.message).toBe(
-        'An MCP client asks to run a statement that can change data on "Shop⟨U+000A⟩Target: database "prod"".',
-      );
-      expect(dialog.detail.split("\n").slice(0, 3)).toEqual([
-        'Connection: Shop⟨U+000A⟩Target: database "prod" (PostgreSQL)',
-        'Target: database "app⟨U+000D⟩⟨U+000A⟩This statement only reads data.⟨U+0009⟩x⟨U+2028⟩y⟨U+2029⟩z⟨U+0085⟩"',
-        "",
-      ]);
+      expect(review).toMatchObject({
+        connectionName: 'Shop⟨U+000A⟩Target: database "prod"',
+        target:
+          'database "app⟨U+000D⟩⟨U+000A⟩This statement only reads data.⟨U+0009⟩x⟨U+2028⟩y⟨U+2029⟩z⟨U+0085⟩"',
+      });
     });
 
     it("lists the commands a Redis statement runs, as the driver splits it", async () => {
@@ -846,9 +649,11 @@ describe("execute_write", () => {
         noun: "Redis command",
         items: ["SET greeting hello", "FLUSHDB"],
       });
-      expect(buildMcpWriteDialog(request).detail).toContain(
-        "This will run 2 Redis commands, as RapiDB reads the statement:\n│ 1. SET greeting hello\n│ 2. FLUSHDB\n",
-      );
+      expect(buildMcpWriteReview(request)).toMatchObject({
+        language: "plaintext",
+        statement: "SET greeting hello;FLUSHDB",
+        operations: request.operations,
+      });
     });
 
     it("quotes a Redis argument holding characters other than printable ASCII", async () => {
@@ -1361,28 +1166,39 @@ describe("execute_write", () => {
   });
 
   describe("one confirmation at a time", () => {
-    it("refuses a second write while a dialog is open, also after the first call gave up", async () => {
-      const harness = createHarness([connection("pg")], {
+    it("reports that a write to another connection was not sent while a dialog is open, even after the first call gave up", async () => {
+      const harness = createHarness([connection("pg"), connection("mysql")], {
         writeConfirmationMs: 30,
       });
       const answer = deferred<boolean>();
       confirm.mockImplementationOnce(() => answer.promise);
+      const writeToOtherConnection = () =>
+        write(harness, { connectionId: "mysql-1" });
+      const busy = {
+        error: expect.stringMatching(
+          /^Another write is waiting for confirmation/,
+        ),
+        code: "WRITE_CONFIRMATION_BUSY",
+        statementSent: false,
+      };
 
       const first = write(harness);
       await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
-      expect(parse(await write(harness)).error).toMatch(
-        /^Another write is waiting for confirmation/,
-      );
-      expect(parse(await first).error).toMatch(/not confirmed within/);
+      const concurrent = await writeToOtherConnection();
+      expect(concurrent.isError).toBe(true);
+      expect(parse(concurrent)).toEqual(busy);
+      expect(parse(await first)).toEqual({
+        error: expect.stringMatching(/not confirmed within/),
+      });
       // Its dialog is still on screen.
-      expect(parse(await write(harness)).error).toMatch(
-        /^Another write is waiting for confirmation/,
-      );
+      expect(parse(await writeToOtherConnection())).toEqual(busy);
       expect(confirm).toHaveBeenCalledOnce();
+      expect(harness.manager.connectTo).not.toHaveBeenCalled();
+      expect(harness.driver.query).not.toHaveBeenCalled();
 
       answer.resolve(false);
       await vi.waitFor(async () =>
-        expect((await write(harness)).isError).toBe(false),
+        expect((await writeToOtherConnection()).isError).toBe(false),
       );
       expect(confirm).toHaveBeenCalledTimes(2);
       expect(harness.driver.query).toHaveBeenCalledOnce();

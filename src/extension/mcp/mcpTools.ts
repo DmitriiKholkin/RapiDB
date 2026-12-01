@@ -105,6 +105,7 @@ import {
   MCP_ERROR_TEXT_CHARS,
   MCP_GENERIC_ERROR_MESSAGE,
   McpToolError,
+  WRITE_CONFIRMATION_BUSY,
 } from "./mcpErrors";
 import { MCP_LIMITS, type McpLimits, maxReadOffset } from "./mcpLimits";
 import {
@@ -1099,7 +1100,8 @@ function describeColumn(column: ColumnTypeMeta): Record<string, unknown> {
   return {
     name: column.name,
     type: columnTypeName(column),
-    nullable: column.nullable,
+    // A SQLite rowid alias can accept NULL on INSERT but never stores it.
+    nullable: column.nullable && !column.sqliteRowidAlias,
     ...(column.isPrimaryKey ? { primaryKey: true } : {}),
     ...(column.isForeignKey ? { foreignKey: true } : {}),
     ...(column.defaultValue !== undefined && column.defaultValue !== null
@@ -2504,11 +2506,15 @@ export class McpToolService {
     let asked = false;
     let userChoseRun = false;
     const notice = getMcpWriteNotRunNotice();
-    const notRun = (message: string, logMessage: string): McpToolOutcome => {
+    const notRun = (
+      message: string,
+      logMessage: string,
+      details?: { code: string; statementSent: false },
+    ): McpToolOutcome => {
       logger.warn(
         `MCP ${label}: not run after ${Date.now() - startedAt} ms: ${logMessage}`,
       );
-      return { isError: true, text: this.encodeError(message) };
+      return { isError: true, text: this.encodeError(message, "", details) };
     };
     try {
       const connection = this.requireConnection(connectionId);
@@ -2589,7 +2595,10 @@ export class McpToolService {
       if (onlyReads) return notRun(onlyReads, "only reads");
       this.assertCanOpenForWrite(connection);
       if (this.writeConfirmationOpen) {
-        return notRun(WRITE_DIALOG_BUSY, "another write is waiting");
+        return notRun(WRITE_DIALOG_BUSY, "another write is waiting", {
+          code: WRITE_CONFIRMATION_BUSY,
+          statementSent: false,
+        });
       }
       if (signal.aborted) {
         return notRun(
@@ -4423,7 +4432,11 @@ export class McpToolService {
   }
 
   // Error text obeys the same size limit as a result.
-  private encodeError(message: string, hint = ""): string {
+  private encodeError(
+    message: string,
+    hint = "",
+    details?: Record<string, unknown>,
+  ): string {
     for (
       let chars = MCP_ERROR_TEXT_CHARS;
       chars > 0;
@@ -4431,7 +4444,7 @@ export class McpToolService {
     ) {
       try {
         return encodeResponse(
-          { error: errorWithHint(message, hint, chars) },
+          { ...details, error: errorWithHint(message, hint, chars) },
           this.limits,
         );
       } catch {

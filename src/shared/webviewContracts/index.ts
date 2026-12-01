@@ -106,7 +106,8 @@ export type WebviewInitialState =
   | QueryInitialState
   | TableInitialState
   | ErdInitialState
-  | ConnectionFormInitialState;
+  | ConnectionFormInitialState
+  | { view: "mcpWriteReview" };
 
 export function parseWebviewInitialState(
   input: unknown,
@@ -123,6 +124,8 @@ export function parseWebviewInitialState(
       return parseErdInitialState(input);
     case "connection":
       return parseConnectionFormInitialState(input);
+    case "mcpWriteReview":
+      return { view: "mcpWriteReview" };
     default:
       return null;
   }

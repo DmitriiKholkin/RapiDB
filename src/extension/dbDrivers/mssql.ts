@@ -2490,7 +2490,7 @@ export class MSSQLDriver extends BaseDBDriver {
     const refusal = () =>
       markRequestRefusal(
         new Error(
-          "[RapiDB] SQL Server read-only queries require lockable base tables whose column types can be verified and do not include CLR types. Views, synonyms and other sources that cannot be pinned are not supported. Nothing ran.",
+          "[RapiDB] SQL Server read-only queries require lockable base tables whose column types can be verified and do not include CLR types. RapiDB checks every column in each table, even columns not selected. Views, synonyms and other sources that cannot be pinned are not supported. Nothing ran.",
         ),
       );
     const quote = (parts: readonly string[]) =>

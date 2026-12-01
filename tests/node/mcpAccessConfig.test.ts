@@ -411,7 +411,7 @@ describe("mcpAccess connection field", () => {
       // Application scope: a workspace cannot switch the server on.
       scope: "application",
       description: expect.stringContaining(
-        "review the exact statement in an editor and choose Run",
+        "read the full statement in its review tab and choose Run Once",
       ),
     });
     expect(properties["rapidb.mcp.port"]).toMatchObject({
@@ -444,16 +444,6 @@ describe("mcpAccess connection field", () => {
     expect(manifest.contributes.mcpServerDefinitionProviders).toEqual([
       { id: MCP_DEFINITION_PROVIDER_ID, label: "RapiDB" },
     ]);
-    // The statement of an MCP write opens word-wrapped for review.
-    const { MCP_STATEMENT_LANGUAGE } = await import(
-      "../../src/extension/mcp/mcpWriteDialog"
-    );
-    expect(manifest.contributes.languages).toContainEqual(
-      expect.objectContaining({ id: MCP_STATEMENT_LANGUAGE }),
-    );
-    expect(
-      manifest.contributes.configurationDefaults[`[${MCP_STATEMENT_LANGUAGE}]`],
-    ).toEqual({ "editor.wordWrap": "on" });
   });
 });
 

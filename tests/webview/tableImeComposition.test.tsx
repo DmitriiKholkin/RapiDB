@@ -1,8 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import { LargeMonacoDialog } from "../../src/webview/components/LargeMonacoDialog";
 import { ColumnFilterControl } from "../../src/webview/components/table/ColumnFilterControl";
-import { LargeMonacoDialog } from "../../src/webview/components/table/TableDialogs";
 
 vi.mock("../../src/webview/components/MonacoEditor", () => ({
   MonacoEditor: ({

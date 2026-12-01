@@ -46,7 +46,6 @@ export const DEBOUNCE = 1000;
 export const ROW_H = 26;
 export const HEADER_H = 28;
 export const FILTER_H = 30;
-export const PREVIEW_DIALOG_EDITOR_H = "min(42vh, 360px)";
 export const INSERT_DEFAULT_SENTINEL = "\x00__RAPIDB_INSERT_DEFAULT__\x00";
 const LEGACY_INSERT_DEFAULT_SENTINEL = "__RAPIDB_INSERT_DEFAULT__";
 export const MAX_DRAFT_ROWS = 100;

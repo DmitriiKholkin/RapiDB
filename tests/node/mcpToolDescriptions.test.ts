@@ -113,6 +113,10 @@ describe("MCP tool descriptions", () => {
       "Without includeTotalCount a full page reports hasMore true, so the last page can too; with it the count decides hasMore",
     );
     expect(description).toContain(
+      "totalCount counts all rows matching the filters before pagination.",
+    );
+    expect(description).toContain("totalCount is 12 and rowCount is 2.");
+    expect(description).toContain(
       "SQL reads add primary-key tie-breakers; a note says when uniqueness is not confirmed",
     );
     expect(engineLine(description, "DynamoDB")).toContain(
@@ -275,6 +279,9 @@ describe("MCP tool descriptions", () => {
     const description = tools.get("execute_write")?.description ?? "";
     expect(description).toContain("asks the user in two steps");
     expect(description).toContain(
+      'Pending confirmation on any connection: "code": "WRITE_CONFIRMATION_BUSY" and "statementSent": false.',
+    );
+    expect(description).toContain(
       '"unknown": the statement may have been sent',
     );
     expect(description).toContain("never assume it did not run");
@@ -320,6 +327,9 @@ describe("MCP tool descriptions", () => {
     const tools = await listRegisteredTools();
 
     const description = tools.get("run_query")?.description ?? "";
+    expect(description).toContain(
+      "Pass the optional database argument only on PostgreSQL; omit it on every other engine.",
+    );
     expect(description).toContain("scanner refuses recognized direct writes");
     expect(description).toContain("use a least-privilege database role");
     expect(description).toContain("Not available on in-memory SQLite");
@@ -337,6 +347,12 @@ describe("MCP tool descriptions", () => {
       '"Select": "COUNT" counts that page only (truncated while a lastEvaluatedKey comes back): add up the pages.',
     );
     expect(engineLine(description, "Redis")).toContain("KEYS is refused");
+    expect(engineLine(description, "Redis")).toContain(
+      "PFCOUNT is refused because it can update cached cardinality",
+    );
+    expect(engineLine(description, "SQL Server and Oracle")).toContain(
+      "SQL Server checks every column of each lockable base table, even columns not selected",
+    );
     expect(
       tools.get("run_query")?.inputSchema.properties?.maxRows,
     ).toMatchObject({

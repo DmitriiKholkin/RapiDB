@@ -14,6 +14,8 @@ import { truncateText } from "./mcpResultShaping";
 /** UTF-16 code units of error text returned to a client. */
 export const MCP_ERROR_TEXT_CHARS = 2000;
 
+export const WRITE_CONFIRMATION_BUSY = "WRITE_CONFIRMATION_BUSY";
+
 /** An error whose message is written for the MCP client. */
 export class McpToolError extends Error {
   /** What the local log says instead, when the message echoes the request. */

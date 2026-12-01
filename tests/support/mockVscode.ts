@@ -33,6 +33,8 @@ export interface MockWebview {
 }
 
 export interface MockWebviewPanel {
+  active: boolean;
+  visible: boolean;
   readonly webview: MockWebview;
   readonly onDidDispose: (listener: () => void) => { dispose(): void };
   readonly dispose: () => void;
@@ -221,6 +223,8 @@ function createMockPanel(): MockWebviewPanel {
 
   return {
     webview,
+    active: true,
+    visible: true,
     onDidDispose(listener) {
       disposeListeners.add(listener);
       return {
@@ -383,7 +387,7 @@ export function createMockVscodeModule(): {
       EventEmitter: MockEventEmitter,
       ProgressLocation: { Window: 10, Notification: 15 },
       ExtensionMode: { Production: 1, Development: 2, Test: 3 },
-      ViewColumn: { One: 1, Beside: -2 },
+      ViewColumn: { Active: -1, One: 1, Beside: -2 },
       ConfigurationTarget: { Global: 1 },
       window: {
         createTreeView: state.createTreeView,

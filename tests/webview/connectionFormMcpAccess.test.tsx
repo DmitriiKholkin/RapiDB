@@ -74,7 +74,7 @@ describe("ConnectionFormView MCP access", () => {
     expect(screen.queryByText(/choose Run/)).toBeNull();
     await user.selectOptions(mcpAccess(), "readWrite");
 
-    expect(screen.getByText(/its exact text in an editor/)).toBeTruthy();
+    expect(screen.getByText(/the full statement in a review tab/)).toBeTruthy();
     expect(screen.getByText(/can ask for harmful writes/)).toBeTruthy();
     await expectNoAxeViolations(container);
     expect((await save(user)).mcpAccess).toBe("readWrite");

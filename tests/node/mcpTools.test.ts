@@ -1068,6 +1068,25 @@ describe("McpToolService", () => {
   });
 
   describe("forced read-only run_query", () => {
+    it.each([
+      "PFCOUNT visitors",
+      "GET greeting\npfcount visitors",
+    ])("explains the PFCOUNT side effect before running %j", async (query) => {
+      const harness = createHarness([connection("redis")]);
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "redis-1",
+        query,
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome).error).toBe(
+        "Redis PFCOUNT is refused in read-only queries because it can update cached cardinality inside the HyperLogLog key. Nothing ran.",
+      );
+      expect(harness.manager.connectTo).not.toHaveBeenCalled();
+      expect(harness.driver.query).not.toHaveBeenCalled();
+    });
+
     const engines: Array<{
       type: ConnectionConfig["type"];
       read: string;

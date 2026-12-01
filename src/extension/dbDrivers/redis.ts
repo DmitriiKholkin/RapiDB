@@ -1498,14 +1498,18 @@ function decideRedisReadOnlyQuery(queryText: string) {
       return denyReadOnlyQuery(REDIS_READ_ONLY_QUERY_REASON);
     }
 
-    return statements.every((statement) => {
+    for (const statement of statements) {
       const command = tokenizeRedisCommand(statement)[0];
-      return typeof command === "string" && command
-        ? READ_ONLY_REDIS_COMMANDS.has(command.toUpperCase())
-        : false;
-    })
-      ? allowReadOnlyQuery()
-      : denyReadOnlyQuery(REDIS_READ_ONLY_QUERY_REASON);
+      const name = typeof command === "string" ? command.toUpperCase() : "";
+      if (!READ_ONLY_REDIS_COMMANDS.has(name)) {
+        return denyReadOnlyQuery(
+          name === "PFCOUNT"
+            ? "Redis PFCOUNT is refused in read-only queries because it can update cached cardinality inside the HyperLogLog key. Nothing ran."
+            : REDIS_READ_ONLY_QUERY_REASON,
+        );
+      }
+    }
+    return allowReadOnlyQuery();
   } catch (error: unknown) {
     return denyReadOnlyQuery(
       error instanceof Error ? error.message : String(error),

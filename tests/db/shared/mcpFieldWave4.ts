@@ -314,6 +314,9 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
             expect(refused.data.error).toContain(
               "column types can be verified",
             );
+            expect(refused.data.error).toContain(
+              "checks every column in each table, even columns not selected",
+            );
           }
           const allowed = await stack.call("run_query", {
             connectionId: readOnly.id,
