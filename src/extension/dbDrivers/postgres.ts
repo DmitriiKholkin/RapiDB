@@ -33,6 +33,7 @@ import { isEmptyPostgresIntervalObject } from "../utils/queryResultFormatting";
 import {
   hasSessionDependentBackslash,
   SESSION_BACKSLASH_MESSAGE,
+  type SqlCapToken,
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import {
@@ -44,6 +45,10 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
+import {
+  interruptedAfterCommitFields,
+  interruptedAfterCommitReport,
+} from "./interruptedWriteReport";
 import { literalContainsPattern } from "./literalContains";
 import {
   getMetadataContext,
@@ -57,6 +62,9 @@ import {
   addPostgresAffectedRows,
   BoundedPostgresQuery,
   isPostgresTransactionControlCommand,
+  type PostgresPreparedStatement,
+  type PostgresSavepointStatement,
+  type PostgresScriptStatement,
 } from "./postgresBoundedQuery";
 import {
   isPostgresStatementRejection,
@@ -260,31 +268,35 @@ const POSTGRES_READ_STATEMENT_KEYWORDS = new Set([
 ]);
 
 function postgresStatementWords(sql: string): string[][] | undefined {
+  return postgresStatementTokens(sql)?.map(statementWordsOf);
+}
+
+// The top-level words, quoted identifiers and dots of each statement.
+function postgresStatementTokens(sql: string): SqlCapToken[][] | undefined {
   const scan = (options?: { backslashes: "literal" | "escape" }) => {
     try {
-      return statementWordsOf(scanSqlForCap(sql, "pg", options));
+      return statementTokensOf(scanSqlForCap(sql, "pg", options));
     } catch {
       return undefined;
     }
   };
-  const words = scan();
-  if (words) return words;
+  const tokens = scan();
+  if (tokens) return tokens;
   // A backslash in a plain string: the statements are known when both ways
   // the session can read it split them the same.
   const literal = scan({ backslashes: "literal" });
   const escaped = scan({ backslashes: "escape" });
   return literal &&
     escaped &&
-    JSON.stringify(literal) === JSON.stringify(escaped)
+    JSON.stringify(literal.map(statementWordsOf)) ===
+      JSON.stringify(escaped.map(statementWordsOf))
     ? literal
     : undefined;
 }
 
-function statementWordsOf(
-  tokens: ReturnType<typeof scanSqlForCap>,
-): string[][] {
-  const statements: string[][] = [];
-  let current: string[] | undefined;
+function statementTokensOf(tokens: SqlCapToken[]): SqlCapToken[][] {
+  const statements: SqlCapToken[][] = [];
+  let current: SqlCapToken[] | undefined;
   for (const token of tokens) {
     if (token.kind === "symbol" && token.text === ";" && token.depth === 0) {
       current = undefined;
@@ -296,12 +308,330 @@ function statementWordsOf(
         current = [];
         statements.push(current);
       }
-      current.push(
-        token.kind === "quoted" ? "<identifier>" : token.text.toLowerCase(),
-      );
+      current.push(token);
     }
   }
   return statements;
+}
+
+function statementWordsOf(tokens: SqlCapToken[]): string[] {
+  return tokens.map((token) =>
+    token.kind === "quoted" ? "<identifier>" : token.text.toLowerCase(),
+  );
+}
+
+// A savepoint name as PostgreSQL compares it: unquoted, folded to lower case
+// (ASCII only, as in UTF-8 databases); longer names are cut to 63 bytes,
+// which RapiDB does not follow.
+function postgresSavepointName(tokens: SqlCapToken[]): string | undefined {
+  const [token] = tokens;
+  if (tokens.length !== 1) return undefined;
+  const name =
+    token.kind === "word"
+      ? token.text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
+      : token.kind === "quoted" && token.text.startsWith('"')
+        ? token.text.slice(1, -1).replaceAll('""', '"')
+        : undefined;
+  return name !== undefined && name !== "" && Buffer.byteLength(name) <= 63
+    ? name
+    : undefined;
+}
+
+/**
+ * The script's SAVEPOINT, RELEASE and ROLLBACK statements, in order, for
+ * telling what a ROLLBACK undid. Undefined when the text cannot be split.
+ */
+export function postgresSavepointStatements(
+  sql: string,
+): PostgresSavepointStatement[] | undefined {
+  return postgresStatementTokens(sql)?.flatMap(
+    (tokens): PostgresSavepointStatement[] => {
+      const words = statementWordsOf(tokens);
+      const named = (
+        tag: PostgresSavepointStatement["tag"],
+        from: number,
+      ): PostgresSavepointStatement => {
+        const start =
+          words[from] === "savepoint" && tokens.length === from + 2
+            ? from + 1
+            : from;
+        const savepoint = postgresSavepointName(tokens.slice(start));
+        return savepoint === undefined
+          ? { tag, unreadable: true }
+          : { tag, savepoint };
+      };
+      if (words[0] === "savepoint") return [named("SAVEPOINT", 1)];
+      if (words[0] === "release") return [named("RELEASE", 1)];
+      if (words[0] !== "rollback" && words[0] !== "abort") return [];
+      if (words[1] === "prepared") return [];
+      const rest = words[1] === "work" || words[1] === "transaction" ? 2 : 1;
+      if (words[rest] === "to") return [named("ROLLBACK", rest + 1)];
+      const chain = words.slice(rest).join(" ");
+      return chain === "" || chain === "and chain" || chain === "and no chain"
+        ? [{ tag: "ROLLBACK" }]
+        : [{ tag: "ROLLBACK", unreadable: true }];
+    },
+  );
+}
+
+// Statements of these kinds write. Under a top-level WITH, or explained by
+// EXPLAIN ANALYZE (which runs the statement), the tag is SELECT or EXPLAIN.
+const POSTGRES_HIDDEN_WRITE_WORDS = new Set([
+  "insert",
+  "update",
+  "delete",
+  "merge",
+  "create",
+  "execute",
+  "refresh",
+]);
+
+function isPostgresHiddenWrite(tokens: SqlCapToken[]): boolean {
+  const words = tokens
+    .filter((token) => token.kind === "word")
+    .map((token) => token.text.toLowerCase());
+  const writes = words.some((word) => POSTGRES_HIDDEN_WRITE_WORDS.has(word));
+  if (words[0] === "with") return writes;
+  return (
+    words[0] === "explain" &&
+    writes &&
+    (words.includes("analyze") || words.includes("analyse"))
+  );
+}
+
+/**
+ * DDL with IF [NOT] EXISTS, which reports its tag also when it found nothing
+ * to do: "single" where one such clause decides about the whole statement
+ * (PostgreSQL then says so in a NOTICE "…, skipping"), "multi" where it can
+ * skip part and do the rest (several clauses or a list: DROP TABLE IF EXISTS
+ * a, b).
+ */
+function postgresConditionalDdl(
+  tokens: SqlCapToken[],
+): "single" | "multi" | undefined {
+  const top = tokens.filter((token) => token.depth === 0);
+  const words = top.map((token) =>
+    token.kind === "word" ? token.text.toLowerCase() : "",
+  );
+  if (!/^(create|drop|alter)$/.test(words[0] ?? "")) return undefined;
+  const clauses = words.filter(
+    (word, index) =>
+      word === "if" &&
+      (words[index + 1] === "exists" ||
+        (words[index + 1] === "not" && words[index + 2] === "exists")),
+  ).length;
+  if (clauses === 0) return undefined;
+  return clauses === 1 && !top.some((token) => token.text === ",")
+    ? "single"
+    : "multi";
+}
+
+/**
+ * The transaction a PREPARE TRANSACTION, COMMIT PREPARED or ROLLBACK
+ * PREPARED statement names: its identifier, or undefined where RapiDB cannot
+ * read it.
+ */
+function postgresPreparedTransaction(
+  tokens: SqlCapToken[],
+): PostgresPreparedStatement | undefined {
+  const words = tokens.map((token) =>
+    token.kind === "word" ? token.text.toLowerCase() : "",
+  );
+  const action =
+    words[0] === "prepare" && words[1] === "transaction"
+      ? "prepare"
+      : (words[0] === "commit" || words[0] === "rollback") &&
+          words[1] === "prepared"
+        ? words[0]
+        : undefined;
+  if (!action) return undefined;
+  const text = tokens[2]?.text;
+  // A plain '…' string; E'…' and $…$ ones are not read.
+  const gid =
+    tokens.length === 3 && tokens[2].kind === "literal" && /^'.*'$/s.test(text)
+      ? text.slice(1, -1).replaceAll("''", "'")
+      : undefined;
+  return gid === undefined ? { action } : { action, gid };
+}
+
+/**
+ * The statements PostgreSQL runs for the script, in order: the nth
+ * CommandComplete completes the nth of them. `hiddenWrite`: the statement
+ * can write under a SELECT or EXPLAIN tag (a data-modifying WITH, EXPLAIN
+ * ANALYZE of a write). A SELECT that calls a function that writes is not
+ * recognized. `statements` is undefined where RapiDB cannot split the text
+ * as the server does (a BEGIN ATOMIC body holds semicolons of its own); the
+ * script-wide `hiddenWrite` is then true unless the text was read.
+ * `commitsInside`: the statement commits work of its own as it runs (see
+ * PostgresCommitsInside); script-wide, whether any statement can.
+ * `conditional`: DDL with IF [NOT] EXISTS (see postgresConditionalDdl);
+ * script-wide `conditionalDdl`, whether any statement can be one.
+ * `noticeSettingsFixed`: no statement can change which NOTICEs the
+ * session receives or their language (client_min_messages, lc_messages).
+ */
+export function postgresScriptStatements(sql: string): {
+  statements?: PostgresScriptStatement[];
+  hiddenWrite: boolean;
+  commitsInside: boolean;
+  conditionalDdl: boolean;
+  noticeSettingsFixed: boolean;
+} {
+  const split = (options?: { backslashes: "literal" | "escape" }) => {
+    let tokens: SqlCapToken[];
+    try {
+      tokens = scanSqlForCap(sql, "pg", options);
+    } catch {
+      return undefined;
+    }
+    const statements: SqlCapToken[][] = [[]];
+    for (const token of tokens) {
+      if (token.kind === "symbol" && token.text === ";" && token.depth === 0)
+        statements.push([]);
+      else statements[statements.length - 1].push(token);
+    }
+    return statements.filter((statement) => statement.length > 0);
+  };
+  const words = (statements: SqlCapToken[][]) =>
+    JSON.stringify(
+      statements.map((statement) =>
+        statement
+          .filter((token) => token.kind !== "literal")
+          .map((token) => token.text.toLowerCase()),
+      ),
+    );
+  let statements = split();
+  if (!statements) {
+    // As in postgresStatementTokens: known where both readings agree.
+    const literal = split({ backslashes: "literal" });
+    const escaped = split({ backslashes: "escape" });
+    statements =
+      literal && escaped && words(literal) === words(escaped)
+        ? literal
+        : undefined;
+  }
+  if (!statements)
+    return {
+      hiddenWrite: true,
+      commitsInside: true,
+      conditionalDdl: true,
+      noticeSettingsFixed: false,
+    };
+  const hiddenWrite = statements.some(isPostgresHiddenWrite);
+  const conditionalDdl = statements.some(
+    (statement) => postgresConditionalDdl(statement) !== undefined,
+  );
+  // SET, set_config() or a function's body naming either setting, RESET
+  // ALL and DISCARD ALL, and code of a DO block or a procedure.
+  const noticeSettingsFixed =
+    !/client_min_messages|lc_messages|set_config/i.test(sql) &&
+    !statements.some((statement) =>
+      /^(reset|discard|do|call)$/i.test(
+        statement[0]?.kind === "word" ? statement[0].text : "",
+      ),
+    );
+  const commitsInside = statements.some(
+    (statement) => postgresCommitsInside(statement) !== undefined,
+  );
+  const atomicBody = statements.some((statement) =>
+    statement.some(
+      (token, index) =>
+        token.kind === "word" &&
+        token.text.toLowerCase() === "begin" &&
+        statement[index + 1]?.kind === "word" &&
+        statement[index + 1].text.toLowerCase() === "atomic",
+    ),
+  );
+  return atomicBody
+    ? { hiddenWrite, commitsInside, conditionalDdl, noticeSettingsFixed }
+    : {
+        statements: statements.map((statement) => {
+          const kind = postgresCommitsInside(statement);
+          const conditional = postgresConditionalDdl(statement);
+          const prepared = postgresPreparedTransaction(statement);
+          return {
+            hiddenWrite: isPostgresHiddenWrite(statement),
+            ...(kind ? { commitsInside: kind } : {}),
+            ...(conditional ? { conditional } : {}),
+            ...(prepared ? { prepared } : {}),
+          };
+        }),
+        hiddenWrite,
+        commitsInside,
+        conditionalDdl,
+        noticeSettingsFixed,
+      };
+}
+
+/**
+ * Statements that commit work of their own as they run, sent on their own:
+ * a CALL or DO, whose procedure or block can COMMIT, the CONCURRENTLY
+ * statements, which commit in steps and leave the steps done when they fail,
+ * and VACUUM, ANALYZE, CLUSTER and REINDEX ("maintenance"), which process
+ * tables (also a partitioned table's partitions, a table's TOAST table) one
+ * transaction at a time (live-checked: VACUUM (ANALYZE) a, b and REINDEX
+ * SCHEMA left a done when b failed).
+ */
+export type PostgresCommitsInside =
+  | "call-or-do"
+  | "maintenance"
+  | "create-index"
+  | "reindex"
+  | "drop-index"
+  | "detach-partition";
+
+function postgresCommitsInside(
+  tokens: SqlCapToken[],
+): PostgresCommitsInside | undefined {
+  const words = tokens
+    .filter((token) => token.kind === "word")
+    .map((token) => token.text.toLowerCase());
+  if (tokens[0]?.kind !== "word") return undefined;
+  if (words[0] === "call" || words[0] === "do") return "call-or-do";
+  // CONCURRENTLY anywhere: REINDEX also takes it among its (options).
+  // REFRESH MATERIALIZED VIEW CONCURRENTLY runs in one transaction.
+  if (!words.includes("concurrently"))
+    return /^(vacuum|analyze|analyse|cluster|reindex)$/.test(words[0] ?? "")
+      ? "maintenance"
+      : undefined;
+  if (words[0] === "reindex") return "reindex";
+  if (words[0] === "create" && words.includes("index")) return "create-index";
+  if (words[0] === "drop" && words[1] === "index") return "drop-index";
+  if (words[0] === "alter" && words.includes("detach"))
+    return "detach-partition";
+  return undefined;
+}
+
+/**
+ * What the failing statement can have left done before its error, when it
+ * was sent on its own: a CALL or DO runs outside a transaction block, and
+ * its procedure or block can COMMIT; a CONCURRENTLY statement commits in
+ * steps. In a script of several statements PostgreSQL runs each in a
+ * transaction block, where a procedure cannot COMMIT (live-checked:
+ * "invalid transaction termination") and a CONCURRENTLY statement is refused,
+ * and so in a read-only transaction RapiDB opened. A CONCURRENTLY statement
+ * that failed with SQLSTATE class 42 (a syntax error, an unknown object, a
+ * missing privilege) was refused before its first step. A CALL or DO is not
+ * exempt: its code raises such errors as it runs, after a COMMIT too.
+ * "unread": the script could not be split, and holds such a statement.
+ */
+function postgresFailureMayHaveCommitted(
+  script: ReturnType<typeof postgresScriptStatements>,
+  completedStatements: number,
+  error: unknown,
+): PostgresCommitsInside | "unread" | undefined {
+  if (!script.statements) return script.commitsInside ? "unread" : undefined;
+  const kind =
+    script.statements.length === 1 && completedStatements === 0
+      ? script.statements[0].commitsInside
+      : undefined;
+  if (
+    kind !== undefined &&
+    kind !== "call-or-do" &&
+    error instanceof DatabaseError &&
+    error.code?.startsWith("42")
+  )
+    return undefined;
+  return kind;
 }
 
 function isPostgresInTransactionStatement([
@@ -395,6 +725,81 @@ export function wasPostgresFailureRolledBack(
     !POSTGRES_SELF_COMMITTING_KEYWORDS.has(statement[0]) &&
     (!POSTGRES_IN_TRANSACTION_KEYWORDS.has(statement[0]) ||
       isPostgresInTransactionStatement(statement))
+  );
+}
+
+// What a failing statement that commits as it runs can have left done.
+const POSTGRES_MAY_HAVE_COMMITTED: Record<
+  PostgresCommitsInside | "unread",
+  string
+> = {
+  "call-or-do":
+    "The failing statement is a CALL or DO sent on its own: its procedure or block runs outside a transaction block and may have committed work before its error, which RapiDB cannot tell.",
+  maintenance:
+    "The failing statement is a VACUUM, ANALYZE, CLUSTER or REINDEX sent on its own, which processes tables (and partitions) each in its own transaction: any tables it finished before the error stay processed.",
+  "create-index":
+    "The failing statement is a CREATE INDEX CONCURRENTLY, which commits in steps: it may have left an invalid index behind. Check pg_index.indisvalid for the index and drop it before a retry.",
+  reindex:
+    "The failing statement is a REINDEX ... CONCURRENTLY, which commits in steps: it may have left invalid copies of the indexes behind (names ending in _ccnew or _ccold). Check pg_index.indisvalid and drop them before a retry.",
+  "drop-index":
+    "The failing statement is a DROP INDEX CONCURRENTLY, which commits in steps: the index may be left in place, marked invalid. Check pg_index.indisvalid and run the DROP INDEX again.",
+  "detach-partition":
+    "The failing statement is an ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY, which commits in steps: the partition may be left pending detach. Complete it with ALTER TABLE ... DETACH PARTITION ... FINALIZE before a retry.",
+  unread:
+    "RapiDB could not split the script into statements as PostgreSQL does, and it holds a CALL, DO, CONCURRENTLY or maintenance (VACUUM, ANALYZE, CLUSTER, REINDEX) statement, which commits work of its own as it runs: the failing statement may have been one, and committed work before its error.",
+};
+
+/**
+ * Whether the session receives NOTICEs (client_min_messages at NOTICE or
+ * below) in English (lc_messages C, POSIX or en…), as reading a skipped
+ * IF [NOT] EXISTS from its NOTICE needs. False where it cannot be read.
+ */
+async function postgresNoticesShowSkips(client: PoolClient): Promise<boolean> {
+  try {
+    const { rows } = await client.query<{
+      level?: unknown;
+      language?: unknown;
+    }>(
+      "SELECT current_setting('client_min_messages') AS level, current_setting('lc_messages') AS language",
+    );
+    const [row] = rows;
+    return (
+      /^(debug[1-5]?|log|notice)$/i.test(String(row?.level)) &&
+      /^(c|posix|en)([_.@].*)?$/i.test(String(row?.language))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a script's failure leaves of the transactions it prepared: they
+ * outlive the session until a COMMIT PREPARED or ROLLBACK PREPARED.
+ */
+function postgresPreparedTransactionsNote(
+  prepared: ReadonlyMap<string | undefined, unknown>,
+): string | undefined {
+  if (prepared.size === 0) return undefined;
+  const names = [...prepared.keys()].map((gid) =>
+    gid === undefined
+      ? "one RapiDB could not read"
+      : `'${gid.replaceAll("'", "''")}'`,
+  );
+  return `PREPARE TRANSACTION left prepared transaction ${names.join(", ")} (see pg_prepared_xacts): it is neither committed nor rolled back, holds its locks, and stays until COMMIT PREPARED or ROLLBACK PREPARED settles it.`;
+}
+
+export const POSTGRES_COPY_FROM_STDIN_MESSAGE =
+  "RapiDB cannot run COPY ... FROM STDIN: it does not supply a COPY input stream, so the rows could not be sent. Use INSERT ... VALUES instead.";
+
+/** Whether a statement of the script is a COPY that reads rows from the client. */
+export function hasPostgresCopyFromStdin(sql: string): boolean {
+  return (
+    postgresStatementWords(sql)?.some((words) => {
+      if (words[0] !== "copy") return false;
+      // Column lists and a query are in parentheses, which these words skip.
+      const from = words.findIndex((word) => word === "from" || word === "to");
+      return words[from] === "from" && words[from + 1] === "stdin";
+    }) ?? false
   );
 }
 
@@ -513,13 +918,30 @@ pgTypes.setTypeParser(PG_OID_INTERVAL, (value: string) =>
     ? parseLegacyInterval(value)
     : value,
 );
-for (const oid of PG_ARRAY_OIDS) {
-  pgTypes.setTypeParser(oid, (value: string) =>
-    parsePostgresArrayLiteral(
-      value,
-      oid === 1000 ? parsePostgresBooleanArrayElement : undefined,
-    ),
-  );
+// PostgreSQL writes the "[lower:upper]=" prefix only when a lower bound is not
+// 1. A JavaScript array cannot carry it, so such a value keeps the server's
+// own text; '[0:2]={10,20,30}' and '{10,20,30}' must not read the same.
+// Every built-in array type RapiDB knows goes through this check, also those
+// left to pg-types' own parsers (uuid[], inet[], money[], …): default-bound
+// values go to that type's parser, bounded ones keep the text. Array types
+// without a parser (enum and other user-defined arrays) arrive as text.
+for (const oid of PG_ARRAY_NATIVE_TYPES.keys()) {
+  const parseDefaultBounds: (value: string) => unknown = PG_ARRAY_OIDS.includes(
+    oid,
+  )
+    ? (value) =>
+        parsePostgresArrayLiteral(
+          value,
+          oid === 1000 ? parsePostgresBooleanArrayElement : undefined,
+        )
+    : pgTypes.getTypeParser(oid, "text");
+  pgTypes.setTypeParser(oid, (value: string) => {
+    if (hasPostgresArrayBounds(value.trimStart())) {
+      parsePostgresArrayLiteral(value);
+      return value;
+    }
+    return parseDefaultBounds(value);
+  });
 }
 
 const PG_GEOMETRIC_TYPES = new Set([
@@ -806,20 +1228,38 @@ function postgresArrayElementKind(
   return "other";
 }
 
+// The element delimiter of a PostgreSQL array column: pg_type.typdelim from
+// the catalog, else box's ";" (the only built-in that is not ",").
+function postgresArrayDelimiter(
+  column: Pick<ColumnTypeMeta, "nativeType" | "postgresArrayDelimiter">,
+): string {
+  return (
+    column.postgresArrayDelimiter ??
+    (postgresArrayElementType(column.nativeType) === "box" ? ";" : ",")
+  );
+}
+
 function normalizePostgresArrayTextForDisplay(
   value: string,
   nativeType: string,
+  delimiter: string,
 ): string {
   const trimmed = value.trim();
   if (trimmed === "" || postgresArrayElementType(nativeType) === "box") {
     return value;
   }
-  if (trimmed.startsWith("{") || hasPostgresArrayBounds(trimmed)) {
+  if (hasPostgresArrayBounds(trimmed)) {
+    // Non-default bounds: the server's text is the only exact form.
+    parsePostgresArrayLiteral(trimmed, undefined, delimiter);
+    return trimmed;
+  }
+  if (trimmed.startsWith("{")) {
     const parsed = parsePostgresArrayLiteral(
       trimmed,
       postgresArrayElementKind(nativeType) === "boolean"
         ? parsePostgresBooleanArrayElement
         : undefined,
+      delimiter,
     );
     if (Array.isArray(parsed)) {
       return serializeArrayPreservingRawTokens(
@@ -888,6 +1328,7 @@ function postgresArrayComparisonType(
 function canonicalizePostgresArrayElements(
   value: unknown,
   canonicalizeElement: (token: string) => string,
+  delimiter: string,
 ): unknown {
   if (typeof value !== "string" || !value.trim().startsWith("[")) {
     return value;
@@ -895,13 +1336,64 @@ function canonicalizePostgresArrayElements(
   try {
     return serializeArrayPreservingRawTokens(
       parsePostgresArrayLiteral(
-        jsonArrayLiteralToPgArrayLiteral(value),
+        jsonArrayLiteralToPgArrayLiteral(value, delimiter),
         canonicalizeElement,
+        delimiter,
       ),
       false,
     );
   } catch {
     return value;
+  }
+}
+
+function isBoundedPostgresArrayText(value: unknown): value is string {
+  return typeof value === "string" && hasPostgresArrayBounds(value.trim());
+}
+
+// The lower bounds (none where all are 1, PostgreSQL's default, which its
+// output leaves out) and the elements, whose shape gives the upper bounds:
+// '[0:1]={1,2}' and '{1,2}' compare as different values, '[1:2]={1,2}' and
+// '{1,2}', or '[+0:+1]=…' and '[0:1]=…', as the same.
+function canonicalizePostgresArrayWithBounds(
+  value: unknown,
+  parseElement: (token: string) => unknown,
+  delimiter: string,
+): { canonical: string } | null {
+  try {
+    let lowerBounds: number[] = [];
+    let literal: string;
+    if (isBoundedPostgresArrayText(value)) {
+      const trimmed = value.trim();
+      const equals = trimmed.indexOf("=");
+      const prefix = trimmed.slice(0, equals).trimEnd();
+      // Checks the bounds against the shape and PostgreSQL's limits.
+      parsePostgresArrayLiteral(trimmed, undefined, delimiter);
+      lowerBounds = Array.from(prefix.matchAll(/\[([+-]?\d+):/g), (match) =>
+        Number(match[1]),
+      );
+      if (lowerBounds.every((bound) => bound === 1)) lowerBounds = [];
+      literal = trimmed.slice(equals + 1);
+    } else if (Array.isArray(value)) {
+      literal = jsonArrayLiteralToPgArrayLiteral(
+        JSON.stringify(value),
+        delimiter,
+      );
+    } else if (typeof value === "string") {
+      literal = jsonArrayLiteralToPgArrayLiteral(value, delimiter);
+    } else {
+      return null;
+    }
+    const elements = parsePostgresArrayLiteral(
+      literal,
+      parseElement,
+      delimiter,
+    );
+    return {
+      canonical: `${JSON.stringify(lowerBounds)}=${JSON.stringify(elements)}`,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1664,6 +2156,7 @@ export class PostgresDriver extends BaseDBDriver {
       is_enum?: boolean | null;
       citext_schema?: string | null;
       domain_enum_base?: string | null;
+      array_delimiter?: string | null;
       interval_key_kind?: "scalar" | "array" | null;
       array_base_type: string | null;
       array_base_is_array?: boolean | number | string | null;
@@ -1692,6 +2185,10 @@ export class PostgresDriver extends BaseDBDriver {
           pg_catalog.current_setting('server_encoding') AS server_encoding,
          array_type.typcategory = 'A'             AS is_array_type,
          array_type.typtype = 'e'                 AS is_enum,
+         CASE
+           WHEN array_type.typcategory = 'A'
+           THEN element_type.typdelim::text
+         END                                      AS array_delimiter,
          column_base.citext_schema                AS citext_schema,
          CASE
            WHEN array_type.typtype = 'd' AND column_base.base_is_enum
@@ -1850,6 +2347,11 @@ export class PostgresDriver extends BaseDBDriver {
             ? r.range_subtype
             : undefined,
         ...(isPgTrue(r.is_enum) ? { postgresEnum: true } : {}),
+        ...(typeof r.array_delimiter === "string" &&
+        r.array_delimiter.length === 1 &&
+        r.array_delimiter !== ","
+          ? { postgresArrayDelimiter: r.array_delimiter }
+          : {}),
         ...(typeof r.citext_schema === "string"
           ? { postgresCitextSchema: r.citext_schema }
           : {}),
@@ -1927,6 +2429,8 @@ export class PostgresDriver extends BaseDBDriver {
     let output: QueryResult | undefined;
     let queryError: unknown;
     let partialQueryError: unknown;
+    // Set where the script lost its session after work a COMMIT committed.
+    let interruptedAfterCommit = false;
     let batchRolledBack = false;
     let queryFailed = false;
     let rollbackError: unknown;
@@ -1940,6 +2444,9 @@ export class PostgresDriver extends BaseDBDriver {
       "transactionSettled" | "committedWork"
     > = { transactionSettled: hardCap === undefined, committedWork: false };
     try {
+      if (hasPostgresCopyFromStdin(sql)) {
+        throw markRequestRefusal(new Error(POSTGRES_COPY_FROM_STDIN_MESSAGE));
+      }
       const pool = this.requirePool(operationContext?.database);
       client = await this.acquirePoolClient(operation, pool, () => {
         if (operation.cancelled) {
@@ -1975,6 +2482,7 @@ export class PostgresDriver extends BaseDBDriver {
       }
       const queryClient = client;
       let boundedQuery: BoundedPostgresQuery | undefined;
+      const scriptStatements = postgresScriptStatements(sql);
       let res: PgArrayQueryResult | PgArrayQueryResult[];
       if (hardCap === undefined) {
         dispatched = true;
@@ -1984,6 +2492,24 @@ export class PostgresDriver extends BaseDBDriver {
           rowMode: "array",
         });
       } else {
+        // What a DDL statement with IF [NOT] EXISTS did: its NOTICE says
+        // where it skipped its work, where the session receives it.
+        const noticesShowSkips =
+          operationContext?.ownSession === true &&
+          !operationContext.readOnly &&
+          scriptStatements.conditionalDdl &&
+          scriptStatements.noticeSettingsFixed &&
+          (await postgresNoticesShowSkips(queryClient));
+        if (operation.cancelled) {
+          throw new Error("PostgreSQL query cancelled before execution.");
+        }
+        let onNotice:
+          | ((notice: {
+              severity?: string;
+              message?: string;
+              where?: string;
+            }) => void)
+          | undefined;
         try {
           res = await new Promise<PgArrayQueryResult>((resolve, reject) => {
             const query = new BoundedPostgresQuery(
@@ -2002,38 +2528,76 @@ export class PostgresDriver extends BaseDBDriver {
                 });
               },
             );
+            query.savepointStatements = postgresSavepointStatements(sql);
+            query.scriptStatements = scriptStatements;
+            if (noticesShowSkips) {
+              query.noticesShowSkips = true;
+              onNotice = (notice) => query.handleNotice(notice);
+              queryClient.on("notice", onNotice);
+            }
             boundedQuery = query;
             settledQuery = query;
             dispatched = true;
             queryClient.query(query);
           });
         } catch (error) {
+          // The statement got no answer of the server's (a lost connection,
+          // a session it ended, a timeout or a cancellation) after a COMMIT
+          // it confirmed: that work stays, whatever became of the rest.
+          interruptedAfterCommit =
+            boundedQuery?.committedWork === true &&
+            operationContext?.ownSession === true &&
+            !operationContext.readOnly &&
+            !isServerReportedQueryError(error);
           // The local read deadline and the server's cancellation can race.
           // Neither is a successful read, even if earlier rows were buffered.
           // The failure path discards the session rather than queuing cleanup
           // SQL on a client that might still be draining.
           if (
-            operation.cancelled ||
             !boundedQuery ||
-            !(
-              boundedQuery.hasRecoverableResult ||
-              (operationContext?.ownSession &&
-                boundedQuery.committedWork &&
-                isServerReportedQueryError(error))
-            ) ||
-            (error instanceof DatabaseError
-              ? error.code === "57014"
-              : error instanceof Error &&
-                error.message === "Query read timeout")
+            (!interruptedAfterCommit &&
+              (operation.cancelled ||
+                !(
+                  boundedQuery.hasRecoverableResult ||
+                  (operationContext?.ownSession &&
+                    (boundedQuery.committedWork ||
+                      boundedQuery.committedWorkUnclear ||
+                      boundedQuery.preparedTransactions.size > 0 ||
+                      (!operationContext.readOnly &&
+                        postgresFailureMayHaveCommitted(
+                          scriptStatements,
+                          boundedQuery.completedStatements,
+                          error,
+                        ) !== undefined)) &&
+                    isServerReportedQueryError(error))
+                ) ||
+                (error instanceof DatabaseError
+                  ? error.code === "57014"
+                  : error instanceof Error &&
+                    error.message === "Query read timeout")))
           )
             throw error;
+          if (interruptedAfterCommit) {
+            // Discarded, not rolled back: the session may be gone, or still
+            // draining the interrupted statement. Ending it rolls back
+            // what was not committed.
+            if (this.activeQueryClients.delete(queryClient)) {
+              operation.client = undefined;
+              queryClient.release(true);
+            }
+          }
           boundedQuery.markIncompleteResultPartial();
-          if (wasPostgresBatchRolledBack(sql, error)) {
+          if (
+            !interruptedAfterCommit &&
+            wasPostgresBatchRolledBack(sql, error)
+          ) {
             boundedQuery.markAllResultSetsPartial();
             batchRolledBack = true;
           }
           partialQueryError = error;
           res = boundedQuery.currentResult;
+        } finally {
+          if (onNotice) queryClient.off("notice", onNotice);
         }
       }
       const executionTimeMs = Date.now() - start;
@@ -2085,6 +2649,21 @@ export class PostgresDriver extends BaseDBDriver {
             ...(candidate.partial ? { partial: true } : {}),
           };
         });
+      const preparedNote = boundedQuery
+        ? postgresPreparedTransactionsNote(boundedQuery.preparedTransactions)
+        : undefined;
+      // What the failing statement may have committed of its own.
+      const failureMayHaveCommitted =
+        boundedQuery !== undefined &&
+        partialQueryError !== undefined &&
+        isServerReportedQueryError(partialQueryError) &&
+        !operationContext?.readOnly
+          ? postgresFailureMayHaveCommitted(
+              scriptStatements,
+              boundedQuery.completedStatements,
+              partialQueryError,
+            )
+          : undefined;
       const primaryResultSet = resultSets[0];
       const hideOmittedFallback = boundedQuery?.resultSetsTruncated === true;
       const fallbackFields =
@@ -2169,10 +2748,92 @@ export class PostgresDriver extends BaseDBDriver {
                 ? { serverReportedError: true }
                 : {}),
               ...(batchRolledBack ? { batchRolledBack: true } : {}),
+              // The server reports an error for the statement after the
+              // last it completed (where RapiDB knows the statements).
+              ...(boundedQuery &&
+              (interruptedAfterCommit ||
+                isServerReportedQueryError(partialQueryError)) &&
+              scriptStatements.statements &&
+              boundedQuery.completedStatements <
+                scriptStatements.statements.length
+                ? {
+                    failedStatement: {
+                      number: boundedQuery.completedStatements + 1,
+                      of: scriptStatements.statements.length,
+                    },
+                  }
+                : {}),
+              // What took effect, by the COMMITs the server reported: work
+              // after the last of them was rolled back with the error, but
+              // for transactions the script left prepared.
+              ...(interruptedAfterCommit && boundedQuery
+                ? interruptedAfterCommitFields(
+                    interruptedAfterCommitReport({
+                      engine: "PostgreSQL",
+                      unit: "statement",
+                      completed: boundedQuery.completedStatements,
+                      ...(scriptStatements.statements
+                        ? { total: scriptStatements.statements.length }
+                        : {}),
+                      committed:
+                        "A COMMIT of the script committed earlier work, which stays.",
+                      ...(preparedNote ? { remark: preparedNote } : {}),
+                    }),
+                  )
+                : operationContext?.ownSession &&
+                    !batchRolledBack &&
+                    boundedQuery
+                  ? boundedQuery.committedWork
+                    ? {
+                        writeReport: {
+                          status: "partial" as const,
+                          summary: `PostgreSQL reported an error. A COMMIT of the script committed earlier work, which stays.${
+                            failureMayHaveCommitted
+                              ? ` ${POSTGRES_MAY_HAVE_COMMITTED[failureMayHaveCommitted]}`
+                              : isServerReportedQueryError(partialQueryError) &&
+                                  !preparedNote
+                                ? " The work after the last COMMIT was rolled back."
+                                : ""
+                          }${preparedNote ? ` ${preparedNote}` : ""}`,
+                        },
+                      }
+                    : failureMayHaveCommitted
+                      ? {
+                          writeReport: {
+                            status: "unknown" as const,
+                            summary: `PostgreSQL reported an error. ${POSTGRES_MAY_HAVE_COMMITTED[failureMayHaveCommitted]}${preparedNote ? ` ${preparedNote}` : ""}`,
+                          },
+                        }
+                      : boundedQuery.committedWorkUnclear
+                        ? {
+                            writeReport: {
+                              status: "unknown" as const,
+                              summary: `PostgreSQL reported an error. A COMMIT of the script may have committed work RapiDB cannot confirm: of a DO or CALL, a data-modifying WITH under a SELECT or an EXPLAIN ANALYZE, which report no row count, of DDL with IF [NOT] EXISTS, which reports its tag also where it found nothing to do, of a COMMIT PREPARED of a transaction the script did not prepare, or before a ROLLBACK whose savepoint RapiDB could not follow.${preparedNote ? ` ${preparedNote}` : ""}`,
+                            },
+                          }
+                        : preparedNote
+                          ? {
+                              writeReport: {
+                                status: "unknown" as const,
+                                summary: `PostgreSQL reported an error. No COMMIT of the script committed work before it, and the work of the open transaction was rolled back. ${preparedNote}`,
+                              },
+                            }
+                          : isServerReportedQueryError(partialQueryError)
+                            ? {
+                                writeReport: {
+                                  status: "failed" as const,
+                                  summary: `PostgreSQL reported an error. No COMMIT of the script committed work before it, and the work of the open transaction was rolled back. ${POSTGRES_ROLLBACK_NOTE}`,
+                                },
+                              }
+                            : {}
+                  : {}),
             }
           : {}),
       };
-      output = withReportedQueryError(queryResult, partialQueryError);
+      // No error of the server's stands behind an interrupted statement.
+      output = interruptedAfterCommit
+        ? queryResult
+        : withReportedQueryError(queryResult, partialQueryError);
     } catch (error) {
       queryFailed = true;
       queryError = error;
@@ -2484,9 +3145,17 @@ export class PostgresDriver extends BaseDBDriver {
     const res = await this.requirePool(database).query<{
       constraint_name: string;
       check_expression: string;
+      column_names: string[] | null;
     }>(
       `SELECT con.conname AS constraint_name,
-              pg_get_constraintdef(con.oid, true) AS check_expression
+              pg_get_constraintdef(con.oid, true) AS check_expression,
+              ARRAY(
+                SELECT att.attname::text
+                FROM pg_attribute att
+                WHERE att.attrelid = con.conrelid
+                  AND att.attnum = ANY (con.conkey)
+                ORDER BY att.attnum
+              ) AS column_names
        FROM pg_constraint con
        JOIN pg_class tbl ON tbl.oid = con.conrelid
        JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
@@ -2500,7 +3169,7 @@ export class PostgresDriver extends BaseDBDriver {
       ...res.rows.map((row) => ({
         name: row.constraint_name,
         kind: "check" as const,
-        columns: [],
+        columns: Array.isArray(row.column_names) ? row.column_names : [],
         checkExpression: row.check_expression,
         source: "catalog" as const,
       })),
@@ -3645,7 +4314,10 @@ export class PostgresDriver extends BaseDBDriver {
       }
     }
     if (column.category === "array") {
-      return jsonArrayLiteralToPgArrayLiteral(value);
+      return jsonArrayLiteralToPgArrayLiteral(
+        value,
+        postgresArrayDelimiter(column),
+      );
     }
     if (column.category === "json") {
       return value;
@@ -3689,7 +4361,11 @@ export class PostgresDriver extends BaseDBDriver {
         return value;
       }
       if (column.category === "array") {
-        return normalizePostgresArrayTextForDisplay(value, column.nativeType);
+        return normalizePostgresArrayTextForDisplay(
+          value,
+          column.nativeType,
+          postgresArrayDelimiter(column),
+        );
       }
     }
     if (
@@ -3815,6 +4491,27 @@ export class PostgresDriver extends BaseDBDriver {
           shouldVerify: false,
         };
       }
+      const canonicalizeElement =
+        postgresArrayElementCanonicalizer(comparisonType);
+      const delimiter = postgresArrayDelimiter(column);
+      if (
+        isBoundedPostgresArrayText(expectedValue) ||
+        isBoundedPostgresArrayText(options?.persistedValue)
+      ) {
+        // Bounds are part of the value: compare them as well as the elements.
+        const parseElement: (token: string) => unknown =
+          elementKind === "boolean"
+            ? normalizePostgresBooleanArrayInput
+            : (canonicalizeElement ?? ((token) => token));
+        return this.checkNormalizedPersistedEdit(
+          column,
+          expectedValue,
+          options,
+          (value) =>
+            canonicalizePostgresArrayWithBounds(value, parseElement, delimiter),
+          `Column "${column.name}" expects a PostgreSQL array value.`,
+        );
+      }
       let normalizedExpected = expectedValue;
       if (elementKind === "boolean") {
         try {
@@ -3847,16 +4544,16 @@ export class PostgresDriver extends BaseDBDriver {
       let persistedValue = options
         ? this.formatOutputValue(options.persistedValue, arrayColumn)
         : undefined;
-      const canonicalizeElement =
-        postgresArrayElementCanonicalizer(comparisonType);
       if (canonicalizeElement) {
         normalizedExpected = canonicalizePostgresArrayElements(
           normalizedExpected,
           canonicalizeElement,
+          delimiter,
         );
         persistedValue = canonicalizePostgresArrayElements(
           persistedValue,
           canonicalizeElement,
+          delimiter,
         );
       }
       const normalizedOptions = options

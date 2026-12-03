@@ -36,4 +36,33 @@ describe.skipIf(!url)("Redis query input safety on a real server", () => {
       if (client.isOpen) client.destroy();
     }
   });
+
+  it("shows non-UTF-8 HGETALL field names losslessly", async () => {
+    const key = `rapidb-input-${randomUUID()}:binary-hash`;
+    const client = createClient({ url, socket: { reconnectStrategy: false } });
+    const driver = new RedisDriver({
+      id: key,
+      name: key,
+      type: "redis",
+      connectionUri: url,
+    });
+    try {
+      await client.connect();
+      await driver.connect();
+      await client.sendCommand([
+        "HSET",
+        key,
+        Buffer.from([0x66, 0xff]),
+        Buffer.from([0x76, 0xfe]),
+      ]);
+      const result = await driver.query(`HGETALL ${JSON.stringify(key)}`);
+      expect(JSON.parse(String(result.rows[0].__col_0))).toEqual({
+        "RedisBinary(0x66ff)": "RedisBinary(0x76fe)",
+      });
+    } finally {
+      await driver.disconnect();
+      if (client.isReady) await client.del(key);
+      if (client.isOpen) client.destroy();
+    }
+  });
 });

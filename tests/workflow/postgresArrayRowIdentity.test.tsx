@@ -52,7 +52,8 @@ it("postgres grid applies and deletes only the selected array bounds", async () 
     await waitFor(() => {
       expect(getBodyCell("tag", 0).textContent).toBe("lower");
       expect(getBodyCell("tag", 1).textContent).toBe("ordinary");
-      expect(getBodyCell("id", 0).textContent).toBe("[4,5]");
+      // Non-default bounds keep PostgreSQL's text (final QA finding 1).
+      expect(getBodyCell("id", 0).textContent).toBe("[0:1]={4,5}");
       expect(getBodyCell("id", 1).textContent).toBe("[4,5]");
       expect(getBodyCell("__rapidb_pg_array_key_0", 0).textContent).toBe(
         "real column",

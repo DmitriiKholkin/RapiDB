@@ -10,12 +10,13 @@ const parser = (oid: number): ((text: string) => unknown[]) =>
 describe("PostgreSQL array grammar in registered parsers", () => {
   const text = parser(1009);
 
-  it("reads dimension prefixes without dropping the elements", () => {
-    expect(parser(1007)("[0:1]={7,7}")).toEqual(["7", "7"]);
-    expect(text('[0:1][-2:-1]={{"}",ok},{x,"{"}}')).toEqual([
-      ["}", "ok"],
-      ["x", "{"],
-    ]);
+  it("keeps a dimension prefix as PostgreSQL's text, so the bounds are not lost", () => {
+    // [7,7] would read the same as '{7,7}'.
+    expect(parser(1007)("[0:1]={7,7}")).toBe("[0:1]={7,7}");
+    expect(parser(1007)("{7,7}")).toEqual(["7", "7"]);
+    expect(text('[0:1][-2:-1]={{"}",ok},{x,"{"}}')).toBe(
+      '[0:1][-2:-1]={{"}",ok},{x,"{"}}',
+    );
   });
 
   it("keeps quoted braces, escaped quotes/backslashes and NULL distinct", () => {
@@ -80,8 +81,7 @@ describe("PostgreSQL array grammar in registered parsers", () => {
     " \t[0:1] \n= \t{x,y} \n",
     "[+0:+1]={x,y}",
   ])("accepts valid int32 bounds and external whitespace %s", (input) => {
-    const expected = input.includes("y}") ? ["x", "y"] : ["x"];
-    expect(text(input)).toEqual(expected);
+    expect(text(input)).toBe(input);
     expect(jsonArrayLiteralToPgArrayLiteral(input)).toBe(input.trim());
   });
 

@@ -63,6 +63,10 @@ describe("MCP tool descriptions", () => {
     const objectsInput = listObjects?.inputSchema as {
       properties: Record<string, { description?: string; enum?: string[] }>;
     };
+    // The schema's enum is every engine's; the connection may list fewer.
+    expect(objectsInput.properties.type?.description).toContain(
+      "A value outside this list fails input validation; a listed type the connection does not have is refused with the connection's own types.",
+    );
     expect(objectsInput.properties.type?.enum).toEqual([
       "table",
       "view",
@@ -85,7 +89,7 @@ describe("MCP tool descriptions", () => {
         properties: Record<string, { description?: string }>;
       };
       expect(input.properties.nameContains?.description).toBe(
-        "Keep only the names that contain this text, ignoring case (also outside ASCII). Literal characters: %, _ and * are not wildcards. At most 256 characters.",
+        "Keep only the names that contain this text, ignoring case (also outside ASCII). Literal characters: %, _ and * are not wildcards. At most 256 UTF-16 code units (an emoji is two).",
       );
       expect(input.properties.offset?.description).toBe(
         "Entries to skip before the first one returned. Default 0. Pass nextOffset with the same filters to continue if the list has not changed.",
@@ -122,6 +126,14 @@ describe("MCP tool descriptions", () => {
     expect(engineLine(description, "DynamoDB")).toContain(
       "A cursor-backed read keeps where it ended: a page past that end is empty with hasMore false until the page before it is read again, RapiDB writes to the table, or a reconnect.",
     );
+    // The schema's page maximum alone does not say that the row offset is
+    // bounded too.
+    const input = tools.get("read_table")?.inputSchema as {
+      properties: Record<string, { description?: string }>;
+    };
+    expect(input.properties.page?.description).toBe(
+      "1-based page number. Default 1. Not with offset. (page - 1) × pageSize can be at most 9007199254738991.",
+    );
     expect(engineLine(description, "DynamoDB")).toContain(
       "A note marks a totalCount kept from an earlier read; hasMore ignores it.",
     );
@@ -156,10 +168,24 @@ describe("MCP tool descriptions", () => {
     const description = tools.get("read_table")?.description ?? "";
 
     expect(schema).toContain(
-      "text takes like, eq, neq and in; json, array and other take like; uuid and enum take like, eq, neq and in;",
+      "text, uuid and enum take like, eq, neq and in; json, array and other take like;",
     );
+    // SQLite offers them on a rowid alias, which describe_table reports as
+    // nullable: false.
     expect(schema).toContain(
-      "is_null and is_not_null need a nullable column; ilike is offered only on some DynamoDB list and set columns.",
+      "is_null and is_not_null need a column not declared NOT NULL (on SQLite also a rowid alias); ilike is offered only on some DynamoDB list and set columns.",
+    );
+    // A refused operator names the allowed ones: said once, in the description.
+    expect(description).toContain(
+      "a refused operator names the operators the column allows.",
+    );
+    expect(schema).not.toContain("names the ones its column allows");
+    expect(schema).not.toContain("names the operators its column allows");
+    expect(engineLine(description, "SQLite")).toContain(
+      "eq, neq and in compare text that is not a number (or date) with the stored text (a note says so).",
+    );
+    expect(engineLine(description, "Oracle")).toContain(
+      'NUMBER values the driver gives without decimals come back as JSON numbers, others as exact decimal text (NUMBER(18,2) gives 12 as "12.00");',
     );
     expect(description).toContain(
       "eq and neq compare whole values as the database's = does",
@@ -319,7 +345,7 @@ describe("MCP tool descriptions", () => {
       tools.get("execute_write")?.inputSchema.properties?.reason,
     ).toMatchObject({
       description: expect.stringContaining(
-        "an empty or blank reason counts as none",
+        "(at most 500 UTF-16 code units). Shown to the user as your claim; an empty or blank reason counts as none",
       ),
     });
   });
@@ -337,18 +363,43 @@ describe("MCP tool descriptions", () => {
     expect(description).toContain(
       "Empty or unreadable text is refused with the reason.",
     );
+    expect(description).toContain(
+      'A statement that fails after results came back makes the answer an error (isError) that keeps those results; "error" names the failed statement where RapiDB knows it.',
+    );
     expect(engineLine(description, "MongoDB")).toContain(
       "each statement of a script has its own result set. A read of a missing collection answers no documents (countDocuments 0), as the shell does; a note names it.",
     );
+    // Final QA findings 1, 4, 7 and 8.
+    expect(engineLine(description, "PostgreSQL")).toContain(
+      'an array with a lower bound other than 1, here and in read_table, is PostgreSQL\'s text, such as "[0:2]={10,20,30}"; other arrays are JSON text, such as "[10,20,30]" (a string); box[], and in run_query enum and other user-defined arrays, are PostgreSQL\'s text, such as "{a,b}".',
+    );
+    expect(engineLine(description, "MongoDB")).toContain(
+      'code with its "$scope", MinKey and a DBRef (stored as $ref, $id, then $db and its extra fields) are their wrappers',
+    );
+    expect(engineLine(description, "MongoDB")).toContain(
+      "which EJSON.parse does not unwrap",
+    );
+    expect(engineLine(description, "MongoDB")).toContain(
+      "db.runCommand reads with ping, buildInfo, find, aggregate (without $out or $merge), count, distinct, listCollections, listIndexes, collStats or dbStats; a cursor it leaves open is closed.",
+    );
     expect(engineLine(description, "Elasticsearch")).toContain(
-      '"size": 0 without aggregations returns no rows: a note and responseMetadata give the hit total. A GET of a missing document answers found false.',
+      '"size": 0 without aggregations returns no rows: a note and responseMetadata give the hit total. A sorted search returns each hit\'s sort values as a JSON array in a "sort" column, or as its JSON text when it holds -0.0 or a number beyond 2^53: pass the last one, as it is (text unquoted), as search_after for the next page (with a point in time, its pitId is in responseMetadata). POST /<index>/_pit?keep_alive=1m opens a point in time (its id is the pit_id column and pitId in responseMetadata; keep_alive at most 10m, 1m if left out; at most 20 open); DELETE /_pit with {"id": "<pit id>"} closes one that run_query opened, and no other. scroll, filter_path, refresh, "profile" and a format other than JSON are refused. A search stopped by terminate_after is truncated; an untracked hit total is null. "seq_no_primary_term": true adds _seq_no and _primary_term columns ("version": true adds _version), as a GET of a document always does: pass them as if_seq_no and if_primary_term to a write. A GET returns _id, _index, the three tokens and found, then the document\'s fields as columns, or its whole source as a _source column of exact JSON if a field is named _id, _index, _version, _seq_no, _primary_term, found, _source or fields, or holds -0.0 or a number beyond 2^53 (or another a JavaScript number cannot hold exactly); stored_fields come back as JSON in a fields column. A GET of a missing document answers found false.',
     );
     expect(engineLine(description, "DynamoDB")).toContain(
       '"Select": "COUNT" counts that page only (truncated while a lastEvaluatedKey comes back): add up the pages.',
     );
+    expect(engineLine(description, "DynamoDB")).toContain(
+      "A script runs one action for all of its requests: send the requests of another action (such as a GetItem and a Scan) in a call of their own.",
+    );
     expect(engineLine(description, "Redis")).toContain("KEYS is refused");
     expect(engineLine(description, "Redis")).toContain(
+      "a small hash, set or sorted set comes whole whatever COUNT says: split it with narrower MATCH patterns",
+    );
+    expect(engineLine(description, "Redis")).toContain(
       "PFCOUNT is refused because it can update cached cardinality",
+    );
+    expect(engineLine(description, "Redis")).toContain(
+      "Bytes that are not text come back as RedisBinary(0x<hex>), and so does text that has that form: it always names the exact bytes.",
     );
     expect(engineLine(description, "SQL Server and Oracle")).toContain(
       "SQL Server checks every column of each lockable base table, even columns not selected",
@@ -359,6 +410,24 @@ describe("MCP tool descriptions", () => {
       description: expect.stringContaining("total across all result sets"),
     });
   });
+
+  it("says how MongoDB values keep their type in read_table and run_query (QA w2-mongodb)", async () => {
+    const tools = await listRegisteredTools();
+
+    const readTable = engineLine(
+      tools.get("read_table")?.description ?? "",
+      "MongoDB",
+    );
+    expect(readTable).toContain(
+      "Values are typed Extended JSON, as in run_query.",
+    );
+    expect(
+      engineLine(tools.get("run_query")?.description ?? "", "MongoDB"),
+    ).toContain(
+      'Values here and in read_table are typed Extended JSON v2 at every depth: a string is itself; a JSON number is an Int32 when whole, a Double otherwise; a whole Double, -0, NaN and Infinity are {"$numberDouble":"4.0"}, every Int64 {"$numberLong":"4"}, every Decimal128 {"$numberDecimal":"4"}; ObjectId, date, binary, regex, timestamp, code with its "$scope", MinKey and a DBRef (stored as $ref, $id, then $db and its extra fields) are their wrappers ({"$oid":…}, {"$date":…}, {"$binary":…}); a stored document with such a $ key (a DBRef-like one in another order too) comes inside {"$literal":…}, which EJSON.parse does not unwrap. read_table filters take plain values (an ObjectId as 24 hex digits).',
+    );
+  });
+
   it("gives read_table and execute_write a short generic part and one line per engine, no longer than before", async () => {
     const tools = await listRegisteredTools();
     const engines = [
@@ -488,6 +557,9 @@ describe("MCP tool descriptions", () => {
       );
       expect(instructions).toContain(
         "Across the server, at most 4 calls use databases at once and 32 calls may run or queue in total.",
+      );
+      expect(instructions).toContain(
+        "Tool result text is limited to 48 KiB, excluding protocol framing; an HTTP request body to 1 MiB as sent (JSON-RPC envelope and escaping included).",
       );
       expect(instructions.length).toBeLessThan(1500);
     } finally {
@@ -991,6 +1063,78 @@ describe("MCP tool input", () => {
           })
         ).isError,
       ).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("names the range of a whole-number parameter that is out of range", async () => {
+    const client = await recordingClient();
+    const listOffset =
+      '"offset" has to be a whole number from 0 to 9007199254740991.';
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      [
+        "read_table",
+        { ...target, pageSize: 1001 },
+        '"pageSize" has to be a whole number from 1 to 1000.',
+      ],
+      [
+        "read_table",
+        { ...target, pageSize: 0 },
+        '"pageSize" has to be a whole number from 1 to 1000.',
+      ],
+      [
+        "run_query",
+        { connectionId: "c", query: "SELECT 1", maxRows: 1001 },
+        '"maxRows" has to be a whole number from 1 to 1000.',
+      ],
+      [
+        "run_query",
+        { connectionId: "c", query: "SELECT 1", maxRows: 0 },
+        '"maxRows" has to be a whole number from 1 to 1000.',
+      ],
+      [
+        "read_table",
+        { ...target, offset: 9007199254738992 },
+        '"offset" has to be a whole number from 0 to 9007199254738991.',
+      ],
+      [
+        "read_table",
+        { ...target, offset: -1 },
+        '"offset" has to be a whole number from 0 to 9007199254738991.',
+      ],
+      [
+        "read_table",
+        { ...target, page: 0 },
+        '"page" has to be a whole number from 1; the row offset it starts at, (page - 1) × pageSize, can be at most 9007199254738991.',
+      ],
+      [
+        "read_table",
+        { ...target, valueOffset: -1 },
+        '"valueOffset" has to be a whole number from 0 to 9007199254740991.',
+      ],
+      ["list_databases", { connectionId: "c", offset: -1 }, listOffset],
+      [
+        "list_schemas",
+        { connectionId: "c", database: "d", offset: 2 ** 53 },
+        listOffset,
+      ],
+      [
+        "list_objects",
+        { connectionId: "c", database: "d", schema: "s", offset: -1 },
+        listOffset,
+      ],
+    ];
+    try {
+      for (const [tool, args, message] of cases) {
+        const refusal = await client.call(tool, args);
+        expect(refusal.isError, JSON.stringify(args)).toBe(true);
+        expect(refusal.text, JSON.stringify(args)).toContain(message);
+        expect(refusal.text, JSON.stringify(args)).not.toContain(
+          "(a whole number)",
+        );
+      }
+      expect(client.calls).toEqual([]);
     } finally {
       await client.close();
     }

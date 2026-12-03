@@ -59,6 +59,13 @@ export type TableInfoList = TableInfo[] & {
   truncated?: boolean;
   omittedBinaryKeys?: boolean;
 };
+/**
+ * Columns sampled from stored data. `omittedBinaryKeys`: the Redis sample
+ * left out keys whose names are not valid UTF-8.
+ */
+export type ColumnTypeMetaList = ColumnTypeMeta[] & {
+  omittedBinaryKeys?: boolean;
+};
 export interface QueryJsonExportOverrides {
   /** Exact integers keyed by column ID, aligned with display rows. JSON only. */
   jsonExportCellOverrides?: readonly (
@@ -86,6 +93,8 @@ export interface QueryResult
    * (MongoDB): how many of `rows` each statement returned, in order.
    */
   statementRows?: number[];
+  /** With statementRows: whether the driver cut each statement's rows. */
+  statementTruncated?: boolean[];
   executionTimeMs: number;
   truncated?: boolean;
   truncatedBySize?: boolean;
@@ -356,6 +365,11 @@ export interface DriverTablePageResult {
   totalCountFromCache?: boolean;
   /** Whether the ORDER BY tells every row apart; absent when not known. */
   uniqueOrder?: boolean;
+  /**
+   * Redis, for a read with `omitRowIdentity`: keys whose names are not
+   * valid UTF-8 were left out of the rows and the count.
+   */
+  omittedBinaryKeys?: boolean;
   executionTimeMs?: number;
 }
 

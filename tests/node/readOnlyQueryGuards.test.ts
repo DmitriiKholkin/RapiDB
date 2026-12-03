@@ -282,12 +282,12 @@ describe("readonly query guards", () => {
     ).toEqual({
       allowed: false,
       reason:
-        "[RapiDB] Read-only MongoDB connections allow only find, findOne, countDocuments, getCollectionNames, and aggregate queries without $out or $merge (read-only cursor modifiers only).",
+        "[RapiDB] Read-only MongoDB connections allow only find, findOne, countDocuments, getCollectionNames, and aggregate queries without $out or $merge (read-only cursor modifiers only), and db.runCommand with ping, buildInfo, find, aggregate (without $out or $merge), count, distinct, listCollections, listIndexes, collStats or dbStats.",
     });
     expect(guard("db.users.deleteMany({ active: false })")).toEqual({
       allowed: false,
       reason:
-        "[RapiDB] Read-only MongoDB connections allow only find, findOne, countDocuments, getCollectionNames, and aggregate queries without $out or $merge (read-only cursor modifiers only).",
+        "[RapiDB] Read-only MongoDB connections allow only find, findOne, countDocuments, getCollectionNames, and aggregate queries without $out or $merge (read-only cursor modifiers only), and db.runCommand with ping, buildInfo, find, aggregate (without $out or $merge), count, distinct, listCollections, listIndexes, collStats or dbStats.",
     });
   });
 
@@ -326,8 +326,62 @@ describe("readonly query guards", () => {
     expect(guard("DELETE /users/_doc/doc-1")).toEqual({
       allowed: false,
       reason:
-        "[RapiDB] Read-only Elasticsearch connections allow only GET requests and POST _search requests.",
+        '[RapiDB] Read-only Elasticsearch connections allow only GET requests, POST _search requests, and opening or closing a point in time (POST /<index>/_pit without a body, DELETE /_pit with a body of only its "id").',
     });
+  });
+
+  // GET /<index>/_doc/<id>?realtime=false&refresh=true refreshes the shards
+  // (checked live on 8.13): searches then see writes they did not before.
+  it.each([
+    "GET /users/_doc/1?refresh=true",
+    "GET /users/_doc/1?refresh",
+    "GET /users/_doc/1?refresh=",
+    "GET /users/_doc/1?realtime=false&refresh=true",
+    "GET /users/_doc/1?refresh=wait_for",
+    "GET /users/_doc/1?refresh=false",
+    "GET /users/_doc/1?re%66resh=true",
+    "GET /users/_search?refresh=true",
+    'POST /users/_search?refresh=true\n{"query":{"match_all":{}}}',
+    "GET /users/_mapping?refresh=true",
+    "GET /users/_settings?refresh=true",
+    "POST /users/_pit?keep_alive=1m&refresh=true",
+    "GET /users/_doc/1\nGET /users/_doc/2?refresh=true",
+  ])("refuses the refresh parameter on an Elasticsearch read: %s", (query) => {
+    const driver = new ElasticsearchDriver({
+      id: "es-readonly-refresh",
+      name: "es-readonly-refresh",
+      type: "elasticsearch",
+      host: "localhost",
+    } as ConnectionConfig);
+    const guard = requireReadOnlyQueryGuard(
+      driver.getCapabilities().readOnlyQueryGuard,
+    );
+    expect(guard(query)).toEqual({
+      allowed: false,
+      reason: expect.stringMatching(
+        /^\[RapiDB\] Read-only Elasticsearch queries do not send the refresh query parameter \((GET|POST) \/users\/\S+\): .*Send the request without it\.$/,
+      ),
+    });
+  });
+
+  it("still allows Elasticsearch reads with parameters that change nothing", () => {
+    const driver = new ElasticsearchDriver({
+      id: "es-readonly-params",
+      name: "es-readonly-params",
+      type: "elasticsearch",
+      host: "localhost",
+    } as ConnectionConfig);
+    const guard = requireReadOnlyQueryGuard(
+      driver.getCapabilities().readOnlyQueryGuard,
+    );
+    for (const query of [
+      "GET /users/_doc/1?realtime=false&preference=_local&routing=a",
+      "GET /users/_search?request_cache=true&timeout=1s",
+      "GET /users/_settings?include_defaults=true&master_timeout=5s",
+      "POST /users/_pit?keep_alive=1m&preference=_local",
+    ]) {
+      expect(guard(query), query).toEqual({ allowed: true });
+    }
   });
 
   it("uses DynamoDB request-shape inference to block mutations", () => {

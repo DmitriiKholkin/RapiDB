@@ -1,6 +1,10 @@
 import type { ConnectionType } from "../../shared/connectionTypes";
 import type { QueryEditorSqlDialect } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
+import {
+  hasPostgresCopyFromStdin,
+  POSTGRES_COPY_FROM_STDIN_MESSAGE,
+} from "../dbDrivers/postgres";
 import { splitRedisStatements, tokenizeRedisCommand } from "../dbDrivers/redis";
 import {
   decideReadOnlyQueryExecution,
@@ -116,6 +120,10 @@ export function getQueryExecutionBlockReason(
   const connection = connectionManager.getConnection?.(connectionId);
   if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
     return MYSQL_EXECUTABLE_COMMENT_MESSAGE;
+  }
+  // Refused here so that an MCP write is not put to the user only to fail.
+  if (connection?.type === "pg" && hasPostgresCopyFromStdin(queryText)) {
+    return POSTGRES_COPY_FROM_STDIN_MESSAGE;
   }
   const readOnlyDecision = decideReadOnlyQueryExecution(
     connectionManager,

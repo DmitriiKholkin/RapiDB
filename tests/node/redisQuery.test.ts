@@ -17,7 +17,10 @@ const queryReplyOptions = {
 };
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { RedisDriver } from "../../src/extension/dbDrivers/redis";
+import {
+  RedisDriver,
+  redisStatementRepliesOf,
+} from "../../src/extension/dbDrivers/redis";
 import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
@@ -453,6 +456,340 @@ describe("RedisDriver — query()", () => {
     expect(result.error).toBe(
       "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. Some of the commands queued after MULTI at statement 1 returned errors in the EXEC result at statement 4. Any other writes they made were applied; later statements were not run.",
     );
+  });
+
+  it("attaches the replies of the statements before one that failed, not the failed one", async () => {
+    const { driver, sendCommand } = createDriver();
+    sendCommand
+      .mockResolvedValueOnce(Buffer.from("first"))
+      .mockRejectedValueOnce(
+        new ErrorReply(
+          "WRONGTYPE Operation against a key holding the wrong kind of value",
+        ),
+      );
+
+    const result = await driver.query("GET a; GET list; GET c");
+
+    expect(result.failedStatement).toEqual({ number: 2, of: 3 });
+    expect(
+      redisStatementRepliesOf(result)?.map(({ set }) => ({
+        id: set.id,
+        columns: set.columns,
+        rows: set.rows,
+      })),
+    ).toEqual([
+      {
+        id: "redis-statement-1",
+        columns: ["result"],
+        rows: [{ __col_0: "first" }],
+      },
+    ]);
+  });
+
+  describe("decides a script's outcome by what the replies show", () => {
+    const ok = Buffer.from("OK");
+    const wrongType = () =>
+      new ErrorReply(
+        "WRONGTYPE Operation against a key holding the wrong kind of value",
+      );
+    // The replies of the commands before a final rejected one.
+    it.each([
+      ["DEL missing", ["0"], "failed"],
+      ["UNLINK a b", ["0"], "failed"],
+      ["HDEL h f", ["0"], "failed"],
+      ["SREM s m", ["0"], "failed"],
+      ["EXPIRE k 10", ["0"], "failed"],
+      ["SETNX k v", ["0"], "failed"],
+      ["SET k v NX", [null], "failed"],
+      ["SET k v XX GET", [null], "failed"],
+      ["LPOP l", [null], "failed"],
+      ["XADD s NOMKSTREAM * f v", [null], "failed"],
+      ["ZADD z CH 1 m", ["0"], "failed"],
+      ["DEL a b", ["2"], "partial"],
+      ["SETNX k v", ["1"], "partial"],
+      ["SET k v EX 10", [ok], "partial"],
+      ["SET k v GET", [null], "partial"],
+      ["SET k v GET", [Buffer.from("old")], "partial"],
+      ["INCR c", ["1"], "partial"],
+      ["INCRBY c 5", ["6"], "partial"],
+      ["LPUSH l x", ["1"], "partial"],
+      ["LPOP l", [Buffer.from("x")], "partial"],
+      ["HSET h f v", ["1"], "partial"],
+      ["ZADD z 1 m", ["1"], "partial"],
+      ["RENAME a b", [ok], "partial"],
+      // OK to SET … NX: the key did not exist and was created.
+      ["SET k v NX", [ok], "partial"],
+      ["SET k v nx", [ok], "partial"],
+      ["SET k v NX GET", [null], "partial"],
+      ["SET k v NX GET", [Buffer.from("old")], "failed"],
+      // A list move replies with the moved element, whatever its text; only
+      // nil means nothing moved. SMOVE's integer 0 does.
+      ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
+      ["LMOVE a b LEFT RIGHT", [Buffer.from("")], "partial"],
+      ["LMOVE a b LEFT RIGHT", [null], "failed"],
+      ["BLMOVE a b LEFT RIGHT 0", [Buffer.from("0")], "partial"],
+      ["BLMOVE a b LEFT RIGHT 1", [null], "failed"],
+      ["RPOPLPUSH a b", [Buffer.from("0")], "partial"],
+      ["BRPOPLPUSH a b 0", [Buffer.from("0")], "partial"],
+      ["BRPOPLPUSH a b 1", [null], "failed"],
+      ["SMOVE a b m", ["0"], "failed"],
+      ["SMOVE a b m", ["1"], "partial"],
+      // Within one list a move can leave it as it was.
+      ["LMOVE l l LEFT LEFT", [Buffer.from("0")], "unknown"],
+      ["RPOPLPUSH l l", [Buffer.from("x")], "unknown"],
+      // An overwrite may store what the key already holds.
+      ["SET k v", [ok], "unknown"],
+      ["SET k v XX", [ok], "unknown"],
+      ["SET k v GET", [Buffer.from("v")], "unknown"],
+      ["MSET a 1 b 2", [ok], "unknown"],
+      ["HSET h f v", ["0"], "unknown"],
+      ["INCRBY c 0", ["5"], "unknown"],
+      ["DECRBY c 2", ["3"], "partial"],
+      ["HINCRBY h f 1", ["2"], "partial"],
+      // A float increment can round to the same value (or meet an infinity).
+      ["ZINCRBY z 1 m", [Buffer.from("9007199254740992")], "unknown"],
+      ["ZINCRBY z 1 m", [Buffer.from("inf")], "unknown"],
+      ["INCRBYFLOAT f 1", [Buffer.from("9007199254740992")], "unknown"],
+      ["HINCRBYFLOAT h f 0.1", [Buffer.from("1e300")], "unknown"],
+      ["ZADD z INCR 1 m", ["3"], "unknown"],
+      ["ZADD z 1 m", ["0"], "unknown"],
+      ["SETBIT b 1 1", ["1"], "unknown"],
+      ["SETBIT b 1 1", ["0"], "partial"],
+      // A set expiry can be the deadline the key already had.
+      ["PEXPIREAT k 1900000000000", ["1"], "unknown"],
+      ["EXPIREAT k 1900000000", ["1"], "unknown"],
+      ["EXPIRE k 10", ["1"], "unknown"],
+      ["PEXPIRE k 10000", ["1"], "unknown"],
+      ["PEXPIREAT k 1900000000000 XX", ["1"], "unknown"],
+      ["PEXPIREAT k 1900000000000 NX", ["1"], "partial"],
+      ["EXPIREAT k 1900000000 gt", ["1"], "partial"],
+      ["EXPIRE k 10 XX LT", ["1"], "partial"],
+      ["PEXPIREAT k 1900000000000 GT", ["0"], "failed"],
+      // A deadline not after now deletes the key.
+      ["EXPIRE k 0", ["1"], "partial"],
+      ["PEXPIRE k -5", ["1"], "partial"],
+      ["EXPIREAT k 0", ["1"], "partial"],
+      ["PERSIST k", ["1"], "partial"],
+      ["PERSIST k", ["0"], "failed"],
+      // Per field: 2 deleted it, 1 set a deadline that may be the same.
+      ["HPEXPIREAT h 1900000000000 FIELDS 1 f", [["1"]], "unknown"],
+      ["HEXPIRE h 10 NX FIELDS 1 f", [["1"]], "partial"],
+      ["HEXPIRE h 0 FIELDS 1 f", [["2"]], "partial"],
+      ["HPERSIST h FIELDS 1 f", [["1"]], "partial"],
+      ["HEXPIRE h 10 GT FIELDS 2 f g", [["0", "-2"]], "failed"],
+      // HSETEX answers 1 whenever it set the fields, also to the values and
+      // deadline they had: only FNX (none of them existed) proves a change.
+      ["HSETEX h FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h KEEPTTL FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h EX 10 FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h PXAT 1900000000000 FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h FXX FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h FXX KEEPTTL FIELDS 1 f v", ["1"], "unknown"],
+      ["HSETEX h FNX FIELDS 1 f v", ["1"], "partial"],
+      ["HSETEX h fnx EX 10 FIELDS 2 f v g w", ["1"], "partial"],
+      ["HSETEX h KEEPTTL FNX FIELDS 1 f v", ["1"], "partial"],
+      // A field named like an option is not one.
+      ["HSETEX h FIELDS 1 FNX v", ["1"], "unknown"],
+      // 0: FNX or FXX was not met, and nothing was set.
+      ["HSETEX h FNX FIELDS 1 f v", ["0"], "failed"],
+      ["HSETEX h FXX EX 10 FIELDS 1 f v", ["0"], "failed"],
+      // HGETEX without an expiry option only reads; with one it sets or
+      // removes the deadline of the fields it found, which may be the one
+      // they had (or none). A deadline not after now deletes them.
+      ["HGETEX h FIELDS 1 f", [[Buffer.from("v")]], "failed"],
+      ["HGETEX h EX 10 FIELDS 1 f", [[Buffer.from("v")]], "unknown"],
+      [
+        "HGETEX h PXAT 1900000000000 FIELDS 1 f",
+        [[Buffer.from("v")]],
+        "unknown",
+      ],
+      ["HGETEX h PERSIST FIELDS 1 f", [[Buffer.from("v")]], "unknown"],
+      ["HGETEX h EXAT 0 FIELDS 1 f", [[Buffer.from("v")]], "partial"],
+      ["HGETEX h EXAT 0 FIELDS 1 f", [[null]], "failed"],
+      ["HGETEX h EX 10 FIELDS 2 f g", [[null, null]], "failed"],
+      ["HGETEX h PERSIST FIELDS 1 f", [[null]], "failed"],
+      ["HGETEX h FIELDS 1 PERSIST", [[Buffer.from("v")]], "failed"],
+      // Opaque commands: the reply does not say what they wrote.
+      ['EVAL "return 1" 0', ["1"], "unknown"],
+      ["FLUSHDB", [ok], "unknown"],
+      ["MODULE.CMD k", [ok], "unknown"],
+      // A no-op does not hide a change beside it, nor a possible write.
+      ["DEL missing; DEL k", ["0", "1"], "partial"],
+      ["DEL missing; SET k v", ["0", ok], "unknown"],
+    ] as const)("%s, replying %j, then a rejected command: %s", async (script, replies, status) => {
+      const { driver, sendCommand } = createDriver();
+      for (const reply of replies) sendCommand.mockResolvedValueOnce(reply);
+      sendCommand.mockRejectedValueOnce(wrongType());
+
+      const result = await driver.query(`${script}; LPUSH text x`);
+
+      expect(result.writeReport?.status).toBe(status);
+      expect(result.writeReport?.summary).toMatch(
+        status === "failed"
+          ? /Nothing took effect: the command wrote nothing before its error, and no earlier statement changed anything\./
+          : status === "partial"
+            ? /Earlier statements changed data, as their replies show\./
+            : /Earlier statements may have written: their replies do not show whether they changed data\./,
+      );
+    });
+
+    it.each([
+      ["DEL k", ["1"], "partial"],
+      ["SET k v NX", [ok], "partial"],
+      ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
+      // Without a confirmed change the lost reply leaves the outcome unknown.
+      ["DEL missing", ["0"], undefined],
+      ["SET k v", [ok], undefined],
+    ] as const)("%s, replying %j, then a lost connection: %s", async (script, replies, status) => {
+      const { driver, sendCommand } = createDriver();
+      for (const reply of replies) sendCommand.mockResolvedValueOnce(reply);
+      sendCommand.mockRejectedValueOnce(
+        new Error("Socket closed unexpectedly"),
+      );
+
+      const result = await driver.query(`${script}; LPUSH text x`);
+
+      expect(result.error).toMatch(
+        /the outcome of statement 2 of 2 is unknown/,
+      );
+      if (status === undefined) {
+        expect(result.writeReport).toBeUndefined();
+        return;
+      }
+      expect(result.writeReport).toMatchObject({
+        status,
+        statements: [{ statement: 2, status: "unknown" }],
+      });
+      expect(result.writeReport?.summary).toMatch(
+        /Earlier statements changed data, as their replies show\./,
+      );
+    });
+
+    it("keeps a confirmed change as partial when the script is cancelled", async () => {
+      // During a statement: its outcome is unknown.
+      {
+        const { driver, sendCommand } = createDriver();
+        const controller = new AbortController();
+        const client = { sendCommand, withAbortSignal: () => client };
+        Object.assign(driver, {
+          openClient: () => ({
+            client,
+            promise: Promise.resolve(client),
+            cancelled: false,
+            openingSettled: true,
+            abort: new AbortController(),
+          }),
+          cancelClientEntry: vi.fn(),
+        });
+        sendCommand.mockResolvedValueOnce("1").mockImplementationOnce(() => {
+          controller.abort(new Error("Query cancelled"));
+          return new Promise(() => undefined);
+        });
+        const result = await driver.query(
+          "DEL k; SET b 2; SET c 3",
+          undefined,
+          {
+            signal: controller.signal,
+          },
+        );
+        expect(result.writeReport).toMatchObject({
+          status: "partial",
+          statements: [{ statement: 2, status: "unknown" }],
+        });
+      }
+      // Between statements: nothing is uncertain.
+      {
+        const { driver, sendCommand } = createDriver();
+        sendCommand.mockImplementationOnce(async () => {
+          (driver as unknown as { epoch: number }).epoch++;
+          return "1";
+        });
+        const result = await driver.query("DEL k; SET b 2");
+        expect(result.writeReport).toMatchObject({ status: "partial" });
+        expect(result.writeReport?.statements).toBeUndefined();
+      }
+    });
+
+    it("reads the replies of a transaction's commands from its EXEC", async () => {
+      for (const [execReply, status] of [
+        [["0", null], "failed"],
+        [["1", null], "partial"],
+        // OK to SET … NX created the key.
+        [["0", ok], "partial"],
+        // An atomic command that failed wrote nothing.
+        [["0", wrongType()], "failed"],
+        // A reply without an element for a command does not say.
+        [["0"], "unknown"],
+      ] as const) {
+        const { driver, sendCommand } = createDriver();
+        sendCommand
+          .mockResolvedValueOnce(ok)
+          .mockResolvedValueOnce(Buffer.from("QUEUED"))
+          .mockResolvedValueOnce(Buffer.from("QUEUED"))
+          .mockResolvedValueOnce(execReply)
+          .mockRejectedValueOnce(wrongType());
+
+        const result = await driver.query(
+          "MULTI; DEL a; SET b v NX; EXEC; LPUSH text x",
+        );
+        expect(result.writeReport?.status, JSON.stringify(execReply)).toBe(
+          status,
+        );
+      }
+    });
+
+    it("decides a script that ran to its end by the commands that ran", async () => {
+      for (const [script, replies, status, sentence] of [
+        [
+          "DEL missing; MULTI; SET k v; DISCARD",
+          ["0", ok, Buffer.from("QUEUED"), ok],
+          "failed",
+          "No command that ran changed anything.",
+        ],
+        [
+          "DEL k; MULTI; SET k v; DISCARD",
+          ["1", ok, Buffer.from("QUEUED"), ok],
+          "partial",
+          "Commands that ran changed data, as their replies show.",
+        ],
+        [
+          "SET k v; MULTI; SET k w; DISCARD",
+          [ok, ok, Buffer.from("QUEUED"), ok],
+          "unknown",
+          "Commands that ran may have written: their replies do not show whether they changed data.",
+        ],
+        [
+          "MULTI; DEL a; INCR text; EXEC",
+          [
+            ok,
+            Buffer.from("QUEUED"),
+            Buffer.from("QUEUED"),
+            ["0", wrongType()],
+          ],
+          "failed",
+          "No command that ran changed anything.",
+        ],
+        [
+          "MULTI; DEL a; INCR text; EXEC",
+          [
+            ok,
+            Buffer.from("QUEUED"),
+            Buffer.from("QUEUED"),
+            ["1", wrongType()],
+          ],
+          "partial",
+          "Commands that ran changed data, as their replies show.",
+        ],
+      ] as const) {
+        const { driver, sendCommand } = createDriver();
+        for (const reply of replies) sendCommand.mockResolvedValueOnce(reply);
+
+        const result = await driver.query(script);
+
+        expect(result.writeReport?.status, script).toBe(status);
+        expect(result.writeReport?.summary, script).toContain(sentence);
+      }
+    });
   });
 
   it("reports queued commands as not applied when cancelled before EXEC", async () => {

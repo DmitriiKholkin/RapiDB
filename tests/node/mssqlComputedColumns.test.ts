@@ -6,7 +6,10 @@ function setDriverPoolQueryResult(
   driver: MSSQLDriver,
   recordset: unknown[],
 ): void {
-  const query = vi.fn().mockResolvedValue({ recordset });
+  // The table has no indexes; every other query gets the rows.
+  const query = vi.fn(async (sql: string) => ({
+    recordset: sql.includes("AS idx_name") ? [] : recordset,
+  }));
   const input = vi.fn().mockReturnThis();
   const request = vi.fn().mockReturnValue({ query, input });
   (

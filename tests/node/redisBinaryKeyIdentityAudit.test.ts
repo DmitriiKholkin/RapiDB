@@ -397,20 +397,14 @@ describe("Redis binary key identity: real node-redis transport", () => {
   it.each([
     "page",
     "value-sorted page",
-    "describeTable",
-    "describeColumns",
   ])("fails closed before reading values or exposing identities: %s", async (operation) => {
     const result =
       operation === "page"
         ? driver.readTablePage(pageRequest)
-        : operation === "value-sorted page"
-          ? driver.readTablePage({
-              ...pageRequest,
-              sort: { column: "value", direction: "asc" },
-            })
-          : operation === "describeTable"
-            ? driver.describeTable("db0", "", "audit")
-            : driver.describeColumns("db0", "", "audit");
+        : driver.readTablePage({
+            ...pageRequest,
+            sort: { column: "value", direction: "asc" },
+          });
     await expect(result).rejects.toThrow(binaryKeyError);
     expect(
       server.commands
@@ -419,6 +413,76 @@ describe("Redis binary key identity: real node-redis transport", () => {
           (command) => !["HELLO", "CLIENT", "SELECT", "SCAN"].includes(command),
         ),
     ).toEqual([]);
+  });
+
+  it.each([
+    "describeTable",
+    "describeColumns",
+  ])("samples only the valid keys and says it left binary ones out: %s", async (operation) => {
+    const columns =
+      operation === "describeTable"
+        ? await driver.describeTable("db0", "", "audit")
+        : await driver.describeColumns("db0", "", "audit");
+    expect(columns.map(({ name }) => name)).toEqual([
+      "key",
+      "value",
+      "ttl",
+      "type",
+    ]);
+    expect(columns).toHaveProperty("omittedBinaryKeys", true);
+    expect(
+      server.commands
+        .filter((args) => args[0].toString() !== "SCAN")
+        .some((args) => args.slice(1).some((arg) => arg.equals(binaryKey))),
+    ).toBe(false);
+  });
+
+  it("samples a filtered read's columns from the valid keys only", async () => {
+    const columns = await driver.describeFilterColumns(
+      "db0",
+      "",
+      "audit",
+      [
+        { column: "type", operator: "eq", value: "string" },
+        { column: "value", operator: "eq", value: "VALID" },
+      ],
+      false,
+    );
+    expect(columns?.find(({ name }) => name === "value")).toBeDefined();
+  });
+
+  it.each([
+    { label: "key order", sort: null, filters: [] },
+    {
+      label: "value order",
+      sort: { column: "value", direction: "asc" as const },
+      filters: [],
+    },
+    {
+      label: "a value filter",
+      sort: null,
+      filters: [{ column: "value", operator: "eq" as const, value: "VALID" }],
+    },
+  ])("reads the valid keys of an MCP page and says it left binary ones out ($label)", async ({
+    sort,
+    filters,
+  }) => {
+    const page = await driver.readTablePage({
+      ...pageRequest,
+      sort,
+      filters,
+      omitRowIdentity: true,
+    });
+    expect(page.rows).toEqual([
+      { key: "audit:�", value: "VALID", ttl: null, type: "string" },
+    ]);
+    expect(page.totalCount).toBe(1);
+    expect(page.omittedBinaryKeys).toBe(true);
+    expect(
+      server.commands
+        .filter((args) => args[0].toString() !== "SCAN")
+        .some((args) => args.slice(1).some((arg) => arg.equals(binaryKey))),
+    ).toBe(false);
   });
 
   it("validates later SCAN batches before any value read", async () => {

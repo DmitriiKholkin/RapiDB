@@ -1,3 +1,5 @@
+import { stringifyJsonKeepingNegativeZero } from "./jsonNegativeZero";
+
 const RAW_NUMERIC_TOKEN_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export function serializeArrayPreservingRawTokens(
@@ -23,10 +25,10 @@ export function serializeArrayPreservingRawTokens(
       continue;
     }
     if (typeof entry === "number" || typeof entry === "boolean") {
-      parts.push(JSON.stringify(entry));
+      parts.push(stringifyJsonKeepingNegativeZero(entry) as string);
       continue;
     }
-    parts.push(JSON.stringify(entry));
+    parts.push(stringifyJsonKeepingNegativeZero(entry) as string);
   }
   return `[${parts.join(",")}]`;
 }

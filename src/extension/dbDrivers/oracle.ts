@@ -35,6 +35,10 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { BoundedQueryRows, queryCollectionLimit } from "./boundedQueryRows";
+import {
+  interruptedAfterCommitFields,
+  interruptedAfterCommitReport,
+} from "./interruptedWriteReport";
 import { literalContainsPattern } from "./literalContains";
 import {
   getMetadataContext,
@@ -288,6 +292,88 @@ function hasUnprovenOracleDynamicSql(
       (next !== undefined && !ORACLE_DYNAMIC_SQL_LITERAL_END_RE.test(next.text))
     );
   });
+}
+// Work a script has done, as far as RapiDB can tell.
+type OracleScriptWork = "none" | "maybe" | "some";
+function moreOracleScriptWork(
+  a: OracleScriptWork,
+  b: OracleScriptWork,
+): OracleScriptWork {
+  return a === "some" || b === "some"
+    ? "some"
+    : a === "maybe" || b === "maybe"
+      ? "maybe"
+      : "none";
+}
+// Whether a DDL statement has IF EXISTS or IF NOT EXISTS (Oracle 23ai) in
+// its header, before the object's name and definition.
+function isOracleConditionalDdl(tokens: readonly SqlCapToken[]): boolean {
+  const words = tokens
+    .slice(0, 10)
+    .map((token) =>
+      token.kind === "word" && token.depth === 0
+        ? token.text.toUpperCase()
+        : "",
+    );
+  return words.some(
+    (word, index) =>
+      word === "IF" &&
+      (words[index + 1] === "EXISTS" ||
+        (words[index + 1] === "NOT" && words[index + 2] === "EXISTS")),
+  );
+}
+// Oracle commits the open transaction before it runs a DDL statement, but
+// after it parses it. Errors a DDL statement raises while it parses: the
+// work before it was not committed.
+const ORACLE_DDL_PARSE_ERRORS = new Set([
+  900, // invalid SQL statement
+  901, // invalid CREATE command
+  902, // invalid datatype
+  905, // missing keyword
+  906, // missing left parenthesis
+  907, // missing right parenthesis
+  911, // invalid character
+  922, // missing or invalid option
+  933, // SQL command not properly ended
+  936, // missing expression
+  940, // invalid ALTER command
+  950, // invalid DROP option
+  1735, // invalid ALTER TABLE option
+  3049, // SQL keyword is not syntactically valid here (23ai)
+  3050, // invalid identifier: a reserved word (23ai)
+]);
+// Errors a DDL statement raises while it runs: the work before it was
+// committed. Other errors (such as ORA-00904, raised both ways) leave it
+// unknown.
+const ORACLE_DDL_RUN_ERRORS = new Set([
+  942, // table or view does not exist
+  955, // name is already used by an existing object
+  1031, // insufficient privileges
+  1408, // such column list already indexed
+  1418, // specified index does not exist
+  1430, // column being added already exists in table
+  1442, // column to be modified to NOT NULL is already NOT NULL
+  1451, // column to be modified to NULL cannot be modified to NULL
+  1918, // user does not exist
+  2260, // table can have only one primary key
+  2261, // such unique or primary key already exists in the table
+  2264, // name already used by an existing constraint
+  2289, // sequence does not exist
+  2443, // cannot drop constraint - nonexistent constraint
+  4043, // object does not exist
+]);
+// The savepoint a SAVEPOINT or ROLLBACK … TO [SAVEPOINT] names, as Oracle
+// compares it.
+function oracleSavepointName(tokens: SqlCapToken[]): string | undefined {
+  const [first, second] = tokens;
+  const token =
+    first?.kind === "word" &&
+    first.text.toUpperCase() === "SAVEPOINT" &&
+    second !== undefined
+      ? second
+      : first;
+  if (token?.kind === "quoted") return token.text.slice(1, -1);
+  return token?.kind === "word" ? token.text.toUpperCase() : undefined;
 }
 function changesOracleSessionState(sql: string): boolean {
   if (ORACLE_SESSION_STATE_SQL_RE.test(sql)) return true;
@@ -3303,14 +3389,44 @@ export class OracleDriver extends BaseDBDriver {
     let dispatched = false;
     let statementCount = 0;
     let completedStatements = 0;
-    let pendingWork = false;
-    let committedWork = false;
-    let mayCommitIndependently = false;
-    // The last statement that committed (COMMIT, or DDL, which commits on its
-    // own), and whether the failing one may commit work of its own.
-    let lastCommitted = 0;
+    // Work done in the open transaction, and work committed so far: "maybe"
+    // where a PL/SQL block or procedure call ran, as its changes are unknown.
+    let pendingWork: OracleScriptWork = "none";
+    let committedWork: OracleScriptWork = "none";
+    const savepoints = new Map<string, OracleScriptWork>();
+    // The last statement that committed work known to be there (COMMIT, or
+    // DDL, which commits on its own), and whether a ROLLBACK undid work
+    // before it.
+    let lastCommit:
+      | {
+          number: number;
+          head: string;
+          afterRollback: boolean;
+          // A DDL statement that committed before it failed.
+          failed?: boolean;
+        }
+      | undefined;
+    // The last statement after it that committed only work a PL/SQL block
+    // or procedure call may have done.
+    let possibleCommit:
+      | { number: number; head: string; failed?: boolean }
+      | undefined;
+    // Whether the failing DDL statement may have committed the work before
+    // it: its error does not show whether it came before that commit.
+    let failingDdlMayHaveCommitted = false;
+    let rolledBackWork = false;
+    // Whether work may have committed on its own after the last commit.
+    let independentCommit = false;
+    // The last completed DDL statement with IF [NOT] EXISTS (Oracle 23ai),
+    // which succeeds alike whether it changed something or found nothing
+    // to do: its own work is only possible.
+    let conditionalDdl: { number: number; head: string } | undefined;
+    // Whether the failing statement may commit work of its own.
     let failingMayCommit = false;
+    let failingDdl = false;
     let failingHead: string | undefined;
+    // Set once every statement completed and RapiDB commits the script.
+    let closingCommit = false;
     let countedDml = false;
     // Whether the script controls a transaction of its own (SET TRANSACTION,
     // SAVEPOINT, COMMIT, ROLLBACK) and leaves it open: RapiDB commits it.
@@ -3343,25 +3459,34 @@ export class OracleDriver extends BaseDBDriver {
       statementCount = statements.length;
       for (const stmt of statements) {
         checkOracleQueryOperation(operation);
-        let head: string | undefined;
+        let tokens: SqlCapToken[] = [];
         try {
-          head = scanSqlForCap(stmt, "oracle")[0]?.text.toUpperCase();
+          tokens = scanSqlForCap(stmt, "oracle");
         } catch {
           // Unclassified text might do work outside our transaction.
         }
+        const head = tokens[0]?.text.toUpperCase();
+        // Session and transaction control statements (ALTER SESSION, SET
+        // ROLE, SET TRANSACTION, SET CONSTRAINT[S]) run no code of the
+        // script's and commit nothing.
+        const second = tokens[1]?.text.toUpperCase() ?? "";
+        const sessionControl =
+          (head === "ALTER" && second === "SESSION") ||
+          (head === "SET" && /^(ROLE|TRANSACTION|CONSTRAINTS?)$/.test(second));
         const ddl =
+          !sessionControl &&
           /^(CREATE|ALTER|DROP|TRUNCATE|RENAME|GRANT|REVOKE|COMMENT)$/.test(
             head ?? "",
           );
         failingHead = head;
+        failingDdl = operationContext?.ownSession === true && ddl;
         failingMayCommit =
           operationContext?.ownSession === true &&
           !ddl &&
+          !sessionControl &&
           !/^(SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|COMMIT|ROLLBACK|SAVEPOINT)$/.test(
             head ?? "",
           );
-        mayCommitIndependently ||=
-          operationContext?.ownSession === true && (ddl || failingMayCommit);
         const result = await this._execOne(
           conn,
           stmt,
@@ -3380,13 +3505,80 @@ export class OracleDriver extends BaseDBDriver {
           controlsTransactions ||=
             /^(SET|SAVEPOINT|COMMIT|ROLLBACK)$/.test(head ?? "") &&
             (head !== "SET" || /^\s*SET\s+TRANSACTION\b/i.test(stmt));
-          if (head === "ROLLBACK") pendingWork = false;
-          if (head === "COMMIT" || ddl) {
-            committedWork ||= pendingWork || ddl;
-            pendingWork = false;
-            lastCommitted = completedStatements;
+          if ((result.affectedRows ?? 0) > 0) pendingWork = "some";
+          if (failingMayCommit) {
+            // A block or procedure call can change data, and commit it. It
+            // can also commit or roll back the work pending before it: that
+            // work is now only possible, and so is the work before each
+            // savepoint (a commit or rollback ends them). Commits seen
+            // before it stay as they were.
+            rolledBackWork ||= pendingWork !== "none";
+            pendingWork = "maybe";
+            committedWork = moreOracleScriptWork(committedWork, "maybe");
+            savepoints.clear();
+            independentCommit = true;
           }
-          pendingWork ||= (result.affectedRows ?? 0) > 0;
+          if (head === "SAVEPOINT") {
+            const name = oracleSavepointName(tokens.slice(1));
+            if (name !== undefined) {
+              savepoints.delete(name);
+              savepoints.set(name, pendingWork);
+            }
+          }
+          if (head === "ROLLBACK") {
+            rolledBackWork ||= pendingWork !== "none";
+            const to = tokens.findIndex(
+              (token, index) => index > 0 && token.text.toUpperCase() === "TO",
+            );
+            const name =
+              to < 0 ? undefined : oracleSavepointName(tokens.slice(to + 1));
+            if (to < 0) {
+              pendingWork = "none";
+              savepoints.clear();
+            } else {
+              // Work done before the savepoint stays in the transaction.
+              const kept =
+                name === undefined ? undefined : savepoints.get(name);
+              pendingWork = kept ?? (pendingWork === "none" ? "none" : "maybe");
+              const names = [...savepoints.keys()];
+              for (const later of names.slice(names.indexOf(name ?? "") + 1))
+                savepoints.delete(later);
+            }
+          }
+          if (head === "COMMIT" || ddl) {
+            // What this commit contributed: a COMMIT with nothing pending
+            // committed nothing, and is not named as the last commit; one
+            // that committed only what a block may have done is named as
+            // one that may have committed. A conditional DDL statement
+            // commits what is pending, and may have done nothing itself.
+            const conditional = ddl && isOracleConditionalDdl(tokens);
+            const contributed = ddl && !conditional ? "some" : pendingWork;
+            if (conditional) {
+              committedWork = moreOracleScriptWork(committedWork, "maybe");
+              conditionalDdl = {
+                number: completedStatements,
+                head: head ?? "",
+              };
+            }
+            committedWork = moreOracleScriptWork(committedWork, contributed);
+            pendingWork = "none";
+            savepoints.clear();
+            if (contributed === "some") {
+              lastCommit = {
+                number: completedStatements,
+                head: head ?? "",
+                afterRollback: rolledBackWork,
+              };
+              possibleCommit = undefined;
+              independentCommit = false;
+            } else if (contributed === "maybe") {
+              possibleCommit = {
+                number: completedStatements,
+                head: head ?? "",
+              };
+              independentCommit = false;
+            }
+          }
         }
         countedDml ||=
           result.affectedRows !== undefined &&
@@ -3399,11 +3591,18 @@ export class OracleDriver extends BaseDBDriver {
       }
       checkOracleQueryOperation(operation);
       if (read) await conn.rollback();
-      else await conn.commit();
+      else {
+        // What fails now is RapiDB's commit, not a statement of the script.
+        closingCommit = true;
+        failingHead = undefined;
+        failingDdl = false;
+        failingMayCommit = false;
+        await conn.commit();
+      }
       const committedOpenTransaction =
         operationContext?.ownSession === true &&
         controlsTransactions &&
-        pendingWork;
+        pendingWork === "some";
       return {
         ...(committedOpenTransaction
           ? {
@@ -3428,7 +3627,10 @@ export class OracleDriver extends BaseDBDriver {
           ? { truncated: true }
           : {}),
         ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
-        ...(resultSets.length === 0 && (totalAffected > 0 || countedDml)
+        // A write reports the rows its DML counted, also beside result sets.
+        ...((resultSets.length === 0 ||
+          operationContext?.ownSession === true) &&
+        (totalAffected > 0 || countedDml)
           ? { affectedRows: totalAffected }
           : {}),
       };
@@ -3438,28 +3640,121 @@ export class OracleDriver extends BaseDBDriver {
       await conn?.rollback().catch((rollbackFailure: unknown) => {
         rollbackError = rollbackFailure;
       });
-      if (signal?.aborted) throw signal.reason;
       const answered =
         operationContext?.ownSession === true &&
-        completedStatements < statementCount &&
+        (completedStatements < statementCount || closingCommit) &&
         !operation.cancelled &&
         rollbackError === undefined &&
         isServerReportedQueryError(error);
-      // ORA-06550: the PL/SQL block did not compile, so none of it ran.
+      // ORA-06550: the PL/SQL block did not compile, so none of it ran. Not
+      // where the error stack has a frame of running PL/SQL (ORA-06512, "at
+      // line …"): then it is the compile error of dynamic PL/SQL the block
+      // ran (EXECUTE IMMEDIATE), after work it may have committed.
       const compileError =
-        (error as { errorNum?: unknown } | null)?.errorNum === 6550;
+        (error as { errorNum?: unknown } | null)?.errorNum === 6550 &&
+        !/^ORA-06512:/m.test(
+          String((error as { message?: unknown } | null)?.message ?? ""),
+        );
       // A block or procedure call that failed can have committed work of
       // its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE,
       // autonomous transactions): RapiDB rolled back only what it left.
       const blockMayHaveCommitted = failingMayCommit && !compileError;
+      if (failingDdl) {
+        // Oracle commits the work before a DDL statement once it has parsed
+        // it, also when the statement then fails.
+        const errorNum = (error as { errorNum?: unknown } | null)?.errorNum;
+        if (
+          ORACLE_DDL_RUN_ERRORS.has(errorNum as number) &&
+          pendingWork !== "none"
+        ) {
+          // With nothing pending this commit committed nothing: the last
+          // commit stays the one before it.
+          committedWork = moreOracleScriptWork(committedWork, pendingWork);
+          const commit = {
+            number: completedStatements + 1,
+            head: failingHead ?? "",
+            failed: true,
+          };
+          if (pendingWork === "some") {
+            lastCommit = { ...commit, afterRollback: rolledBackWork };
+            possibleCommit = undefined;
+          } else {
+            possibleCommit = commit;
+          }
+          pendingWork = "none";
+          independentCommit = false;
+        } else if (
+          !ORACLE_DDL_PARSE_ERRORS.has(errorNum as number) &&
+          pendingWork !== "none"
+        ) {
+          committedWork = moreOracleScriptWork(committedWork, "maybe");
+          failingDdlMayHaveCommitted = true;
+        }
+      }
       if (answered && (completedStatements > 0 || blockMayHaveCommitted)) {
+        // Only work a statement reported counts as committed: what a PL/SQL
+        // block or procedure call did, the failing one included, is not
+        // known (a block that raised rolled back its own work, unless it
+        // committed it).
         const status =
-          committedWork || blockMayHaveCommitted
+          committedWork === "some"
             ? "partial"
-            : mayCommitIndependently
+            : committedWork === "maybe" || blockMayHaveCommitted
               ? "unknown"
               : "failed";
         const failed = `statement ${completedStatements + 1}${failingHead ? ` (${failingHead})` : ""}`;
+        // A COMMIT that failed (a deferred constraint violated: ORA-02091)
+        // committed nothing; Oracle, or RapiDB after it, rolled back what
+        // it was to commit.
+        const commitFailed = closingCommit || failingHead === "COMMIT";
+        const committed =
+          lastCommit !== undefined
+            ? `${
+                lastCommit.failed
+                  ? `Oracle committed the work before statement ${lastCommit.number} (${lastCommit.head}) as it began to run that DDL statement, which then failed`
+                  : `Statement ${lastCommit.number} (${lastCommit.head}) was the last to commit${
+                      lastCommit.head === "COMMIT"
+                        ? ""
+                        : " (DDL commits on its own)"
+                    }`
+              }: the work committed up to it stays${
+                lastCommit.afterRollback
+                  ? ", except work that a ROLLBACK in the script undid first"
+                  : ""
+              }.${
+                lastCommit.failed || possibleCommit
+                  ? ""
+                  : commitFailed
+                    ? ` The failed COMMIT committed nothing: the work after statement ${lastCommit.number} was rolled back.`
+                    : " RapiDB rolled back the uncommitted work after it."
+              }`
+            : undefined;
+        const possible = possibleCommit
+          ? `Statement ${possibleCommit.number} (${possibleCommit.head}) may ${committed ? "also " : ""}have committed work of the PL/SQL blocks or procedure calls before it${
+              possibleCommit.failed
+                ? " (Oracle commits before it runs a DDL statement, also one that then fails)"
+                : ""
+            }; RapiDB cannot tell what they changed, and any such work stays.${
+              possibleCommit.failed
+                ? ""
+                : " RapiDB rolled back the uncommitted work after it."
+            }`
+          : undefined;
+        const independent = independentCommit
+          ? committed || possible
+            ? "Work that committed independently after it may also have taken effect."
+            : "Work that committed independently may have taken effect."
+          : undefined;
+        const ddlCommit = failingDdlMayHaveCommitted
+          ? `Oracle commits the work before a DDL statement once it has parsed it, and the error of statement ${completedStatements + 1} does not show whether it came before or after that commit: the uncommitted work before it may have been committed.`
+          : undefined;
+        const conditional =
+          conditionalDdl && committedWork !== "some"
+            ? `Statement ${conditionalDdl.number} (${conditionalDdl.head}) has IF [NOT] EXISTS: Oracle answers it alike whether it changed the schema or found nothing to do, so RapiDB cannot tell whether it changed anything; any such change stays.`
+            : undefined;
+        const note = [committed, possible, independent, ddlCommit, conditional]
+          .filter(Boolean)
+          .join(" ");
         return withReportedQueryError(
           {
             columns: [],
@@ -3468,23 +3763,29 @@ export class OracleDriver extends BaseDBDriver {
             executionTimeMs: Date.now() - start,
             error: normalizeUnknownError(error, this.config).message,
             serverReportedError: true,
-            failedStatement: {
-              number: completedStatements + 1,
-              of: statementCount,
-            },
+            // RapiDB's closing commit is no statement of the script.
+            ...(closingCommit
+              ? {}
+              : {
+                  failedStatement: {
+                    number: completedStatements + 1,
+                    of: statementCount,
+                  },
+                }),
             writeReport: {
               status,
-              summary: `Oracle stopped after ${completedStatements} of ${statementCount} statements completed: ${failed} failed. ${
-                committedWork
-                  ? `Statements 1–${lastCommitted} were committed (by COMMIT, or by DDL, which commits on its own); RapiDB rolled back the uncommitted work after them.`
-                  : mayCommitIndependently && !blockMayHaveCommitted
-                    ? "Work that committed independently may have taken effect."
-                    : blockMayHaveCommitted
-                      ? ""
-                      : "Oracle rolled back the transaction."
+              summary: `${
+                closingCommit
+                  ? `Oracle completed ${statementCount === 1 ? "the statement" : `all ${statementCount} statements`}, but RapiDB's closing COMMIT failed.`
+                  : `Oracle stopped after ${completedStatements} of ${statementCount} statements completed: ${failed} failed.`
+              } ${
+                note ||
+                (blockMayHaveCommitted
+                  ? ""
+                  : "Oracle rolled back the transaction.")
               }${
                 blockMayHaveCommitted
-                  ? `${committedWork ? " " : ""}The failing PL/SQL block or procedure call may have committed work of its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE, autonomous transactions); that work stays. RapiDB rolled back the rest.`
+                  ? `${note ? " " : ""}The failing PL/SQL block or procedure call may have committed work of its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE, autonomous transactions); that work stays. RapiDB rolled back the rest.`
                   : ""
               }`,
               counts: { completedStatements },
@@ -3493,6 +3794,54 @@ export class OracleDriver extends BaseDBDriver {
           error,
         );
       }
+      if (
+        !answered &&
+        operationContext?.ownSession === true &&
+        committedWork === "some" &&
+        (!isServerReportedQueryError(error) ||
+          operation.cancelled ||
+          rollbackError !== undefined)
+      ) {
+        // The session was lost or the call cancelled after a commit Oracle
+        // confirmed: that work stays whatever became of the rest.
+        const closing = completedStatements >= statementCount;
+        const firstResultSet = resultSets[0];
+        return {
+          columns: firstResultSet?.columns ?? [],
+          columnMeta: firstResultSet?.columnMeta ?? [],
+          rows: firstResultSet?.rows ?? [],
+          rowCount: resultSets.reduce(
+            (total, resultSet) => total + resultSet.rowCount,
+            0,
+          ),
+          executionTimeMs: Date.now() - start,
+          ...(resultSets.length > 0 ? { resultSets } : {}),
+          ...(resultSets.some((resultSet) => resultSet.truncated)
+            ? { truncated: true }
+            : {}),
+          ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+          error: normalizeUnknownError(error, this.config).message,
+          ...interruptedAfterCommitFields(
+            interruptedAfterCommitReport({
+              engine: "Oracle",
+              unit: "statement",
+              completed: completedStatements,
+              total: statementCount,
+              ...(closing ? { interrupted: "RapiDB's closing COMMIT" } : {}),
+              committed: lastCommit
+                ? `Statement ${lastCommit.number} (${lastCommit.head}) committed the work before it${lastCommit.head === "COMMIT" ? "" : " (DDL commits on its own)"}, and that work stays${lastCommit.afterRollback ? ", except work that a ROLLBACK in the script undid first" : ""}.`
+                : "Oracle confirmed a commit of earlier work, which stays.",
+            }),
+            closing
+              ? undefined
+              : { number: completedStatements + 1, of: statementCount },
+          ),
+        };
+      }
+      // An abort of the caller's signal (abort() set operation.cancelled, so
+      // nothing above took the error as Oracle's answer) after no confirmed
+      // commit: the caller gets its reason.
+      if (signal?.aborted) throw signal.reason;
       if (
         completedStatements === 0 &&
         rollbackError === undefined &&
@@ -5436,24 +5785,41 @@ END;`,
     ) {
       const bind = `:${paramIndex}`;
       const typeName = oracleTypeName(column.nativeType);
+      const coerced = this.coerceInputValue(val, column);
+      if (Buffer.isBuffer(coerced) && coerced.length === 0) {
+        // An empty bind is NULL in Oracle. An empty BLOB is not NULL; an
+        // empty RAW is stored as NULL, so no RAW value is empty.
+        return {
+          sql:
+            typeName === "BLOB"
+              ? `DBMS_LOB.GETLENGTH(${col}) ${operator === "neq" ? ">" : "="} 0`
+              : operator === "neq"
+                ? `${col} IS NOT NULL`
+                : "1 = 0",
+          params: [],
+        };
+      }
       if (typeName === "BLOB") {
+        // SQL TO_BLOB converts a RAW bind; a value too long for RAW is
+        // already bound as a BLOB and is compared as it is. NVL only gives
+        // the bind a BLOB type when the query is described without binds
+        // (a bare bind is ambiguous to DBMS_LOB.COMPARE); it is never NULL.
+        const param = oracleBindValue(coerced, column.nativeType);
+        const operand = isOracleTypedBind(param)
+          ? `NVL(${bind}, EMPTY_BLOB())`
+          : `TO_BLOB(${bind})`;
         return {
           sql:
             operator === "neq"
-              ? `(${col} IS NOT NULL AND NVL(DBMS_LOB.COMPARE(${col}, ${bind}), 1) != 0)`
-              : `NVL(DBMS_LOB.COMPARE(${col}, ${bind}), 1) = 0`,
-          params: [
-            oracleBindValue(
-              this.coerceInputValue(val, column),
-              column.nativeType,
-            ),
-          ],
+              ? `(${col} IS NOT NULL AND NVL(DBMS_LOB.COMPARE(${col}, ${operand}), 1) != 0)`
+              : `NVL(DBMS_LOB.COMPARE(${col}, ${operand}), 1) = 0`,
+          params: [param],
         };
       }
       const sqlOp = operator === "neq" ? "!=" : "=";
       return {
         sql: `${col} ${sqlOp} ${bind}`,
-        params: [this.coerceInputValue(val, column)],
+        params: [coerced],
       };
     }
     if (column.category === "spatial" && typeof val === "string") {

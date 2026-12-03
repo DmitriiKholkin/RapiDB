@@ -2,7 +2,10 @@ import { createServer } from "node:http";
 import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
-import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticsearchSerializer";
+import {
+  ElasticsearchSerializer,
+  stringifyElasticsearchJson,
+} from "../../src/extension/dbDrivers/elasticsearchSerializer";
 import { isServerReportedQueryError } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import {
@@ -136,7 +139,7 @@ describe("ES-1: large decimal floats that round-trip losslessly", () => {
 describe("ES-3: server-generated metadata numbers", () => {
   const serializer = new ElasticsearchSerializer();
 
-  it("keeps lossy sort and aggregation values as exact strings", () => {
+  it("keeps lossy sort values as exact numbers and aggregation values as exact strings", () => {
     type Hit = { _id?: string; _source?: unknown; sort: unknown[] };
     const parsed = serializer.deserialize<{
       hits: { hits: Hit[] };
@@ -148,11 +151,10 @@ describe("ES-3: server-generated metadata numbers", () => {
     }>(
       '{"hits":{"hits":[{"_id":"a","_source":{"sort":1},"sort":[9223372036854775807,"x",1.5]}]},"aggregations":{"max_price":{"value":9.223372036854776E18},"sum":{"value":0.1},"top":{"hits":{"hits":[{"sort":[-9223372036854775808]}]}}}}',
     );
-    expect(parsed.hits.hits[0]).toEqual({
-      _id: "a",
-      _source: { sort: 1 },
-      sort: ["9223372036854775807", "x", 1.5],
-    });
+    // search_after takes them back as the same numbers.
+    expect(stringifyElasticsearchJson(parsed.hits.hits[0])).toBe(
+      '{"_id":"a","_source":{"sort":1},"sort":[9223372036854775807,"x",1.5]}',
+    );
     expect(parsed.aggregations.max_price.value).toBe("9.223372036854776E18");
     expect(parsed.aggregations.sum.value).toBe(0.1);
     expect(parsed.aggregations.top.hits.hits[0].sort).toEqual([
@@ -160,7 +162,7 @@ describe("ES-3: server-generated metadata numbers", () => {
     ]);
   });
 
-  it("keeps lossy inner_hits sort values as exact strings", () => {
+  it("keeps lossy inner_hits sort values as exact numbers", () => {
     const parsed = serializer.deserialize<{
       hits: {
         hits: Array<{
@@ -170,25 +172,52 @@ describe("ES-3: server-generated metadata numbers", () => {
     }>(
       '{"hits":{"hits":[{"_id":"a","inner_hits":{"c":{"hits":{"hits":[{"sort":[9223372036854775807]}]}}}}]}}',
     );
-    expect(parsed.hits.hits[0].inner_hits.c.hits.hits[0].sort).toEqual([
-      "9223372036854775807",
-    ]);
+    expect(
+      stringifyElasticsearchJson(
+        parsed.hits.hits[0].inner_hits.c.hits.hits[0].sort,
+      ),
+    ).toBe("[9223372036854775807]");
   });
 
   it.each([
     '{"hits":{"hits":[{"_source":{"sort":[9007199254740993]}}]}}',
     '{"hits":{"hits":[{"_source":{"aggregations":9007199254740993}}]}}',
     '{"aggregations":{"top":{"hits":{"hits":[{"_source":{"v":9007199254740993}}]}}}}',
-    '{"hits":{"hits":[{"_seq_no":9007199254740993,"sort":[1]}]}}',
     '{"hits":{"hits":[{"fields":{"v":[9007199254740993]}}]}}',
-    '{"sort":[{"\\u005fsource":{"v":9007199254740993}}]}',
+    '{"sort":[{"_source":{"v":9007199254740993}}]}',
     '{"hits":{"hits":[{"fields":{"sort":[9007199254740993]}}]}}',
     '{"hits":{"hits":[{"fields":{"aggregations":[9007199254740993]}}]}}',
+    '{"aggregations":{"top":{"hits":{"hits":[{"_source":{"sort":[9007199254740993]}}]}}}}',
+  ])("keeps document data exactly as numbers, not strings: %s", (json) => {
+    expect(stringifyElasticsearchJson(serializer.deserialize(json))).toBe(json);
+  });
+
+  it("keeps hit concurrency tokens beyond 2^53 as exact strings", () => {
+    expect(
+      serializer.deserialize(
+        '{"hits":{"hits":[{"_version":9007199254740993,"_seq_no":9007199254740993,"_primary_term":9007199254740993,"sort":[1]}]}}',
+      ),
+    ).toEqual({
+      hits: {
+        hits: [
+          {
+            _version: "9007199254740993",
+            _seq_no: "9007199254740993",
+            _primary_term: "9007199254740993",
+            sort: [1],
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([
+    '{"_seq_no":9007199254740993,"_source":{}}',
     '{"sort":[9007199254740993]}',
     '{"hits":{"sort":[9007199254740993]}}',
     '{"hits":{"hits":[{"inner_hits":{"x":{"aggregations":{"v":9007199254740993}}}}]}}',
-    '{"aggregations":{"top":{"hits":{"hits":[{"_source":{"sort":[9007199254740993]}}]}}}}',
-  ])("stays strict for document data and other metadata: %s", (json) => {
+    '{"hits":{"fields":{"v":9007199254740993}}}',
+  ])("stays strict for other metadata: %s", (json) => {
     expect(() => serializer.deserialize(json)).toThrow(/numeric precision/i);
   });
 
@@ -205,7 +234,7 @@ describe("ES-3: server-generated metadata numbers", () => {
         "hits",
       ]);
       expect(plainRows(result.resultSets?.[1] ?? result)).toEqual([
-        { _id: "a", _source: '{"price":1}' },
+        { _id: "a", _source: '{"price":1}', sort: "[9223372036854775807]" },
       ]);
       expect(JSON.stringify(plainRows(result))).toContain(
         "9.223372036854776E18",
@@ -286,17 +315,16 @@ describe("ES-4: search hits with fields and highlight", () => {
       const result = await f.driver.query(
         'POST /records/_search\n{"_source":false,"fields":["a","b.c"],"highlight":{"fields":{"title":{}}}}',
       );
-      expect(result.columns).toEqual(["_id", "_source", "fields", "highlight"]);
+      // "_source": false: Elasticsearch sent none, and none is made up.
+      expect(result.columns).toEqual(["_id", "fields", "highlight"]);
       expect(plainRows(result)).toEqual([
         {
           _id: "a",
-          _source: "{}",
           fields: '{"a":[1],"b.c":["x"]}',
           highlight: '{"title":["<em>x</em>"]}',
         },
         {
           _id: "b",
-          _source: "{}",
           fields: '{"a":[2]}',
           highlight: undefined,
         },

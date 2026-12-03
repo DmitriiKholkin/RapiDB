@@ -14,16 +14,17 @@ function harness() {
     find: vi.fn(() => cursor),
     deleteMany: vi.fn(async () => ({ deletedCount: 1 })),
   };
-  const createCollection = vi.fn(async () => ({}));
+  // createCollection and createView run one raw create command.
+  const command = vi.fn(async () => ({ ok: 1 }));
   const driver = new MongoDBDriver({
     id: "cursor-safety",
     name: "audit",
     type: "mongodb",
   });
   Object.assign(driver, {
-    requireDb: () => ({ collection: () => collection, createCollection }),
+    requireDb: () => ({ collection: () => collection, command }),
   });
-  return { driver, collection, cursor, createCollection };
+  return { driver, collection, cursor, command };
 }
 
 describe("MongoDB cursor modifiers cannot silently change execution semantics", () => {
@@ -103,7 +104,7 @@ describe("MongoDB view definitions must not silently lose their filter", () => {
   ])("rejects invalid view pipelines before any request: %s", async (query) => {
     const h = harness();
     await expect(h.driver.query(query)).rejects.toThrow(/pipeline array/i);
-    expect(h.createCollection).not.toHaveBeenCalled();
+    expect(h.command).not.toHaveBeenCalled();
   });
 
   it("validates a later view definition before an earlier destructive operation", async () => {
@@ -114,7 +115,7 @@ describe("MongoDB view definitions must not silently lose their filter", () => {
       ),
     ).rejects.toThrow(/pipeline array/i);
     expect(h.collection.deleteMany).not.toHaveBeenCalled();
-    expect(h.createCollection).not.toHaveBeenCalled();
+    expect(h.command).not.toHaveBeenCalled();
   });
 
   it("retains explicit empty and filtered view pipelines", async () => {
@@ -123,14 +124,20 @@ describe("MongoDB view definitions must not silently lose their filter", () => {
     await h.driver.query(
       'db.createView("public_items", "items", [{$match:{public:true}}])',
     );
-    expect(h.createCollection).toHaveBeenNthCalledWith(1, "all_items", {
-      viewOn: "items",
-      pipeline: [],
-    });
-    expect(h.createCollection).toHaveBeenNthCalledWith(2, "public_items", {
-      viewOn: "items",
-      pipeline: [{ $match: { public: true } }],
-    });
+    expect(h.command).toHaveBeenNthCalledWith(
+      1,
+      { create: "all_items", viewOn: "items", pipeline: [] },
+      expect.anything(),
+    );
+    expect(h.command).toHaveBeenNthCalledWith(
+      2,
+      {
+        create: "public_items",
+        viewOn: "items",
+        pipeline: [{ $match: { public: true } }],
+      },
+      expect.anything(),
+    );
   });
 
   it.each([
@@ -143,7 +150,7 @@ describe("MongoDB view definitions must not silently lose their filter", () => {
   ])("rejects ambiguous view definitions: %s", async (query) => {
     const h = harness();
     await expect(h.driver.query(query)).rejects.toThrow(/createView/);
-    expect(h.createCollection).not.toHaveBeenCalled();
+    expect(h.command).not.toHaveBeenCalled();
   });
 });
 

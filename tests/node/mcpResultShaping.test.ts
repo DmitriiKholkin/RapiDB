@@ -397,4 +397,23 @@ describe("MCP result shaping", () => {
     ).toThrow(McpResponseTooLargeError);
     expect(encodeResponse({ ok: true }, limits)).toBe('{"ok":true}');
   });
+
+  it("keeps the sign of a negative zero, in a cell and inside a JSON value", () => {
+    const roomy = { cellChars: 500, responseBytes: 8 * 1024 };
+    const shaped = shapeRows(
+      [[-0, 0, { a: -0, b: [0, -0] }, "-0"]],
+      roomy,
+      new McpByteBudget(roomy),
+    );
+    const text = encodeResponse({ rows: shaped.rows }, roomy);
+    expect(text).toBe('{"rows":[[-0.0,0,{"a":-0.0,"b":[0,-0.0]},"-0"]]}');
+    const parsed = JSON.parse(text) as { rows: unknown[][] };
+    expect(Object.is(parsed.rows[0][0], -0)).toBe(true);
+    expect(jsonByteLength(-0)).toBe(4);
+    expect(jsonByteLength({ a: -0 })).toBe(Buffer.byteLength('{"a":-0.0}'));
+    expect(shapeCell({ a: -0 }, { cellChars: 8 })).toBe(
+      '{"a":-0.…[truncated: 10 UTF-16 code units in total]',
+    );
+    expect(sliceCell({ a: -0 }, 5, roomy)).toMatchObject({ part: "-0.0}" });
+  });
 });

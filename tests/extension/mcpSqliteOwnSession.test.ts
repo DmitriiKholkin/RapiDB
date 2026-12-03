@@ -293,8 +293,8 @@ describe("MCP's own SQLite process", () => {
       query: "PRAGMA database_list",
     });
 
-    // A script fails as a whole on SQLite, without the first statement's
-    // result: the fixed text of a script that stopped part-way, not SQLite's.
+    // A script that stopped part-way keeps the first statement's result and
+    // names the one that failed, without SQLite's text.
     const script = await tools.runQuery({
       connectionId: connection.id,
       query: "SELECT 1 AS one; SELECT * FROM password_letmein_missing_table",
@@ -304,10 +304,13 @@ describe("MCP's own SQLite process", () => {
     expect(String(data(syntax).error)).toContain("syntax error");
     expect(path.isError).toBe(true);
     expect(script.isError).toBe(true);
-    expect(data(script)).toEqual({
+    expect(data(script)).toMatchObject({
+      columns: ["one"],
+      rows: [[1]],
       error:
-        "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.",
+        "The script stopped part-way: statement 2 of 2 failed; the 1 result set(s) shown came before the error. The error of a statement inside a script is not returned; run that statement alone to see it.",
     });
+    expect(script.text).not.toMatch(/letmein|no such/);
     for (const outcome of [missing, syntax, path, script]) {
       expect(outcome.text).not.toContain(directory);
       expect(outcome.text).not.toContain("notes.db");

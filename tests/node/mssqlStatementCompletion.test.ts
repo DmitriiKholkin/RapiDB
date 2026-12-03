@@ -122,17 +122,21 @@ it.each([
     count: 2,
     prefix: "",
     prior: "2 rows affected",
+    status: "partial",
   },
   {
     label: "with NOCOUNT",
     count: undefined,
     prefix: "SET NOCOUNT ON; ",
     prior: "affected row count unavailable",
+    // Without a count, the INSERT is only possible work.
+    status: "unknown",
   },
 ])("attributes completed inserts $label to the prior GO batch", async ({
   count,
   prefix,
   prior,
+  status,
 }) => {
   const [first, failing, next] = Array.from(
     { length: 3 },
@@ -173,7 +177,7 @@ it.each([
   expect
     .soft(result.writeReport?.summary)
     .toContain(`Prior batch 1 completed: ${prior}.`);
-  expect(result.writeReport?.status).toBe("partial");
+  expect(result.writeReport?.status).toBe(status);
   expect(result.writeReport?.summary).toContain("submitted batch 2 of 3");
   expect(result.writeReport?.summary).not.toContain(
     "after the error within that batch",

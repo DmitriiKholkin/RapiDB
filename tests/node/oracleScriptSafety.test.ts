@@ -371,3 +371,42 @@ describe("Oracle dynamic SQL session-state detection", () => {
     expect(connection.close).toHaveBeenCalledWith();
   });
 });
+
+describe("Oracle write outcome after a PL/SQL block", () => {
+  const failure = Object.assign(new Error("ORA-00904: invalid identifier"), {
+    code: "ORA-00904",
+    errorNum: 904,
+  });
+  const run = async (sql: string) => {
+    const { driver } = oracleHarness((statement) => {
+      if (/^INSERT/i.test(statement)) return { rowsAffected: 1 };
+      if (/nope/i.test(statement)) throw failure;
+      return {};
+    });
+    return driver.query(sql, undefined, { ownSession: true });
+  };
+
+  // The block can roll back (or commit) the work before it: the COMMIT
+  // after it may have committed nothing.
+  it("does not report partial when a COMMIT follows a block after the work", async () => {
+    const result = await run(
+      "INSERT INTO t VALUES (1);\nBEGIN ROLLBACK; END;\n/\nCOMMIT;\nSELECT nope FROM t",
+    );
+    expect(result.writeReport?.status).toBe("unknown");
+    expect(result.writeReport?.summary).not.toMatch(/was the last to commit/);
+  });
+
+  it("does not trust a savepoint taken before a block", async () => {
+    const result = await run(
+      "INSERT INTO t VALUES (1);\nSAVEPOINT a;\nBEGIN COMMIT; END;\n/\nROLLBACK TO a;\nCOMMIT;\nSELECT nope FROM t",
+    );
+    expect(result.writeReport?.status).toBe("unknown");
+  });
+
+  it("still reports partial for work a COMMIT after the block committed", async () => {
+    const result = await run(
+      "BEGIN NULL; END;\n/\nINSERT INTO t VALUES (1);\nCOMMIT;\nSELECT nope FROM t",
+    );
+    expect(result.writeReport?.status).toBe("partial");
+  });
+});

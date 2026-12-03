@@ -222,13 +222,34 @@ describe("SQLite decimal filter bindings", () => {
     "1e+ 2",
     "1 OR 1=1",
     "1); DROP TABLE items; --",
-    "",
-  ])("rejects invalid decimal %j in normalization and direct builders", (value) => {
+  ])("binds decimal text %j that is not a number as stored text, and refuses it in ranges", (value) => {
+    // NUMERIC affinity keeps such text as text (final QA finding 9).
+    for (const [operator, sqlOp] of [
+      ["eq", "="],
+      ["neq", "!="],
+    ] as const) {
+      expect(
+        sqliteDriver.normalizeFilterValue(sqliteDecimalColumn, operator, value),
+      ).toBe(value.trim());
+      expect(
+        sqliteDriver.buildFilterCondition(
+          sqliteDecimalColumn,
+          operator,
+          value,
+          1,
+        ),
+      ).toEqual({ sql: `"amount" ${sqlOp} ?`, params: [value.trim()] });
+    }
+    expect(
+      sqliteDriver.buildFilterCondition(
+        sqliteDecimalColumn,
+        "in",
+        `1, ${value}`,
+        1,
+      ),
+    ).toEqual({ sql: '"amount" IN (?, ?)', params: ["1", value.trim()] });
     const inputs: [FilterOperator, string | [string, string]][] = [
-      ["eq", value],
-      ["neq", value],
       ["gt", value],
-      ["in", `1, ${value || "NaN"}`],
       ["between", ["1", value]],
     ];
     for (const [operator, input] of inputs) {
@@ -242,6 +263,19 @@ describe("SQLite decimal filter bindings", () => {
           input,
           1,
         ),
+      ).toThrow(/RapiDB Filter/);
+    }
+  });
+
+  it("still refuses an empty decimal operand", () => {
+    for (const [operator, input] of [
+      ["eq", ""],
+      ["neq", " "],
+      ["gt", ""],
+      ["between", ["1", ""]],
+    ] as [FilterOperator, string | [string, string]][]) {
+      expect(() =>
+        sqliteDriver.normalizeFilterValue(sqliteDecimalColumn, operator, input),
       ).toThrow(/RapiDB Filter/);
     }
   });

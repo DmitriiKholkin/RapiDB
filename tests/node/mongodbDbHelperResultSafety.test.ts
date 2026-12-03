@@ -334,14 +334,22 @@ describe("MongoDB DB helper results fail closed before every SDK call", () => {
       {},
       { authorizedCollections: true, nameOnly: true },
     );
-    expect(h.db.createCollection).toHaveBeenNthCalledWith(1, "copy", {
-      capped: true,
-      size: 100,
-    });
-    expect(h.db.createCollection).toHaveBeenNthCalledWith(2, "active", {
-      viewOn: "users",
-      pipeline: [{ $match: { active: true } }],
-    });
+    // Each runs one create command, with its options as written.
+    expect(h.db.createCollection).not.toHaveBeenCalled();
+    expect(h.db.command).toHaveBeenNthCalledWith(
+      1,
+      { create: "copy", capped: true, size: 100 },
+      expect.anything(),
+    );
+    expect(h.db.command).toHaveBeenNthCalledWith(
+      2,
+      {
+        create: "active",
+        viewOn: "users",
+        pipeline: [{ $match: { active: true } }],
+      },
+      expect.anything(),
+    );
     expect(
       h.calls.filter((call) => call.method === "db").map((call) => call.args),
     ).toEqual([["app"], ["app"], ["other"], ["app"], ["app"]]);
@@ -398,7 +406,8 @@ describe("MongoDB DB helper results fail closed before every SDK call", () => {
     ["1 + 2 * (8 / 4)", 5],
     ["!!true", true],
     [`\`first\n// literal text \${1 + 2}\``, "first\n// literal text 3"],
-    ["[undefined, , null, false, -7]", [undefined, undefined, null, false, -7]],
+    // undefined in a document is refused (see mongodbReview2Findings).
+    ["[null, false, -7]", [null, false, -7]],
     [
       "{['static-key']: 'text', process: 'eval', import: 'constructor'}",
       { "static-key": "text", process: "eval", import: "constructor" },

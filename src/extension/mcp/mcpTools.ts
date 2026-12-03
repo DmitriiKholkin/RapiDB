@@ -13,22 +13,22 @@ import {
   isRedisBinaryCollectionValueSnapshot,
   isRedisBinaryValueSnapshot,
   isRedisNotLoadedValueSnapshot,
+  isRedisOversizedValueSnapshot,
 } from "../../shared/redisValueSnapshot";
 import { REDIS_READ_BUDGET } from "../../shared/safetyContracts";
 import type {
   ColumnTypeMeta,
   FilterExpression,
   FilterOperator,
+  QueryColumnMeta,
 } from "../../shared/tableTypes";
 import type { QueryEditorSqlDialect } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
 import { DynamoDBDriver } from "../dbDrivers/dynamodb";
-import {
-  isTemporalFilterText,
-  isTimeFilterText,
-} from "../dbDrivers/filterOperands";
+import { ELASTICSEARCH_SORT_VALUES_TYPE } from "../dbDrivers/elasticsearch";
 import { runWithMetadataCancellation } from "../dbDrivers/metadataCancellation";
-import { parseMongoQueryOperations } from "../dbDrivers/mongodb";
+import { MongoDBDriver, parseMongoQueryOperations } from "../dbDrivers/mongodb";
+import { toMongoTypedJson } from "../dbDrivers/mongodbTypedJson";
 import { parseMssqlBatches } from "../dbDrivers/mssql";
 import { isMutationNotExecutedError } from "../dbDrivers/mutationExecutionState";
 import { splitOracleStatements } from "../dbDrivers/oracle";
@@ -45,6 +45,9 @@ import {
   REDIS_PAGED_COLLECTION_BYTES,
   REDIS_PAGED_PREFLIGHT_BYTES,
   REDIS_QUICKLIST_PREFLIGHT_BYTES,
+  RedisDriver,
+  type RedisStatementReply,
+  redisStatementRepliesOf,
 } from "../dbDrivers/redis";
 import {
   REDIS_ALL_KEYS_TABLE,
@@ -57,12 +60,14 @@ import {
 } from "../dbDrivers/requestRefusal";
 import { splitSqlFilterList } from "../dbDrivers/sqlFilterPrelude";
 import { SQLiteDriver } from "../dbDrivers/sqlite";
+import { isSqliteStoredTextTemporalOperand } from "../dbDrivers/sqliteCore";
 import { sqliteFileIdentity } from "../dbDrivers/sqliteFileIdentity";
 import {
   DriverTimeoutError,
   getDefaultDriverTimeoutSettings,
 } from "../dbDrivers/timeout";
 import {
+  type ColumnTypeMetaList,
   colKey,
   type DriverTableSectionKind,
   type IDBDriver,
@@ -109,10 +114,13 @@ import {
 } from "./mcpErrors";
 import { MCP_LIMITS, type McpLimits, maxReadOffset } from "./mcpLimits";
 import {
+  describeNumberList,
   encodeResponse,
   fitItems,
+  fitNotes,
   formatBytes,
   McpByteBudget,
+  McpMarkerCell,
   McpResponseTooLargeError,
   type ShapedRows,
   shapeRows,
@@ -129,7 +137,11 @@ import {
   getMcpWriteConfirmation,
   getMcpWriteNotRunNotice,
 } from "./mcpWriteConfirmation";
-import { type McpParsedWrite, parseNonSqlWrite } from "./mcpWriteOperations";
+import {
+  loneSurrogateRefusal,
+  type McpParsedWrite,
+  parseNonSqlWrite,
+} from "./mcpWriteOperations";
 
 export { McpToolError } from "./mcpErrors";
 
@@ -340,6 +352,8 @@ const SAMPLED_COLUMN_ENGINES: ReadonlySet<ConnectionConfig["type"]> = new Set([
 ]);
 const NON_UNIQUE_ORDER_NOTE =
   "RapiDB cannot confirm this order is unique. Following nextOffset or page numbers can repeat or skip rows unless the data is unchanged and the effective order is unique.";
+const REDIS_MARKER_OFFSET_NOTE =
+  "A RedisValueTooLarge, RedisValueNotLoaded or RedisValueUnavailable marker is returned whole: it stands for a value read_table did not read, so valueOffset does not apply to it. Read such a value with run_query (GETRANGE, LRANGE, HSCAN, SSCAN, ZSCAN or XRANGE), or retry a RedisValueNotLoaded row alone.";
 const REDIS_NOT_LOADED_NOTE =
   "Some values are RedisValueNotLoaded(…) markers: this page's read budget ran out before they were read. Read such a row alone (eq on its key) or with a smaller pageSize.";
 // Added to RapiDB's refusal of a filter's operator.
@@ -391,13 +405,18 @@ function sqliteStoredTextFilterNotes(
     const asText = parts.filter((part) =>
       numeric
         ? normalizeNumericToken(part) === null
-        : column.category === "time"
-          ? !isTimeFilterText(part)
-          : !isTemporalFilterText(part),
+        : isSqliteStoredTextTemporalOperand(
+            column.category as "date" | "time" | "datetime",
+            part,
+          ),
     );
     if (asText.length === 0) continue;
+    const matches =
+      filter.operator === "neq"
+        ? "so every row that does not hold exactly that text matches (a NULL never does)"
+        : "so only rows holding exactly that text match";
     notes.push(
-      `Column ${column.name} is ${column.nativeType || column.category}, but SQLite stores any type in a column that is not STRICT: ${truncateText(JSON.stringify(asText), ECHO_CHARS)} ${asText.length === 1 ? "was" : "were"} compared as stored text, not as ${numeric ? "a number" : "a date"}, so only rows holding exactly that text match.`,
+      `Column ${column.name} is ${column.nativeType || column.category}, but SQLite stores any type in a column that is not STRICT: ${truncateText(JSON.stringify(asText), ECHO_CHARS)} ${asText.length === 1 ? "was" : "were"} compared as stored text, not as ${numeric ? "a number" : "a date"}, ${matches}.`,
     );
   }
   return notes;
@@ -449,6 +468,131 @@ function describeHitTotal(
   }
   return "unknown";
 }
+// The cursor each SCAN, SSCAN, HSCAN or ZSCAN of a Redis script returned.
+function redisScanCursors(
+  replies: readonly RedisStatementReply[],
+): Record<string, unknown>[] {
+  return replies.flatMap(({ scan }, index) =>
+    scan
+      ? [
+          {
+            ...(replies.length > 1 ? { statement: index + 1 } : {}),
+            cursor: scan.cursor,
+          },
+        ]
+      : [],
+  );
+}
+function describeCutRedisNames(command: string, rows: number[]): string {
+  const one = rows.length === 1;
+  const listed =
+    rows.length > 10
+      ? `${rows.slice(0, 10).join(", ")} and ${rows.length - 10} more`
+      : one
+        ? String(rows[0])
+        : `${rows.slice(0, -1).join(", ")} and ${rows.at(-1)}`;
+  const cut = `The name${one ? "" : "s"} in row${one ? "" : "s"} ${listed} (counting from 1) ${one ? "was" : "were"} cut to fit this response.`;
+  // A narrower MATCH returns fewer names, but not a longer cell.
+  const narrower = `A narrower MATCH pattern returns fewer names at a time, but a name too long for one cell stays cut there.`;
+  return command === "SCAN"
+    ? `${cut} To read ${one ? "it" : "them"} whole, use read_table with table set to a narrower prefix (the start shown up to one of its ":", or __rapidb:all-keys), columns ["key"], a like filter on key with a part of the start shown, and valueOffset. ${narrower}`
+    : `${cut} To read ${one ? "it" : "them"} whole, read the key's value with read_table (eq on key) and valueOffset. ${narrower}`;
+}
+/**
+ * Keeps a Redis SCAN's cursor only where every element of its page is
+ * returned: following it past an element left out would skip that element.
+ * Returns the notes that say how to go on.
+ */
+function settleRedisScanCursors(
+  shaped: ShapedResultSets,
+  sources: readonly Pick<FormattedQueryResultSet, "rows">[],
+  replies: readonly RedisStatementReply[],
+): string[] {
+  const notes: string[] = [];
+  const withheld = new Set<number>();
+  for (const [index, { scan, set }] of replies.entries()) {
+    if (!scan) continue;
+    const statement = index + 1;
+    const note = (sentence: string) =>
+      notes.push(
+        replies.length > 1
+          ? `Statement ${statement}: ${sentence[0].toLowerCase()}${sentence.slice(1)}`
+          : sentence,
+      );
+    const returned = shaped.resultSets[index];
+    if (returned?.rowCount !== set.rows.length) {
+      withheld.add(statement);
+      const withheldNote = `Not every element of this ${scan.command} page is returned (maxRows or the response size budget), so its cursor is withheld: following it would skip the ones left out.`;
+      const { countIgnored } = scan;
+      note(
+        countIgnored
+          ? `${withheldNote} Redis returned the whole collection in this page (${countIgnored.elements} elements for COUNT ${countIgnored.count}): it ignores COUNT for small hashes, sets and sorted sets, so a smaller COUNT does not help. Split the elements with narrower MATCH patterns that together cover them all (such as ${scan.command} <key> 0 MATCH a*), or use a higher maxRows.`
+          : `${withheldNote} Repeat the same ${scan.command} with the same input cursor and a smaller COUNT, or a higher maxRows.`,
+      );
+      continue;
+    }
+    if (
+      shaped.payload.responseMetadata?.some(
+        (entry) => (entry.statement ?? 1) === statement,
+      )
+    ) {
+      note(
+        scan.cursor === "0"
+          ? `Cursor 0 (responseMetadata cursor): the ${scan.command} is complete.`
+          : `Continue with the same ${scan.command} and cursor ${scan.cursor} (responseMetadata cursor) in place of the one sent; cursor 0 means the scan is complete.`,
+      );
+    }
+    const cut = returned.rows.flatMap((row, rowIndex) =>
+      scan.nameColumns.some((column) => {
+        const original = sources[index]?.rows[rowIndex]?.[colKey(column)];
+        return typeof original === "string" && row[column] !== original;
+      })
+        ? [rowIndex + 1]
+        : [],
+    );
+    if (cut.length > 0) note(describeCutRedisNames(scan.command, cut));
+  }
+  const metadata = shaped.payload.responseMetadata?.filter(
+    (entry) => !withheld.has(Number(entry.statement ?? 1)),
+  );
+  if (metadata?.length) shaped.payload.responseMetadata = metadata;
+  else delete shaped.payload.responseMetadata;
+  return notes;
+}
+/**
+ * A stored MongoDB value as MCP returns it: typed Extended JSON (see
+ * toMongoTypedJson), where the grid's display text reads an Int64, a
+ * Decimal128 and a string of the same digits alike. A value it cannot
+ * convert keeps its display form.
+ */
+function mongoTypedCell(stored: unknown, shown: unknown): unknown {
+  try {
+    return toMongoTypedJson(stored);
+  } catch {
+    return shown;
+  }
+}
+
+/** The cells of a MongoDB query result, typed from the stored values. */
+function withMongoTypedCells(
+  formatted: ReturnType<typeof formatQueryResult>,
+): ReturnType<typeof formatQueryResult> {
+  const { exportRows } = formatted;
+  if (!exportRows) return formatted;
+  return {
+    ...formatted,
+    rows: formatted.rows.map((row, index) => {
+      const stored = exportRows[index];
+      if (!stored) return row;
+      const typed = { ...row };
+      for (const key of Object.keys(stored)) {
+        typed[key] = mongoTypedCell(stored[key], row[key]);
+      }
+      return typed;
+    }),
+  };
+}
+
 /**
  * One result set per statement of a script whose rows the driver merged
  * (MongoDB), each with only the columns its own rows have: rows of different
@@ -457,6 +601,7 @@ function describeHitTotal(
 function splitStatementRows(
   formatted: ReturnType<typeof formatQueryResult>,
   statementRows: readonly number[],
+  statementTruncated?: readonly boolean[],
 ): Pick<
   FormattedQueryResultSet,
   "columns" | "rows" | "truncated" | "truncatedBySize"
@@ -488,13 +633,16 @@ function splitStatementRows(
           ]),
         ),
       ),
-      // Rows past the limit, or a statement whose rows all fell past it;
-      // a cut the driver made is put on the last statement.
+      // Rows past the limit, or a statement whose rows all fell past it. A
+      // cut the driver made is put on the statement it names, or, from a
+      // driver that does not say, on the last statement.
       truncated:
         start + count > end ||
-        (formatted.truncated &&
-          statement === statementRows.length - 1 &&
-          end >= formatted.rows.length),
+        (statementTruncated !== undefined
+          ? statementTruncated[statement] === true
+          : formatted.truncated &&
+            statement === statementRows.length - 1 &&
+            end >= formatted.rows.length),
     };
     start += count;
     return set;
@@ -521,6 +669,19 @@ const WRITE_DIALOG_BUSY =
   "Another write is waiting for confirmation in RapiDB. Nothing ran; try again once it has been answered.";
 const WRITE_IN_MEMORY_SQLITE =
   "execute_write is not available for in-memory SQLite databases: a statement that runs too long can only be stopped by ending the SQLite process, which would destroy the database.";
+// Engines disagree on whether these end a line, and so on what a "--" comment
+// hides; NUL ends the text for some drivers. The review could not show such a
+// statement as the database reads it, so it is refused before anyone is asked.
+// A lone UTF-16 surrogate (\p{Cs} under the u flag) is no character: sent as
+// UTF-8 it arrives as U+FFFD, while SQL Server's UTF-16 keeps it.
+const AMBIGUOUS_STATEMENT_CHARACTER =
+  /\r(?!\n)|[\0\v\f\u0085\u2028\u2029]|\p{Cs}/u;
+const WRITE_AMBIGUOUS_CHARACTER = (code: number) =>
+  code >= 0xd800 && code <= 0xdfff
+    ? loneSurrogateRefusal(code, false)
+    : code === 0
+      ? `"statement" contains U+0000 (NUL). Databases and drivers read it differently, so RapiDB could not show the statement as it would run. Nothing ran: remove it. Many text types cannot hold NUL at all (PostgreSQL text, for one); store such data in a binary type such as bytea or BLOB, written as a hex or escape literal.`
+      : `"statement" contains U+${code.toString(16).toUpperCase().padStart(4, "0")}, a line break other than LF or CRLF. Databases read it differently, so RapiDB could not show the statement as it would run. Nothing ran: use LF or CRLF line breaks, and an escape or a function such as CHR() for that character inside a value.`;
 const WRITE_DECLINED = "The user did not confirm the write. Nothing ran.";
 const WRITE_CLIENT_CANCELLED = "the MCP client cancelled the request";
 const WRITE_AUTHORITY_CHANGED =
@@ -566,6 +727,51 @@ const PURE_READ_SQL_DIALECTS: Partial<
   oracle: "plsql",
 };
 
+// "Request 3" or "Requests 1–3, 7": the native requests a note is about.
+function requestsNamed(entries: readonly Record<string, unknown>[]): string {
+  const numbers = entries.map((entry) => Number(entry.request));
+  return `Request${numbers.length === 1 ? "" : "s"} ${describeNumberList(numbers)}`;
+}
+
+// An Elasticsearch hit's sort values, which the driver gives as JSON text,
+// come back as the array search_after takes as it is. Only text that gives
+// back the same text is parsed: the driver keeps a value a number cannot hold
+// as an exact string.
+function withSortValuesAsJson<
+  T extends {
+    columns: readonly string[];
+    columnMeta?: readonly QueryColumnMeta[];
+    rows: Record<string, unknown>[];
+  },
+>(source: T): T {
+  const indexes = source.columns.flatMap((_, index) =>
+    source.columnMeta?.[index]?.nativeType === ELASTICSEARCH_SORT_VALUES_TYPE
+      ? [index]
+      : [],
+  );
+  if (indexes.length === 0) return source;
+  const parse = (cell: unknown): unknown => {
+    if (typeof cell !== "string") return cell;
+    try {
+      const parsed: unknown = JSON.parse(cell);
+      return Array.isArray(parsed) && JSON.stringify(parsed) === cell
+        ? parsed
+        : cell;
+    } catch {
+      return cell;
+    }
+  };
+  return {
+    ...source,
+    rows: source.rows.map((row) => {
+      const next = { ...row };
+      for (const index of indexes)
+        next[colKey(index)] = parse(row[colKey(index)]);
+      return next;
+    }),
+  };
+}
+
 // The read-only guards word their refusals for read-only connections. On a
 // connection that is not read-only, run_query refuses for itself.
 function describeRunQueryRefusal(reason: string): string {
@@ -575,6 +781,43 @@ function describeRunQueryRefusal(reason: string): string {
     );
   if (!match) return reason;
   return `[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only ${match[2]}${match[1] === "SQL" ? "" : ` on ${match[1]}`}.`;
+}
+
+// SQL Server and Oracle reads go through one SELECT at a time: text of
+// several SELECTs only, each one run_query takes, is refused as such rather
+// than as a write. Their number, or undefined for any other text.
+function separateSelectCount(
+  query: string,
+  type: ConnectionConfig["type"],
+): number | undefined {
+  if (type !== "mssql" && type !== "oracle") return undefined;
+  try {
+    const batches =
+      type === "mssql"
+        ? parseMssqlBatches(query).map(({ sql }) => sql)
+        : [query];
+    const parts = batches
+      .flatMap((batch) => {
+        const ends = scanSqlForCap(batch, type)
+          .filter(
+            (token) =>
+              token.kind === "symbol" &&
+              token.text === ";" &&
+              token.depth === 0,
+          )
+          .map((token) => token.start);
+        return [...ends, batch.length].map((end, index) =>
+          batch.slice(index === 0 ? 0 : ends[index - 1] + 1, end),
+        );
+      })
+      .filter((part) => part.trim() !== "");
+    return parts.length > 1 &&
+      parts.every((part) => "sql" in singleReadOnlySelect(part, type))
+      ? parts.length
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const WRITE_CHECK_BEFORE_RETRY =
@@ -608,12 +851,14 @@ function describeOpenTransactionRollback({
       note: `Nothing took effect: no statement before that transaction committed anything.${extra} To keep a transaction's work, end the script with COMMIT.`,
     };
   }
+  // "partial" needs committed work; work that only may have been committed
+  // leaves the outcome unknown.
   return {
-    outcome: "partial",
+    outcome: earlierWork === "some" ? "partial" : "unknown",
     error: `${WRITE_LEFT_OPEN} ${
       earlierWork === "some"
         ? "Statements before that transaction committed work of their own, which stays."
-        : "Statements before that transaction may have committed work of their own, which stays."
+        : "Statements before that transaction may have committed work of their own, which then stays."
     }${extra} Check what took effect before any retry, and do not send the script again as it is.`,
   };
 }
@@ -649,6 +894,8 @@ function writeCountNotReported(engine: ConnectionConfig["type"]): string {
       return "affectedRows is left out: SQL Server reported no row count (none under SET NOCOUNT ON, for EXEC or sp_executesql, or for DDL). It is not 0.";
     case "oracle":
       return "affectedRows is left out: Oracle reported no row count (none for PL/SQL blocks, procedure calls or DDL). It is not 0.";
+    case "mongodb":
+      return "affectedRows is left out: MongoDB reported no document count for at least one operation (findAndModify and other raw commands that return none, or a collection or index change), so a total would leave out what it changed. It is not 0.";
     case "dynamodb":
       return 'affectedRows is left out: DynamoDB does not say whether a DeleteItem found an item. Add "ReturnValues": "ALL_OLD" to get the deleted item back and a count of 1 or 0. It is not 0.';
     default:
@@ -852,6 +1099,11 @@ function longValueAdvice(
 // carry the hex for edits. MCP returns the text the grid shows,
 // RedisBinary(0x…), as run_query does.
 function redisBinaryAsText(value: unknown): unknown {
+  // RedisValueTooLarge(…) and its kin stand for a value that was not read:
+  // returned whole, never as if it were the stored text.
+  if (isRedisOversizedValueSnapshot(value)) {
+    return new McpMarkerCell(value.displayValue);
+  }
   return isRedisBinaryValueSnapshot(value) ||
     isRedisBinaryCollectionValueSnapshot(value)
     ? value.displayValue
@@ -879,8 +1131,37 @@ function ownCell(row: Record<string, unknown>, name: string): unknown {
   return Object.hasOwn(row, name) ? row[name] : null;
 }
 
+const REDIS_BINARY_KEYS_NOTE =
+  'One or more keys of this table have names that are not valid UTF-8 and were left out. The rows, totalCount and columns here cover only the other keys. To find them, use run_query with SCAN 0 MATCH <pattern> COUNT <n> (following the cursor), where they come back as RedisBinary(0x…); then read one with a command that names its bytes as \\xHH escapes in double quotes, such as GET "prefix:\\xff" or HSCAN "prefix:\\xff" 0.';
+
 const DYNAMODB_RETRY_PAGE =
   "reissue the same native page with a smaller Limit (at most maxRows) or a narrower projection before advancing";
+
+/**
+ * The DynamoDB metadata entries (as shaped for MCP) whose lastEvaluatedKey
+ * would skip rows this response left out. Rows come in request order, and a
+ * row request's count is the number of its rows; a COUNT returns none. An
+ * entry without a count makes every key after it unsafe.
+ */
+function withheldDynamoDbKeys(
+  metadata: readonly Record<string, unknown>[],
+  returnedRows: number,
+): Set<Record<string, unknown>> {
+  const withheld = new Set<Record<string, unknown>>();
+  let rowsThrough = 0;
+  for (const entry of metadata) {
+    if (entry.select !== "COUNT") {
+      rowsThrough +=
+        typeof entry.count === "number"
+          ? entry.count
+          : Number.POSITIVE_INFINITY;
+      if (entry.lastEvaluatedKey !== undefined && rowsThrough > returnedRows) {
+        withheld.add(entry);
+      }
+    }
+  }
+  return withheld;
+}
 
 function queryPagingAdvice(
   connection: ConnectionConfig,
@@ -891,6 +1172,9 @@ function queryPagingAdvice(
     case "pg":
     case "mysql":
       return sql;
+    case "mssql":
+    case "oracle":
+      return `Narrow the WHERE, or continue after the ${returnedRows} row(s) returned with OFFSET ${returnedRows} ROWS FETCH NEXT <n> ROWS ONLY after a stable, unique ORDER BY.`;
     case "sqlite":
       if (!isAnonymousSQLiteDatabase(connection)) {
         return sql;
@@ -976,16 +1260,33 @@ function formatSeconds(ms: number): string {
 // value redaction, which replaces connection secrets, and its error object
 // is gone, so MCP can neither return it unaltered nor classify it. The
 // client gets a fixed text instead and can run the statements one by one.
+// Where the driver sends each statement as one request it names the one that
+// failed; a single statement is that statement, and its error is shown as
+// for any failed query (see describeDatabaseReportedError).
 function partialFailureMessage(
   resultSets: number,
   returnedResultSets = resultSets,
+  failed?: QueryResult["failedStatement"],
+  shownError?: string,
 ): string {
+  if (failed?.of === 1) {
+    return `The query failed while it returned its results: what is shown was read before the error and is incomplete. ${
+      shownError !== undefined
+        ? `The database reported: ${shownError}`
+        : "The database's text for that error is not shown here."
+    }`;
+  }
   const before =
     returnedResultSets < resultSets
       ? `the script's ${resultSets} result set(s) (${returnedResultSets} returned here)`
       : `the ${resultSets} result set(s) shown`;
+  if (failed) {
+    return `The script stopped part-way: statement ${failed.number} of ${failed.of} failed${
+      resultSets > 0 ? `; ${before} came before the error` : ""
+    }. The error of a statement inside a script is not returned; run that statement alone to see it.`;
+  }
   return resultSets > 0
-    ? `The script stopped part-way: the statement that follows ${before} failed. The error of a statement inside a script is not returned; run the statements one at a time to see it.`
+    ? `The script stopped part-way: one of its statements failed; ${before} came before the error (the last of them is incomplete if its own statement is the one that failed). The error of a statement inside a script is not returned; run the statements one at a time to see it.`
     : "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.";
 }
 
@@ -1139,7 +1440,7 @@ function parseListPaging(
       nameContains.length > limits.nameFilterChars)
   ) {
     throw new McpToolError(
-      `"nameContains" has to be a text of 1 to ${limits.nameFilterChars} characters.`,
+      `"nameContains" has to be a text of 1 to ${limits.nameFilterChars} UTF-16 code units (an emoji is two).`,
     );
   }
   if (offset !== undefined && !(Number.isSafeInteger(offset) && offset >= 0)) {
@@ -1667,10 +1968,14 @@ export class McpToolService {
           ]);
         this.assertCurrent(session);
 
+        const notes = (columns as ColumnTypeMetaList).omittedBinaryKeys
+          ? [REDIS_BINARY_KEYS_NOTE]
+          : [];
         const budget = new McpByteBudget(this.limits, {
           database,
           schema,
           table,
+          ...(notes.length > 0 ? { notes } : {}),
         });
         const reasons: string[] = [];
         const keepWithinBudget = <T>(
@@ -1708,8 +2013,10 @@ export class McpToolService {
             columns: visible(index.columns),
             unique: index.unique,
             primary: index.primary,
+            ...(index.kind ? { kind: index.kind } : {}),
             ...(index.partial ? { partial: true } : {}),
             ...(index.predicate ? { predicate: index.predicate } : {}),
+            ...(index.options ? { options: index.options } : {}),
           })),
           "indexes",
         );
@@ -1778,6 +2085,7 @@ export class McpToolService {
             ...(shapedErrors?.length ? { errors: shapedErrors } : {}),
             truncated: reasons.length > 0,
             ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
+            ...(notes.length > 0 ? { notes } : {}),
           },
           rows: shapedColumns?.length ?? 0,
         };
@@ -1800,13 +2108,19 @@ export class McpToolService {
       if (input.page !== undefined && input.offset !== undefined) {
         throw new McpToolError('Pass either "page" or "offset", not both.');
       }
-      // The row offset of the page has to stay an exact integer.
-      const page = clampInteger(
-        input.page,
-        1,
-        1,
-        Math.floor(Number.MAX_SAFE_INTEGER / this.limits.maxRows),
-      );
+      // The row offset of the page has to stay an exact integer: a page past
+      // it is refused rather than read as another one.
+      const page = input.page ?? 1;
+      const maxOffset = BigInt(maxReadOffset(this.limits));
+      if (
+        !Number.isSafeInteger(page) ||
+        page < 1 ||
+        BigInt(page - 1) * BigInt(pageSize) > maxOffset
+      ) {
+        throw new McpToolError(
+          `"page" has to be a whole number from 1 to ${maxOffset / BigInt(pageSize) + 1n} with pageSize ${pageSize}: the row offset a page starts at, (page - 1) × pageSize, can be at most ${maxOffset}. Pass a smaller page, or offset.`,
+        );
+      }
       if (
         input.offset !== undefined &&
         !(
@@ -2068,6 +2382,7 @@ export class McpToolService {
           )
         : [];
       const notes = [
+        ...(result.omittedBinaryKeys === true ? [REDIS_BINARY_KEYS_NOTE] : []),
         ...(session.connection.type === "sqlite"
           ? sqliteStoredTextFilterNotes(filters, tableColumns)
           : []),
@@ -2124,9 +2439,25 @@ export class McpToolService {
         session.connection.type === "oracle"
           ? names.map((name) => oracleNumberKind(typeOf.get(name)))
           : undefined;
-      const cells = available.map((row) =>
-        names.map((name, index) => {
-          const cell = ownCell(row, name);
+      const mongoDriver =
+        session.driver instanceof MongoDBDriver ? session.driver : undefined;
+      const redisDriver =
+        session.driver instanceof RedisDriver ? session.driver : undefined;
+      const rawCells = available.map((row) => {
+        const stored = mongoDriver?.tableRowDocument(row);
+        // run_query's reversible labels, where the grid's text has literal
+        // text that looks like the label of bytes.
+        const labelled = redisDriver?.tableRowLabelledValue(row);
+        return names.map((name) =>
+          labelled !== undefined && name === "value"
+            ? labelled
+            : stored && Object.hasOwn(stored, name)
+              ? mongoTypedCell(stored[name], ownCell(row, name))
+              : ownCell(row, name),
+        );
+      });
+      const cells = rawCells.map((row) =>
+        row.map((cell, index) => {
           if (oracleNumbers?.[index] !== undefined) {
             return oracleNumberCell(cell, oracleNumbers[index]);
           }
@@ -2134,9 +2465,21 @@ export class McpToolService {
         }),
       );
       // Charged before the rows too, and kept only for a returned row.
-      const notLoaded = (rows: readonly (readonly unknown[])[]) =>
-        isRedis && rows.some((row) => row.some(isRedisNotLoadedValueSnapshot));
-      if (notLoaded(cells)) budget.take(REDIS_NOT_LOADED_NOTE);
+      const notLoaded = (count: number) =>
+        isRedis &&
+        rawCells
+          .slice(0, count)
+          .some((row) => row.some(isRedisNotLoadedValueSnapshot));
+      const markerWithOffset =
+        isRedis &&
+        valueOffset !== undefined &&
+        valueOffset > 0 &&
+        rawCells.some((row) => row.some(isRedisOversizedValueSnapshot));
+      if (markerWithOffset) {
+        notes.push(REDIS_MARKER_OFFSET_NOTE);
+        budget.take(REDIS_MARKER_OFFSET_NOTE);
+      }
+      if (notLoaded(rawCells.length)) budget.take(REDIS_NOT_LOADED_NOTE);
       const shaped = shapeRows(cells, this.limits, budget, valueOffset);
       const returned = shaped.rows.length;
       const shownNames = sampledColumns
@@ -2148,7 +2491,7 @@ export class McpToolService {
       const columnIndexes = columns.flatMap(({ name }, index) =>
         !shownNames || selected || shownNames.has(name) ? [index] : [],
       );
-      if (notLoaded(cells.slice(0, returned))) {
+      if (notLoaded(returned)) {
         notes.push(REDIS_NOT_LOADED_NOTE);
       }
       if (returned === 0 && shaped.droppedRows > 0) {
@@ -2296,10 +2639,10 @@ export class McpToolService {
           }),
         )
         .catch((error: unknown) => {
-          // SQLite fails a script as a whole, without the results of the
-          // statements before the one that failed. It is still a script
-          // that stopped part-way, so the engine's text is not returned
-          // either (see partialFailureMessage).
+          // A SQLite read returns the result sets before the statement that
+          // failed; a script that throws all the same (one that is not a
+          // read) is still a script that stopped part-way, so the engine's
+          // text is not returned either (see partialFailureMessage).
           const reported =
             current.type === "sqlite" &&
             splitSQLiteScript(prepared.queryText).length > 1
@@ -2313,7 +2656,11 @@ export class McpToolService {
         });
       this.assertCurrent(session);
 
-      const formatted = formatQueryResult(result, rowLimit);
+      const readResult = formatQueryResult(result, rowLimit);
+      const formatted =
+        current.type === "mongodb"
+          ? withMongoTypedCells(readResult)
+          : readResult;
       const failedPartWay = formatted.error !== undefined;
       // An Elasticsearch search without hits, aggregations or suggestions:
       // the Query Editor shows its total as a row; the total is already in
@@ -2327,16 +2674,37 @@ export class McpToolService {
           (metadata) => metadata.hits !== undefined,
         );
       // The Redis driver puts the reply of the failed command, error text
-      // included, into the result itself: nothing of such a result is kept.
+      // included, into the result itself: only the replies of the commands
+      // before it, attached as statement replies, are kept.
       // An Elasticsearch script: the Query Editor shows its results as one
       // JSON cell; MCP returns each request's results as sets of their own,
       // under the shared row limit.
+      // A Redis reply: the Query Editor shows it as one JSON cell; MCP
+      // returns one row per element of an array reply, a set per statement.
+      const redisReplies =
+        current.type === "redis" ? redisStatementRepliesOf(result) : undefined;
+      // In a script too, such a search (its only set, a total, with the
+      // request's hit total in responseMetadata) returns no row: its set is
+      // empty, and takes none of the shared row limit.
+      const countedRequests = new Set(
+        (result.responseMetadata ?? []).flatMap((metadata) =>
+          metadata.hits !== undefined && typeof metadata.request === "number"
+            ? [`statement-${metadata.request}`]
+            : [],
+        ),
+      );
       const statementSets =
         current.type === "elasticsearch"
-          ? statementResultSetsOf(result)
-          : undefined;
+          ? statementResultSetsOf(result)?.map((set) =>
+              set.columns.length === 1 &&
+              set.columns[0] === "total" &&
+              countedRequests.has(set.id)
+                ? { ...set, columns: [], columnMeta: [], rows: [], rowCount: 0 }
+                : set,
+            )
+          : redisReplies?.map(({ set }) => set);
       const sources =
-        failedPartWay && current.type === "redis"
+        failedPartWay && current.type === "redis" && redisReplies === undefined
           ? []
           : noHits
             ? [{ ...formatted, columns: [], rows: [], truncated: false }]
@@ -2354,7 +2722,11 @@ export class McpToolService {
               : formatted.resultSets?.length
                 ? formatted.resultSets
                 : (result.statementRows?.length ?? 0) > 1
-                  ? splitStatementRows(formatted, result.statementRows ?? [])
+                  ? splitStatementRows(
+                      formatted,
+                      result.statementRows ?? [],
+                      result.statementTruncated,
+                    )
                   : [formatted];
       const nativeMetadata =
         current.type === "dynamodb" || current.type === "elasticsearch"
@@ -2365,9 +2737,15 @@ export class McpToolService {
                 ScannedCount,
                 UnprocessedKeys,
                 hits,
+                Select,
+                pit_id,
+                terminated_early,
               } = metadata;
               const entry = {
                 request: metadata.request ?? index + 1,
+                ...(Select !== undefined ? { select: Select } : {}),
+                // Pass a point in time on so that a client can page with it.
+                ...(pit_id !== undefined ? { pitId: pit_id } : {}),
                 ...(LastEvaluatedKey !== undefined
                   ? { lastEvaluatedKey: LastEvaluatedKey }
                   : {}),
@@ -2379,42 +2757,114 @@ export class McpToolService {
                   ? { unprocessedKeys: UnprocessedKeys }
                   : {}),
                 ...(hits !== undefined ? { hits } : {}),
+                ...(terminated_early === true ? { terminatedEarly: true } : {}),
               };
               return Object.keys(entry).length === 1 ? [] : [entry];
             })
           : undefined;
-      const shapedSets = this.shapeResultSets(sources, rowLimit, current, {
-        driverOmittedSets: formatted.resultSetsTruncated,
-        nativeMetadata,
-        ...(current.type === "dynamodb"
-          ? { nativePageRows: result.rows.length }
-          : {}),
-      });
+      // The database's own text for a failure, bounded; the message around
+      // it names how many sets were returned, so its longest form (none of
+      // them returned) is charged before the rows.
+      const failed = result.failedStatement;
+      const shownError =
+        formatted.error !== undefined && failed?.of === 1
+          ? describeDatabaseReportedError(reportedQueryErrorOf(result))
+          : undefined;
+      const shownErrorText = shownError && boundErrorText(shownError.message);
+      const shapedSets = this.shapeResultSets(
+        redisReplies
+          ? sources.map((source, index) => ({
+              ...source,
+              wholeColumns: redisReplies[index]?.scan?.nameColumns,
+            }))
+          : current.type === "elasticsearch"
+            ? sources.map(withSortValuesAsJson)
+            : sources,
+        rowLimit,
+        current,
+        {
+          driverOmittedSets: formatted.resultSetsTruncated,
+          nativeMetadata:
+            nativeMetadata ?? (redisReplies && redisScanCursors(redisReplies)),
+          ...(current.type === "dynamodb"
+            ? { nativePageRows: result.rows.length }
+            : {}),
+          ...(formatted.error !== undefined
+            ? {
+                reserve: [
+                  partialFailureMessage(
+                    sources.length,
+                    0,
+                    failed,
+                    shownErrorText,
+                  ),
+                ],
+              }
+            : {}),
+        },
+      );
+      const redisScanNotes = redisReplies
+        ? settleRedisScanCursors(shapedSets, sources, redisReplies)
+        : [];
       const { resultSets, returnedRows } = shapedSets;
       // A count DynamoDB returns with a lastEvaluatedKey covers one native
       // page (1 MB or the request's Limit), not the table or the index.
+      // Judged per request: a script can mix counts with row reads.
       const partialCounts =
-        current.type === "dynamodb" && result.rows.length === 0
-          ? (shapedSets.payload.responseMetadata ?? []).filter(
+        current.type === "dynamodb"
+          ? (nativeMetadata ?? []).filter(
               (entry) =>
+                entry.select === "COUNT" &&
                 entry.lastEvaluatedKey !== undefined &&
                 entry.count !== undefined,
             )
           : [];
-      if (partialCounts.length > 0) {
-        const reasons = partialCounts.map(
-          (entry) =>
-            `Request ${String(entry.request)} counted one native page only: count ${String(entry.count)} (scannedCount ${String(entry.scannedCount ?? "?")}) is not the total. DynamoDB stopped at its 1 MB page limit or the request's Limit and returned lastEvaluatedKey. For the full count, send the same request with ExclusiveStartKey set to that lastEvaluatedKey and add up the counts until no lastEvaluatedKey comes back.`,
-        );
+      // terminate_after: the hits and their total cover part of the matches.
+      const stoppedEarly =
+        current.type === "elasticsearch"
+          ? (nativeMetadata ?? []).filter(
+              (entry) => entry.terminatedEarly === true,
+            )
+          : [];
+      // One reason or note for all the requests it is about: notes about
+      // each of hundreds of requests would not fit next to the rows.
+      if (stoppedEarly.length > 0) {
+        const one = stoppedEarly.length === 1;
         shapedSets.payload.truncated = true;
         shapedSets.payload.truncationReasons = [
           ...(shapedSets.payload.truncationReasons ?? []),
-          ...reasons,
+          `${requestsNamed(stoppedEarly)} stopped early (terminate_after): Elasticsearch returned only the hits ${one ? "it" : "they"} collected before stopping, and ${one ? "its hit total counts" : "their hit totals count"} only those, not every match. Send the ${one ? "search" : "searches"} without terminate_after for all of them.`,
         ];
       }
+      const untrackedTotals =
+        current.type === "elasticsearch"
+          ? (nativeMetadata ?? []).filter(
+              (entry) =>
+                (entry.hits as { total?: unknown } | undefined)?.total === null,
+            )
+          : [];
+      if (partialCounts.length > 0) {
+        const [entry] = partialCounts;
+        shapedSets.payload.truncated = true;
+        shapedSets.payload.truncationReasons = [
+          ...(shapedSets.payload.truncationReasons ?? []),
+          partialCounts.length === 1
+            ? `Request ${String(entry.request)} counted one native page only: count ${String(entry.count)} (scannedCount ${String(entry.scannedCount ?? "?")}) is not the total. DynamoDB stopped at its 1 MB page limit or the request's Limit and returned lastEvaluatedKey. For the full count, send the same request with ExclusiveStartKey set to that lastEvaluatedKey and add up the counts until no lastEvaluatedKey comes back.`
+            : `${requestsNamed(partialCounts)} counted one native page only: their counts (count and scannedCount in responseMetadata) are not totals. DynamoDB stopped at its 1 MB page limit or the request's Limit and returned lastEvaluatedKey. For a full count, send the same request with ExclusiveStartKey set to its lastEvaluatedKey and add up the counts until no lastEvaluatedKey comes back.`,
+        ];
+      }
+      const withheldKeys =
+        current.type === "dynamodb" && returnedRows < result.rows.length
+          ? [...withheldDynamoDbKeys(nativeMetadata ?? [], returnedRows)]
+          : [];
       let error: string | undefined;
       if (formatted.error !== undefined) {
-        error = partialFailureMessage(sources.length, resultSets.length);
+        error = partialFailureMessage(
+          sources.length,
+          resultSets.length,
+          failed,
+          shownErrorText,
+        );
         // A database's own error echoes the query, so the log only says
         // that there was one; any other detail is logged as usual.
         logger.warn(
@@ -2446,9 +2896,24 @@ export class McpToolService {
               `No document is returned: the hit total is ${describeHitTotal(result.responseMetadata)} (in responseMetadata). A search with "size": 0 and no aggregations returns only that total.`,
             ]
           : []),
-        ...(statementSets !== undefined
+        ...((redisReplies?.length ?? 0) > 1
           ? [
-              "Each request of the script has its own result set(s), in order. A search returns its hits; one with aggregations or suggestions, or without hits, has a summary set (total, aggregations) before them. Hit totals are in responseMetadata, by request.",
+              "Each statement of the script has a result set of its own, in order.",
+            ]
+          : []),
+        ...redisScanNotes,
+        ...(untrackedTotals.length === 0
+          ? []
+          : untrackedTotals.length === 1
+            ? [
+                `${requestsNamed(untrackedTotals)} did not count its hits ("track_total_hits": false): its hit total is unknown (null), not a count.`,
+              ]
+            : [
+                `${requestsNamed(untrackedTotals)} did not count their hits ("track_total_hits": false): their hit totals are unknown (null), not counts.`,
+              ]),
+        ...(statementSets !== undefined && current.type === "elasticsearch"
+          ? [
+              "Each request of the script has its own result set(s), in order. A search returns its hits; one with aggregations or suggestions has a summary set (total, aggregations) before them, and one without hits, aggregations or suggestions has an empty set. Hit totals are in responseMetadata, by request.",
             ]
           : []),
         ...(result.statementRows !== undefined &&
@@ -2464,23 +2929,33 @@ export class McpToolService {
           ? [
               "To continue a DynamoDB native page, pass its lastEvaluatedKey (LastEvaluatedKey) as ExclusiveStartKey.",
             ]
-          : nativeMetadata?.some(
-                (entry) => entry.lastEvaluatedKey !== undefined,
-              ) && returnedRows < result.rows.length
+          : []),
+        ...(withheldKeys.length === 0
+          ? []
+          : (nativeMetadata?.length ?? 0) > 1
             ? [
-                `The DynamoDB continuation key was withheld because this response omitted rows; ${DYNAMODB_RETRY_PAGE}.`,
+                `The DynamoDB continuation key of request${withheldKeys.length === 1 ? "" : "s"} ${describeNumberList(withheldKeys.map((entry) => Number(entry.request)))} was withheld because this response omitted rows of ${withheldKeys.length === 1 ? "it" : "them"}; ${DYNAMODB_RETRY_PAGE}.`,
               ]
-            : []),
+            : [
+                `The DynamoDB continuation key was withheld because this response omitted rows; ${DYNAMODB_RETRY_PAGE}.`,
+              ]),
       ];
+      const payload = {
+        ...shapedSets.payload,
+        ...(error !== undefined ? { error } : {}),
+        executionTimeMs: formatted.executionTimeMs,
+      };
+      const fittedNotes = fitNotes(payload, notes, this.limits);
       return {
         payload: {
           ...shapedSets.payload,
           ...(error !== undefined ? { error } : {}),
-          ...(notes.length > 0 ? { notes } : {}),
+          ...(fittedNotes.length > 0 ? { notes: fittedNotes } : {}),
           executionTimeMs: formatted.executionTimeMs,
         },
         rows: returnedRows,
-        isError: error !== undefined && returnedRows === 0,
+        // The results before a failure are kept, but the call failed.
+        isError: error !== undefined,
       };
     });
   }
@@ -2547,12 +3022,19 @@ export class McpToolService {
       if (statement.trim() === "") {
         return notRun('"statement" is empty.', "empty statement");
       }
+      const ambiguous = AMBIGUOUS_STATEMENT_CHARACTER.exec(statement);
+      if (ambiguous) {
+        return notRun(
+          WRITE_AMBIGUOUS_CHARACTER(ambiguous[0].codePointAt(0) ?? 0),
+          "statement has a NUL, an unusual line break or a lone surrogate",
+        );
+      }
       if (
         reason !== undefined &&
         reason.length > this.limits.writeReasonChars
       ) {
         return notRun(
-          `"reason" is longer than ${this.limits.writeReasonChars} characters.`,
+          `"reason" is longer than ${this.limits.writeReasonChars} UTF-16 code units (an emoji is two).`,
           "reason too long",
         );
       }
@@ -2782,6 +3264,12 @@ export class McpToolService {
   // From here on the statement may have reached the database: nothing is
   // thrown, so that no failure can be reported as one that ran into a limit
   // before anything was sent.
+  //
+  // Deliberately not given the call's signal, and not raced against it: a
+  // write the user approved runs to completion even when the client cancels
+  // or disconnects, or the MCP time limit passes (stopping it part-way would
+  // leave a script half done). The driver's and database's own time limits
+  // still apply. Its outcome is then only logged (see run).
   private async sendWrite(
     input: McpExecuteWriteInput,
     connection: ConnectionConfig,
@@ -3018,9 +3506,31 @@ export class McpToolService {
         notes.push(writeCountNotReported(connection.type));
       }
       for (const note of notes) budget.take(note);
+      const failedPartWay = formatted.error !== undefined;
+      // Without the driver's report nothing shows that work committed: a
+      // script that stopped part-way has an outcome RapiDB cannot tell.
+      const outcome = report?.status ?? (failedPartWay ? "unknown" : "applied");
+      const checkFirst = WRITE_CHECK_BEFORE_RETRY;
+      const errorHint =
+        report && report.status !== "failed" ? ` ${checkFirst}` : "";
+      const error = report
+        ? report.summary
+        : failedPartWay
+          ? `${writeStoppedMessage(result.failedStatement, databaseError !== undefined)} Statements before it may have taken effect; which did depends on the engine and on the script's own transactions. ${checkFirst}`
+          : undefined;
       const shapedSets = this.shapeResultSets(sources, rowLimit, connection, {
         driverOmittedSets: formatted.resultSetsTruncated,
         writeBudget: budget,
+        // The texts beside the rows, at the size they are returned.
+        reserve: [
+          ...(error !== undefined
+            ? [
+                errorWithHint(error, errorHint, MCP_ERROR_TEXT_CHARS),
+                ...Object.values(shownDatabaseError),
+              ]
+            : []),
+          ...(schemaNote !== undefined ? [schemaNote] : []),
+        ],
       });
       // DynamoDB counts the requests it processed, not the items changed.
       const counted =
@@ -3029,14 +3539,6 @@ export class McpToolService {
           : result.affectedRowsKind === "processed-writes"
             ? { processedWriteRequests: count }
             : { affectedRows: count };
-      const failedPartWay = formatted.error !== undefined;
-      const outcome = report?.status ?? (failedPartWay ? "partial" : "applied");
-      const checkFirst = WRITE_CHECK_BEFORE_RETRY;
-      const error = report
-        ? report.summary
-        : failedPartWay
-          ? `${writeStoppedMessage(result.failedStatement, databaseError !== undefined)} Statements before it may have taken effect; which did depends on the engine and on the script's own transactions. ${checkFirst}`
-          : undefined;
       return this.encodeWriteResult(
         {
           payload: {
@@ -3065,7 +3567,7 @@ export class McpToolService {
             countWithheld ? ", count withheld" : ""
           }`,
         },
-        report && report.status !== "failed" ? ` ${checkFirst}` : "",
+        errorHint,
       );
     } catch (error) {
       // The statement ran; only its answer could not be described.
@@ -3545,10 +4047,13 @@ export class McpToolService {
   }
 
   private shapeResultSets(
-    sources: readonly Pick<
+    sources: readonly (Pick<
       FormattedQueryResultSet,
       "columns" | "rows" | "truncated" | "truncatedBySize"
-    >[],
+    > & {
+      /** Columns of names returned whole when all of the set's rows fit so. */
+      wholeColumns?: readonly number[];
+    })[],
     rowLimit: number,
     connection: ConnectionConfig,
     options: {
@@ -3556,10 +4061,17 @@ export class McpToolService {
       writeBudget?: McpByteBudget;
       nativeMetadata?: readonly Record<string, unknown>[];
       nativePageRows?: number;
+      /**
+       * Texts the response adds after the rows (an error, its database
+       * text): charged at their actual size first, since a long one can
+       * exceed what the envelope reserve leaves for it.
+       */
+      reserve?: readonly unknown[];
     } = {},
   ): ShapedResultSets {
     const { driverOmittedSets, writeBudget } = options;
     const budget = writeBudget ?? new McpByteBudget(this.limits);
+    if (options.reserve?.length) budget.take(...options.reserve);
     let responseMetadata: Record<string, unknown>[] = [];
     let omittedMetadata = false;
     const recovery = (rowCount: number) =>
@@ -3636,13 +4148,13 @@ export class McpToolService {
       // The first set is never left out: one whose envelope does not fit
       // is too large to return at all.
       const envelope = describe(longest, []);
-      const fits = (set: ShapedResultSet) =>
-        budget.take(
-          set,
-          ...(sources.length > 1 && set.truncationReasons
-            ? [set.truncationReasons]
-            : []),
-        );
+      const charge = (set: ShapedResultSet) => [
+        set,
+        ...(sources.length > 1 && set.truncationReasons
+          ? [set.truncationReasons]
+          : []),
+      ];
+      const fits = (set: ShapedResultSet) => budget.take(...charge(set));
       const canFitRows = fits(envelope);
       if (!canFitRows) {
         if (resultSets.length > 0 || writeBudget) break;
@@ -3668,30 +4180,54 @@ export class McpToolService {
         }
       }
       if (!canFitRows) break;
+      const cells = source.rows.map((row) =>
+        source.columns.map((_, index) => row[colKey(index)]),
+      );
+      const { wholeColumns = [] } = source;
+      const whole =
+        wholeColumns.length > 0
+          ? cells.map((row) =>
+              row.map((cell, index) =>
+                typeof cell === "string" && wholeColumns.includes(index)
+                  ? new McpMarkerCell(cell)
+                  : cell,
+              ),
+            )
+          : undefined;
+      // A name cut is no use, and one left out is worse: names are whole
+      // only when no row is left out for it.
       const shaped = shapeRows(
-        source.rows.map((row) =>
-          source.columns.map((_, index) => row[colKey(index)]),
-        ),
+        whole && shapeRows(whole, this.limits, budget.fork()).droppedRows === 0
+          ? whole
+          : cells,
         this.limits,
         budget,
       );
       returnedRows += shaped.rows.length;
       resultSets.push(describe(shaped, shaped.rows));
+      // The sets after it get what its own reasons leave of the envelope.
+      budget.refund(charge(envelope), charge(describe(shaped, [])));
       // Once rows were left out, the sets after them would be cut too.
       if (shaped.droppedRows > 0) break;
     }
     const droppedSets = sources.length - resultSets.length;
     // DynamoDB's cursor points past the native page, not the rows we kept.
-    // The driver can flatten several requests into one set, so their keys
-    // cannot be matched to complete individual pages here.
+    // The driver flattens the requests' rows into one set, in order: each
+    // row request's count says how many of them are its own. A COUNT
+    // returns no rows, so its key never depends on the rows kept.
     if (
       options.nativePageRows !== undefined &&
       returnedRows < options.nativePageRows
     ) {
-      responseMetadata = responseMetadata.flatMap(
-        ({ lastEvaluatedKey, ...entry }) =>
-          Object.keys(entry).length > 1 ? [entry] : [],
+      const withheld = withheldDynamoDbKeys(
+        options.nativeMetadata ?? [],
+        returnedRows,
       );
+      responseMetadata = responseMetadata.flatMap((metadata) => {
+        if (!withheld.has(metadata)) return [metadata];
+        const { lastEvaluatedKey: _withheld, ...entry } = metadata;
+        return Object.keys(entry).length > 1 ? [entry] : [];
+      });
     }
     const single = droppedSets === 0 && resultSets.length === 1;
     const reasons = [
@@ -3756,6 +4292,13 @@ export class McpToolService {
       if (unreadable !== undefined) {
         throw new McpToolError(
           `[RapiDB] run_query could not classify this text as a read: ${unreadable}. Check the syntax; nothing ran.`,
+          "query refused by the read-only pre-flight",
+        );
+      }
+      const selects = separateSelectCount(query, connection.type);
+      if (selects !== undefined) {
+        throw new McpToolError(
+          `[RapiDB] run_query runs one SELECT per call on ${connection.type === "oracle" ? "Oracle" : "SQL Server"}, and this text holds ${selects}: send each SELECT in a call of its own. Nothing ran.`,
           "query refused by the read-only pre-flight",
         );
       }
@@ -4001,12 +4544,15 @@ export class McpToolService {
     queryText: string,
     call: McpCall,
   ): Promise<string[]> {
+    const database = resolveMongoDatabaseName(session.connection);
     let names: string[];
     try {
       names = [
         ...new Set(
           parseMongoQueryOperations(queryText).flatMap((operation) =>
-            operation.collName !== undefined && operation.dbName === undefined
+            // getSiblingDB() naming the connection's own database counts too.
+            operation.collName !== undefined &&
+            (operation.dbName === undefined || operation.dbName === database)
               ? [operation.collName]
               : [],
           ),
@@ -4016,7 +4562,6 @@ export class McpToolService {
       return [];
     }
     if (names.length === 0) return [];
-    const database = resolveMongoDatabaseName(session.connection);
     try {
       const objects = await call.metadata(() =>
         session.driver.listObjects(database, database),
@@ -4278,8 +4823,14 @@ export class McpToolService {
       }
       const result = await operation(call);
       const text = result.text ?? encodeResponse(result.payload, this.limits);
+      // A sent write is not stopped when its client goes (see sendWrite):
+      // this line is then the only record of its outcome.
+      const clientGone =
+        call.writeSent && clientSignal?.aborted === true
+          ? ", the client cancelled or disconnected after the write was sent: it ran to completion and the client may not receive this outcome"
+          : "";
       logger.info(
-        `MCP ${label}: ${result.isError ? "error result" : "ok"}, ${result.rows ?? 0} row(s)${result.logNote ? `, ${result.logNote}` : ""}, ${Date.now() - startedAt} ms`,
+        `MCP ${label}: ${result.isError ? "error result" : "ok"}, ${result.rows ?? 0} row(s)${result.logNote ? `, ${result.logNote}` : ""}${clientGone}, ${Date.now() - startedAt} ms`,
       );
       return { isError: result.isError === true, text };
     } catch (error) {

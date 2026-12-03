@@ -309,7 +309,7 @@ export function registerMcpForcedReadOnly(engine: Engine) {
       // bigNumberStrings, src/extension/dbDrivers/mysql.ts), so SELECT 1 is "1".
       expect(reply.rows).toEqual([[engine === "postgres" ? 1 : "1"]]);
       expect(String(reply.error)).toMatch(
-        /^The script stopped part-way: the statement that follows the 1 result set\(s\) shown failed\./,
+        /^The script stopped part-way: statement 2 of 2 failed; the 1 result set\(s\) shown came before the error\./,
       );
       // Nothing of the echo comes back, replaced or not: a client cannot
       // learn from it which of its guesses is the password.

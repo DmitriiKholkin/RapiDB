@@ -1670,3 +1670,71 @@ describe("RedisDriver — oversized values", () => {
     });
   });
 });
+
+// The grid shows bytes that are not text as RedisBinary(0x…), and text as
+// written, so a literal "RedisBinary(0x66ff)" and the bytes 66 ff look the
+// same there. MCP's read_table gets the reversible labels run_query uses:
+// text of that form is labelled with its own bytes.
+describe("RedisDriver — reversible labels for MCP table rows", () => {
+  const literal = "RedisBinary(0x66ff)";
+  const literalLabel = `RedisBinary(0x${Buffer.from(literal).toString("hex")})`;
+  const bytes = Buffer.from([0x66, 0xff]);
+
+  it("labels a literal label-form member apart from the bytes it names, and leaves the grid value as it was", async () => {
+    const { driver } = harness({
+      "l:list": { type: "list", value: [bytes, literal, "plain"] },
+      "l:set": { type: "set", value: [literal, "plain"] },
+      "l:string": { type: "string", value: literal },
+      "l:plain": { type: "list", value: ["a", "b"] },
+      "l:binary": { type: "list", value: [bytes, "b"] },
+    });
+    const page = await readPage(driver);
+    const row = (key: string) => {
+      const found = page.rows.find((entry) => entry.key === key);
+      if (!found) throw new Error(`no row ${key}`);
+      return found;
+    };
+    // The grid's own representation is unchanged.
+    expect(row("l:list").value).toEqual({
+      __rapidbRedisBinaryCollection: 1,
+      displayValue: JSON.stringify([literal, literal, "plain"]),
+    });
+    expect(row("l:set").value).toBe(JSON.stringify([literal, "plain"]));
+    expect(row("l:string").value).toBe(literal);
+    // MCP's labels are reversible.
+    expect(driver.tableRowLabelledValue(row("l:list"))).toBe(
+      JSON.stringify([literal, literalLabel, "plain"]),
+    );
+    expect(driver.tableRowLabelledValue(row("l:set"))).toBe(
+      JSON.stringify([literalLabel, "plain"]),
+    );
+    expect(driver.tableRowLabelledValue(row("l:string"))).toBe(literalLabel);
+    // Nothing to relabel: the grid's value is already reversible.
+    expect(driver.tableRowLabelledValue(row("l:plain"))).toBeUndefined();
+    expect(driver.tableRowLabelledValue(row("l:binary"))).toBeUndefined();
+  });
+
+  it("returns a hash whose literal field collides with a binary field's label to MCP", async () => {
+    const fields = [bytes, "binary", Buffer.from(literal), "literal"];
+    const { driver } = harness(
+      { "h:hash": { type: "hash", value: {}, size: 2 } },
+      {
+        sendCommand: vi.fn(async (args: string[]) =>
+          args[0] === "EVAL_RO" ? redisCompactReply("hash", fields) : 1,
+        ),
+      },
+    );
+    const page = await readPage(driver);
+    const [row] = page.rows;
+    // The grid cannot show both fields under one label: unchanged.
+    expect(row.value).toEqual(
+      oversized(
+        "RedisValueUnavailable(hash, bounded read denied or unsupported)",
+      ),
+    );
+    expect(JSON.parse(driver.tableRowLabelledValue(row) ?? "null")).toEqual({
+      [literal]: "binary",
+      [literalLabel]: "literal",
+    });
+  });
+});

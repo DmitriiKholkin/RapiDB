@@ -273,6 +273,30 @@ describe("Elasticsearch REST request boundaries (real SDK + HTTP)", () => {
       await f.close();
     }
   });
+
+  it("sends no request of a read-only query that asks for a refresh", async () => {
+    const f = await fixture();
+    try {
+      await f.driver.connect();
+      await expect(
+        f.driver.query(
+          "GET /records/_doc/first\nGET /records/_doc/selected?realtime=false&refresh=true",
+          undefined,
+          { readOnly: true },
+        ),
+      ).rejects.toThrow(
+        /^\[RapiDB\] Read-only Elasticsearch queries do not send the refresh query parameter \(GET \/records\/_doc\/selected\)/,
+      );
+      expect(f.requests.filter((entry) => entry.method !== "HEAD")).toEqual([]);
+      // A write-enabled query still sends it as written.
+      await f.driver.query("GET /records/_doc/selected?refresh=true");
+      expect(
+        f.requests.find((entry) => entry.method === "GET")?.url.search,
+      ).toBe("?refresh=true");
+    } finally {
+      await f.close();
+    }
+  });
 });
 
 async function connectFixture(

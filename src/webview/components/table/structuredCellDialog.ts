@@ -85,7 +85,10 @@ export function serializeStructuredCellDialogDraft(
 
 export function getStructuredCellDraftValidationError(
   draftText: string,
-  column: Pick<ColumnMeta, "category" | "nativeType" | "redisValue">,
+  column: Pick<
+    ColumnMeta,
+    "category" | "nativeType" | "redisValue" | "postgresArrayDelimiter"
+  >,
   isNull = false,
 ): string | null {
   if (isNull) {
@@ -114,7 +117,11 @@ export function getStructuredCellDraftValidationError(
     (trimmed.startsWith("{") || hasPostgresArrayBounds(trimmed))
   ) {
     try {
-      parsePostgresArrayLiteral(trimmed);
+      parsePostgresArrayLiteral(
+        trimmed,
+        undefined,
+        column.postgresArrayDelimiter,
+      );
       return null;
     } catch {
       return "Enter a valid PostgreSQL array literal before applying this value.";

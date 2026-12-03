@@ -46,6 +46,12 @@ describe("serializeArrayPreservingRawTokens", () => {
     ).toBe('[["01","-01","-.5","13000.0"],["t","f",null]]');
   });
 
+  it("keeps the sign of a native -0, also inside an object element", () => {
+    expect(serializeArrayPreservingRawTokens([-0, 0, { v: -0 }])).toBe(
+      '[-0.0,0,{"v":-0.0}]',
+    );
+  });
+
   it("passes through native numbers and booleans via JSON.stringify", () => {
     expect(serializeArrayPreservingRawTokens([1, true, "1.0"])).toBe(
       "[1,true,1.0]",

@@ -87,7 +87,7 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
       10,
       [],
     );
-    expect(page.rows[0]).toEqual({ id: "[4,5]", amount: 3 });
+    expect(page.rows[0]).toEqual({ id: "[0:1]={4,5}", amount: 3 });
     const key = page.postgresArrayRowIdentities?.[0];
     if (!key) throw new Error("Missing row identity");
     const changeKey = () =>

@@ -38,6 +38,8 @@ const runs = [
       "tests/node/mongodbDbRefTableLive.test.ts",
       "tests/node/mongodbMutationArgumentsSafety.test.ts",
       "tests/node/mongodbScopedCatalogLive.test.ts",
+      "tests/node/mongodbMcpTypedValuesLive.test.ts",
+      "tests/node/mongodbFinalQaLive.test.ts",
     ],
     env: {
       RAPIDB_REDIS_QUERY_AUDIT_URL: REDIS_URL,

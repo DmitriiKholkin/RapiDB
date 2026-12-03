@@ -51,6 +51,168 @@ export function mongoExportDbPointerNamespace(ref: DBRef): string | undefined {
   return undefined;
 }
 
+// A BSON date beyond ±8.64e15 ms decodes to an Invalid Date; its stored
+// milliseconds, read from the document's bytes.
+const outOfRangeDates = new WeakMap<Date, bigint>();
+
+export function mongoOutOfRangeDateMs(value: Date): bigint | undefined {
+  return outOfRangeDates.get(value);
+}
+
+// A DBRef's $id is its oid, not one of its fields: its stored element is
+// named $id all the same.
+function storedMembers(document: Document): Record<string, unknown> {
+  return document instanceof DBRef
+    ? { ...document.fields, $id: document.oid }
+    : document;
+}
+
+// Whether values decoded with the document that holds them (arrays and code
+// scopes) need its bytes: for a date beyond the range of a JavaScript Date,
+// or a code scope the SDK took for a DBRef.
+function needsInlineLayout(values: readonly unknown[]): boolean {
+  return values.some((value) =>
+    value instanceof Date
+      ? Number.isNaN(value.getTime())
+      : Array.isArray(value)
+        ? needsInlineLayout(value)
+        : value instanceof Code &&
+          value.scope !== null &&
+          typeof value.scope === "object" &&
+          (value.scope instanceof DBRef ||
+            needsInlineLayout(Object.values(storedMembers(value.scope)))),
+  );
+}
+
+/**
+ * A DBRef as its document is stored: the SDK takes any document whose `$`
+ * keys are `$ref`, `$id` and `$db` for a DBRef, splits a dotted `$ref` and
+ * puts the keys in its own order, so different documents decode alike.
+ */
+export interface MongoWireDbRefLayout {
+  /** The document's keys, in stored order. */
+  keys: string[];
+  ref: string;
+  /** The stored `$db`: absent, a string, or null. */
+  db?: string | null;
+}
+
+const wireDbRefLayouts = new WeakMap<DBRef, MongoWireDbRefLayout>();
+
+export function mongoWireDbRefLayout(
+  ref: DBRef,
+): MongoWireDbRefLayout | undefined {
+  return wireDbRefLayouts.get(ref);
+}
+
+// Sizes of the BSON element values that have a fixed one.
+const BSON_FIXED_SIZES = new Map([
+  [0x01, 8],
+  [0x06, 0],
+  [0x07, 12],
+  [0x08, 1],
+  [0x09, 8],
+  [0x0a, 0],
+  [0x10, 4],
+  [0x11, 8],
+  [0x12, 8],
+  [0x13, 16],
+  [0x7f, 0],
+  [0xff, 0],
+]);
+
+// Walks the top-level elements of one BSON document (or array): each
+// element's type, name, and where its value starts and how long it is.
+function forEachBsonElement(
+  bytes: Uint8Array,
+  visit: (type: number, name: string, offset: number, size: number) => void,
+): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 4;
+  while (offset < bytes.length) {
+    const type = bytes[offset++];
+    if (type === 0x00) return;
+    const nameEnd = bytes.indexOf(0, offset);
+    if (nameEnd < 0) return;
+    const name = Buffer.from(bytes.subarray(offset, nameEnd)).toString("utf8");
+    offset = nameEnd + 1;
+    let size = BSON_FIXED_SIZES.get(type);
+    if (size === undefined) {
+      if (offset + 4 > bytes.length) return;
+      const length = view.getInt32(offset, true);
+      if ([0x02, 0x0d, 0x0e].includes(type)) size = 4 + length;
+      else if (type === 0x05) size = 5 + length;
+      else if (type === 0x0c) size = 16 + length;
+      else if ([0x03, 0x04, 0x0f].includes(type)) size = length;
+      else if (type === 0x0b) {
+        const patternEnd = bytes.indexOf(0, offset);
+        size = bytes.indexOf(0, patternEnd + 1) + 1 - offset;
+      } else return;
+    }
+    if (size < 0 || offset + size > bytes.length) return;
+    visit(type, name, offset, size);
+    offset += size;
+  }
+}
+
+// Embedded documents are decoded, and walked, on their own; arrays and code
+// scopes are decoded with the document that holds them, so what their values
+// cannot carry is recorded from its bytes.
+function recordInlineLayouts(
+  bytes: Uint8Array,
+  members: Record<string, unknown> | unknown[],
+): void {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  forEachBsonElement(bytes, (type, name, offset, size) => {
+    const value = (members as Record<string, unknown>)[name];
+    if (type === 0x09 && value instanceof Date) {
+      if (Number.isNaN(value.getTime())) {
+        outOfRangeDates.set(value, view.getBigInt64(offset, true));
+      }
+    } else if (type === 0x04 && Array.isArray(value)) {
+      recordInlineLayouts(bytes.subarray(offset, offset + size), value);
+    } else if (type === 0x0f && value instanceof Code && value.scope) {
+      // int32 total length, the code as a BSON string, then the scope.
+      const scopeStart = offset + 8 + view.getInt32(offset + 4, true);
+      if (scopeStart + 4 > offset + size) return;
+      const scopeEnd = scopeStart + view.getInt32(scopeStart, true);
+      if (scopeEnd > offset + size) return;
+      const scope = bytes.subarray(scopeStart, scopeEnd);
+      // The SDK takes a scope with DBRef keys for a DBRef, as it does a
+      // document: its stored order and $ref come from its bytes.
+      if (value.scope instanceof DBRef) recordDbRefLayout(scope, value.scope);
+      recordInlineLayouts(scope, storedMembers(value.scope));
+    }
+  });
+}
+
+function readBsonString(bytes: Uint8Array, offset: number, size: number) {
+  // int32 length (with the trailing NUL), the UTF-8 bytes, then NUL.
+  return Buffer.from(bytes.subarray(offset + 4, offset + size - 1)).toString(
+    "utf8",
+  );
+}
+
+function recordDbRefLayout(bytes: Uint8Array, ref: DBRef): void {
+  const keys: string[] = [];
+  let stored: string | undefined;
+  let db: string | null | undefined;
+  forEachBsonElement(bytes, (type, name, offset, size) => {
+    keys.push(name);
+    if (name === "$ref" && type === 0x02) {
+      stored = readBsonString(bytes, offset, size);
+    } else if (name === "$db") {
+      db = type === 0x02 ? readBsonString(bytes, offset, size) : null;
+    }
+  });
+  if (stored === undefined) return;
+  wireDbRefLayouts.set(ref, {
+    keys,
+    ref: stored,
+    ...(db !== undefined ? { db } : {}),
+  });
+}
+
 function deserializeMongoExportDocument(
   bytes: Uint8Array,
   validateUtf8: boolean,
@@ -59,6 +221,13 @@ function deserializeMongoExportDocument(
     ...MONGO_EXPORT_BSON_OPTIONS,
     validation: { utf8: validateUtf8 },
   });
+  const members = storedMembers(document);
+  if (document instanceof DBRef) {
+    recordDbRefLayout(bytes, document);
+  }
+  if (needsInlineLayout(Object.values(members))) {
+    recordInlineLayouts(bytes, members);
+  }
   decodeMongoRawDocument(document, validateUtf8);
   return document;
 }

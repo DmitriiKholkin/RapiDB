@@ -4,15 +4,19 @@ import {
   type AttributeValue,
   BatchGetItemCommand,
   type BatchGetItemCommandOutput,
+  BatchGetItemInput$,
   BatchWriteItemCommand,
   type BatchWriteItemCommandOutput,
+  BatchWriteItemInput$,
   DeleteItemCommand,
   type DeleteItemCommandInput,
   type DeleteItemCommandOutput,
+  DeleteItemInput$,
   DescribeTableCommand,
   DynamoDBClient,
   GetItemCommand,
   type GetItemCommandOutput,
+  GetItemInput$,
   type GlobalSecondaryIndexDescription,
   ListTablesCommand,
   type LocalSecondaryIndexDescription,
@@ -21,21 +25,28 @@ import {
   PutItemCommand,
   type PutItemCommandInput,
   type PutItemCommandOutput,
+  PutItemInput$,
   QueryCommand,
   type QueryCommandInput,
   type QueryCommandOutput,
+  QueryInput$,
   ScanCommand,
   type ScanCommandInput,
   type ScanCommandOutput,
+  ScanInput$,
   type TableDescription,
   TransactGetItemsCommand,
   type TransactGetItemsCommandOutput,
+  TransactGetItemsInput$,
   TransactWriteItemsCommand,
+  TransactWriteItemsInput$,
   UpdateItemCommand,
   type UpdateItemCommandInput,
   type UpdateItemCommandOutput,
+  UpdateItemInput$,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
+import { NormalizedSchema } from "@smithy/core/schema";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import {
   DYNAMODB_NATIVE_CELL_VALUE_PREFIX,
@@ -266,6 +277,160 @@ const DYNAMODB_REQUEST_MEMBERS: Record<
   ],
 };
 
+// The input shape of each action, as the installed SDK serializes it.
+const DYNAMODB_REQUEST_SHAPES: Record<
+  DynamoDbNativeOperationName,
+  typeof PutItemInput$
+> = {
+  PutItem: PutItemInput$,
+  UpdateItem: UpdateItemInput$,
+  DeleteItem: DeleteItemInput$,
+  GetItem: GetItemInput$,
+  Query: QueryInput$,
+  Scan: ScanInput$,
+  BatchGetItem: BatchGetItemInput$,
+  BatchWriteItem: BatchWriteItemInput$,
+  TransactGetItems: TransactGetItemsInput$,
+  TransactWriteItems: TransactWriteItemsInput$,
+};
+
+function describeJsonKind(value: unknown): string {
+  if (Array.isArray(value)) return "an array";
+  if (typeof value === "object") return "an object";
+  if (typeof value === "boolean") return String(value);
+  return `a ${typeof value}`;
+}
+
+/**
+ * Checks a request against its action's input shape at every depth. The SDK
+ * serializes only the members of each structure and drops a null member, map
+ * value or list entry without a word, so the request it sends would differ
+ * from the one shown: RapiDB refuses it instead, naming where.
+ */
+function assertDynamoRequestShape(
+  operation: DynamoDbNativeOperationName,
+  input: Record<string, unknown>,
+): void {
+  // `owner` is the structure the value is in, as the AWS API names it.
+  function refuse(path: string, owner: string, problem: string): never {
+    throw new Error(
+      `"${path}" (in ${owner}) in this ${operation} request ${problem} RapiDB sends nothing.`,
+    );
+  }
+  function visit(
+    shape: NormalizedSchema,
+    value: unknown,
+    path: string,
+    owner: string,
+  ): void {
+    if (value === null || value === undefined) {
+      refuse(
+        path,
+        owner,
+        "is null: the AWS SDK would drop it without a word, so the request would run without it. Remove it or give it a value.",
+      );
+    }
+    if (shape.isStructSchema()) {
+      const name = shape.getName() ?? owner;
+      if (!isRecord(value)) {
+        refuse(
+          path,
+          owner,
+          `must be an object (${name}), not ${describeJsonKind(value)}.`,
+        );
+      }
+      const members = new Map(shape.structIterator());
+      const taken = [...members.keys()].join(", ");
+      const given = Object.keys(value);
+      for (const member of given) {
+        if (!members.has(member)) {
+          refuse(
+            path ? `${path}.${member}` : member,
+            name,
+            `is a member ${name} does not take: the AWS SDK would drop it without a word. ${name} takes: ${taken}.`,
+          );
+        }
+      }
+      if (shape.isUnionSchema() && given.length !== 1) {
+        refuse(
+          path,
+          owner,
+          `must have exactly one ${name} member (${taken}); it has ${given.length > 0 ? given.join(", ") : "none"}.`,
+        );
+      }
+      for (const member of given) {
+        visit(
+          members.get(member) as NormalizedSchema,
+          value[member],
+          path ? `${path}.${member}` : member,
+          name,
+        );
+      }
+      return;
+    }
+    if (shape.isListSchema()) {
+      if (!Array.isArray(value)) {
+        refuse(
+          path,
+          owner,
+          `must be an array, not ${describeJsonKind(value)}.`,
+        );
+      }
+      value.forEach((entry, index) => {
+        visit(shape.getValueSchema(), entry, `${path}[${index}]`, owner);
+      });
+      return;
+    }
+    if (shape.isMapSchema()) {
+      if (!isRecord(value)) {
+        refuse(
+          path,
+          owner,
+          `must be an object, not ${describeJsonKind(value)}.`,
+        );
+      }
+      for (const [key, entry] of Object.entries(value)) {
+        // The SDK builds a map by assignment: this key would set the map's
+        // prototype, so the entry would not be sent.
+        if (key === "__proto__") {
+          refuse(
+            `${path}[${JSON.stringify(key)}]`,
+            owner,
+            "is a key the AWS SDK cannot send: it would drop the entry without a word, so the request would run without it. Rename it, or write it with another tool.",
+          );
+        }
+        visit(
+          shape.getValueSchema(),
+          entry,
+          `${path}[${JSON.stringify(key)}]`,
+          owner,
+        );
+      }
+      return;
+    }
+    // A blob is a base64 string in the request text; decoding checks it.
+    const expected = shape.isBlobSchema()
+      ? typeof value === "string" || "a base64 string"
+      : shape.isStringSchema()
+        ? typeof value === "string" || "a string"
+        : shape.isBooleanSchema()
+          ? typeof value === "boolean" || "true or false"
+          : shape.isNumericSchema()
+            ? (typeof value === "number" && Number.isFinite(value)) ||
+              "a finite number"
+            : "a value RapiDB can check";
+    if (expected !== true) {
+      refuse(
+        path,
+        owner,
+        `must be ${expected}, not ${describeJsonKind(value)}.`,
+      );
+    }
+  }
+  const root = NormalizedSchema.of(DYNAMODB_REQUEST_SHAPES[operation]);
+  visit(root, input, "", root.getName() ?? operation);
+}
+
 import { resolveFilterOperators } from "./types";
 
 const DYNAMODB_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -491,9 +656,118 @@ type QueryDispatchResult = {
   rows: Record<string, unknown>[];
   responseMetadata?: Record<string, unknown>;
   affectedRows?: number;
-  /** BatchWriteItem: the requests sent, and those DynamoDB left unprocessed. */
-  batchWrites?: { requested: number; unprocessed: unknown[] };
+  /**
+   * What a write request's reply shows about the data: it changed an item,
+   * it changed none, or it does not say. A successful request is not proof
+   * of a change: a PutItem of an identical item or an UpdateItem that sets
+   * the values an item already has changes nothing, with the same reply.
+   */
+  writeEffect?: "changed" | "unchanged" | "unknown";
+  /**
+   * BatchWriteItem: the requests sent and those DynamoDB left unprocessed.
+   */
+  batchWrites?: {
+    requested: number;
+    unprocessed: unknown[];
+  };
 };
+
+/**
+ * One AttributeValue (as the SDK takes or returns it) in a form where values
+ * DynamoDB stores alike compare equal: numbers normalized, sets and map keys
+ * sorted, binary as hex. undefined for a shape it does not know.
+ */
+function canonicalDynamoAttribute(value: unknown): unknown {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined);
+  if (keys.length !== 1) return undefined;
+  const [type] = keys;
+  const entry = value[type];
+  const hex = (bytes: unknown) =>
+    bytes instanceof Uint8Array ? Buffer.from(bytes).toString("hex") : null;
+  const sortedSet = (members: unknown, map: (m: unknown) => string | null) => {
+    if (!Array.isArray(members)) return undefined;
+    const mapped = members.map(map);
+    return mapped.every((member) => member !== null)
+      ? (mapped as string[]).sort()
+      : undefined;
+  };
+  let canonical: unknown;
+  switch (type) {
+    case "S":
+      canonical = typeof entry === "string" ? entry : undefined;
+      break;
+    case "N":
+      canonical =
+        typeof entry === "string"
+          ? (canonicalDynamoNumber(entry) ?? undefined)
+          : undefined;
+      break;
+    case "B":
+      canonical = hex(entry) ?? undefined;
+      break;
+    case "BOOL":
+    case "NULL":
+      canonical = typeof entry === "boolean" ? entry : undefined;
+      break;
+    case "SS":
+      canonical = sortedSet(entry, (m) => (typeof m === "string" ? m : null));
+      break;
+    case "NS":
+      canonical = sortedSet(entry, (m) =>
+        typeof m === "string" ? canonicalDynamoNumber(m) : null,
+      );
+      break;
+    case "BS":
+      canonical = sortedSet(entry, hex);
+      break;
+    case "L": {
+      if (!Array.isArray(entry)) return undefined;
+      const items = entry.map(canonicalDynamoAttribute);
+      canonical = items.includes(undefined) ? undefined : items;
+      break;
+    }
+    case "M":
+      canonical = canonicalDynamoItem(entry);
+      break;
+    default:
+      return undefined;
+  }
+  return canonical === undefined ? undefined : [type, canonical];
+}
+
+/** An item's attributes in canonical form, as a string; see above. */
+function canonicalDynamoItem(item: unknown): string | undefined {
+  if (!isRecord(item)) return undefined;
+  const entries: [string, unknown][] = [];
+  for (const name of Object.keys(item).sort()) {
+    const canonical = canonicalDynamoAttribute(item[name]);
+    if (canonical === undefined) return undefined;
+    entries.push([name, canonical]);
+  }
+  return JSON.stringify(entries);
+}
+
+/**
+ * Whether an UpdateItem creates the item when none exists: a SET or ADD
+ * does (an update of only REMOVE or DELETE leaves no item), as does a
+ * legacy AttributeUpdates PUT or ADD.
+ */
+function dynamoUpdateCreatesItem(input: Record<string, unknown>): boolean {
+  if (typeof input.UpdateExpression === "string") {
+    // SET and ADD are reserved words: no attribute is named that bare.
+    return /(?:^|[^\w#:])(?:SET|ADD)\s/i.test(input.UpdateExpression);
+  }
+  return (
+    isRecord(input.AttributeUpdates) &&
+    Object.values(input.AttributeUpdates).some(
+      (update) =>
+        isRecord(update) &&
+        update.Action !== "DELETE" &&
+        update.Value !== undefined,
+    )
+  );
+}
 
 // Keys of unprocessed BatchWriteItem requests listed in a write report; the
 // count covers all of them.
@@ -574,12 +848,12 @@ const DYNAMO_NATIVE_DISPATCH_MAP: Readonly<
   Query: {
     ctor: QueryCommand as unknown as DynamoNativeCommandCtor,
     invalidation: "none",
-    includeInputInResult: false,
+    includeInputInResult: true,
   },
   Scan: {
     ctor: ScanCommand as unknown as DynamoNativeCommandCtor,
     invalidation: "none",
-    includeInputInResult: false,
+    includeInputInResult: true,
   },
   PutItem: {
     ctor: PutItemCommand as unknown as DynamoNativeCommandCtor,
@@ -1119,12 +1393,16 @@ export class DynamoDBDriver implements IDBDriver {
           : undefined,
       ],
       ["--table-class", description.TableClassSummary?.TableClass ?? undefined],
-      [
-        "--deletion-protection-enabled",
-        description.DeletionProtectionEnabled === undefined
-          ? undefined
-          : String(description.DeletionProtectionEnabled),
-      ],
+      // AWS CLI booleans are bare flags; "--flag false" is an unknown option.
+      ...(description.DeletionProtectionEnabled === undefined
+        ? []
+        : [
+            [
+              description.DeletionProtectionEnabled
+                ? "--deletion-protection-enabled"
+                : "--no-deletion-protection-enabled",
+            ] as const,
+          ]),
     ]);
   }
 
@@ -1148,7 +1426,10 @@ export class DynamoDBDriver implements IDBDriver {
       );
       preparedInputs = inputs.map((input) => this.requireInputRecord(input));
     } catch (error: unknown) {
-      throw markQueryNotSent(error);
+      // RapiDB's own words about the request text.
+      throw markQueryNotSent(
+        error instanceof Error ? markRequestRefusal(error) : error,
+      );
     }
     const startedAt = Date.now();
     const rawRows: Record<string, unknown>[] = [];
@@ -1156,10 +1437,18 @@ export class DynamoDBDriver implements IDBDriver {
     let affectedRows = 0;
     let sawMutation = false;
     let affectedRowsUnknown = false;
+    // Whether a completed request reported no count, so even the count of
+    // the completed requests is unknown (not only the failing request's).
+    let completedCountUnknown = false;
+    // What the requests that returned are known to have done: at least one
+    // changed an item, or some may have (their responses do not say).
+    let confirmedWrite = false;
+    let effectUnknown = false;
     let partialError: string | undefined;
     let serverReportedError = false;
     let batchRequested = 0;
     let failedRequest: number | undefined;
+    let completedRequests = 0;
     let scriptError: unknown;
     const unprocessed: Record<string, unknown>[] = [];
     const batchReports: NonNullable<
@@ -1171,7 +1460,9 @@ export class DynamoDBDriver implements IDBDriver {
     const completedText = (count: number) =>
       operation === "BatchWriteItem"
         ? `${count} of ${total} batch request${total === 1 ? "" : "s"} returned a response`
-        : `${count} of ${total} request${total === 1 ? "" : "s"} ${count === 1 ? "was" : "were"} applied`;
+        : isMutation
+          ? `${count} of ${total} request${total === 1 ? "" : "s"} ${count === 1 ? "was" : "were"} applied`
+          : `${count} of ${total} request${total === 1 ? "" : "s"} returned a response`;
     for (const [index, input] of preparedInputs.entries()) {
       try {
         throwIfQueryCancelled(options);
@@ -1184,7 +1475,7 @@ export class DynamoDBDriver implements IDBDriver {
       try {
         result = await this.dispatchNativeCommand(operation, input, options);
       } catch (error: unknown) {
-        if (index === 0 || !isMutation) {
+        if (index === 0 || (!isMutation && options?.signal?.aborted)) {
           // DynamoDB applies each request whole or rejects it, and nothing
           // before it wrote.
           if (!options?.signal?.aborted && isServerReportedQueryError(error)) {
@@ -1201,16 +1492,22 @@ export class DynamoDBDriver implements IDBDriver {
         serverReportedError =
           !options?.signal?.aborted && isServerReportedQueryError(error);
         failedRequest = index + 1;
-        partialError = options?.signal?.aborted
-          ? `DynamoDB ${operation} script was cancelled during ${request} after ${completedText(index)}. The outcome of ${request} is unknown and the remaining requests were not sent.`
-          : this.isConditionalCheckFailure(error) ||
-              this.isValidationException(error) ||
-              this.isTransactionCanceled(error) ||
-              this.isWriteThrottled(error)
-            ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}. It was not applied and the remaining requests were not sent. ${message}`
-            : `DynamoDB ${operation} ${request} failed after ${completedText(index)}. Its outcome is unknown and the remaining requests were not sent. ${message}`;
+        // A write whose outcome is unknown may have changed an item.
+        if (isMutation && !serverReportedError) affectedRowsUnknown = true;
+        // A read script keeps the results of the requests before it.
+        partialError = !isMutation
+          ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}; the remaining requests were not sent. ${message}`
+          : options?.signal?.aborted
+            ? `DynamoDB ${operation} script was cancelled during ${request} after ${completedText(index)}. The outcome of ${request} is unknown and the remaining requests were not sent.`
+            : this.isConditionalCheckFailure(error) ||
+                this.isValidationException(error) ||
+                this.isTransactionCanceled(error) ||
+                this.isWriteThrottled(error)
+              ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}. It was not applied and the remaining requests were not sent. ${message}`
+              : `DynamoDB ${operation} ${request} failed after ${completedText(index)}. Its outcome is unknown and the remaining requests were not sent. ${message}`;
         break;
       }
+      completedRequests = index + 1;
       rawRows.push(...result.rows);
       if (result.batchWrites) {
         const { requested, unprocessed: pending } = result.batchWrites;
@@ -1223,12 +1520,15 @@ export class DynamoDBDriver implements IDBDriver {
         );
         batchReports.push({
           statement: index + 1,
+          // Same evidence as the script's status below: a processed request
+          // does not say whether it changed an item (a DeleteRequest may
+          // find none, a PutRequest an identical item).
           status:
             pending.length === 0
               ? "applied"
               : pending.length === requested
                 ? "failed"
-                : "partial",
+                : "unknown",
           counts: {
             writeRequests: requested,
             processedWriteRequests: requested - pending.length,
@@ -1247,6 +1547,12 @@ export class DynamoDBDriver implements IDBDriver {
         affectedRows += result.affectedRows;
       } else if (isMutation) {
         affectedRowsUnknown = true;
+        completedCountUnknown = true;
+      }
+      if (isMutation) {
+        // A successful request is not proof of a change; see writeEffect.
+        if (result.writeEffect === "changed") confirmedWrite = true;
+        else if (result.writeEffect !== "unchanged") effectUnknown = true;
       }
       try {
         throwIfQueryCancelled(options);
@@ -1268,13 +1574,17 @@ export class DynamoDBDriver implements IDBDriver {
       batchReports.length > 0 &&
       (partialError !== undefined || unprocessed.length > 0)
         ? {
+            // A request that failed without a server rejection (first
+            // attempt) may have been applied; a rejected one was not.
             status:
-              failedRequest !== undefined
+              failedRequest !== undefined && !serverReportedError
                 ? "unknown"
-                : processed > 0
+                : confirmedWrite
                   ? "partial"
-                  : "failed",
-            summary: `${failedRequest !== undefined ? `DynamoDB request ${failedRequest} of ${total} failed; the overall outcome is unknown. Later requests were not sent. ` : partialError !== undefined ? "The remaining requests were not sent. " : ""}DynamoDB did not process ${unprocessed.length} of the ${batchRequested} write request(s) in the replies it returned: they were not applied. It processed the other ${processed}; a processed DeleteRequest does not say whether an item existed.`,
+                  : effectUnknown
+                    ? "unknown"
+                    : "failed",
+            summary: `${failedRequest === undefined ? (partialError !== undefined ? "The remaining requests were not sent. " : "") : serverReportedError ? `DynamoDB rejected request ${failedRequest} of ${total} without applying it; later requests were not sent. ` : `DynamoDB request ${failedRequest} of ${total} failed; the overall outcome is unknown. Later requests were not sent. `}DynamoDB did not process ${unprocessed.length} of the ${batchRequested} write request(s) in the replies it returned: they were not applied. It processed the other ${processed}; a processed request does not say whether it changed an item (a DeleteRequest may find none, a PutRequest an identical item).`,
             counts: {
               writeRequests: batchRequested,
               processedWriteRequests: processed,
@@ -1285,14 +1595,64 @@ export class DynamoDBDriver implements IDBDriver {
                 ? batchReports
                 : [
                     ...batchReports,
-                    { statement: failedRequest, status: "unknown" },
+                    {
+                      statement: failedRequest,
+                      status: serverReportedError ? "failed" : "unknown",
+                    },
                   ],
             unprocessed: unprocessed.slice(
               0,
               DYNAMODB_REPORTED_UNPROCESSED_KEYS,
             ),
           }
-        : undefined;
+        : failedRequest !== undefined && serverReportedError
+          ? // DynamoDB applies each request whole and reported that the one
+            // that failed was not applied. Those before it succeeded, which
+            // for a write says it changed an item only when the response
+            // shows it (a DeleteItem of an absent key, or an UpdateItem
+            // that sets the values an item has, changes nothing).
+            isMutation
+            ? confirmedWrite
+              ? {
+                  status: "partial",
+                  summary: `DynamoDB applied ${failedRequest - 1} of ${total} ${operation} request(s) before request ${failedRequest} failed (the error says whether that one was applied); the remaining requests were not sent.`,
+                  counts: { appliedRequests: failedRequest - 1 },
+                }
+              : effectUnknown
+                ? {
+                    status: "unknown",
+                    summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied; the remaining requests were not sent. The ${failedRequest - 1} request(s) before it succeeded, but their responses do not say whether they changed an item: a request can succeed without a change (an UpdateItem or PutItem that writes the values the item already has, a DeleteItem of a missing key). Only a DeleteItem or PutItem with ReturnValues ALL_OLD, or an UpdateItem with ALL_OLD that created the item, shows it.`,
+                  }
+                : {
+                    status: "failed",
+                    summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied; the remaining requests were not sent. The ${failedRequest - 1} request(s) before it succeeded without changing an item.`,
+                  }
+            : {
+                status: "failed",
+                summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed after read requests; nothing was written.`,
+              }
+          : isMutation && confirmedWrite && partialError !== undefined
+            ? // The script stopped on a cancellation or a request whose
+              // outcome is unknown, but an earlier response showed a change:
+              // that change stays whatever became of the later request.
+              {
+                status: "partial",
+                summary:
+                  failedRequest !== undefined
+                    ? `DynamoDB applied ${completedRequests} of ${total} ${operation} request(s), and a response showed a changed item, before request ${failedRequest} ${options?.signal?.aborted ? "was cancelled" : "failed"}. The outcome of request ${failedRequest} is unknown and the remaining requests were not sent.`
+                    : `DynamoDB applied ${completedRequests} of ${total} ${operation} request(s), and a response showed a changed item, before the script was cancelled.${completedRequests < total ? " The remaining requests were not sent." : ""}`,
+                counts: { appliedRequests: completedRequests },
+                statements: [
+                  ...Array.from({ length: completedRequests }, (_, index) => ({
+                    statement: index + 1,
+                    status: "applied" as const,
+                  })),
+                  ...(failedRequest !== undefined
+                    ? [{ statement: failedRequest, status: "unknown" as const }]
+                    : []),
+                ],
+              }
+            : undefined;
 
     const columns = inferColumnsFromRows(rawRows, "id").map(
       (column) => column.name,
@@ -1322,17 +1682,21 @@ export class DynamoDBDriver implements IDBDriver {
       ...(missingCells.length > 0 ? { missingCells } : {}),
       rowCount: rawRows.length,
       rowCountKind: "returned",
-      ...(affectedRowsUnknown
-        ? { affectedRowsUnknown: true }
-        : sawMutation
-          ? {
-              affectedRows,
-              ...(operation === "BatchWriteItem" ||
-              operation === "TransactWriteItems"
-                ? { affectedRowsKind: "processed-writes" as const }
-                : {}),
-            }
-          : {}),
+      ...(affectedRowsUnknown ? { affectedRowsUnknown: true } : {}),
+      // The completed requests' count stays exact when only the failing
+      // request's outcome is unknown: the Query Editor shows it as the count
+      // "in completed requests"; MCP leaves the total out (affectedRowsUnknown).
+      ...(sawMutation &&
+      (!affectedRowsUnknown ||
+        (partialError !== undefined && !completedCountUnknown))
+        ? {
+            affectedRows,
+            ...(operation === "BatchWriteItem" ||
+            operation === "TransactWriteItems"
+              ? { affectedRowsKind: "processed-writes" as const }
+              : {}),
+          }
+        : {}),
       executionTimeMs: Date.now() - startedAt,
       ...(partialError !== undefined ? { error: partialError } : {}),
       ...(partialError !== undefined && serverReportedError
@@ -2181,14 +2545,17 @@ export class DynamoDBDriver implements IDBDriver {
 
   private buildAwsCliCommand(
     baseCommand: string,
-    args: Array<readonly [string, string | undefined]>,
+    // A one-element entry is a bare boolean flag.
+    args: Array<readonly [string, string | undefined] | readonly [string]>,
   ): string {
-    const definedArgs = args.filter(([, value]) => value !== undefined);
+    const definedArgs = args.filter(
+      (arg) => arg.length === 1 || arg[1] !== undefined,
+    );
     return [
       `${baseCommand} \\`,
       ...definedArgs.map(
-        ([flag, value], index) =>
-          `  ${flag} ${value}${index === definedArgs.length - 1 ? "" : " \\"}`,
+        (arg, index) =>
+          `  ${arg.join(" ")}${index === definedArgs.length - 1 ? "" : " \\"}`,
       ),
     ].join("\n");
   }
@@ -3863,8 +4230,9 @@ export class DynamoDBDriver implements IDBDriver {
     }
 
     if (inferredOperations.size > 1) {
+      const actions = [...inferredOperations];
       throw new Error(
-        "DynamoDB native query text contains request bodies for multiple different actions. Split them by action or run them separately.",
+        `DynamoDB native query text contains request bodies for multiple different actions: a script runs one action for all of its requests (here ${actions.slice(0, -1).join(", ")} and ${actions.at(-1)}). Send the requests of each action as a script of their own, one after the other.`,
       );
     }
 
@@ -3899,6 +4267,9 @@ export class DynamoDBDriver implements IDBDriver {
               ", ",
             )}${unknown.length > 5 ? ", …" : ""}. The AWS SDK would drop them without a word, so RapiDB sends nothing. ${inferredOperation} takes: ${allowed.join(", ")}.`,
         );
+      }
+      for (const input of inputs) {
+        assertDynamoRequestShape(inferredOperation, input);
       }
       return inferredOperation;
     }
@@ -4091,12 +4462,16 @@ export class DynamoDBDriver implements IDBDriver {
       QueryCommandOutput | ScanCommandOutput,
       "Count" | "ScannedCount" | "LastEvaluatedKey"
     >,
+    input?: Record<string, unknown>,
   ): Record<string, unknown> {
     const lastEvaluatedKey = output.LastEvaluatedKey;
     const hasMoreResults =
       lastEvaluatedKey !== undefined &&
       Object.keys(lastEvaluatedKey).length > 0;
     return {
+      // Count is a result only for a COUNT request; elsewhere it counts the
+      // items of this page, so each request says which one it was.
+      ...(input?.Select === "COUNT" ? { Select: "COUNT" } : {}),
       ...(output.Count !== undefined ? { Count: output.Count } : {}),
       ...(output.ScannedCount !== undefined
         ? { ScannedCount: output.ScannedCount }
@@ -4138,7 +4513,7 @@ export class DynamoDBDriver implements IDBDriver {
           rows: (typedOutput.Items ?? []).map(
             (item: Record<string, AttributeValue>) => this.unmarshallItem(item),
           ),
-          responseMetadata: this.dynamoPageMetadata(typedOutput),
+          responseMetadata: this.dynamoPageMetadata(typedOutput, input),
         };
       }
       case "Scan": {
@@ -4147,7 +4522,7 @@ export class DynamoDBDriver implements IDBDriver {
           rows: (typedOutput.Items ?? []).map(
             (item: Record<string, AttributeValue>) => this.unmarshallItem(item),
           ),
-          responseMetadata: this.dynamoPageMetadata(typedOutput),
+          responseMetadata: this.dynamoPageMetadata(typedOutput, input),
         };
       }
       case "BatchGetItem": {
@@ -4198,15 +4573,46 @@ export class DynamoDBDriver implements IDBDriver {
           attributes && Object.keys(attributes).length > 0
             ? [this.unmarshallItem(attributes)]
             : [];
+        const askedOldItem = input?.ReturnValues === "ALL_OLD";
+        // The count is of requests applied (an UpdateItem counts 1 even when
+        // it changed nothing); writeEffect says what the reply shows.
         const affectedRows =
           operation !== "DeleteItem" || returnedRows.length > 0
             ? 1
-            : input?.ReturnValues === "ALL_OLD"
+            : askedOldItem
               ? 0
               : undefined;
+        let writeEffect: QueryDispatchResult["writeEffect"] = "unknown";
+        if (operation === "DeleteItem") {
+          writeEffect =
+            returnedRows.length > 0
+              ? "changed"
+              : askedOldItem
+                ? "unchanged"
+                : "unknown";
+        } else if (askedOldItem && returnedRows.length === 0) {
+          // No old item: a PutItem created one, and so did an UpdateItem
+          // that sets or adds a value.
+          writeEffect =
+            operation === "PutItem" || dynamoUpdateCreatesItem(input ?? {})
+              ? "changed"
+              : "unknown";
+        } else if (askedOldItem && operation === "PutItem") {
+          // The old item against the one that replaced it.
+          const before = canonicalDynamoItem(attributes);
+          const after = canonicalDynamoItem(input?.Item);
+          writeEffect =
+            before === undefined || after === undefined
+              ? "unknown"
+              : before === after
+                ? "unchanged"
+                : "changed";
+        }
+        // An UpdateItem's old or new values alone do not show what changed.
         return {
           rows: returnedRows,
           ...(affectedRows !== undefined ? { affectedRows } : {}),
+          writeEffect,
         };
       }
       case "BatchWriteItem": {
@@ -4217,9 +4623,13 @@ export class DynamoDBDriver implements IDBDriver {
         const unprocessedCount = this.countBatchWriteRequests(
           typedOutput.UnprocessedItems,
         );
+        const processedCount = Math.max(0, requestedCount - unprocessedCount);
         return {
           rows: [],
-          affectedRows: Math.max(0, requestedCount - unprocessedCount),
+          affectedRows: processedCount,
+          // A processed request does not say whether it changed an item (a
+          // DeleteRequest may find none, a PutRequest an identical one).
+          writeEffect: processedCount > 0 ? "unknown" : "unchanged",
           batchWrites: {
             requested: requestedCount,
             unprocessed: this.unprocessedWriteKeys(
@@ -4232,15 +4642,19 @@ export class DynamoDBDriver implements IDBDriver {
           ),
         };
       }
-      case "TransactWriteItems":
+      case "TransactWriteItems": {
+        const writes = Array.isArray(input?.TransactItems)
+          ? input.TransactItems.filter(
+              (item) => !isRecord(item) || item.ConditionCheck === undefined,
+            ).length
+          : 0;
         return {
           rows: [],
-          affectedRows: Array.isArray(input?.TransactItems)
-            ? input.TransactItems.filter(
-                (item) => !isRecord(item) || item.ConditionCheck === undefined,
-              ).length
-            : 0,
+          affectedRows: writes,
+          // Its reply never says whether a write changed an item.
+          writeEffect: writes > 0 ? "unknown" : "unchanged",
         };
+      }
       default:
         return { rows: [] };
     }

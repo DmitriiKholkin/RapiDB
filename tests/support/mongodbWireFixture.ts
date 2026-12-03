@@ -5,7 +5,11 @@ import { BSON, type Document } from "mongodb";
 // Only emulate the server; the actual SDK handles URI parsing, option
 // inheritance, command/cursor execution, and BSON reply decoding.
 export async function startMongoWireFixture(
-  respond: (command: Document) => Document | Uint8Array | undefined,
+  // The socket the command came on: a test can watch it close, or drop it.
+  respond: (
+    command: Document,
+    socket: Socket,
+  ) => Document | Uint8Array | undefined,
 ) {
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
@@ -34,7 +38,7 @@ export async function startMongoWireFixture(
                 minWireVersion: 0,
                 maxWireVersion: 21,
               }
-            : respond(command);
+            : respond(command, socket);
         if (!reply) continue; // Deliberately leave the request pending.
         const document = types.isUint8Array(reply)
           ? reply

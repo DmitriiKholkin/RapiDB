@@ -12,6 +12,7 @@ import {
   type QueryResult,
 } from "../dbDrivers/types";
 import { serializeArrayPreservingRawTokens } from "./arraySerialization";
+import { stringifyJsonKeepingNegativeZero } from "./jsonNegativeZero";
 
 export interface FormattedQueryResult extends QueryResult {
   columnMeta: QueryColumnMeta[];
@@ -142,7 +143,7 @@ function trimNumericFraction(value: number): string {
 
 function safeStringify(value: unknown): string {
   try {
-    return JSON.stringify(value);
+    return stringifyJsonKeepingNegativeZero(value) as string;
   } catch {
     return String(value);
   }

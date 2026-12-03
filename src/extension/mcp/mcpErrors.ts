@@ -8,6 +8,10 @@ import {
   isQueryNotSent,
   mongoErrorCode,
 } from "../dbDrivers/queryErrorOutcome";
+import {
+  isRequestRefusal,
+  requestRefusalMessage,
+} from "../dbDrivers/requestRefusal";
 import type { QueryWriteItemError } from "../dbDrivers/types";
 import { truncateText } from "./mcpResultShaping";
 
@@ -164,6 +168,7 @@ const ORACLE_REQUEST_NUMBERS = new Set([
   1031, // insufficient privileges
   1039, // insufficient privileges on underlying objects of the view
   1555, // snapshot too old
+  2091, // transaction rolled back: a deferred constraint failed at COMMIT
   3050, // invalid identifier: a reserved word
   4043, // object does not exist
   4063, // object has errors
@@ -274,8 +279,11 @@ function errorCode(error: object): string | undefined {
 
 function describesRequest(error: object): boolean {
   const candidate = error as Record<string, unknown>;
-  // RapiDB's own answer about a request it did not send.
-  if (isQueryNotSent(error)) return true;
+  // RapiDB's own answer about a request it did not send. A connection that
+  // could not be opened, or was lost before the request went out, leaves it
+  // unsent as well, but its text is the driver's (hosts, ports, logins): an
+  // unsent error is judged by its own class like any other.
+  if (isQueryNotSent(error) && isRequestRefusal(error)) return true;
   if (error instanceof DatabaseError) {
     const code = typeof error.code === "string" ? error.code.toUpperCase() : "";
     return (
@@ -370,7 +378,9 @@ export function describeDatabaseReportedError(
     message:
       reported instanceof MongoServerError
         ? withoutMongoCommandEcho(message)
-        : message,
+        : isRequestRefusal(reported)
+          ? requestRefusalMessage(reported)
+          : message,
     code: errorCode(reported) ?? "no code",
   };
 }

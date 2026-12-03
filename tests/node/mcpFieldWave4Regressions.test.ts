@@ -463,6 +463,42 @@ describe("execute_write's read refusal and run_query's wording (findings 4 and 5
     expect(callsSqlRoutine("SELECT bump_counter()", "postgresql")).toBe(true);
   });
 
+  it("does not take the column list of a CTE for a routine call", () => {
+    for (const dialect of ["sqlite", "postgresql", "mysql"] as const) {
+      for (const text of [
+        "WITH qa3_read(value) AS (SELECT 1) SELECT value FROM qa3_read",
+        "with recursive n(i) as (select 1 union all select i + 1 from n where i < 3) select i from n",
+        "WITH a(x, y) AS (SELECT 1, 2), b(z) AS (SELECT x FROM a) SELECT z FROM b",
+        "SELECT * FROM (WITH a(x) AS (SELECT 1) SELECT x FROM a) t",
+      ]) {
+        expect(callsSqlRoutine(text, dialect), `${dialect}: ${text}`).toBe(
+          false,
+        );
+      }
+    }
+    expect(
+      callsSqlRoutine(
+        "WITH m(x) AS MATERIALIZED (SELECT 1), n(y) AS NOT MATERIALIZED (SELECT 2) SELECT x, y FROM m, n",
+        "postgresql",
+      ),
+    ).toBe(false);
+    // Calls inside or after the CTEs still count.
+    for (const [text, dialect] of [
+      ["WITH a(x) AS (SELECT bump()) SELECT x FROM a", "postgresql"],
+      ["WITH a(x) AS (SELECT 1) SELECT bump(x) FROM a", "postgresql"],
+      [
+        "WITH a(x) AS (SELECT 1), b(y) AS (SELECT s.f(x) FROM a) SELECT y FROM b",
+        "mysql",
+      ],
+      ["WITH a AS (SELECT 1) SELECT * FROM a, f(1) AS (x int)", "postgresql"],
+      ["SELECT * FROM t, f(1) AS (x int)", "postgresql"],
+      ["WITH a(f(x)) AS (SELECT 1) SELECT 1", "sqlite"],
+      ["WITH a(x) AS (SELECT 1) SELECT 1 FROM a WHERE g(x)", "sqlite"],
+    ] as const) {
+      expect(callsSqlRoutine(text, dialect), `${dialect}: ${text}`).toBe(true);
+    }
+  });
+
   it("says why SQL text could not be classified, and nothing for SQL that was", () => {
     expect(describeUnclassifiableSql("SELEKT 1", "postgresql")).toBe(
       'it starts with "SELEKT", which is not a SQL statement keyword',

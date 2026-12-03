@@ -27,43 +27,61 @@ describe("MongoDB interrupted bulk inserts", () => {
       new MongoOperationTimeoutError("timed out"),
     ],
     ["nested cause", new Error("bulk interrupted", { cause: networkError })],
-  ])("reports an unknown outcome and only confirmed counts for %s", async (_label, cause) => {
-    const result = { insertedCount: 1 } as BulkWriteResult;
-    const error = new MongoBulkWriteError(cause, result);
-    const insertMany = vi.fn().mockRejectedValue(error);
+  ])("reports only confirmed counts, without a total, for %s", async (_label, cause) => {
     const deleteMany = vi.fn().mockResolvedValue({ deletedCount: 2 });
-    const driver = new MongoDBDriver(config);
-    Object.assign(driver, {
-      connected: true,
-      client: {
-        db: () => ({ collection: () => ({ insertMany, deleteMany }) }),
-      },
-    });
-
     const insert = "db.items.insertMany([{a: 1}, {a: 2}])";
-    for (const query of [
-      insert,
-      `${insert}; db.items.deleteMany({later: true})`,
-      `db.items.deleteMany({before: true}); ${insert}; db.items.deleteMany({later: true})`,
-    ]) {
-      const response = await driver
-        .query(query)
-        .catch((error: unknown) => error);
-      expect.soft(response).toMatchObject({
-        error: expect.stringContaining("could not confirm"),
-        affectedRowsUnknown: true,
-        writeReport: {
-          status: "unknown",
-          counts: { confirmedInsertedCount: 1 },
-          summary: expect.stringContaining("could not confirm"),
+    // A confirmed insert is a change that stays: partial. Without one the
+    // insert's effect is unknown, unless the delete before it confirmed 2
+    // deleted documents.
+    for (const confirmed of [1, 0]) {
+      const result = { insertedCount: confirmed } as BulkWriteResult;
+      const error = new MongoBulkWriteError(cause, result);
+      const insertMany = vi.fn().mockRejectedValue(error);
+      const driver = new MongoDBDriver(config);
+      Object.assign(driver, {
+        connected: true,
+        client: {
+          db: () => ({ collection: () => ({ insertMany, deleteMany }) }),
         },
       });
-      expect.soft(response).not.toHaveProperty("serverReportedError", true);
-      expect
-        .soft(response)
-        .not.toHaveProperty("affectedRows", expect.any(Number));
+      const unlessConfirmed = confirmed > 0 ? "partial" : "unknown";
+      for (const [query, status] of [
+        [insert, unlessConfirmed],
+        [`${insert}; db.items.deleteMany({later: true})`, unlessConfirmed],
+        [
+          `db.items.deleteMany({before: true}); ${insert}; db.items.deleteMany({later: true})`,
+          "partial",
+        ],
+      ]) {
+        const response = await driver
+          .query(query)
+          .catch((error: unknown) => error);
+        expect.soft(response).toMatchObject({
+          error: expect.stringContaining("could not confirm"),
+          affectedRowsUnknown: true,
+          writeReport: {
+            status,
+            summary: expect.stringContaining("could not confirm"),
+          },
+        });
+        if (confirmed > 0) {
+          expect.soft(response).toMatchObject({
+            writeReport: { counts: { confirmedInsertedCount: 1 } },
+          });
+        } else {
+          expect
+            .soft(response)
+            .not.toHaveProperty("writeReport.counts.confirmedInsertedCount");
+        }
+        expect.soft(response).not.toHaveProperty("serverReportedError", true);
+        expect
+          .soft(response)
+          .not.toHaveProperty("affectedRows", expect.any(Number));
+      }
     }
-    expect(deleteMany).toHaveBeenCalledExactlyOnceWith({ before: true });
+    expect(deleteMany).toHaveBeenCalledTimes(2);
+    expect(deleteMany).toHaveBeenCalledWith({ before: true });
+    expect(deleteMany).not.toHaveBeenCalledWith({ later: true });
   });
 
   it.each([
@@ -135,14 +153,313 @@ describe("MongoDB interrupted bulk inserts", () => {
         .catch((error: unknown) => error);
       expect(insert).toHaveBeenCalledTimes(2);
       expect(result).not.toBeInstanceOf(Error);
+      // The confirmed inserts stay: partial, with no total.
       expect(result).toMatchObject({
         affectedRowsUnknown: true,
         writeReport: {
-          status: "unknown",
+          status: "partial",
           counts: { confirmedInsertedCount: confirmed },
+          statements: [expect.objectContaining({ statement: 1 })],
         },
       });
       expect(result).not.toHaveProperty("affectedRows", expect.any(Number));
+    } finally {
+      await driver.disconnect();
+      await fixture.close();
+    }
+  });
+});
+
+describe("MongoDB script totals after a partially applied write", () => {
+  const catalog = {
+    ok: 1,
+    cursor: { id: Long.ZERO, ns: "test.$cmd.listCollections", firstBatch: [] },
+  };
+
+  it.each([
+    {
+      label: "an ordered raw insert that wrote one document",
+      statement:
+        'db.runCommand({insert: "items", documents: [{_id: 2}, {_id: 1}]})',
+      reply: {
+        ok: 1,
+        n: 1,
+        writeErrors: [{ index: 1, code: 11000, errmsg: "duplicate key" }],
+      },
+      total: 2,
+    },
+    {
+      label: "a raw update that modified one document",
+      statement:
+        'db.runCommand({update: "items", updates: [{q: {}, u: {$set: {a: 1}}}, {q: {}, u: {$set: {_id: 3}}}]})',
+      reply: {
+        ok: 1,
+        n: 1,
+        nModified: 1,
+        writeErrors: [{ index: 1, code: 66, errmsg: "immutable field" }],
+      },
+      total: 2,
+    },
+    {
+      label: "a raw bulkWrite whose reply has no countable total",
+      statement:
+        'db.adminCommand({bulkWrite: 1, ops: [{insert: 0, document: {_id: 2}}, {insert: 0, document: {_id: 1}}], nsInfo: [{ns: "test.items"}]})',
+      reply: {
+        ok: 1,
+        nErrors: 1,
+        nInserted: 1,
+        cursor: {
+          id: Long.ZERO,
+          ns: "admin.$cmd.bulkWrite",
+          firstBatch: [{ ok: 0, idx: 1, code: 11000, errmsg: "duplicate" }],
+        },
+      },
+      total: undefined,
+    },
+  ])("never reports a total below what $label confirmed", async ({
+    statement,
+    reply,
+    total,
+  }) => {
+    let inserts = 0;
+    const fixture = await startMongoWireFixture((command) => {
+      if (command.listCollections) return catalog;
+      if (command.insert === "items" && inserts++ === 0) return { ok: 1, n: 1 };
+      return reply;
+    });
+    const driver = new MongoDBDriver({
+      ...config,
+      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test`,
+    });
+    try {
+      await driver.connect();
+      const result = await driver.query(
+        `db.items.insertOne({_id: 1}); ${statement}`,
+      );
+      expect(result.error).toBeDefined();
+      expect(result.writeReport?.status).toBe("partial");
+      expect(result.affectedRows).toBe(total);
+    } finally {
+      await driver.disconnect();
+      await fixture.close();
+    }
+  });
+
+  it("omits the total when a helper stopped at an uncounted write error", async () => {
+    const insertOne = vi
+      .fn()
+      .mockResolvedValue({ acknowledged: true, insertedId: 1 });
+    const error = Object.assign(
+      new (await import("mongodb")).MongoServerError({
+        ok: 0,
+        code: 11000,
+        errmsg: "duplicate key",
+      }),
+      { index: 0 },
+    );
+    const updateMany = vi.fn().mockRejectedValue(error);
+    const driver = new MongoDBDriver(config);
+    Object.assign(driver, {
+      connected: true,
+      client: {
+        db: () => ({ collection: () => ({ insertOne, updateMany }) }),
+      },
+    });
+    const result = await driver.query(
+      "db.items.insertOne({_id: 1}); db.items.updateMany({}, {$set: {_id: 2}})",
+    );
+    // The error does not say whether updateMany changed anything, but the
+    // acknowledged insert before it stays: the script is partial.
+    expect(result.writeReport?.status).toBe("partial");
+    expect(result.writeReport?.statements).toEqual([
+      expect.objectContaining({ statement: 1, status: "applied" }),
+      expect.objectContaining({ statement: 2, status: "unknown" }),
+    ]);
+    expect(result.affectedRows).toBeUndefined();
+    expect(result.affectedRowsUnknown).toBe(true);
+  });
+
+  it.each([
+    [
+      "a write that changed nothing",
+      "db.items.deleteMany({none: 1})",
+      "unknown",
+    ],
+    [
+      "a write that changed something",
+      "db.items.deleteMany({a: 1})",
+      "partial",
+    ],
+  ])("decides a script with an unconfirmed statement after %s", async (_label, first, status) => {
+    const deleteMany = vi
+      .fn()
+      .mockImplementation(async (filter: Record<string, unknown>) => ({
+        acknowledged: true,
+        deletedCount: "none" in filter ? 0 : 3,
+      }));
+    const updateMany = vi
+      .fn()
+      .mockRejectedValue(new MongoNetworkError("connection dropped"));
+    const driver = new MongoDBDriver(config);
+    Object.assign(driver, {
+      connected: true,
+      client: {
+        db: () => ({ collection: () => ({ deleteMany, updateMany }) }),
+      },
+    });
+    const result = await driver
+      .query(`${first}; db.items.updateMany({}, {$set: {b: 1}})`)
+      .catch((error: unknown) => error);
+    expect(result).toMatchObject({
+      writeReport: {
+        status,
+        statements: expect.arrayContaining([
+          expect.objectContaining({ statement: 2, status: "unknown" }),
+        ]),
+      },
+    });
+    expect(result).not.toHaveProperty("affectedRows", expect.any(Number));
+  });
+});
+
+describe("MongoDB script outcome by what each completed statement changed", () => {
+  const catalog = {
+    ok: 1,
+    cursor: { id: Long.ZERO, ns: "test.$cmd.listCollections", firstBatch: [] },
+  };
+  const duplicate = {
+    ok: 1,
+    n: 0,
+    writeErrors: [{ index: 0, code: 11000, errmsg: "duplicate key" }],
+  };
+  const emptyCursor = (ns: string) => ({
+    ok: 1,
+    cursor: { id: Long.ZERO, ns, firstBatch: [] },
+  });
+  const bulkWriteReply = (nInserted: number) => ({
+    ok: 1,
+    nErrors: 0,
+    nInserted,
+    nMatched: 0,
+    nModified: 0,
+    nUpserted: 0,
+    nDeleted: 0,
+    cursor: { id: Long.ZERO, ns: "admin.$cmd.bulkWrite", firstBatch: [] },
+  });
+
+  it.each([
+    // MongoDB 7+ answers a drop of a missing collection with a bare ok.
+    ["db.missing.drop()", { ok: 1 }, "failed"],
+    [
+      "db.items2.drop()",
+      { ok: 1, ns: "test.items2", nIndexesWas: 1 },
+      "partial",
+    ],
+    ["db.runCommand({drop: 'missing'})", { ok: 1 }, "failed"],
+    [
+      "db.runCommand({createIndexes: 'items', indexes: [{key: {a: 1}, name: 'a_1'}]})",
+      {
+        ok: 1,
+        numIndexesBefore: 2,
+        numIndexesAfter: 2,
+        note: "all indexes already exist",
+      },
+      "failed",
+    ],
+    [
+      "db.runCommand({createIndexes: 'items', indexes: [{key: {a: 1}, name: 'a_1'}]})",
+      { ok: 1, numIndexesBefore: 1, numIndexesAfter: 2 },
+      "partial",
+    ],
+    [
+      "db.runCommand({findAndModify: 'items', query: {_id: 9}, update: {$set: {a: 1}}})",
+      { ok: 1, lastErrorObject: { n: 0, updatedExisting: false }, value: null },
+      "failed",
+    ],
+    [
+      "db.runCommand({findAndModify: 'items', query: {_id: 9}, update: {$set: {a: 1}}, upsert: true})",
+      {
+        ok: 1,
+        lastErrorObject: { n: 1, updatedExisting: false, upserted: 9 },
+        value: null,
+      },
+      "partial",
+    ],
+    [
+      "db.runCommand({findAndModify: 'items', query: {_id: 9}, remove: true})",
+      { ok: 1, lastErrorObject: { n: 1 }, value: { _id: 9 } },
+      "partial",
+    ],
+    // Matched, but whether it changed the document is not said.
+    [
+      "db.runCommand({findAndModify: 'items', query: {_id: 9}, update: {$set: {a: 1}}})",
+      {
+        ok: 1,
+        lastErrorObject: { n: 1, updatedExisting: true },
+        value: { _id: 9, a: 1 },
+      },
+      "unknown",
+    ],
+    [
+      "db.adminCommand({bulkWrite: 1, ops: [{insert: 0, document: {_id: 2}}], nsInfo: [{ns: 'test.other'}]})",
+      bulkWriteReply(0),
+      "failed",
+    ],
+    [
+      "db.adminCommand({bulkWrite: 1, ops: [{insert: 0, document: {_id: 2}}], nsInfo: [{ns: 'test.other'}]})",
+      bulkWriteReply(1),
+      "partial",
+    ],
+    [
+      "db.items.updateOne({_id: 9}, {$set: {a: 1}})",
+      { ok: 1, n: 0, nModified: 0 },
+      "failed",
+    ],
+    // The SDK keeps only the index name of the reply.
+    [
+      "db.items.createIndex({a: 1})",
+      {
+        ok: 1,
+        numIndexesBefore: 2,
+        numIndexesAfter: 2,
+        note: "all indexes already exist",
+      },
+      "unknown",
+    ],
+    // MongoDB answers ok for a collection that already exists alike.
+    ["db.createCollection('other')", { ok: 1 }, "unknown"],
+    [
+      "db.items.aggregate([{$out: 'other'}])",
+      emptyCursor("test.items"),
+      "unknown",
+    ],
+    ["db.runCommand({collMod: 'items'})", { ok: 1 }, "unknown"],
+  ])("%s then a rejected insert: %s → %s", async (first, reply, status) => {
+    const fixture = await startMongoWireFixture((command) => {
+      if (command.listCollections) return catalog;
+      if (command.insert === "items") return duplicate;
+      return reply;
+    });
+    const driver = new MongoDBDriver({
+      ...config,
+      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test`,
+    });
+    try {
+      await driver.connect();
+      const result = await driver.query(
+        `${first}; db.items.insertOne({_id: 1})`,
+      );
+      expect(result.error).toBeDefined();
+      expect(result.writeReport?.status).toBe(status);
+      expect(result.writeReport?.statements).toEqual([
+        expect.objectContaining({ statement: 1, status: "applied" }),
+        expect.objectContaining({ statement: 2, status: "failed" }),
+      ]);
+      if (status === "unknown") {
+        expect(result.writeReport?.summary).toMatch(
+          /Statement 1 completed, but MongoDB's reply does not say whether it changed anything\./,
+        );
+      }
     } finally {
       await driver.disconnect();
       await fixture.close();

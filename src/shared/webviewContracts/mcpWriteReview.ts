@@ -9,6 +9,11 @@ export interface McpWriteReviewContent {
   sqlDialect?: QueryEditorSqlDialect;
   statement: string;
   hiddenStatementCharacters: number;
+  /**
+   * Set when every line break is CRLF: the editor shows CRLF and LF alike,
+   * but inside a value they are stored differently.
+   */
+  crlfLineBreaks?: boolean;
   mayChangeSchema: boolean;
   reason?: string;
   hiddenReasonCharacters?: number;

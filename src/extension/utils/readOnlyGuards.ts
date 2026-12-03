@@ -1187,13 +1187,81 @@ export function callsSqlRoutine(
     return true;
   }
   const tokens = tokenizeSql(sanitized, dialect);
+  const cteNames = cteNamesWithColumnLists(tokens);
   return tokens.some((token, index) => {
     if (tokens[index + 1] !== "(") return false;
     if (!/^[\p{L}\p{Nl}_]/u.test(token)) return false;
+    if (cteNames.has(index)) return false;
     // A qualified name (schema.function) is never a plain built-in.
     if (tokens[index - 1] === ".") return true;
     return !SQL_NON_ROUTINE_CALL_WORDS.has(token.toLowerCase());
   });
+}
+
+function closingParenIndex(tokens: string[], open: number): number {
+  let depth = 0;
+  for (let index = open; index < tokens.length; index += 1) {
+    if (tokens[index] === "(") depth += 1;
+    else if (tokens[index] === ")") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The indexes of CTE names followed by a column list, as in
+ * WITH name(a, b) AS (...), and of MATERIALIZED before a CTE body: neither
+ * is a call. Only a WITH clause that reads as one throughout counts;
+ * anything else is left to be a call.
+ */
+function cteNamesWithColumnLists(tokens: string[]): Set<number> {
+  const names = new Set<number>();
+  tokens.forEach((token, withIndex) => {
+    if (token.toLowerCase() !== "with" || tokens[withIndex - 1] === ".") {
+      return;
+    }
+    let index = withIndex + 1;
+    if (tokens[index]?.toLowerCase() === "recursive") index += 1;
+    const found: number[] = [];
+    while (index < tokens.length) {
+      const name = index;
+      if (!/^[\p{L}\p{Nl}_]/u.test(tokens[name] ?? "")) return;
+      index += 1;
+      if (tokens[index] === "(") {
+        const close = closingParenIndex(tokens, index);
+        const columns = tokens.slice(index + 1, close);
+        if (
+          close < 0 ||
+          columns.length === 0 ||
+          !columns.every((part, position) =>
+            position % 2 === 0 ? /^[\p{L}\p{Nl}_]/u.test(part) : part === ",",
+          ) ||
+          columns.length % 2 === 0
+        ) {
+          return;
+        }
+        found.push(name);
+        index = close + 1;
+      }
+      if (tokens[index]?.toLowerCase() !== "as") return;
+      index += 1;
+      if (tokens[index]?.toLowerCase() === "not") index += 1;
+      if (tokens[index]?.toLowerCase() === "materialized") {
+        found.push(index);
+        index += 1;
+      }
+      if (tokens[index] !== "(") return;
+      const bodyEnd = closingParenIndex(tokens, index);
+      if (bodyEnd < 0) return;
+      index = bodyEnd + 1;
+      if (tokens[index] !== ",") break;
+      index += 1;
+    }
+    for (const name of found) names.add(name);
+  });
+  return names;
 }
 
 function matchesMysqlDriverStatements(
@@ -2130,7 +2198,16 @@ function isReadOnlyCteTokens(
       return false;
     }
 
-    if (!isReadOnlySqlTokens(tokens.slice(bodyStart, index - 1), dialect)) {
+    // A body is a query: a SELECT, a WITH, or VALUES where the dialect
+    // takes VALUES as a statement.
+    const body = tokens.slice(bodyStart, index - 1);
+    const readOnlyBody =
+      body[0]?.toLowerCase() === "values" &&
+      dialect !== undefined &&
+      DIALECT_ALLOWLISTS[dialect]?.has("values")
+        ? isReadOnlyValuesTokens(body, dialect)
+        : isReadOnlySqlTokens(body, dialect);
+    if (!readOnlyBody) {
       return false;
     }
 

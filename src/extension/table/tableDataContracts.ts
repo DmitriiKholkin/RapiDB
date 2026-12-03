@@ -49,6 +49,8 @@ export interface TablePage {
    * neither repeat nor skip rows. Absent where the reader does not know.
    */
   uniqueOrder?: boolean;
+  /** Redis: keys whose names are not valid UTF-8 were left out. */
+  omittedBinaryKeys?: boolean;
   executionTimeMs?: number;
 }
 

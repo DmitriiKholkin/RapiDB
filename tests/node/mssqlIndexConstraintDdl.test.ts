@@ -9,6 +9,7 @@ const indexListRows = [
     col_name: "id",
     is_unique: 1,
     is_pk: 1,
+    is_uq: 0,
     has_filter: 0,
   },
   {
@@ -16,6 +17,7 @@ const indexListRows = [
     col_name: "email",
     is_unique: 1,
     is_pk: 0,
+    is_uq: 0,
     has_filter: 1,
   },
   {
@@ -23,6 +25,7 @@ const indexListRows = [
     col_name: "login",
     is_unique: 1,
     is_pk: 0,
+    is_uq: 1,
     has_filter: 0,
   },
 ];
@@ -166,6 +169,27 @@ function makeDriver(
     type: "mssql",
   });
   const query = (sql: string, inputs: Inputs) => {
+    if (sql.includes("INFORMATION_SCHEMA.TABLES")) {
+      return { recordset: [{ TABLE_TYPE: "BASE TABLE" }] };
+    }
+    if (sql.includes("AS COLUMN_NAME")) {
+      return {
+        recordset: [
+          {
+            COLUMN_NAME: "id",
+            DATA_TYPE: "int",
+            max_length: 4,
+            precision: 10,
+            scale: 0,
+            IS_NULLABLE: 0,
+            is_identity: 0,
+            is_computed: 0,
+            IS_PK: 1,
+            PK_ORDINAL: 1,
+          },
+        ],
+      };
+    }
     if (sql.includes("sys.foreign_keys")) {
       const name = inputs.get("constraint");
       return {
@@ -238,6 +262,7 @@ const sharedNameFixtures = {
       col_name: "org_id",
       is_unique: 1,
       is_pk: 0,
+      is_uq: 0,
       has_filter: 0,
     },
   ],
@@ -366,13 +391,166 @@ describe("MSSQL index and constraint DDL", () => {
     ).rejects.toThrow("permission denied on sys.check_constraints");
   });
 
-  it("shows the unique index when a foreign key shares its name", async () => {
+  // A UNIQUE index of its own is an index, not a constraint: the name is
+  // the foreign key's.
+  it("shows the foreign key when a standalone unique index shares its name", async () => {
     const driver = makeDriver(sharedNameFixtures);
 
     await expect(
       driver.getConstraintDDL("app", "dbo", "users", "shared_name"),
     ).resolves.toBe(
-      "CREATE UNIQUE NONCLUSTERED INDEX [shared_name] ON [app].[dbo].[users] ([org_id]);",
+      "ALTER TABLE [app].[dbo].[users] ADD CONSTRAINT [shared_name] FOREIGN KEY ([org_id]) REFERENCES [app].[dbo].[orgs] ([id]);",
+    );
+  });
+
+  it("lists a standalone unique index as an index only", async () => {
+    const driver = makeDriver(sharedNameFixtures);
+
+    const indexes = await driver.getIndexes("app", "dbo", "users");
+    const constraints = await driver.getConstraints("app", "dbo", "users");
+
+    expect(indexes.find((index) => index.name === "shared_name")).toEqual(
+      expect.objectContaining({ unique: true, uniqueConstraint: false }),
+    );
+    expect(
+      constraints.filter((constraint) => constraint.kind === "unique"),
+    ).toEqual([expect.objectContaining({ name: "uq_users_login" })]);
+  });
+
+  // XML, spatial and other indexes are listed with their kind; a definition
+  // RapiDB does not generate is named in the table's DDL, not left out.
+  const kindFixtures = {
+    indexListRows: [
+      ...indexListRows,
+      ...[
+        ["px_doc", "doc", 3, "XML"],
+        ["sx_doc", "doc", 3, "XML"],
+        ["sp_shape", "shape", 4, "SPATIAL"],
+      ].map(([idx_name, col_name, index_type, type_desc]) => ({
+        idx_name,
+        col_name,
+        is_unique: 0,
+        is_pk: 0,
+        is_uq: 0,
+        has_filter: 0,
+        index_type,
+        type_desc,
+      })),
+    ],
+    indexDdlRows: {
+      ...indexDdlRows,
+      ...Object.fromEntries(
+        (
+          [
+            ["px_doc", "doc", 3, "XML", 0, null, null],
+            ["sx_doc", "doc", 3, "XML", 1, "PATH", "px_doc"],
+            ["sp_shape", "shape", 4, "SPATIAL", null, null, null],
+          ] as const
+        ).map(
+          ([
+            name,
+            column_name,
+            index_type,
+            type_desc,
+            xml_index_type,
+            secondary_type_desc,
+            using_xml_index,
+          ]) => [
+            name,
+            [
+              {
+                index_type,
+                type_desc,
+                is_unique: 0,
+                is_primary_key: 0,
+                is_unique_constraint: 0,
+                ignore_dup_key: 0,
+                filter_definition: null,
+                column_name,
+                is_descending_key: 0,
+                is_included_column: 0,
+                xml_index_type,
+                secondary_type_desc,
+                using_xml_index,
+              },
+            ],
+          ],
+        ),
+      ),
+    },
+  };
+
+  it("names the kind of XML and spatial indexes", async () => {
+    const driver = makeDriver(kindFixtures);
+
+    const indexes = await driver.getIndexes("app", "dbo", "users");
+
+    expect(indexes.map(({ name, kind }) => ({ name, kind })).slice(-3)).toEqual(
+      [
+        { name: "px_doc", kind: "XML" },
+        { name: "sx_doc", kind: "XML" },
+        { name: "sp_shape", kind: "SPATIAL" },
+      ],
+    );
+    expect(
+      indexes.find((index) => index.name === "uq_users_login")?.kind,
+    ).toBeUndefined();
+  });
+
+  it("names in the table's DDL an index it does not generate, after the XML ones", async () => {
+    const driver = makeDriver(kindFixtures);
+
+    const ddl = await driver.getCreateTableDDL("app", "dbo", "users");
+    const lines = ddl.split("\n");
+
+    expect(lines).toContain(
+      "-- Index [sp_shape] (SPATIAL) is not included: RapiDB could not generate its definition.",
+    );
+    expect(lines.at(-1)).toBe(
+      "CREATE XML INDEX [sx_doc] ON [dbo].[users] ([doc]) USING XML INDEX [px_doc] FOR PATH;",
+    );
+    expect(lines).toContain(
+      "CREATE PRIMARY XML INDEX [px_doc] ON [dbo].[users] ([doc]);",
+    );
+  });
+
+  it("keeps the comment for an index it does not generate on one line, whatever its name", async () => {
+    const name = "sp\nshape\r\u2028\u2029\u0085 */ x";
+    const driver = makeDriver({
+      ...kindFixtures,
+      indexListRows: kindFixtures.indexListRows.map((row) =>
+        row.idx_name === "sp_shape" ? { ...row, idx_name: name } : row,
+      ),
+      indexDdlRows: {
+        ...kindFixtures.indexDdlRows,
+        [name]: kindFixtures.indexDdlRows.sp_shape,
+      },
+    });
+
+    const ddl = await driver.getCreateTableDDL("app", "dbo", "users");
+
+    expect(ddl.split(/\r\n|[\n\r\u0085\u2028\u2029]/)).toContain(
+      "-- Index [sp\\u000Ashape\\u000D\\u2028\\u2029\\u0085 */ x] (SPATIAL) is not included: RapiDB could not generate its definition.",
+    );
+  });
+
+  it("generates XML index DDL and refuses to describe a spatial index as a plain one", async () => {
+    const driver = makeDriver(kindFixtures);
+
+    await expect(
+      driver.getIndexDDL("app", "dbo", "users", "px_doc"),
+    ).resolves.toBe(
+      "CREATE PRIMARY XML INDEX [px_doc] ON [app].[dbo].[users] ([doc]);",
+    );
+    await expect(
+      driver.getIndexDDL("app", "dbo", "users", "sx_doc"),
+    ).resolves.toBe(
+      "CREATE XML INDEX [sx_doc] ON [app].[dbo].[users] ([doc]) USING XML INDEX [px_doc] FOR PATH;",
+    );
+    await expect(
+      driver.getIndexDDL("app", "dbo", "users", "sp_shape"),
+    ).rejects.toThrow(
+      'RapiDB does not generate the definition of the SPATIAL index "sp_shape".',
     );
   });
 

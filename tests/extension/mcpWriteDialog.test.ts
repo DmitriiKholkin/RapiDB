@@ -172,4 +172,15 @@ describe("MCP write review", () => {
       "This MCP write did not run: the client cancelled.",
     );
   });
+
+  it("continues the sentence with a capitalized reason, keeping acronyms", () => {
+    dialog.notRun("The request was cancelled by the client.");
+    expect(state.showWarningMessage).toHaveBeenLastCalledWith(
+      "This MCP write did not run: the request was cancelled by the client.",
+    );
+    dialog.notRun("MCP server stopped");
+    expect(state.showWarningMessage).toHaveBeenLastCalledWith(
+      "This MCP write did not run: MCP server stopped.",
+    );
+  });
 });

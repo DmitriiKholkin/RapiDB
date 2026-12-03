@@ -10,8 +10,16 @@ import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
-import { isQueryNotSent } from "../../src/extension/dbDrivers/queryErrorOutcome";
-import { RedisDriver } from "../../src/extension/dbDrivers/redis";
+import {
+  isQueryNotSent,
+  markQueryNotSent,
+} from "../../src/extension/dbDrivers/queryErrorOutcome";
+import { withReportedQueryError } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import {
+  RedisDriver,
+  tokenizeRedisCommand,
+  withRedisStatementReplies,
+} from "../../src/extension/dbDrivers/redis";
 import {
   isRequestRefusal,
   markRequestRefusal,
@@ -28,8 +36,15 @@ import {
   type QueryExecutionOptions,
   type QueryResult,
 } from "../../src/extension/dbDrivers/types";
-import { describeDatabaseReportedError } from "../../src/extension/mcp/mcpErrors";
-import { MCP_LIMITS, type McpLimits } from "../../src/extension/mcp/mcpLimits";
+import {
+  describeDatabaseReportedError,
+  MCP_GENERIC_ERROR_MESSAGE,
+} from "../../src/extension/mcp/mcpErrors";
+import {
+  MCP_LIMITS,
+  type McpLimits,
+  maxReadOffset,
+} from "../../src/extension/mcp/mcpLimits";
 import { ENVELOPE_RESERVE_BYTES } from "../../src/extension/mcp/mcpResultShaping";
 import {
   type McpConnectionManager,
@@ -761,7 +776,7 @@ describe("McpToolService", () => {
         return errors[0];
       };
       const nameError =
-        '"nameContains" has to be a text of 1 to 256 characters.';
+        '"nameContains" has to be a text of 1 to 256 UTF-16 code units (an emoji is two).';
       const offsetError =
         '"offset" has to be a whole number from 0 to 9007199254740991.';
 
@@ -1527,6 +1542,30 @@ describe("McpToolService", () => {
       expect(data.truncated).toBe(true);
     });
 
+    it.each([
+      ["pg", "SELECT x FROM t"],
+      ["mysql", "SELECT x FROM t"],
+      ["sqlite", "SELECT x FROM t"],
+      ["mssql", "SELECT x FROM t"],
+      ["oracle", "SELECT x FROM t"],
+      ["mongodb", "db.t.find({})"],
+      ["elasticsearch", "GET /t/_search"],
+    ] as const)("%s: run_query keeps the sign of a -0 cell, also inside a JSON value", async (type, query) => {
+      const harness = createHarness([connection(type)]);
+      harness.driver.query.mockResolvedValue(
+        queryResult(["x", "doc"], [[-0, { v: -0 }]]),
+      );
+      const outcome = await harness.tools.runQuery({
+        connectionId: `${type}-1`,
+        query,
+      });
+      expect(outcome.isError, outcome.text).toBe(false);
+      const rows = parse(outcome).rows as unknown[][];
+      expect(Object.is(rows[0][0], -0)).toBe(true);
+      // A document cell is its JSON text.
+      expect(rows[0][1]).toBe('{"v":-0.0}');
+    });
+
     it("says when rows were cut at the row limit", async () => {
       const harness = createHarness([connection("pg")]);
       harness.driver.query.mockResolvedValue(
@@ -1549,6 +1588,66 @@ describe("McpToolService", () => {
       expect(data.truncationReasons).toEqual([
         expect.stringContaining("row limit of 5"),
       ]);
+    });
+
+    it.each([
+      "mssql",
+      "oracle",
+    ] as const)("gives %s a way to continue in run_query when rows were cut at the row limit", async (type) => {
+      const harness = createHarness([connection(type)]);
+      harness.driver.query.mockResolvedValue(
+        queryResult(["id"], [[1], [2], [3]]),
+      );
+
+      const data = parse(
+        await harness.tools.runQuery({
+          connectionId: `${type}-1`,
+          query: "SELECT id FROM users",
+          maxRows: 2,
+        }),
+      );
+
+      expect(data.truncated).toBe(true);
+      const reasons = (data.truncationReasons as string[]).join(" ");
+      expect(reasons).toContain("row limit of 2");
+      expect(reasons).not.toContain("run_query is not available");
+      expect(reasons).toContain(
+        "Narrow the WHERE, or continue after the 2 row(s) returned with OFFSET 2 ROWS FETCH NEXT <n> ROWS ONLY after a stable, unique ORDER BY.",
+      );
+    });
+
+    it.each([
+      ["mssql", "SQL Server", "SELECT 1; SELECT 2", 2],
+      ["mssql", "SQL Server", "SELECT 1\nGO\nSELECT ';' AS s;\nSELECT 3;", 3],
+      ["oracle", "Oracle", "SELECT 1 FROM dual; SELECT 2 FROM dual", 2],
+    ] as const)("tells %s callers to send several SELECTs one per call: %s", async (type, engine, query, count) => {
+      for (const writes of [true, false]) {
+        const harness = createHarness([connection(type)]);
+        harness.manager.isConnectionWritableByMcp = vi.fn(() => writes);
+
+        const outcome = await harness.tools.runQuery({
+          connectionId: `${type}-1`,
+          query,
+        });
+
+        expect(outcome.isError).toBe(true);
+        expect(parse(outcome).error).toBe(
+          `[RapiDB] run_query runs one SELECT per call on ${engine}, and this text holds ${count}: send each SELECT in a call of its own. Nothing ran.`,
+        );
+        expect(harness.driver.query).not.toHaveBeenCalled();
+      }
+    });
+
+    it("keeps the write pointer for a SQL Server or Oracle script that does not only select", async () => {
+      const harness = createHarness([connection("mssql")]);
+      harness.manager.isConnectionWritableByMcp = vi.fn(() => true);
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "mssql-1",
+        query: "SELECT 1; DELETE FROM t",
+      });
+
+      expect(parse(outcome).error).toContain("use execute_write for writes");
     });
 
     it("asks the MongoDB driver for as many rows as the call's limit, and no other driver", async () => {
@@ -1660,6 +1759,276 @@ describe("McpToolService", () => {
           }),
         ).truncationReasons,
       ).toEqual(["The database driver cut the result at its own size limit."]);
+    });
+
+    describe("Redis replies as rows", () => {
+      // What the Redis driver attaches for MCP: each statement's command
+      // and its reply as the driver formats it.
+      function redisReplies(
+        statements: Array<[command: string, reply: unknown]>,
+      ): QueryResult {
+        return withRedisStatementReplies(
+          queryResult(
+            [statements.length === 1 ? "result" : "results"],
+            [["(the Query Editor's one JSON cell)"]],
+          ),
+          statements.map(([command, reply]) => ({
+            command: tokenizeRedisCommand(command),
+            reply,
+          })),
+        );
+      }
+
+      async function runRedis(
+        statements: Array<[command: string, reply: unknown]>,
+        input: { maxRows?: number } = {},
+        limits: Partial<McpLimits> = {},
+      ) {
+        const harness = createHarness([connection("redis")], limits);
+        harness.driver.query.mockResolvedValue(redisReplies(statements));
+        const outcome = await harness.tools.runQuery({
+          connectionId: "redis-1",
+          query: statements.map(([command]) => command).join("\n"),
+          ...input,
+        });
+        expect(outcome.isError, outcome.text).toBe(false);
+        return parse(outcome);
+      }
+
+      const longKey = `w2r:long-${"x".repeat(1204)}`;
+      const scanPage: [string, unknown] = [
+        "SCAN 1197 MATCH w2r:* COUNT 1",
+        ["66733", [longKey, "w2r:b", "w2r:c", "w2r:d"]],
+      ];
+
+      it("returns each SCAN key as a row, whole, and the next cursor apart", async () => {
+        const data = await runRedis([scanPage]);
+
+        expect(data.columns).toEqual(["key"]);
+        expect(data.rows).toEqual([[longKey], ["w2r:b"], ["w2r:c"], ["w2r:d"]]);
+        expect(data.rowCount).toBe(4);
+        expect(data.truncated).toBe(false);
+        expect(data.responseMetadata).toEqual([{ cursor: "66733" }]);
+        expect(data.notes).toEqual([
+          "Continue with the same SCAN and cursor 66733 (responseMetadata cursor) in place of the one sent; cursor 0 means the scan is complete.",
+        ]);
+      });
+
+      it("says a SCAN is complete at cursor 0", async () => {
+        const data = await runRedis([["SCAN 5 COUNT 10", ["0", ["a"]]]]);
+        expect(data.rows).toEqual([["a"]]);
+        expect(data.responseMetadata).toEqual([{ cursor: "0" }]);
+        expect(data.notes).toEqual([
+          "Cursor 0 (responseMetadata cursor): the SCAN is complete.",
+        ]);
+      });
+
+      it("withholds the cursor when maxRows leaves out keys of the page", async () => {
+        const data = await runRedis([scanPage], { maxRows: 2 });
+
+        expect(data.rows).toEqual([[longKey], ["w2r:b"]]);
+        expect(data.truncated).toBe(true);
+        expect(data).not.toHaveProperty("responseMetadata");
+        expect(data.notes).toEqual([
+          "Not every element of this SCAN page is returned (maxRows or the response size budget), so its cursor is withheld: following it would skip the ones left out. Repeat the same SCAN with the same input cursor and a smaller COUNT, or a higher maxRows.",
+        ]);
+        expect(JSON.stringify(data)).not.toContain("66733");
+      });
+
+      it("withholds the cursor when the response size budget leaves out keys", async () => {
+        const keys = Array.from(
+          { length: 40 },
+          (_, index) => `k${index}:${"y".repeat(400)}`,
+        );
+        const data = await runRedis(
+          [["SCAN 0 COUNT 1000", ["42", keys]]],
+          { maxRows: 1000 },
+          { responseBytes: 4096 + 6000 },
+        );
+
+        expect((data.rows as unknown[]).length).toBeGreaterThan(0);
+        expect((data.rows as unknown[]).length).toBeLessThan(40);
+        expect(data).not.toHaveProperty("responseMetadata");
+        expect(String(data.notes)).toContain("its cursor is withheld");
+        expect(JSON.stringify(data)).not.toContain('"42"');
+      });
+
+      it("cuts a key name only when the whole page would not fit otherwise, says which rows, and keeps the cursor", async () => {
+        const huge = `big:${"z".repeat(8000)}`;
+        const data = await runRedis(
+          [["SCAN 7 MATCH * COUNT 10", ["9", ["a", huge, "b"]]]],
+          {},
+          { responseBytes: 4096 + 6000 },
+        );
+
+        const rows = data.rows as string[][];
+        expect(rows).toHaveLength(3);
+        expect(rows[0]).toEqual(["a"]);
+        expect(rows[1][0]).toMatch(
+          /^big:z+…\[truncated: 8004 UTF-16 code units in total\]$/,
+        );
+        expect(rows[2]).toEqual(["b"]);
+        expect(data.responseMetadata).toEqual([{ cursor: "9" }]);
+        expect(data.notes).toEqual([
+          "Continue with the same SCAN and cursor 9 (responseMetadata cursor) in place of the one sent; cursor 0 means the scan is complete.",
+          'The name in row 2 (counting from 1) was cut to fit this response. To read it whole, use read_table with table set to a narrower prefix (the start shown up to one of its ":", or __rapidb:all-keys), columns ["key"], a like filter on key with a part of the start shown, and valueOffset. A narrower MATCH pattern returns fewer names at a time, but a name too long for one cell stays cut there.',
+        ]);
+      });
+
+      it("points past COUNT when Redis returned a compact collection whole", async () => {
+        const fields = Array.from({ length: 6 }, (_, index) => [
+          `f${index}`,
+          "v",
+        ]).flat();
+        const compact = await runRedis([["HSCAN h 0 COUNT 2", ["0", fields]]], {
+          maxRows: 2,
+        });
+        expect(compact).not.toHaveProperty("responseMetadata");
+        expect(compact.notes).toEqual([
+          expect.stringMatching(
+            /^Not every element of this HSCAN page is returned .* Redis returned the whole collection in this page \(6 elements for COUNT 2\): it ignores COUNT for small hashes, sets and sorted sets, so a smaller COUNT does not help\. Split the elements with narrower MATCH patterns that together cover them all \(such as HSCAN <key> 0 MATCH a\*\), or use a higher maxRows\.$/,
+          ),
+        ]);
+
+        // A page that only ends the scan is no sign that COUNT was ignored.
+        const last = await runRedis([["HSCAN h 7 COUNT 2", ["0", fields]]], {
+          maxRows: 2,
+        });
+        expect(last.notes).toEqual([
+          expect.stringContaining("a smaller COUNT, or a higher maxRows."),
+        ]);
+      });
+
+      it("returns SSCAN, HSCAN and ZSCAN elements in columns of their own", async () => {
+        expect(
+          await runRedis([
+            ["SSCAN s 0", ["0", ["alpha", "RedisBinary(0xff00)"]]],
+          ]),
+        ).toMatchObject({
+          columns: ["member"],
+          rows: [["alpha"], ["RedisBinary(0xff00)"]],
+          responseMetadata: [{ cursor: "0" }],
+        });
+        expect(
+          await runRedis([
+            ["HSCAN h 3 COUNT 2", ["12", ["first", "Ada", "last", "Byron"]]],
+          ]),
+        ).toMatchObject({
+          columns: ["field", "value"],
+          rows: [
+            ["first", "Ada"],
+            ["last", "Byron"],
+          ],
+          responseMetadata: [{ cursor: "12" }],
+        });
+        expect(
+          await runRedis([["HSCAN h 0 NOVALUES", ["0", ["first", "last"]]]]),
+        ).toMatchObject({ columns: ["field"], rows: [["first"], ["last"]] });
+        expect(
+          await runRedis([
+            ["ZSCAN z 0", ["0", ["one", "1", "half", "0.5", "top", "inf"]]],
+          ]),
+        ).toMatchObject({
+          columns: ["member", "score"],
+          rows: [
+            ["one", 1],
+            ["half", 0.5],
+            ["top", "+inf"],
+          ],
+        });
+      });
+
+      it("returns other array replies one row per element, and keeps scalar replies in one cell", async () => {
+        const long = "q".repeat(MCP_LIMITS.cellChars + 10);
+        const list = await runRedis([
+          ["LRANGE l 0 -1", ["draft", long, "RedisBinary(0x00ff)"]],
+        ]);
+        expect(list.columns).toEqual(["value"]);
+        expect(list.rows).toEqual([
+          ["draft"],
+          [expect.stringMatching(/…\[truncated: 510 UTF-16 code units/)],
+          ["RedisBinary(0x00ff)"],
+        ]);
+        expect(list).not.toHaveProperty("responseMetadata");
+
+        expect(
+          await runRedis([["LRANGE l 0 -1", ["a", "b", "c"]]], { maxRows: 2 }),
+        ).toMatchObject({
+          rows: [["a"], ["b"]],
+          truncated: true,
+          truncationReasons: [expect.stringContaining("row limit of 2")],
+        });
+        expect(
+          await runRedis([
+            ["XRANGE s - +", [["1-0", ["f", "v"]]]],
+            ["HGETALL h", { first: "Ada" }],
+            ["GET k", "v"],
+            ["GET missing", null],
+            ["LRANGE none 0 -1", []],
+          ]),
+        ).toMatchObject({
+          resultSets: [
+            { columns: ["value"], rows: [['["1-0",["f","v"]]']] },
+            { columns: ["field", "value"], rows: [["first", "Ada"]] },
+            { columns: ["result"], rows: [["v"]] },
+            { columns: ["result"], rows: [[null]] },
+            { columns: ["value"], rows: [], rowCount: 0 },
+          ],
+        });
+      });
+
+      it("gives each statement of a script its own set, and a SCAN's cursor by statement", async () => {
+        const data = await runRedis([
+          ["GET a", "1"],
+          ["SCAN 0 COUNT 5", ["17", ["k1", "k2"]]],
+        ]);
+
+        expect(data.resultSets).toEqual([
+          { columns: ["result"], rows: [["1"]], rowCount: 1, truncated: false },
+          {
+            columns: ["key"],
+            rows: [["k1"], ["k2"]],
+            rowCount: 2,
+            truncated: false,
+          },
+        ]);
+        expect(data.responseMetadata).toEqual([{ statement: 2, cursor: "17" }]);
+        expect(data.notes).toEqual([
+          "Each statement of the script has a result set of its own, in order.",
+          "Statement 2: continue with the same SCAN and cursor 17 (responseMetadata cursor) in place of the one sent; cursor 0 means the scan is complete.",
+        ]);
+      });
+
+      it("keeps the notes of 500 SCANs within the response limit, with their rows", async () => {
+        const statements = Array.from(
+          { length: 500 },
+          (_, n): [string, unknown] => [
+            `SCAN ${n} COUNT 1`,
+            [String(100_000 + n), [`k${n}`]],
+          ],
+        );
+        const harness = createHarness([connection("redis")]);
+        harness.driver.query.mockResolvedValue(redisReplies(statements));
+        const outcome = await harness.tools.runQuery({
+          connectionId: "redis-1",
+          query: statements.map(([command]) => command).join("\n"),
+        });
+        expect(outcome.isError, outcome.text.slice(0, 300)).toBe(false);
+        expect(Buffer.byteLength(outcome.text)).toBeLessThanOrEqual(
+          MCP_LIMITS.responseBytes,
+        );
+        const data = parse(outcome);
+        const sets = data.resultSets as Array<{ rows: unknown[][] }>;
+        expect(sets.length).toBeGreaterThan(0);
+        expect(sets[0].rows).toEqual([["k0"]]);
+        const notes = data.notes as string[];
+        expect(notes[1]).toBe(
+          "Statement 1: continue with the same SCAN and cursor 100000 (responseMetadata cursor) in place of the one sent; cursor 0 means the scan is complete.",
+        );
+        expect(notes.at(-1)).toMatch(
+          /^\d+ more notes were left out to keep the response under the size limit of 48 KiB\.$/,
+        );
+      });
     });
 
     it("cuts long cell values with an explicit marker", async () => {
@@ -2412,6 +2781,53 @@ describe("McpToolService", () => {
       expect(logs[0].message).toContain("driver or connection error: ");
     });
 
+    // A driver marks a connection that failed before the query went out as
+    // "not sent": the outcome is known, the text is still the driver's.
+    it.each([
+      [
+        "mssql",
+        Object.assign(
+          new Error("Failed to connect to db.internal.example:1433 in 15000ms"),
+          { name: "ConnectionError", code: "ETIMEOUT" },
+        ),
+      ],
+      [
+        "mssql",
+        Object.assign(new Error("Connection lost - socket hang up"), {
+          name: "ConnectionError",
+          code: "ESOCKET",
+        }),
+      ],
+      [
+        "pg",
+        pgError(
+          'password authentication failed for user "app_user"',
+          "28P01",
+          "FATAL",
+        ),
+      ],
+      [
+        "mysql",
+        Object.assign(new Error("connect ECONNREFUSED 10.20.30.40:3306"), {
+          code: "ECONNREFUSED",
+          errno: -61,
+          fatal: true,
+        }),
+      ],
+    ] as const)("describes a %s connection failure before the query was sent generically", async (type, failure) => {
+      const harness = createHarness([connection(type)]);
+      harness.driver.query.mockRejectedValue(markQueryNotSent(failure));
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: `${type}-1`,
+        query: "SELECT 1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({ error: MCP_GENERIC_ERROR_MESSAGE });
+      expect(logs.at(-1)?.message).toContain("driver or connection error: ");
+    });
+
     it("returns database errors of other engines and holds back their login failures", async () => {
       const harness = createHarness([connection("mysql")]);
       harness.driver.query.mockRejectedValue(
@@ -2493,11 +2909,11 @@ describe("McpToolService", () => {
         columns: ["one"],
         rows: [[1]],
         error:
-          "The script stopped part-way: the statement that follows the 1 result set(s) shown failed. The error of a statement inside a script is not returned; run the statements one at a time to see it.",
+          "The script stopped part-way: one of its statements failed; the 1 result set(s) shown came before the error (the last of them is incomplete if its own statement is the one that failed). The error of a statement inside a script is not returned; run the statements one at a time to see it.",
         notes: ["RapiDB note about the run"],
       });
-      // Rows came back, so the result is not an error as a whole.
-      expect(outcome.isError).toBe(false);
+      // The rows before the failure come back, but the call failed.
+      expect(outcome.isError).toBe(true);
       for (const echoed of ["[REDACTED]", "letmein", "qwerty", "relation"]) {
         expect(outcome.text).not.toContain(echoed);
       }
@@ -2526,6 +2942,130 @@ describe("McpToolService", () => {
       expect(logs.map((record) => record.message)).toContain(
         'MCP run_query on "pg connection" stopped part-way: socket hang up while talking to db.internal.example',
       );
+    });
+
+    it("names the statement the driver says failed, and answers any failure as an error", async () => {
+      const harness = createHarness([connection("mysql")]);
+      const failedAfterColumns = (
+        error: Error,
+        failedStatement: { number: number; of: number },
+        rows: unknown[][] = [],
+      ) =>
+        withReportedQueryError(
+          queryResult(["n"], rows, {
+            error: error.message,
+            serverReportedError: true,
+            failedStatement,
+            resultSets: [
+              {
+                id: "result-1",
+                columns: ["n"],
+                rows: queryResult(["n"], rows).rows,
+                rowCount: rows.length,
+                truncated: false,
+                partial: failedStatement.of === 1,
+              },
+            ],
+          }),
+          error,
+        );
+      const run = async (query: string, result: QueryResult) => {
+        harness.driver.query.mockResolvedValueOnce(result);
+        return harness.tools.runQuery({ connectionId: "mysql-1", query });
+      };
+
+      // One statement that failed after its columns came: that statement
+      // failed, there is no other statement to run alone, so its error is
+      // shown as for any failed query.
+      const recursion = await run(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1002) SELECT n FROM seq",
+        failedAfterColumns(
+          mysqlError(
+            "Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.",
+            3636,
+            "HY000",
+            "ER_CTE_MAX_RECURSION_DEPTH",
+          ),
+          { number: 1, of: 1 },
+        ),
+      );
+      expect(recursion.isError).toBe(true);
+      expect(parse(recursion)).toMatchObject({
+        columns: ["n"],
+        rows: [],
+        error:
+          "The query failed while it returned its results: what is shown was read before the error and is incomplete. The database reported: Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.",
+      });
+
+      // Not where the error policy hides the error's text.
+      const hidden = await run(
+        "SELECT n FROM t",
+        failedAfterColumns(
+          mysqlError(
+            "Proxy at db.internal.example lost its backend",
+            1105,
+            "HY000",
+            "ER_UNKNOWN_ERROR",
+          ),
+          { number: 1, of: 1 },
+          [["0"]],
+        ),
+      );
+      expect(hidden.isError).toBe(true);
+      expect(parse(hidden)).toMatchObject({
+        rows: [["0"]],
+        error:
+          "The query failed while it returned its results: what is shown was read before the error and is incomplete. The database's text for that error is not shown here.",
+      });
+      expect(hidden.text).not.toContain("db.internal");
+
+      // A later statement of a script: named by its position, and an error
+      // although earlier rows came back.
+      const script = await run(
+        "SELECT 1; SELECT * FROM missing_zz",
+        failedAfterColumns(
+          mysqlError(
+            "Table 'app.missing_zz' doesn't exist",
+            1146,
+            "42S02",
+            "ER_NO_SUCH_TABLE",
+          ),
+          { number: 2, of: 2 },
+          [["1"]],
+        ),
+      );
+      expect(script.isError).toBe(true);
+      expect(parse(script)).toMatchObject({
+        rows: [["1"]],
+        error:
+          "The script stopped part-way: statement 2 of 2 failed; the 1 result set(s) shown came before the error. The error of a statement inside a script is not returned; run that statement alone to see it.",
+      });
+      expect(script.text).not.toContain("missing_zz");
+
+      // A long multibyte error is charged before the rows are fitted: the
+      // rows that fit stay next to it, within the response limit.
+      const longError = "数据库错误".repeat(2800);
+      expect(Buffer.byteLength(longError)).toBeGreaterThan(40 * 1024);
+      harness.driver.query.mockResolvedValueOnce(
+        failedAfterColumns(
+          mysqlError(longError, 3636, "HY000", "ER_CTE_MAX_RECURSION_DEPTH"),
+          { number: 1, of: 1 },
+          Array.from({ length: 200 }, (_, index) => [
+            `${index}:${"x".repeat(490)}`,
+          ]),
+        ),
+      );
+      const long = await harness.tools.runQuery({
+        connectionId: "mysql-1",
+        query: "SELECT n FROM wide",
+        maxRows: 200,
+      });
+      expect(long.isError).toBe(true);
+      expect(Buffer.byteLength(long.text ?? "")).toBeLessThanOrEqual(48 * 1024);
+      const answered = parse(long);
+      expect(answered.error).toContain("The database reported: 数据库错误");
+      expect((answered.rows as unknown[]).length).toBeGreaterThan(0);
+      expect(answered.truncated).toBe(true);
     });
 
     it("says that a MongoDB operation ran into its own time limit, without the server's text", async () => {
@@ -2592,8 +3132,10 @@ describe("McpToolService", () => {
           "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.",
       };
 
-      // SQLite fails the script as a whole: the driver throws, with nothing
-      // of the first statement's result.
+      // A driver that throws for a script (the SQLite driver returns the
+      // earlier result sets of a read instead; see
+      // tests/db/sqlite/readScriptEarlierResults.test.ts) leaves nothing of
+      // the first statement's result.
       harness.driver.query.mockRejectedValue(
         sqliteError("no such table: password_letmein_missing_table"),
       );
@@ -2656,15 +3198,21 @@ describe("McpToolService", () => {
       ).toEqual({ error: 'relation "missing" does not exist' });
     });
 
-    it("keeps nothing of a Redis script that failed part-way: its result carries the failed reply", async () => {
+    it("keeps the replies before a Redis statement that failed part-way, never the failed reply", async () => {
       const harness = createHarness([connection("redis")]);
-      // The driver puts the reply of the rejected command into the row.
-      harness.driver.query.mockResolvedValue(
+      // The driver puts the reply of the rejected command into the row, and
+      // attaches the replies of the statements before it.
+      const failed = () =>
         queryResult(["results"], [[["1", "(error) MOVED 866 10.0.0.7:6381"]]], {
           error:
             "Redis statement 2 of 2 failed: MOVED 866 10.0.0.7:6381. Statement 1 was sent and its reply is shown; statement 2 was rejected.",
           serverReportedError: true,
-        }),
+          failedStatement: { number: 2, of: 2 },
+        });
+      harness.driver.query.mockResolvedValueOnce(
+        withRedisStatementReplies(failed(), [
+          { command: tokenizeRedisCommand("GET a"), reply: "1" },
+        ]),
       );
 
       const outcome = await harness.tools.runQuery({
@@ -2673,13 +3221,27 @@ describe("McpToolService", () => {
       });
 
       expect(outcome.isError).toBe(true);
-      expect(parse(outcome)).toEqual({
+      expect(parse(outcome)).toMatchObject({
+        columns: ["result"],
+        rows: [["1"]],
         error:
-          "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.",
+          "The script stopped part-way: statement 2 of 2 failed; the 1 result set(s) shown came before the error. The error of a statement inside a script is not returned; run that statement alone to see it.",
+      });
+
+      // A result without the statements' replies keeps nothing.
+      harness.driver.query.mockResolvedValueOnce(failed());
+      const bare = await harness.tools.runQuery({
+        connectionId: "redis-1",
+        query: "GET a\nGET b",
+      });
+      expect(parse(bare)).toEqual({
+        error:
+          "The script stopped part-way: statement 2 of 2 failed. The error of a statement inside a script is not returned; run that statement alone to see it.",
         executionTimeMs: expect.any(Number),
       });
       for (const detail of ["MOVED", "10.0.0.7", "6381"]) {
         expect(outcome.text).not.toContain(detail);
+        expect(bare.text).not.toContain(detail);
       }
     });
 
@@ -3211,6 +3773,49 @@ describe("McpToolService", () => {
         expect(outcome.isError, outcome.text).toBe(false);
         expect(parse(outcome).notes).toEqual([
           'Column id is INTEGER, but SQLite stores any type in a column that is not STRICT: ["abc"] was compared as stored text, not as a number, so only rows holding exactly that text match.',
+        ]);
+      });
+
+      it("notes on SQLite exactly the temporal operands the driver compares as stored text", async () => {
+        const harness = createHarness([connection("sqlite")]);
+        harness.reader.getColumns.mockResolvedValue([
+          {
+            ...column("d", ["eq", "neq", "in", "gt"]),
+            category: "date",
+            type: "DATE",
+            nativeType: "DATE",
+          },
+          {
+            ...column("dt", ["eq", "neq", "in", "gt"]),
+            category: "datetime",
+            type: "DATETIME",
+            nativeType: "DATETIME",
+          },
+        ]);
+        harness.reader.getPage.mockResolvedValue({
+          columns: [{ name: "d", type: "DATE", nativeType: "DATE" }],
+          rows: [],
+          totalCount: 0,
+        });
+        const outcome = await harness.tools.readTable({
+          connectionId: "sqlite-1",
+          database: "app",
+          schema: "main",
+          table: "t",
+          filters: [
+            {
+              column: "d",
+              operator: "in",
+              value: "word, 2024-01-02, 2024-1-5",
+            },
+            { column: "dt", operator: "eq", value: "2024-01-02 10:00" },
+            { column: "dt", operator: "neq", value: "2024-01-02" },
+          ],
+        });
+        expect(outcome.isError, outcome.text).toBe(false);
+        expect(parse(outcome).notes).toEqual([
+          'Column d is DATE, but SQLite stores any type in a column that is not STRICT: ["word","2024-1-5"] were compared as stored text, not as a date, so only rows holding exactly that text match.',
+          'Column dt is DATETIME, but SQLite stores any type in a column that is not STRICT: ["2024-01-02"] was compared as stored text, not as a date, so every row that does not hold exactly that text matches (a NULL never does).',
         ]);
       });
 
@@ -4212,8 +4817,8 @@ describe("McpToolService", () => {
       expect(plain.rows).toEqual([
         ["bin", "RedisBinary(0x0001feff)"],
         ["list", '["RedisBinary(0x00ff)","text"]'],
-        // A marker stays the object the driver returns.
-        ["big", tooLarge],
+        // A marker is returned as its text, like RedisBinary(0x…).
+        ["big", "RedisValueTooLarge(list, 1001 entries)"],
       ]);
 
       // "RedisBinary(0x" is 14 characters: byte n starts at 14 + 2n.
@@ -4228,11 +4833,58 @@ describe("McpToolService", () => {
         { part: "feff)", start: 18, end: 23, totalLength: 23, ended: true },
       ]);
 
+      // A marker is not stored text: valueOffset returns it whole, with a note.
+      const marker = parse(
+        await withKeys([{ key: "big", value: tooLarge }]).tools.readTable({
+          ...target,
+          columns: ["value"],
+          valueOffset: 500,
+        }),
+      );
+      expect(marker.rows).toEqual([["RedisValueTooLarge(list, 1001 entries)"]]);
+      expect(marker.notes).toEqual([
+        expect.stringContaining("valueOffset does not apply to it"),
+      ]);
+
       // Another engine's object of the same shape is left as it is.
       const other = parse(
         await withKeys(rows, "mongodb").tools.readTable(target),
       );
       expect((other.rows as unknown[][])[0]).toEqual(["bin", binary]);
+    });
+
+    it("returns the driver's reversible labels, so that literal label text differs from the bytes it names", async () => {
+      const literal = "RedisBinary(0x66ff)";
+      const literalLabel = `RedisBinary(0x${Buffer.from(literal).toString("hex")})`;
+      const rows = [
+        { key: "bin", value: redisStringValueOf(Buffer.from([0x66, 0xff])) },
+        { key: "text", value: literal },
+        {
+          key: "list",
+          value: {
+            __rapidbRedisBinaryCollection: 1,
+            displayValue: JSON.stringify([literal, literal]),
+          },
+        },
+      ];
+      const labelled = new Map<object, string>([
+        [rows[1], literalLabel],
+        [rows[2], JSON.stringify([literal, literalLabel])],
+      ]);
+      const harness = withKeys(rows);
+      // The driver records the labels for the rows it read.
+      Object.setPrototypeOf(harness.driver, RedisDriver.prototype);
+      Object.assign(harness.driver, {
+        tableRowLabelledValue: (row: object) => labelled.get(row),
+      });
+
+      const data = parse(await harness.tools.readTable(target));
+
+      expect(data.rows).toEqual([
+        ["bin", literal],
+        ["text", literalLabel],
+        ["list", JSON.stringify([literal, literalLabel])],
+      ]);
     });
 
     it("says when a returned row has a value the page's read budget left unread", async () => {
@@ -5069,6 +5721,49 @@ describe("McpToolService", () => {
       );
     });
 
+    // Each set is charged what it takes, not every reason it could get.
+    it.each([
+      [60, false],
+      [900, true],
+    ])("returns %i small result sets as far as they fit (left out: %s)", async (count, leftOut) => {
+      const harness = createHarness([connection("mysql")]);
+      const sets = Array.from({ length: count }, (_, index) => ({
+        id: `set-${index}`,
+        columns: ["n"],
+        rows: [{ __col_0: `value number ${index} of the script` }],
+        rowCount: 1,
+      }));
+      harness.driver.query.mockResolvedValue(
+        queryResult(sets[0].columns, [], { ...sets[0], resultSets: sets }),
+      );
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "mysql-1",
+        query: "SELECT 1; SELECT 2",
+        maxRows: 1000,
+      });
+      const data = parse(outcome);
+      const kept = data.resultSets as Record<string, unknown>[];
+      const bytes = Buffer.byteLength(outcome.text, "utf8");
+
+      expect(outcome.isError).toBe(false);
+      expect(bytes).toBeLessThanOrEqual(MCP_LIMITS.responseBytes);
+      if (!leftOut) {
+        expect(kept).toHaveLength(count);
+        expect(data.truncated).toBe(false);
+        return;
+      }
+      expect(kept.length).toBeLessThan(count);
+      expect(data.truncationReasons).toContain(
+        `${count - kept.length} more result set(s) were left out after the ${kept.length} returned, to keep the response under the size budget of 48 KiB. For reads, request fewer columns or narrow the query. Do not replay writes to retrieve their output.`,
+      );
+      // The budget the reason names is what ran out: what is left is the
+      // reserve kept for the envelope and about one set's own.
+      expect(bytes).toBeGreaterThan(
+        MCP_LIMITS.responseBytes - ENVELOPE_RESERVE_BYTES - 2 * 1024,
+      );
+    });
+
     it("counts the result sets left out when a script that failed part-way names the one that failed", async () => {
       const harness = createHarness([connection("pg")]);
       const sets = Array.from({ length: 20 }, (_, index) => ({
@@ -5100,7 +5795,7 @@ describe("McpToolService", () => {
 
       expect(kept).toBeLessThan(20);
       expect(data.error).toBe(
-        `The script stopped part-way: the statement that follows the script's 20 result set(s) (${kept} returned here) failed. The error of a statement inside a script is not returned; run the statements one at a time to see it.`,
+        `The script stopped part-way: one of its statements failed; the script's 20 result set(s) (${kept} returned here) came before the error (the last of them is incomplete if its own statement is the one that failed). The error of a statement inside a script is not returned; run the statements one at a time to see it.`,
       );
     });
 
@@ -5188,23 +5883,61 @@ describe("McpToolService", () => {
   });
 
   describe("page numbers", () => {
-    it("keeps the row offset of a page an exact integer", async () => {
+    const pageTarget = {
+      connectionId: "pg-1",
+      database: "app",
+      schema: "public",
+      table: "users",
+    };
+
+    it("reads the page asked for, at its exact row offset", async () => {
       const harness = createHarness([connection("pg")]);
 
       const outcome = await harness.tools.readTable({
-        connectionId: "pg-1",
-        database: "app",
-        schema: "public",
-        table: "users",
-        page: Number.MAX_SAFE_INTEGER,
-        pageSize: MCP_LIMITS.maxRows,
+        ...pageTarget,
+        page: 10000000000000,
+        pageSize: 1,
       });
 
-      const [, , , , page, pageSize] = harness.reader.getPage.mock.calls[0];
       expect(outcome.isError).toBe(false);
-      expect(Number.isSafeInteger((page - 1) * pageSize)).toBe(true);
-      expect(Number.isSafeInteger(page * pageSize)).toBe(true);
-      expect(parse(outcome).page).toBe(page);
+      const [, , , , page, pageSize] = harness.reader.getPage.mock.calls[0];
+      expect([page, pageSize]).toEqual([10000000000000, 1]);
+      expect(parse(outcome)).toMatchObject({
+        page: 10000000000000,
+        offset: 9999999999999,
+      });
+    });
+
+    it("refuses a page that starts past the largest row offset instead of reading another one", async () => {
+      const harness = createHarness([connection("pg")]);
+      const max = maxReadOffset(MCP_LIMITS);
+
+      for (const [page, pageSize, lastPage] of [
+        [Number.MAX_SAFE_INTEGER, MCP_LIMITS.maxRows, 9007199254739],
+        [max + 2, 1, max + 1],
+        [2 ** 53, 1, max + 1],
+        [1.5, 1, max + 1],
+        [0, 1, max + 1],
+      ]) {
+        const outcome = await harness.tools.readTable({
+          ...pageTarget,
+          page,
+          pageSize,
+        });
+        expect(outcome.isError, String(page)).toBe(true);
+        expect(parse(outcome).error, String(page)).toBe(
+          `"page" has to be a whole number from 1 to ${lastPage} with pageSize ${pageSize}: the row offset a page starts at, (page - 1) × pageSize, can be at most ${max}. Pass a smaller page, or offset.`,
+        );
+      }
+      expect(harness.reader.getPage).not.toHaveBeenCalled();
+
+      const last = await harness.tools.readTable({
+        ...pageTarget,
+        page: max + 1,
+        pageSize: 1,
+      });
+      expect(last.isError).toBe(false);
+      expect(parse(last).offset).toBe(max);
     });
   });
 
@@ -6220,6 +6953,98 @@ describe("McpToolService", () => {
     });
   });
 
+  it("returns the readable Redis rows and columns and names the non-UTF-8 keys left out", async () => {
+    const harness = createHarness([connection("redis")]);
+    const target = {
+      connectionId: "redis-1",
+      database: "app",
+      schema: "app",
+      table: "f7",
+    };
+    const keyColumn = {
+      name: "key",
+      type: "string",
+      nativeType: "string",
+      category: "text",
+      nullable: false,
+      isPrimaryKey: true,
+      primaryKeyOrdinal: 1,
+      filterable: true,
+      filterOperators: ["eq"],
+    };
+    harness.driver.describeColumns.mockResolvedValue(
+      Object.assign([keyColumn], { omittedBinaryKeys: true }),
+    );
+    harness.reader.getPage.mockResolvedValue({
+      columns: [keyColumn],
+      rows: [{ key: "f7:ok" }],
+      totalCount: 1,
+      omittedBinaryKeys: true,
+    });
+    const binaryNote = expect.stringMatching(
+      /^One or more keys of this table have names that are not valid UTF-8 and were left out\. .*run_query with SCAN 0 MATCH <pattern> COUNT <n>.*RedisBinary\(0x…\).*GET "prefix:\\xff"/,
+    );
+
+    const described = parse(await harness.tools.describeTable(target));
+    expect(described.columns).toEqual([
+      expect.objectContaining({ name: "key" }),
+    ]);
+    expect(described.notes).toEqual([binaryNote]);
+
+    const page = parse(
+      await harness.tools.readTable({ ...target, includeTotalCount: true }),
+    );
+    expect(page.rows).toEqual([["f7:ok"]]);
+    expect(page.totalCount).toBe(1);
+    expect(page.notes).toEqual([binaryNote]);
+  });
+
+  it("withholds only the DynamoDB cursors of requests whose rows were cut", async () => {
+    const harness = createHarness([connection("dynamodb")]);
+    const firstKey = { pk: { S: "first" } };
+    const secondKey = { pk: { S: "second" } };
+    const countKey = { pk: { S: "count" } };
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["sk"], [["1"], ["2"], ["3"]]),
+      responseMetadata: [
+        { request: 1, LastEvaluatedKey: firstKey, Count: 1, ScannedCount: 1 },
+        { request: 2, LastEvaluatedKey: secondKey, Count: 2, ScannedCount: 2 },
+        {
+          request: 3,
+          Select: "COUNT",
+          LastEvaluatedKey: countKey,
+          Count: 2,
+          ScannedCount: 2,
+        },
+      ],
+    });
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "dynamodb-1",
+        query: '{"TableName":"orders","Limit":2}',
+        maxRows: 2,
+      }),
+    );
+    expect(reply.rows).toEqual([["1"], ["2"]]);
+    expect(reply.responseMetadata).toEqual([
+      { request: 1, lastEvaluatedKey: firstKey, count: 1, scannedCount: 1 },
+      { request: 2, count: 2, scannedCount: 2 },
+      {
+        request: 3,
+        select: "COUNT",
+        lastEvaluatedKey: countKey,
+        count: 2,
+        scannedCount: 2,
+      },
+    ]);
+    expect(reply.notes).toEqual([
+      expect.stringContaining("as ExclusiveStartKey"),
+      expect.stringMatching(
+        /^The DynamoDB continuation key of request 2 was withheld because this response omitted rows of it; .*smaller Limit/,
+      ),
+    ]);
+  });
+
   it("withholds the DynamoDB cursor when the response byte budget clips rows", async () => {
     const harness = createHarness([connection("dynamodb")], {
       responseBytes: 6400,
@@ -6251,6 +7076,280 @@ describe("McpToolService", () => {
     expect(clipped.responseMetadata).toEqual([{ request: 1, count: 2 }]);
   });
 
+  it("calls a DynamoDB count partial per request, and never a page of rows", async () => {
+    const harness = createHarness([connection("dynamodb")]);
+    const lastEvaluatedKey = { pk: { S: "next" } };
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["sk"], [["1"], ["2"]]),
+      responseMetadata: [
+        // A Query of rows whose filter matched nothing on this page.
+        { request: 1, LastEvaluatedKey: lastEvaluatedKey, Count: 0 },
+        // A COUNT that stopped at its Limit, in a script that returned rows.
+        {
+          request: 2,
+          Select: "COUNT",
+          LastEvaluatedKey: lastEvaluatedKey,
+          Count: 1,
+          ScannedCount: 1,
+        },
+      ],
+    });
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "dynamodb-1",
+        query: '{"TableName":"orders"}',
+      }),
+    );
+    expect(reply.truncated).toBe(true);
+    expect(reply.truncationReasons).toEqual([
+      expect.stringMatching(/^Request 2 counted one native page only/),
+    ]);
+  });
+
+  it("passes on an Elasticsearch point in time so that a client can page with it", async () => {
+    const harness = createHarness([connection("elasticsearch")]);
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["_id"], [["a"]]),
+      responseMetadata: [{ request: 1, hits: { total: 1 }, pit_id: "pit-1" }],
+    });
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "elasticsearch-1",
+        query: 'POST /_search\n{"pit":{"id":"pit-0"}}',
+      }),
+    );
+    expect(reply.responseMetadata).toEqual([
+      expect.objectContaining({ request: 1, pitId: "pit-1" }),
+    ]);
+  });
+
+  it("marks an Elasticsearch search that stopped early as partial, and an untracked total as unknown", async () => {
+    const harness = createHarness([connection("elasticsearch")]);
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["_id"], [["a"]]),
+      responseMetadata: [
+        {
+          request: 1,
+          hits: { total: { value: 1, relation: "eq" } },
+          terminated_early: true,
+        },
+      ],
+    });
+    const early = parse(
+      await harness.tools.runQuery({
+        connectionId: "elasticsearch-1",
+        query: 'POST /docs/_search\n{"terminate_after":1}',
+      }),
+    );
+    expect(early.truncated).toBe(true);
+    expect(early.truncationReasons).toEqual([
+      "Request 1 stopped early (terminate_after): Elasticsearch returned only the hits it collected before stopping, and its hit total counts only those, not every match. Send the search without terminate_after for all of them.",
+    ]);
+    expect(early.responseMetadata).toEqual([
+      {
+        request: 1,
+        hits: { total: { value: 1, relation: "eq" } },
+        terminatedEarly: true,
+      },
+    ]);
+
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["total"], [[null]]),
+      responseMetadata: [{ request: 1, hits: { total: null } }],
+    });
+    const untracked = parse(
+      await harness.tools.runQuery({
+        connectionId: "elasticsearch-1",
+        query: 'POST /docs/_search\n{"size":0,"track_total_hits":false}',
+      }),
+    );
+    expect(untracked.notes).toEqual([
+      'No document is returned: the hit total is unknown (in responseMetadata). A search with "size": 0 and no aggregations returns only that total.',
+      'Request 1 did not count its hits ("track_total_hits": false): its hit total is unknown (null), not a count.',
+    ]);
+  });
+
+  it("does not let a count-only Elasticsearch search in a script take a row from a later search", async () => {
+    // The driver's real script result, from replies of a stubbed client.
+    const esDriver = new ElasticsearchDriver(connection("elasticsearch"));
+    const search = vi
+      .fn()
+      .mockResolvedValueOnce({
+        timed_out: false,
+        _shards: { failed: 0 },
+        hits: { total: { value: 7, relation: "eq" }, hits: [] },
+      })
+      .mockResolvedValueOnce({
+        timed_out: false,
+        _shards: { failed: 0 },
+        hits: {
+          total: { value: 7, relation: "eq" },
+          hits: [{ _id: "a", _index: "docs", _source: { v: 1 } }],
+        },
+      });
+    Object.assign(esDriver as unknown as Record<string, unknown>, {
+      client: { search },
+      connected: true,
+    });
+    const scriptText =
+      'POST /docs/_search\n{"size":0}\nPOST /docs/_search\n{"size":1}';
+    const scriptResult = await esDriver.query(scriptText, undefined, {
+      readOnly: true,
+    });
+    expect(search).toHaveBeenCalledTimes(2);
+
+    const harness = createHarness([connection("elasticsearch")]);
+    harness.driver.query.mockResolvedValue(scriptResult);
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "elasticsearch-1",
+        query: scriptText,
+        maxRows: 1,
+      }),
+    );
+    const sets = reply.resultSets as Array<{
+      columns: string[];
+      rows: unknown[];
+      truncated?: boolean;
+    }>;
+    expect(sets).toHaveLength(2);
+    // As for the same search sent alone: no row, the total is metadata.
+    expect(sets[0]).toMatchObject({ columns: [], rows: [] });
+    expect(sets[1].rows).toHaveLength(1);
+    expect(sets[1].truncated).not.toBe(true);
+    expect(reply.responseMetadata).toEqual([
+      expect.objectContaining({ request: 1 }),
+      expect.objectContaining({ request: 2 }),
+    ]);
+  });
+
+  describe("notes and reasons about many requests", () => {
+    const rows = Array.from({ length: 40 }, (_, n) => [`doc-${n}`]);
+    const run = async (
+      engine: "elasticsearch" | "dynamodb",
+      metadata: Record<string, unknown>[],
+    ) => {
+      const harness = createHarness([connection(engine)]);
+      harness.driver.query.mockResolvedValue({
+        ...queryResult(["_id"], rows),
+        responseMetadata: metadata,
+      });
+      const outcome = await harness.tools.runQuery({
+        connectionId: `${engine}-1`,
+        query:
+          engine === "elasticsearch"
+            ? "POST /docs/_search\n{}"
+            : '{"TableName":"t"}',
+      });
+      expect(outcome.isError, outcome.text.slice(0, 300)).toBe(false);
+      expect(Buffer.byteLength(outcome.text)).toBeLessThanOrEqual(
+        MCP_LIMITS.responseBytes,
+      );
+      return parse(outcome);
+    };
+
+    it("states one note and one reason for 500 Elasticsearch requests, and keeps the rows", async () => {
+      const reply = await run(
+        "elasticsearch",
+        Array.from({ length: 500 }, (_, n) => ({
+          request: n + 1,
+          hits: { total: null },
+          terminated_early: true,
+        })),
+      );
+      expect(reply.rows).toEqual(rows);
+      expect(reply.notes).toContain(
+        'Requests 1–500 did not count their hits ("track_total_hits": false): their hit totals are unknown (null), not counts.',
+      );
+      expect(reply.truncationReasons).toContain(
+        "Requests 1–500 stopped early (terminate_after): Elasticsearch returned only the hits they collected before stopping, and their hit totals count only those, not every match. Send the searches without terminate_after for all of them.",
+      );
+    });
+
+    it("names scattered requests compactly, up to a bound", async () => {
+      const reply = await run(
+        "elasticsearch",
+        Array.from({ length: 500 }, (_, n) => ({
+          request: n + 1,
+          hits: { total: n % 2 === 0 ? null : 1 },
+        })),
+      );
+      expect(reply.rows).toEqual(rows);
+      expect(reply.notes).toContain(
+        'Requests 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 and 240 more did not count their hits ("track_total_hits": false): their hit totals are unknown (null), not counts.',
+      );
+    });
+
+    it("states one reason for 500 DynamoDB counts of one page", async () => {
+      const reply = await run(
+        "dynamodb",
+        Array.from({ length: 500 }, (_, n) => ({
+          request: n + 1,
+          Select: "COUNT",
+          Count: n,
+          ScannedCount: n + 1,
+          LastEvaluatedKey: { pk: { S: `k${n}` } },
+        })),
+      );
+      expect(
+        (reply.truncationReasons as string[]).filter((reason) =>
+          reason.includes("counted one native page only"),
+        ),
+      ).toEqual([
+        expect.stringMatching(
+          /^Requests 1–500 counted one native page only: their counts \(count and scannedCount in responseMetadata\) are not totals\. DynamoDB stopped/,
+        ),
+      ]);
+    });
+  });
+
+  it("returns Elasticsearch sort values as the array search_after takes back", async () => {
+    const harness = createHarness([connection("elasticsearch")]);
+    const sortMeta = { category: null, nativeType: "search_after" };
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(
+        ["_id", "_seq_no", "_source", "sort", "doc"],
+        [
+          ["a", 7, '{"v":1}', '["9007199254740993",1.5,"x",null]', "[1]"],
+          ["b", "9007199254740993", "{}", '[-0.0,"y"]', "[2]"],
+        ],
+      ),
+      columnMeta: [
+        { category: null },
+        { category: null },
+        { category: null },
+        sortMeta,
+        { category: null },
+      ],
+    });
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "elasticsearch-1",
+        query: 'POST /_search\n{"sort":["v"],"seq_no_primary_term":true}',
+      }),
+    );
+    expect(reply.rows).toEqual([
+      ["a", 7, '{"v":1}', ["9007199254740993", 1.5, "x", null], "[1]"],
+      // -0.0 has no JSON number of its own: the text keeps it.
+      ["b", "9007199254740993", "{}", '[-0.0,"y"]', "[2]"],
+    ]);
+  });
+
+  it("leaves a sort column of other engines as text", async () => {
+    const harness = createHarness([connection("mongodb")]);
+    harness.driver.query.mockResolvedValue({
+      ...queryResult(["sort"], [["[1]"]]),
+      columnMeta: [{ category: null, nativeType: "search_after" }],
+    });
+    const reply = parse(
+      await harness.tools.runQuery({
+        connectionId: "mongodb-1",
+        query: "db.items.find({})",
+      }),
+    );
+    expect(reply.rows).toEqual([["[1]"]]);
+  });
+
   it("keeps native DynamoDB metadata before rows and says when a record cannot fit", async () => {
     const harness = createHarness([connection("dynamodb")], {
       responseBytes: 5200,
@@ -6262,6 +7361,7 @@ describe("McpToolService", () => {
       responseMetadata: [
         {
           request: 1,
+          Select: "COUNT",
           LastEvaluatedKey: lastEvaluatedKey,
           Count: 0,
           ScannedCount: 1,
@@ -6279,7 +7379,13 @@ describe("McpToolService", () => {
       rowCount: 0,
       truncated: true,
       responseMetadata: [
-        { request: 1, lastEvaluatedKey, count: 0, scannedCount: 1 },
+        {
+          request: 1,
+          select: "COUNT",
+          lastEvaluatedKey,
+          count: 0,
+          scannedCount: 1,
+        },
         { request: 2, unprocessedKeys },
       ],
       truncationReasons: [

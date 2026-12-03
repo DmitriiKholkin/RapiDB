@@ -1,3 +1,4 @@
+import oracledb from "oracledb";
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -914,8 +915,64 @@ describe("filter SQL compatibility for complex null-only types", () => {
     );
 
     expect(result).toEqual({
-      sql: 'NVL(DBMS_LOB.COMPARE("probe_col", :1), 1) = 0',
+      sql: 'NVL(DBMS_LOB.COMPARE("probe_col", TO_BLOB(:1)), 1) = 0',
       params: [Buffer.from("deadbeef", "hex")],
+    });
+  });
+
+  it("compares an Oracle BLOB filter value too long for RAW as a BLOB bind", () => {
+    const driver = new OracleDriver({
+      ...baseConfig,
+      type: "oracle",
+      serviceName: "FREEPDB1",
+    } as ConnectionConfig);
+    const column = buildFilterColumn("BLOB", "binary");
+    const value = `0x${"ab".repeat(3000)}`;
+    const result = driver.buildFilterCondition(
+      column,
+      "neq",
+      driver.normalizeFilterValue(column, "neq", value),
+      1,
+    );
+
+    // SQL TO_BLOB takes RAW: a BLOB bind is not passed through it.
+    expect(result?.sql).toBe(
+      '("probe_col" IS NOT NULL AND NVL(DBMS_LOB.COMPARE("probe_col", NVL(:1, EMPTY_BLOB())), 1) != 0)',
+    );
+    expect(result?.params).toEqual([
+      { type: oracledb.DB_TYPE_BLOB, val: Buffer.alloc(3000, 0xab) },
+    ]);
+  });
+
+  it("matches an empty Oracle BLOB by its length: an empty bind is NULL", () => {
+    const driver = new OracleDriver({
+      ...baseConfig,
+      type: "oracle",
+      serviceName: "FREEPDB1",
+    } as ConnectionConfig);
+    const filter = (nativeType: string, operator: "eq" | "neq") => {
+      const column = buildFilterColumn(nativeType, "binary");
+      return driver.buildFilterCondition(
+        column,
+        operator,
+        driver.normalizeFilterValue(column, operator, "0x"),
+        1,
+      );
+    };
+
+    expect(filter("BLOB", "eq")).toEqual({
+      sql: 'DBMS_LOB.GETLENGTH("probe_col") = 0',
+      params: [],
+    });
+    expect(filter("BLOB", "neq")).toEqual({
+      sql: 'DBMS_LOB.GETLENGTH("probe_col") > 0',
+      params: [],
+    });
+    // Oracle stores an empty RAW as NULL.
+    expect(filter("RAW(10)", "eq")).toEqual({ sql: "1 = 0", params: [] });
+    expect(filter("RAW(10)", "neq")).toEqual({
+      sql: '"probe_col" IS NOT NULL',
+      params: [],
     });
   });
 

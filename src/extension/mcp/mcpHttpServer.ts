@@ -10,8 +10,12 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import {
   type AuthInfo,
   createMcpHandler,
+  DEFAULT_NEGOTIATED_PROTOCOL_VERSION,
+  isJsonContentType,
+  LATEST_PROTOCOL_VERSION,
   type McpHttpHandler,
   type McpServer,
+  SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/server";
 import { MCP_LIMITS } from "./mcpLimits";
 
@@ -31,9 +35,17 @@ export interface McpRequestAuthority {
    * no longer the valid one.
    */
   isStillAuthorized(): boolean;
+  /**
+   * Ends when the HTTP exchange that carries the request ends before its
+   * answer was sent: the client closed the socket, at any stage.
+   */
+  readonly signal: AbortSignal;
 }
 
-const REVOKED: McpRequestAuthority = { isStillAuthorized: () => false };
+const REVOKED: McpRequestAuthority = {
+  isStillAuthorized: () => false,
+  signal: new AbortController().signal,
+};
 
 export interface McpHttpServerOptions {
   /** Preferred port; 0 lets the system choose a free one. */
@@ -107,6 +119,121 @@ function reject(
     ...headers,
   });
   response.end(JSON.stringify({ error: message }));
+}
+
+function rejectJsonRpc(
+  response: ServerResponse,
+  status: number,
+  code: number,
+  message: string,
+  headers: Record<string, string> = {},
+): void {
+  response.writeHead(status, {
+    "content-type": "application/json",
+    ...headers,
+  });
+  response.end(
+    JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }),
+  );
+}
+
+// Protocol 2025-06-18 removed JSON-RPC batching: a POST carries one message.
+// The SDK still runs a batch array, whatever version the request declares.
+const BATCHES_REMOVED_IN = "2025-06-18";
+
+// The versions a batch declares: the header's, and the one the SDK negotiates
+// for an initialize request in it (that request's own version when the SDK
+// supports it, else its newest), which it uses whatever the header says.
+function declaredProtocolVersions(
+  request: IncomingMessage,
+  batch: readonly unknown[],
+): string[] {
+  const header = request.headers["mcp-protocol-version"];
+  const initialize = batch.find(
+    (message): message is { params?: { protocolVersion?: unknown } } =>
+      typeof message === "object" &&
+      message !== null &&
+      (message as { method?: unknown }).method === "initialize",
+  );
+  const requested = initialize?.params?.protocolVersion;
+  const negotiated =
+    typeof requested !== "string"
+      ? undefined
+      : (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+        ? requested
+        : LATEST_PROTOCOL_VERSION;
+  const versions = [
+    ...(typeof header === "string" ? [header] : []),
+    ...(negotiated !== undefined ? [negotiated] : []),
+  ];
+  return versions.length > 0
+    ? versions
+    : // What the SDK takes a request without the header to speak.
+      [DEFAULT_NEGOTIATED_PROTOCOL_VERSION];
+}
+
+/** The request body was answered already; nothing is left to serve. */
+const ANSWERED = Symbol("answered");
+
+/**
+ * The parsed JSON body of an MCP POST, or `undefined` when the SDK reads and
+ * answers the request itself (another method or content type). Refuses a
+ * body over the size limit, one that is not JSON, and a JSON-RPC batch the
+ * declared protocol version does not allow.
+ */
+async function readMcpBody(
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<unknown> {
+  if (
+    request.method?.toUpperCase() !== "POST" ||
+    !isJsonContentType(request.headers["content-type"] ?? null)
+  ) {
+    return undefined;
+  }
+  const limit = MCP_LIMITS.requestBodyBytes;
+  const tooLarge = () => {
+    rejectJsonRpc(
+      response,
+      413,
+      -32000,
+      `Payload Too Large: Request body must not exceed ${limit} bytes`,
+      { connection: "close" },
+    );
+    return ANSWERED;
+  };
+  if (Number(request.headers["content-length"]) > limit) return tooLarge();
+  const chunks: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of request) {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    received += bytes.byteLength;
+    if (received > limit) return tooLarge();
+    chunks.push(bytes);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    rejectJsonRpc(response, 400, -32700, "Parse error: Invalid JSON");
+    return ANSWERED;
+  }
+  if (Array.isArray(body)) {
+    const version = declaredProtocolVersions(request, body).find(
+      (declared) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(declared) && declared >= BATCHES_REMOVED_IN,
+    );
+    if (version !== undefined) {
+      rejectJsonRpc(
+        response,
+        400,
+        -32600,
+        `Invalid Request: JSON-RPC batches are not supported in protocol version ${version}. Send one JSON-RPC message per POST.`,
+      );
+      return ANSWERED;
+    }
+  }
+  return body;
 }
 
 function listen(server: Server, port: number): Promise<void> {
@@ -188,6 +315,25 @@ export class McpHttpServer {
           return;
         }
         active += 1;
+        // The SDK ends a call when its request's signal ends, but serves a
+        // clone of the request whose signal, on VS Code's runtime (Node 24,
+        // undici 7), follows the original only until a garbage collection
+        // drops it. Every stage of the exchange ends here instead: the call
+        // runs with this signal, whenever the socket closes.
+        const exchange = new AbortController();
+        const socket = request.socket;
+        const closed = () => {
+          if (response.writableFinished) return;
+          exchange.abort(
+            new DOMException(
+              "The MCP client closed the connection.",
+              "AbortError",
+            ),
+          );
+        };
+        response.once("close", closed);
+        socket.once("close", closed);
+        if (socket.destroyed) closed();
         let bodyExpired = false;
         const bodyTimer = setTimeout(() => {
           if (request.complete || response.headersSent) return;
@@ -197,17 +343,22 @@ export class McpHttpServer {
         }, BODY_TIMEOUT_MS);
         request.once("end", () => clearTimeout(bodyTimer));
         const token = options.getToken();
-        void McpHttpServer.handle(request, response, port, token, () => {
+        void McpHttpServer.handle(request, response, port, token, async () => {
           const auth: AuthInfo = { token: "", clientId: "", scopes: [] };
           authorities.set(auth, {
             isStillAuthorized: () =>
               instance?.closed === false && options.getToken() === token,
+            signal: exchange.signal,
           });
           (request as IncomingMessage & { auth?: AuthInfo }).auth = auth;
-          return serveMcp(request, response);
+          // Read here, so that the SDK serves this request and not a clone,
+          // and a batch can be refused by the protocol version it declares.
+          const body = await readMcpBody(request, response);
+          if (body === ANSWERED) return;
+          return serveMcp(request, response, body);
         })
           .catch((error: unknown) => {
-            if (bodyExpired) return;
+            if (bodyExpired || exchange.signal.aborted) return;
             reportError(error);
             if (!response.headersSent) {
               reject(response, 500, "Internal server error.");
@@ -217,6 +368,7 @@ export class McpHttpServer {
           })
           .finally(() => {
             clearTimeout(bodyTimer);
+            socket.off("close", closed);
             active -= 1;
           });
       },

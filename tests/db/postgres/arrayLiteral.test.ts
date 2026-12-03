@@ -56,18 +56,75 @@ describe("B03 PostgreSQL array literals (live)", () => {
         "SELECT array_fill(7,ARRAY[2],ARRAY[0]) AS a, array_fill(7,ARRAY[2],ARRAY[0])::text AS literal",
       ),
     );
-    expect(row?.a).toEqual(["7", "7"]);
+    // Non-default bounds keep PostgreSQL's own text: [7,7] would read the
+    // same as '{7,7}'.
+    expect(row?.a).toBe("[0:1]={7,7}");
     expect(row?.literal).toBe("[0:1]={7,7}");
     const column = { ...(await arrayColumn()), nativeType: "integer[]" };
-    expect(driver.formatOutputValue(row?.literal, column)).toBe("[7,7]");
+    expect(driver.formatOutputValue(row?.literal, column)).toBe("[0:1]={7,7}");
+    expect(driver.formatOutputValue("{7,7}", column)).toBe("[7,7]");
     const [roundTrip] = rowsFromQuery(
       await driver.query(
         "SELECT $1::int[] AS a, array_dims($1::int[]) AS dims",
         [driver.coerceInputValue(row?.literal, column)],
       ),
     );
-    expect(roundTrip?.a).toEqual(["7", "7"]);
+    expect(roundTrip?.a).toBe("[0:1]={7,7}");
     expect(roundTrip?.dims).toBe("[0:1]");
+  });
+
+  it.each([
+    ["uuid", '{"00000000-0000-0000-0000-000000000001",NULL}'],
+    ["inet", "{10.0.0.1,NULL}"],
+    ["cidr", "{10.0.0.0/8,NULL}"],
+    ["macaddr", "{08:00:2b:01:02:03,NULL}"],
+    ["numeric", "{1.50,NULL}"],
+    ["text", "{a,NULL}"],
+    ["date", "{2024-01-02,NULL}"],
+    ["timestamptz", '{"2024-01-02 03:04:05+00",NULL}'],
+    ["jsonb", '{"{\\"a\\": 1}",NULL}'],
+    ["bytea", '{"\\\\x0102",NULL}'],
+    ["bool", "{t,NULL}"],
+    ["money", "{1.00,NULL}"],
+    ["time", "{01:02:03,NULL}"],
+    ["timetz", '{"01:02:03+00",NULL}'],
+    ["numrange", '{"[1,2)",NULL}'],
+    ["interval", '{"1 day",NULL}'],
+    ["int2", "{1,NULL}"],
+  ])("keeps non-default lower bounds of %s[] in query results", async (type, elements) => {
+    const [row] = rowsFromQuery(
+      await driver.query(
+        `SELECT $1::${type}[] AS bounded, ($1::${type}[])::text AS literal, $2::${type}[] AS plain`,
+        [`[0:1]=${elements}`, elements],
+      ),
+    );
+    expect(row?.bounded).toBe(row?.literal);
+    expect(String(row?.literal).startsWith("[0:1]={")).toBe(true);
+    expect(row?.plain).not.toEqual(row?.bounded);
+    expect(Array.isArray(row?.plain)).toBe(true);
+  });
+
+  it("keeps non-default lower bounds of uuid[] in read_table pages", async () => {
+    const boundsTable = `"${schema}".uuid_bounds`;
+    const uuid = "00000000-0000-0000-0000-000000000001";
+    await driver.query(
+      `CREATE TABLE ${boundsTable}(id int PRIMARY KEY, a uuid[])`,
+    );
+    await driver.query(
+      `INSERT INTO ${boundsTable} VALUES (1, '[0:0]={${uuid}}'), (2, '{${uuid}}')`,
+    );
+    const page = await read.getPage(
+      config.id,
+      config.database ?? "",
+      schema,
+      "uuid_bounds",
+      1,
+      10,
+      [],
+    );
+    const byId = new Map(page.rows.map((entry) => [entry.id, entry.a]));
+    expect(byId.get(1)).toBe(`[0:0]={${uuid}}`);
+    expect(byId.get(2)).toBe(`["${uuid}"]`);
   });
 
   it("B: nested quoted braces, quotes, backslashes and NULL agree with server JSON", async () => {
@@ -475,7 +532,10 @@ describe("B03 PostgreSQL array literals (live)", () => {
       [null, "null", "NULL", "a,b"],
       ["{", "}", "", "a b"],
     ];
-    expect(row?.a).toEqual(expected);
+    expect(row?.a).toBe(
+      '[-1:0][0:3]={{NULL,"null","NULL","a,b"},{"{","}","","a b"}}',
+    );
+    expect(parsePostgresArrayLiteral(String(row?.a))).toEqual(expected);
     expect(JSON.parse(String(row?.control))).toEqual(expected);
   });
 
@@ -489,5 +549,155 @@ describe("B03 PostgreSQL array literals (live)", () => {
       ]),
     );
     expect(row?.element).toBe(input.slice(1, -1));
+  });
+
+  // PostgreSQL separates box elements with ';' (pg_type.typdelim), as a box
+  // is written with commas. A value read from the server must save back.
+  it("edits box[] values with the type's own ';' delimiter, bounded or not", async () => {
+    const boxTable = "box_elements";
+    await driver.query(
+      `CREATE TABLE "${schema}"."${boxTable}"(id int PRIMARY KEY, b box[])`,
+    );
+    await driver.query(
+      `INSERT INTO "${schema}"."${boxTable}" VALUES (1, NULL), (2, NULL), (3, NULL), (4, NULL)`,
+    );
+    const bounded = "[0:1]={(2,2),(1,1);(4,4),(3,3)}";
+    const plain = "{(2,2),(1,1);(4,4),(3,3)}";
+    const [source] = rowsFromQuery(
+      await driver.query(
+        `SELECT CAST('${bounded}' AS box[]) AS bounded, CAST('${plain}' AS box[]) AS plain`,
+      ),
+    );
+    expect(source).toEqual({ bounded, plain });
+    const columns = await read.getColumns(
+      config.id,
+      config.database ?? "",
+      schema,
+      boxTable,
+    );
+    const result = await applyChangesTransactional(
+      manager as never,
+      config.id,
+      config.database ?? "",
+      schema,
+      boxTable,
+      [
+        { primaryKeys: { id: 1 }, changes: { b: String(source?.bounded) } },
+        { primaryKeys: { id: 2 }, changes: { b: String(source?.plain) } },
+        {
+          primaryKeys: { id: 3 },
+          changes: { b: '["(2,2),(1,1)","(4,4),(3,3)"]' },
+        },
+        {
+          primaryKeys: { id: 4 },
+          changes: { b: "[1:2][1:1]={{(1,1),(0,0)};{(2,2),(0,0)}}" },
+        },
+      ],
+      columns,
+    );
+    expect(result).toMatchObject({ success: true });
+    expect(result.rowOutcomes?.map((outcome) => outcome.status)).toEqual([
+      "applied",
+      "applied",
+      "applied",
+      "applied",
+    ]);
+    const rows = rowsFromQuery(
+      await driver.query(
+        `SELECT id, b::text AS b, array_dims(b) AS dims FROM "${schema}"."${boxTable}" ORDER BY id`,
+      ),
+    );
+    expect(rows).toEqual([
+      { id: 1, b: bounded, dims: "[0:1]" },
+      { id: 2, b: plain, dims: "[1:2]" },
+      { id: 3, b: plain, dims: "[1:2]" },
+      // Default bounds: PostgreSQL writes no prefix.
+      { id: 4, b: "{{(1,1),(0,0)};{(2,2),(0,0)}}", dims: "[1:2][1:1]" },
+    ]);
+    // A comma does not separate box elements: one element, wrong shape.
+    const column = columns.find((entry) => entry.name === "b");
+    if (!column) throw new Error("Missing box column");
+    expect(column.postgresArrayDelimiter).toBe(";");
+    expect(() =>
+      driver.coerceInputValue("[0:1]={(2,2),(1,1),(4,4),(3,3)}", column),
+    ).toThrow(/Invalid PostgreSQL array literal/);
+  });
+
+  // PostgreSQL stores the bounds, not their spelling: all-1 lower bounds
+  // come back without a prefix, others in plain decimal. Read-back
+  // verification compares the numbers.
+  it.each([
+    ["i", "[1:2]={7,7}", "{7,7}", "[1:2]"],
+    ["i", "[+0:+1]={7,7}", "[0:1]={7,7}", "[0:1]"],
+    ["i", " [01:2] = {7,8} ", "{7,8}", "[1:2]"],
+    ["i", "[1:1][1:2]={{7,8}}", "{{7,8}}", "[1:1][1:2]"],
+    ["i", "[1:1][-1:0]={{7,8}}", "[1:1][-1:0]={{7,8}}", "[1:1][-1:0]"],
+    ["i", "[-0:+00]={9}", "[0:0]={9}", "[0:0]"],
+    ["t", "[1:2]={x,y}", "{x,y}", "[1:2]"],
+    ["t", "[+5:+6]={x,NULL}", "[5:6]={x,NULL}", "[5:6]"],
+  ])("verifies a %s[] edit written with bounds %s", async (columnName, literal, stored, dims) => {
+    const boundsTable = "bound_spellings";
+    const qualifiedBounds = `"${schema}"."${boundsTable}"`;
+    await driver.query(
+      `CREATE TABLE IF NOT EXISTS ${qualifiedBounds}(id int PRIMARY KEY, i int[], t text[])`,
+    );
+    await driver.query(
+      `INSERT INTO ${qualifiedBounds} VALUES (1, '{1}', '{a}') ON CONFLICT (id) DO UPDATE SET i = '{1}', t = '{a}'`,
+    );
+    const database = config.database ?? "";
+    const columns = await read.getColumns(
+      config.id,
+      database,
+      schema,
+      boundsTable,
+    );
+    const result = await applyChangesTransactional(
+      manager as never,
+      config.id,
+      database,
+      schema,
+      boundsTable,
+      [{ primaryKeys: { id: 1 }, changes: { [columnName]: literal } }],
+      columns,
+    );
+    expect(result).toMatchObject({
+      success: true,
+      rowOutcomes: [{ status: "applied" }],
+    });
+    expect(result.warning).toBeUndefined();
+    const [row] = rowsFromQuery(
+      await driver.query(
+        `SELECT ${columnName}::text AS stored, array_dims(${columnName}) AS dims FROM ${qualifiedBounds} WHERE id = 1`,
+      ),
+    );
+    expect(row).toEqual({ stored, dims });
+  });
+
+  it("still rejects a read-back whose lower bounds differ from the edit", () => {
+    const column = {
+      name: "a",
+      category: "array",
+      nativeType: "integer[]",
+    } as never;
+    expect(
+      driver.checkPersistedEdit(column, "[0:1]={7,7}", {
+        persistedValue: ["7", "7"],
+      }),
+    ).toMatchObject({ ok: false, shouldVerify: true });
+    expect(
+      driver.checkPersistedEdit(column, "[1:2]={7,7}", {
+        persistedValue: "[0:1]={7,7}",
+      }),
+    ).toMatchObject({ ok: false, shouldVerify: true });
+    expect(
+      driver.checkPersistedEdit(column, "[1:2]={7,7}", {
+        persistedValue: ["7", "7"],
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      driver.checkPersistedEdit(column, "[+0:+1]={7,7}", {
+        persistedValue: "[0:1]={7,7}",
+      }),
+    ).toMatchObject({ ok: true });
   });
 });

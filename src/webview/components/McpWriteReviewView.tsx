@@ -2,21 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { McpWriteReviewContent } from "../../shared/webviewContracts/mcpWriteReview";
 import { buildButtonStyle } from "../utils/buttonStyles";
 import { onMessage, postMessage } from "../utils/messaging";
+import { formatStatementForReview } from "../utils/reviewFormatting";
 import { LargeMonacoDialog } from "./LargeMonacoDialog";
-import { formatJSONOrError, formatSQLOrError } from "./MonacoEditor";
 
 /** A layout for reading only; Run Once always sends the original text. */
 function formatForReview(review: McpWriteReviewContent): string | undefined {
-  const formatted = review.sqlDialect
-    ? formatSQLOrError(review.statement, review.sqlDialect)
-    : review.language === "json"
-      ? formatJSONOrError(review.statement)
-      : undefined;
-  return formatted &&
-    "result" in formatted &&
-    formatted.result !== review.statement
-    ? formatted.result
-    : undefined;
+  return formatStatementForReview(review.statement, review);
 }
 
 const reviewDetailsStyle = {
@@ -73,6 +64,15 @@ export function McpWriteReviewView() {
               {review.connectionName} · {review.engine}
             </strong>
             <div>Target: {review.target}</div>
+            {review.operations && (
+              // For DynamoDB the same JSON can mean a read or a delete: say
+              // what RapiDB will send, not only in the collapsed list.
+              <div>
+                Will run:{" "}
+                {review.operations.items.length.toLocaleString("en-US")} ×{" "}
+                {review.operations.noun}
+              </div>
+            )}
             <div>
               {showFormatted
                 ? "Formatted for reading. Run Once sends the original text."
@@ -83,10 +83,16 @@ export function McpWriteReviewView() {
                 This statement may change the database schema.
               </div>
             )}
+            {review.crlfLineBreaks && (
+              <div>
+                Line breaks are CRLF: a line break inside a value is stored as
+                CR LF.
+              </div>
+            )}
             {review.hiddenStatementCharacters > 0 && (
               <div style={{ color: "var(--vscode-editorWarning-foreground)" }}>
-                Invisible characters are shown as ⟨U+…⟩ markers. Execution uses
-                the original characters.
+                Invisible characters, and the brackets ⟨ ⟩ themselves, are shown
+                as ⟨U+…⟩ markers. Execution uses the original characters.
               </div>
             )}
           </>
@@ -103,7 +109,11 @@ export function McpWriteReviewView() {
         <>
           {review?.operations && (
             <details style={reviewDetailsStyle}>
-              <summary>Operations as interpreted by RapiDB</summary>
+              <summary>
+                Operations as interpreted by RapiDB:{" "}
+                {review.operations.items.length.toLocaleString("en-US")} ×{" "}
+                {review.operations.noun}
+              </summary>
               <ol
                 aria-label={review.operations.noun}
                 style={{ paddingInlineStart: 24 }}
@@ -122,7 +132,10 @@ export function McpWriteReviewView() {
             <details style={reviewDetailsStyle}>
               <summary>Reason from the agent (not verified)</summary>
               {Boolean(review.hiddenReasonCharacters) && (
-                <p>Invisible characters are shown as ⟨U+…⟩ markers.</p>
+                <p>
+                  Invisible characters, and the brackets ⟨ ⟩ themselves, are
+                  shown as ⟨U+…⟩ markers.
+                </p>
               )}
               <p>{review.reason}</p>
             </details>

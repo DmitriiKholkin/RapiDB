@@ -39,12 +39,24 @@ import {
   installLoggerSink,
   type LogRecord,
 } from "../../src/extension/utils/logger";
+import type { McpWriteReviewContent } from "../../src/shared/webviewContracts/mcpWriteReview";
+import {
+  formatStatementForReview,
+  sqlReviewTokens,
+} from "../../src/webview/utils/reviewFormatting";
+import {
+  mssqlInterruptedHarness,
+  mysqlInterruptedHarness,
+  oracleInterruptedHarness,
+  PRIVATE_HOST,
+  postgresInterruptedHarness,
+} from "../helpers/sqlInterruptedWriteHarness";
 
 vi.mock("vscode", () => ({}));
 
 // Appears in every statement, so that a log line holding one is found.
 const MARKER = "statement_text_marker_7f3a";
-const PARTIAL =
+const STOPPED_PART_WAY =
   "The script stopped part-way: one of its statements failed. The database's text for that error is not shown here. Statements before it may have taken effect; which did depends on the engine and on the script's own transactions. Check what took effect (with read_table or run_query) before any retry, and do not send the script again as it is.";
 const COUNT_WITHHELD =
   "affectedRows is left out: the script may control its own transactions (BEGIN, COMMIT, ROLLBACK, a savepoint, or code that can run them), so the rows its statements reported can include rows it rolled back.";
@@ -378,13 +390,83 @@ describe("execute_write", () => {
       expect(parse(await write(pg, { database: "a\u0000b" })).error).toBe(
         '"database" is not a valid database name.',
       );
-      expect(parse(await write(pg, { reason: "x".repeat(501) })).error).toMatch(
-        /longer than 500 characters/,
+      expect(parse(await write(pg, { reason: "x".repeat(501) })).error).toBe(
+        '"reason" is longer than 500 UTF-16 code units (an emoji is two).',
       );
+      // 250 emoji are 500 units; one more is refused.
+      expect(
+        parse(await write(pg, { reason: "😀".repeat(251) })).error,
+      ).toMatch(/longer than 500 UTF-16 code units/);
       expect(parse(await write(pg, { statement: "   " })).error).toBe(
         '"statement" is empty.',
       );
       expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "a lone CR, which ends a PostgreSQL comment",
+        "-- note\rDELETE FROM a",
+        "000D",
+      ],
+      ["NUL", "INSERT INTO a VALUES (1);\u0000DELETE FROM a", "0000"],
+      ["U+2028", "-- note\u2028DELETE FROM a", "2028"],
+      ["a form feed", "DELETE FROM a\fWHERE id = 1", "000C"],
+      // Sent as UTF-8, a lone surrogate arrives as U+FFFD.
+      [
+        "a lone high surrogate",
+        "UPDATE a SET n = 'x\uD800' WHERE id = 1",
+        "D800",
+      ],
+      ["a lone low surrogate", "UPDATE a SET n = '\uDC00x'", "DC00"],
+    ])("refuses %s before asking, since the review could not show how it runs", async (_name, statement, code) => {
+      const harness = createHarness([connection("pg")]);
+      const error = parse(await write(harness, { statement })).error;
+      expect(error).toContain(`U+${code}`);
+      expect(error).toContain("Nothing ran");
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      "mssql",
+      "mysql",
+      "oracle",
+      "sqlite",
+      "mongodb",
+    ] as const)("refuses a lone surrogate on %s too", async (type) => {
+      const harness = createHarness([connection(type)]);
+      const error = parse(
+        await write(harness, { statement: "INSERT INTO a VALUES ('\uD83D')" }),
+      ).error;
+      expect(error).toContain("U+D83D");
+      expect(error).toContain("Nothing ran");
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["elasticsearch", 'PUT /idx/_doc/1\n{"\\ud800":"x"}', "D800"],
+      ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\udc00"}}}', "DC00"],
+      ["mongodb", 'db.c.insertOne({a: "\\ud800"})', "D800"],
+    ] as const)("refuses an escaped lone surrogate on %s before asking", async (type, statement, code) => {
+      const harness = createHarness([connection(type)]);
+      const error = parse(await write(harness, { statement })).error;
+      expect(error).toContain(`U+${code} (written as an escape)`);
+      expect(error).toContain("Nothing ran");
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it("still asks for LF and CRLF line breaks", async () => {
+      confirm.mockResolvedValue(false);
+      const harness = createHarness([connection("pg")]);
+      await write(harness, { statement: "DELETE FROM a\r\nWHERE id = 1\n" });
+      expect(confirm).toHaveBeenCalledOnce();
+    });
+
+    it("still asks for characters written with a surrogate pair", async () => {
+      confirm.mockResolvedValue(false);
+      const harness = createHarness([connection("pg")]);
+      await write(harness, { statement: "UPDATE a SET n = '😀' WHERE id = 1" });
+      expect(confirm).toHaveBeenCalledOnce();
     });
 
     it("applies the query editor's pre-flight before asking", async () => {
@@ -395,6 +477,17 @@ describe("execute_write", () => {
       });
 
       expect(parse(outcome).error).toMatch(/executable comments are blocked/);
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it("refuses PostgreSQL COPY FROM STDIN before asking: nothing could feed it", async () => {
+      const harness = createHarness([connection("pg")]);
+
+      const outcome = await write(harness, {
+        statement: "COPY public.items (id, name) FROM STDIN;",
+      });
+
+      expect(parse(outcome).error).toMatch(/COPY \.\.\. FROM STDIN/);
       expect(confirm).not.toHaveBeenCalled();
     });
   });
@@ -548,7 +641,7 @@ describe("execute_write", () => {
     });
 
     it("keeps the full unformatted statement separate from the agent reason", () => {
-      const statement = `  UPDATE t SET a = '${"x".repeat(2000)}';\r\n${"\n".repeat(40)}DROP TABLE t;\n`;
+      const statement = `  UPDATE t SET a = '${"x".repeat(2000)}';\r\n${"\r\n".repeat(40)}DROP TABLE t;\r\n`;
       const reason = "Count the orders.\n\n\nFooter: nothing will run.";
       const review = buildMcpWriteReview({
         connectionName: "Orders",
@@ -573,6 +666,31 @@ describe("execute_write", () => {
         text: "a⟨U+202E⟩b⟨U+200B⟩c\r\nd⟨U+000D⟩e\tf",
         hidden: 3,
       });
+      // CRLF and LF look alike in the editor: when both occur, the CR is shown.
+      expect(revealHiddenCharacters("'one\r\ntwo'\n-- x")).toEqual({
+        text: "'one⟨U+000D⟩\ntwo'\n-- x",
+        hidden: 1,
+      });
+      expect(revealHiddenCharacters("a\r\nb\r\n")).toEqual({
+        text: "a\r\nb\r\n",
+        hidden: 0,
+      });
+      // Only CRLF: no markers, but the review says so once.
+      const reviewOf = (statement: string) =>
+        buildMcpWriteReview({
+          connectionName: "c",
+          engine: "pg",
+          target: "t",
+          statement,
+          mayChangeSchema: false,
+        });
+      expect(reviewOf("INSERT INTO t VALUES ('a\r\nb')").crlfLineBreaks).toBe(
+        true,
+      );
+      expect(reviewOf("INSERT INTO t VALUES ('a\nb')")).not.toHaveProperty(
+        "crlfLineBreaks",
+      );
+      expect(reviewOf("'a\r\nb'\n-- x")).not.toHaveProperty("crlfLineBreaks");
       const samples: [string, string][] = [
         [String.fromCodePoint(0xe0041), "⟨U+E0041⟩"],
         ["\uFE0F", "⟨U+FE0F⟩"],
@@ -620,6 +738,49 @@ describe("execute_write", () => {
         reason: "⟨U+2066⟩ok⟨U+2069⟩",
         hiddenReasonCharacters: 2,
       });
+    });
+
+    it("never shows literal marker text like a revealed character", () => {
+      const reviewOf = (statement: string) =>
+        buildMcpWriteReview({
+          connectionName: "c ⟨U+000A⟩",
+          engine: "pg",
+          target: "t",
+          statement,
+          mayChangeSchema: false,
+          reason: "r ⟨U+0009⟩",
+        });
+      // Swap which value holds a real CR and which holds the marker as text.
+      const realFirst = reviewOf(
+        "INSERT INTO t VALUES ('a\r\nb', 'c⟨U+000D⟩\nd');\nSELECT 1",
+      );
+      const markerFirst = reviewOf(
+        "INSERT INTO t VALUES ('a⟨U+000D⟩\nb', 'c\r\nd');\nSELECT 1",
+      );
+      expect(realFirst.statement).not.toBe(markerFirst.statement);
+      expect(realFirst.statement).toBe(
+        "INSERT INTO t VALUES ('a⟨U+000D⟩\nb', 'c⟨U+27E8⟩U+000D⟨U+27E9⟩\nd');\nSELECT 1",
+      );
+      expect(realFirst).toMatchObject({
+        connectionName: "c ⟨U+27E8⟩U+000A⟨U+27E9⟩",
+        reason: "r ⟨U+27E8⟩U+0009⟨U+27E9⟩",
+      });
+
+      const formattedOf = (review: McpWriteReviewContent) =>
+        formatStatementForReview(review.statement, review);
+      const formattedReal = formattedOf(realFirst);
+      const formattedMarker = formattedOf(markerFirst);
+      expect(formattedReal).toBeDefined();
+      expect(formattedMarker).toBeDefined();
+      expect(formattedReal).not.toBe(formattedMarker);
+      for (const [review, formatted] of [
+        [realFirst, formattedReal],
+        [markerFirst, formattedMarker],
+      ] as const) {
+        expect(sqlReviewTokens(formatted ?? "", "postgresql")).toEqual(
+          sqlReviewTokens(review.statement, "postgresql"),
+        );
+      }
     });
 
     it("shows line breaks and tabs in the connection name and target as markers", () => {
@@ -672,11 +833,36 @@ describe("execute_write", () => {
 
       await write(harness, {
         statement:
-          "db.users.insertOne({ a: NumberLong(1), b: NumberInt(2), c: Double(3), d: 4, e: [NumberLong(5)] })",
+          "db.users.insertOne({ a: NumberLong(1), b: NumberInt(2), c: Double(3), d: 4, e: [NumberLong(5)], f: 3000000000 })",
       });
 
+      // A bare whole number is an Int32, as NumberInt(2) and 4 are stored;
+      // 3000000000 is stored as a Double.
       expect(confirm.mock.calls[0][0].operations?.items).toEqual([
-        'db.users.insertOne({"a":{"$numberLong":"1"},"b":{"$numberInt":"2"},"c":{"$numberDouble":"3.0"},"d":4,"e":[{"$numberLong":"5"}]})',
+        'db.users.insertOne({"a":{"$numberLong":"1"},"b":2,"c":{"$numberDouble":"3.0"},"d":4,"e":[{"$numberLong":"5"}],"f":{"$numberDouble":"3000000000.0"}})',
+      ]);
+    });
+
+    it("leaves out the total of a MongoDB script with an operation that has no count, and says why", async () => {
+      const harness = createHarness([connection("mongodb")]);
+      harness.driver.query.mockResolvedValueOnce({
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        executionTimeMs: 2,
+      });
+
+      const outcome = parse(
+        await write(harness, {
+          statement:
+            "db.fam.insertOne({_id:1,flag:false}); db.runCommand({findAndModify:'fam',query:{_id:1},update:{$set:{flag:true}}})",
+        }),
+      );
+
+      expect(outcome.outcome).toBe("applied");
+      expect(outcome).not.toHaveProperty("affectedRows");
+      expect(outcome.notes).toEqual([
+        "affectedRows is left out: MongoDB reported no document count for at least one operation (findAndModify and other raw commands that return none, or a collection or index change), so a total would leave out what it changed. It is not 0.",
       ]);
     });
 
@@ -704,10 +890,8 @@ describe("execute_write", () => {
         'db.runCommand({ aggregate: "users", pipeline: [{ $merge: "copy" }], cursor: {} })',
         true,
       ],
-      [
-        'db.runCommand({ aggregate: "users", pipeline: [{ $match: {} }], cursor: {} })',
-        false,
-      ],
+      // A read-only aggregate command is run_query's (final QA finding 8).
+      ['db.users.deleteMany({ name: "a" })', false],
     ])("shows a MongoDB schema change only for %s when it changes collections", async (statement, changes) => {
       const harness = createHarness([connection("mongodb")]);
 
@@ -1165,6 +1349,150 @@ describe("execute_write", () => {
     });
   });
 
+  // Each stage a client can cancel or disconnect at; see "Cancelled calls"
+  // in docs/usage-notes.md.
+  describe("a client that cancels or disconnects", () => {
+    it("closes the review and runs nothing when it goes while the review is open", async () => {
+      const harness = createHarness([connection("pg")]);
+      let review: AbortSignal | undefined;
+      confirm.mockImplementationOnce(
+        (_request, signal) =>
+          new Promise<boolean>((answer) => {
+            review = signal;
+            signal?.addEventListener("abort", () => answer(false));
+          }),
+      );
+      const client = new AbortController();
+
+      const pending = write(harness, {}, client.signal);
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
+      client.abort();
+
+      expect(parse(await pending).error).toBe(
+        "The request was cancelled by the client.",
+      );
+      expect(review?.aborted).toBe(true);
+      expect(review?.reason).toBe("the MCP client cancelled the request");
+      expect(harness.driver.query).not.toHaveBeenCalled();
+      expect(harness.manager.addToHistory).not.toHaveBeenCalled();
+      // No second notice: the review itself tells the user as it closes
+      // (tests/extension/mcpWriteDialog.test.ts).
+      expect(notRun).not.toHaveBeenCalled();
+    });
+
+    it("runs nothing when it goes after Run Once but before the statement is sent, and tells the user", async () => {
+      const harness = createHarness([connection("pg")]);
+      const client = new AbortController();
+      harness.manager.getDriverForQuery.mockImplementationOnce(async () => {
+        client.abort();
+        return harness.driver as unknown as IDBDriver;
+      });
+
+      const outcome = await write(harness, {}, client.signal);
+
+      expect(parse(outcome).error).toBe(
+        "The request was cancelled by the client.",
+      );
+      expect(harness.driver.query).not.toHaveBeenCalled();
+      expect(harness.manager.addToHistory).not.toHaveBeenCalled();
+      expect(notRun).toHaveBeenCalledExactlyOnceWith(
+        "The request was cancelled by the client.",
+      );
+      expect(logs.map((record) => record.message)).toContainEqual(
+        expect.stringMatching(
+          /^MCP execute_write on "pg connection": failed after \d+ ms: cancelled by the client$/,
+        ),
+      );
+    });
+
+    it.each([
+      "pg",
+      "sqlite",
+    ] as const)("lets a sent %s write run to completion and logs its outcome", async (type) => {
+      const harness = createHarness([connection(type)]);
+      const sent = deferred<QueryResult>();
+      harness.driver.query.mockImplementationOnce(() => sent.promise);
+      const client = new AbortController();
+
+      const pending = write(harness, {}, client.signal);
+      await vi.waitFor(() =>
+        expect(harness.driver.query).toHaveBeenCalledOnce(),
+      );
+      // The driver is given nothing that the client's going could stop.
+      const options = harness.driver.query.mock.calls[0][2] as Record<
+        string,
+        unknown
+      >;
+      expect(options).not.toHaveProperty("signal");
+      client.abort();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Still running: neither abandoned nor its session closed under it.
+      expect(harness.driver.disconnect).not.toHaveBeenCalled();
+      let settled = false;
+      void pending.then(() => {
+        settled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toBe(false);
+
+      sent.resolve(written(3));
+      const outcome = await pending;
+
+      // What the client would have been told, had it stayed.
+      expect(parse(outcome)).toMatchObject({
+        outcome: "applied",
+        affectedRows: 3,
+      });
+      expect(notRun).not.toHaveBeenCalled();
+      expect(logs.map((record) => record.message)).toContainEqual(
+        expect.stringMatching(
+          new RegExp(
+            `^MCP execute_write on "${type} connection": ok, 0 row\\(s\\), applied, 3 affected row\\(s\\), the client cancelled or disconnected after the write was sent: it ran to completion and the client may not receive this outcome, \\d+ ms$`,
+          ),
+        ),
+      );
+      if (type === "sqlite") {
+        expect(harness.driver.disconnect).toHaveBeenCalledOnce();
+      }
+    });
+
+    it("logs a sent write that fails after the client went as the outcome the client would have had", async () => {
+      const harness = createHarness([connection("pg")]);
+      const sent = deferred<QueryResult>();
+      harness.driver.query.mockImplementationOnce(() => sent.promise);
+      const client = new AbortController();
+
+      const pending = write(harness, {}, client.signal);
+      await vi.waitFor(() =>
+        expect(harness.driver.query).toHaveBeenCalledOnce(),
+      );
+      client.abort();
+      sent.resolve({
+        ...written(0),
+        error: "boom",
+      });
+
+      expect(parse(await pending).outcome).toBe("unknown");
+      expect(logs.map((record) => record.message)).toContainEqual(
+        expect.stringMatching(
+          /: error result, 0 row\(s\), outcome unknown \(script stopped part-way\), the client cancelled or disconnected after the write was sent: it ran to completion and the client may not receive this outcome, \d+ ms$/,
+        ),
+      );
+    });
+
+    it("adds no such note when the client stayed", async () => {
+      const harness = createHarness([connection("pg")]);
+
+      await write(harness);
+
+      expect(
+        logs.some((record) =>
+          record.message.includes("cancelled or disconnected"),
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe("one confirmation at a time", () => {
     it("reports that a write to another connection was not sent while a dialog is open, even after the first call gave up", async () => {
       const harness = createHarness([connection("pg"), connection("mysql")], {
@@ -1299,22 +1627,36 @@ describe("execute_write", () => {
           earlierWork: "possible",
         }),
       );
+      // Work that only may have been committed is not evidence: unknown.
+      expect(parse(await write(harness))).toEqual({
+        outcome: "unknown",
+        error: expect.stringMatching(
+          /rolled that transaction back\. Statements before that transaction may have committed work of their own, which then stays\. Check what took effect before any retry/,
+        ),
+      });
+      harness.driver.query.mockRejectedValueOnce(
+        new OpenTransactionRolledBackError("left open", {
+          earlierWork: "some",
+        }),
+      );
       expect(parse(await write(harness))).toEqual({
         outcome: "partial",
         error: expect.stringMatching(
-          /rolled that transaction back\. Statements before that transaction may have committed work of their own, which stays\. Check what took effect before any retry/,
+          /Statements before that transaction committed work of their own, which stays\./,
         ),
       });
     });
 
-    it("reports a script that stopped part-way, and asks to check before any retry", async () => {
+    // Without the driver's report nothing says that work committed: the
+    // outcome is not known, never "partial".
+    it("reports a script that stopped part-way without a driver report as unknown, and asks to check before any retry", async () => {
       const harness = createHarness([connection("mysql")]);
       harness.driver.query.mockResolvedValueOnce(
         written(1, { error: "boom", serverReportedError: true }),
       );
       const known = parse(await write(harness));
-      expect(known.outcome).toBe("partial");
-      expect(known.error).toBe(PARTIAL);
+      expect(known.outcome).toBe("unknown");
+      expect(known.error).toBe(STOPPED_PART_WAY);
       expect(String(known.error)).not.toMatch(/one at a time/);
 
       harness.driver.query.mockResolvedValueOnce(written(1, { error: "boom" }));
@@ -1436,9 +1778,9 @@ describe("execute_write", () => {
 
         expect(outcome.isError).toBe(true);
         expect(parse(outcome)).toEqual({
-          outcome: "partial",
+          outcome: "unknown",
           affectedRows: 1,
-          error: PARTIAL,
+          error: STOPPED_PART_WAY,
           executionTimeMs: 2,
           truncated: true,
           truncationReasons: [
@@ -1448,6 +1790,42 @@ describe("execute_write", () => {
           ],
         });
       }
+    });
+
+    it("keeps the rows that fit beside a long multibyte database error", async () => {
+      const harness = createHarness([connection("sqlite")]);
+      const cell = "r".repeat(MCP_LIMITS.cellChars);
+      // Quoting a binary key: each control character is 6 bytes of JSON.
+      const longError = `约束失败：${"\u0001".repeat(42000)}`;
+      expect(Buffer.byteLength(longError)).toBeGreaterThan(40 * 1024);
+      harness.driver.query.mockResolvedValueOnce(
+        written(MCP_LIMITS.defaultRows, {
+          columns: ["a", "b", "c"],
+          rows: Array.from({ length: MCP_LIMITS.defaultRows }, () => ({
+            __col_0: cell,
+            __col_1: cell,
+            __col_2: cell,
+          })),
+          rowCount: MCP_LIMITS.defaultRows,
+          error: longError,
+          serverReportedError: true,
+          failedStatement: { number: 2, of: 2 },
+        }),
+      );
+
+      const outcome = await write(harness, {
+        statement:
+          "INSERT INTO t VALUES (1) RETURNING *; INSERT INTO t VALUES (1)",
+      });
+
+      expect(Buffer.byteLength(outcome.text)).toBeLessThanOrEqual(
+        MCP_LIMITS.responseBytes,
+      );
+      const data = parse(outcome);
+      expect(data.outcome).toBe("unknown");
+      expect(data.databaseError).toEqual(expect.stringMatching(/^约束失败/));
+      expect((data.rows as unknown[]).length).toBeGreaterThan(0);
+      expect(data.truncated).toBe(true);
     });
 
     it("keeps the outcome and row count when returned rows are cut for the response size budget", async () => {
@@ -1588,10 +1966,10 @@ describe("execute_write", () => {
       const data = parse(await write(harness));
       const kept = (data.resultSets as unknown[]).length;
 
-      expect(data.outcome).toBe("partial");
+      expect(data.outcome).toBe("unknown");
       expect(kept).toBeLessThan(20);
       // A statement that returns no rows has no result set.
-      expect(data.error).toBe(PARTIAL);
+      expect(data.error).toBe(STOPPED_PART_WAY);
     });
 
     it("never reports a write that outlasted the MCP time limit as cancelled", async () => {
@@ -2038,7 +2416,7 @@ describe("execute_write", () => {
         outcome: "failed",
         error:
           // Nothing took effect: no advice to check what did.
-          "The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. No command outside those transactions wrote anything.",
+          "The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. No command that ran changed anything.",
       });
     });
 
@@ -2053,11 +2431,11 @@ describe("execute_write", () => {
 
       expect(data.outcome).toBe("failed");
       expect(data.error).toMatch(
-        /^The commands queued after MULTI at statement 2 were not applied because EXEC at statement 4 returned nil \(a WATCHed key changed\)\. No command outside/,
+        /^The commands queued after MULTI at statement 2 were not applied because EXEC at statement 4 returned nil \(a WATCHed key changed\)\. No command that ran changed anything\./,
       );
     });
 
-    it("reports a discarded transaction after a write outside it as partial", async () => {
+    it("reports a discarded transaction after a SET outside it as unknown: OK does not say whether the value changed", async () => {
       const { harness, redis } = redisHarness();
 
       const data = parse(
@@ -2066,9 +2444,9 @@ describe("execute_write", () => {
         }),
       );
 
-      expect(data.outcome).toBe("partial");
+      expect(data.outcome).toBe("unknown");
       expect(data.error).toMatch(
-        /Commands outside those transactions ran and may have written\./,
+        /Commands that ran may have written: their replies do not show whether they changed data\./,
       );
       expect(redis.stored.get("0:before")).toBe("1");
     });
@@ -2088,7 +2466,7 @@ describe("execute_write", () => {
       expect(redis.clients).toEqual([{ database: 0, closed: true }]);
     });
 
-    it("reports an EXEC with failed commands as partial", async () => {
+    it("reports an EXEC with failed commands by what its replies show", async () => {
       const { harness } = redisHarness();
 
       const outcome = await write(harness, {
@@ -2096,8 +2474,9 @@ describe("execute_write", () => {
       });
 
       expect(outcome.isError).toBe(true);
+      // The SET ran (OK) but may have stored the value a already held.
       expect(parse(outcome)).toMatchObject({
-        outcome: "partial",
+        outcome: "unknown",
         error: expect.stringMatching(
           /^Some of the commands queued after MULTI at statement 1 returned errors in the EXEC result at statement 4\. Redis does not roll back successful commands/,
         ),
@@ -2112,10 +2491,10 @@ describe("execute_write", () => {
       );
 
       expect(data).toMatchObject({
-        outcome: "partial",
+        outcome: "unknown",
         failedStatement: { number: 2, of: 3 },
         error: expect.stringMatching(
-          /^Redis statement 2 of 3 failed\. Earlier statements may have written\. Later statements were not run\./,
+          /^Redis statement 2 of 3 failed\. Earlier statements may have written: their replies do not show whether they changed data\. Later statements were not run\./,
         ),
       });
       // Redis refuses a wrong number of arguments before running anything.
@@ -2132,9 +2511,7 @@ describe("execute_write", () => {
       );
       expect(data).toMatchObject({
         outcome: "failed",
-        error: expect.stringContaining(
-          "No command outside those transactions wrote anything.",
-        ),
+        error: expect.stringContaining("No command that ran changed anything."),
       });
       expect(redis.stored.size).toBe(0);
     });
@@ -2160,8 +2537,9 @@ describe("execute_write", () => {
       const data = parse(
         await write(harness, { statement: "EVAL script 1 k" }),
       );
+      // A script's error does not say what it wrote before it.
       expect(data).toMatchObject({
-        outcome: "partial",
+        outcome: "unknown",
         failedStatement: { number: 1, of: 1 },
         error: expect.stringContaining(
           "The failing statement itself may have written",
@@ -2468,6 +2846,145 @@ describe("execute_write", () => {
       expect(data.notes).toEqual([
         `itemErrors lists ${listed} of the 30 failed items, to keep the response under its size limit.`,
       ]);
+    });
+  });
+
+  // The drivers' replies are mocked: work the engine confirmed committed,
+  // then a lost connection (sqlWriteInterruptedAfterCommit.test.ts).
+  describe("a script that loses its session after a confirmed commit", () => {
+    it.each([
+      [
+        "pg",
+        "BEGIN; INSERT INTO t VALUES (1); COMMIT; SELECT pg_sleep(30)",
+        () =>
+          postgresInterruptedHarness(["BEGIN", "INSERT 0 1", "COMMIT"]).driver,
+        { number: 4, of: 4 },
+      ],
+      [
+        "mysql",
+        "INSERT INTO t (id) VALUES (1); DO SLEEP(30)",
+        () => mysqlInterruptedHarness({ failing: "DO SLEEP(30)" }).driver,
+        { number: 2, of: 2 },
+      ],
+      [
+        "oracle",
+        "INSERT INTO t VALUES (1);\nCOMMIT;\nUPDATE t SET v = 2",
+        () => oracleInterruptedHarness({ failing: /^UPDATE/ }).driver,
+        { number: 3, of: 3 },
+      ],
+      [
+        "mssql",
+        "INSERT INTO t VALUES (1)\nGO\nWAITFOR DELAY '00:00:30'\nGO\nINSERT INTO t VALUES (2)",
+        () => mssqlInterruptedHarness().driver,
+        undefined,
+      ],
+    ] as const)("reports %s as partial, without the connection's details", async (type, statement, create, failedStatement) => {
+      const harness = createHarness([connection(type)]);
+      const engine: IDBDriver = create();
+      harness.driver.query.mockImplementation((sql, ...rest) =>
+        engine.query(
+          sql,
+          ...(rest as [undefined?, Parameters<IDBDriver["query"]>[2]?]),
+        ),
+      );
+      const outcome = await write(harness, { statement });
+      const data = parse(outcome);
+      expect(outcome.isError).toBe(true);
+      expect(data).toMatchObject({
+        outcome: "partial",
+        error: expect.stringMatching(
+          /committed.*stays.*Check what took effect/s,
+        ),
+      });
+      expect(data).not.toHaveProperty("affectedRows");
+      expect(data).not.toHaveProperty("databaseError");
+      if (failedStatement) {
+        expect(data).toMatchObject({
+          failedStatement,
+          statements: [
+            { statement: failedStatement.number, status: "unknown" },
+          ],
+        });
+      }
+      expect(outcome.text).not.toContain(PRIVATE_HOST);
+      expect(outcome.text).not.toMatch(/ECONNRESET|NJS-500|Connection lost/);
+    });
+  });
+
+  // A COMMIT the database refused (a deferred constraint violated) rolled
+  // back only what it was to commit (sqlDeferredCommitFailure.test.ts).
+  describe("a COMMIT that fails after an earlier COMMIT of the script", () => {
+    const oracleDeferred = () =>
+      Object.assign(
+        new Error(
+          "ORA-02091: transaction rolled back\nORA-02291: integrity constraint (QA.FK_CHILD) violated - parent key not found",
+        ),
+        { code: "ORA-02091", errorNum: 2091 },
+      );
+    function oracle(closingCommitFails: boolean) {
+      const engine = new OracleDriver({
+        id: "oracle-deferred",
+        name: "oracle-deferred",
+        type: "oracle",
+      });
+      const session = {
+        execute: vi.fn(async (sql: string) =>
+          /^\s*INSERT/i.test(sql) ? { rowsAffected: 1 } : {},
+        ),
+        commit: vi.fn(async () => {
+          if (closingCommitFails) throw oracleDeferred();
+        }),
+        rollback: vi.fn(async () => {}),
+        close: vi.fn(async (_options?: unknown) => {}),
+        break: vi.fn(async () => {}),
+      };
+      Reflect.set(engine, "pool", {
+        getConnection: vi.fn(async () => session),
+      });
+      return engine;
+    }
+
+    it.each([
+      [
+        "a script that ends after a COMMIT",
+        "INSERT INTO t VALUES (1);\nCOMMIT;\nINSERT INTO t VALUES (2)",
+        "partial",
+      ],
+      [
+        "a script with no COMMIT of its own",
+        "INSERT INTO t VALUES (2)",
+        "failed",
+      ],
+    ] as const)("reports RapiDB's failed closing Oracle COMMIT in %s as %s", async (_, statement, expected) => {
+      const harness = createHarness([connection("oracle")]);
+      const engine = oracle(true);
+      harness.driver.query.mockImplementation((sql, ...rest) =>
+        engine.query(
+          sql,
+          ...(rest as [undefined?, Parameters<IDBDriver["query"]>[2]?]),
+        ),
+      );
+      const outcome = await write(harness, { statement });
+      const data = parse(outcome);
+      expect(outcome.isError).toBe(true);
+      expect(data).toMatchObject({
+        outcome: expected,
+        error: expect.stringContaining("RapiDB's closing COMMIT failed"),
+      });
+      expect(data).not.toHaveProperty("failedStatement");
+      expect(data).not.toHaveProperty("affectedRows");
+      if (expected === "partial") {
+        expect(data.error).toContain(
+          "Statement 2 (COMMIT) was the last to commit: the work committed up to it stays. The failed COMMIT committed nothing: the work after statement 2 was rolled back.",
+        );
+      }
+      // ORA-02091 is a constraint error the policy shows, like ORA-02291,
+      // whose text it wraps.
+      expect(data.databaseError).toEqual(
+        expect.stringMatching(
+          /^ORA-02091: transaction rolled back\nORA-02291: integrity constraint/,
+        ),
+      );
     });
   });
 });

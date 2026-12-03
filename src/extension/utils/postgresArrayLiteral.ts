@@ -13,7 +13,10 @@ function escapePgString(value: string): string {
 
 class JsonArrayConverter {
   private pos = 0;
-  constructor(private readonly text: string) {}
+  constructor(
+    private readonly text: string,
+    private readonly delimiter: string,
+  ) {}
 
   private fail(): never {
     throw new Error(`Invalid JSON array literal at position ${this.pos}`);
@@ -74,7 +77,7 @@ class JsonArrayConverter {
     if (this.text[this.pos++] !== end) this.fail();
     return object
       ? escapePgString(this.text.slice(start, this.pos))
-      : `{${parts.join(",")}}`;
+      : `{${parts.join(this.delimiter)}}`;
   }
 
   convert(): string {
@@ -85,15 +88,19 @@ class JsonArrayConverter {
   }
 }
 
-export function jsonArrayLiteralToPgArrayLiteral(input: string): string {
+/** `delimiter` is the element type's `pg_type.typdelim` (";" for box). */
+export function jsonArrayLiteralToPgArrayLiteral(
+  input: string,
+  delimiter = ",",
+): string {
   const trimmed = input.trim();
   if (trimmed === "") return "{}";
   if (trimmed.startsWith("{") || hasPostgresArrayBounds(trimmed)) {
-    parsePostgresArrayLiteral(trimmed);
+    parsePostgresArrayLiteral(trimmed, undefined, delimiter);
     return trimmed;
   }
   if (!trimmed.startsWith("[")) return trimmed;
-  const result = new JsonArrayConverter(trimmed).convert();
-  parsePostgresArrayLiteral(result);
+  const result = new JsonArrayConverter(trimmed, delimiter).convert();
+  parsePostgresArrayLiteral(result, undefined, delimiter);
   return result;
 }

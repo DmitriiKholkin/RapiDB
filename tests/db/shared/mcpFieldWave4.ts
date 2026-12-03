@@ -168,6 +168,20 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
       );
     });
 
+    it.runIf(
+      engine === "sqlite" || engine === "postgres" || engine === "mysql",
+    )(
+      "refuses a read whose CTE names its columns, instead of asking the user",
+      async () => {
+        const refused = await write(
+          "WITH qa3_read(value) AS (SELECT 1) SELECT value FROM qa3_read",
+        );
+        expect(refused.data.error).toBe(
+          "execute_write runs only writes, and this statement only reads: run it with run_query (or read rows with read_table). Nothing ran.",
+        );
+      },
+    );
+
     it("lists whether run_query and writes are available (description gaps)", async () => {
       const listed = await stack.call("list_connections");
       const runQuery = true;
@@ -799,11 +813,33 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
           "Statements of the script changed data that no rollback undid (outside a transaction, or in one that was committed), and that stays.",
         );
         expect(String(reply.data.error)).toContain(
-          "The script sets XACT_ABORT OFF: after a run-time error SQL Server went on with the batch",
+          "XACT_ABORT was OFF at the error: SQL Server went on with the batch",
         );
         expect(
           await native.rows(`SELECT note FROM ${probe()} WHERE id = 62`),
         ).toEqual([{ note: "kept" }]);
+      });
+
+      it("does not take SET XACT_ABORT OFF in a comment or a string for the setting", async () => {
+        await native.exec(
+          `INSERT INTO ${probe()} (id, note) VALUES (70, 'first')`,
+        );
+        for (const script of [
+          `BEGIN TRANSACTION; INSERT INTO ${probe()} (id, note) VALUES (71, 'x'); -- SET XACT_ABORT OFF\nINSERT INTO ${probe()} (id, note) VALUES (70, 'duplicate'); INSERT INTO ${probe()} (id, note) VALUES (72, 'y'); COMMIT TRANSACTION;`,
+          `BEGIN TRANSACTION; /* SET XACT_ABORT OFF */ INSERT INTO ${probe()} (id, note) VALUES (71, 'SET XACT_ABORT OFF'); INSERT INTO ${probe()} (id, note) VALUES (70, 'duplicate'); COMMIT TRANSACTION;`,
+        ]) {
+          const reply = await write(script);
+          expect(reply.data).toMatchObject({ outcome: "failed" });
+          expect(String(reply.data.error)).toContain(
+            "SQL Server rolled back the open transaction at the error.",
+          );
+          expect(String(reply.data.error)).not.toContain("XACT_ABORT");
+        }
+        expect(
+          await native.rows(
+            `SELECT id FROM ${probe()} WHERE id IN (71, 72) ORDER BY id`,
+          ),
+        ).toEqual([]);
       });
     }
 

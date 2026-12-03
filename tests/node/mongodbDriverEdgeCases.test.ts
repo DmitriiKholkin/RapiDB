@@ -221,24 +221,28 @@ describe("MongoDB read helper arguments", () => {
     expect(aggregate).not.toHaveBeenCalled();
   });
 
-  it("tightens the query deadline with maxTimeMS instead of forwarding both", async () => {
+  // With a timeoutMS the SDK would replace maxTimeMS with the time left; see
+  // mongodbSdkCommandFidelity.test.ts for what is sent.
+  it("forwards maxTimeMS as written under a query deadline, with timeoutMS 0 and a signal", async () => {
     const { driver, aggregate, countDocuments } = createHarness([]);
     const deadline = Date.now() + 60_000;
     await driver.query("db.items.aggregate([], { maxTimeMS: 5 })", undefined, {
       deadline,
     });
-    expect(aggregate.mock.calls[0][1]).toMatchObject({ timeoutMS: 5 });
-    expect(aggregate.mock.calls[0][1]).not.toHaveProperty("maxTimeMS");
+    expect(aggregate.mock.calls[0][1]).toMatchObject({
+      maxTimeMS: 5,
+      timeoutMS: 0,
+      signal: expect.any(AbortSignal),
+    });
     await driver.query(
       "db.items.countDocuments({}, { maxTimeMS: 600000 })",
       undefined,
       { deadline },
     );
-    const countOptions = (countDocuments.mock.calls[0] as unknown[])[1] as {
-      timeoutMS: number;
-    };
-    expect(countOptions).not.toHaveProperty("maxTimeMS");
-    expect(countOptions.timeoutMS).toBeLessThanOrEqual(60_000);
+    expect((countDocuments.mock.calls[0] as unknown[])[1]).toMatchObject({
+      maxTimeMS: 600000,
+      timeoutMS: 0,
+    });
   });
 
   it("forwards result-neutral read options", async () => {

@@ -17,6 +17,7 @@ import { Admin, Collection, MongoClient } from "mongodb";
 import { createClient as createRedisClient } from "redis";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { StoredConnectionConfig } from "../../src/extension/connectionManagerModels";
+import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import {
   REDIS_QUICKLIST_PREFLIGHT_BYTES,
   REDIS_QUICKLIST_READ,
@@ -108,7 +109,14 @@ async function allPagesOf(
     totals.push(dataOf(reply).totalCount);
     const index = columnNames(reply).indexOf(keyColumn);
     expect(index, `column ${keyColumn} on page ${page}`).toBeGreaterThan(-1);
-    byPage.push(rowsOf(reply).map((row) => String(row[index])));
+    // A MongoDB ObjectId is {"$oid": …}: keys that are not text as JSON.
+    byPage.push(
+      rowsOf(reply).map((row) =>
+        row[index] !== null && typeof row[index] === "object"
+          ? JSON.stringify(row[index])
+          : String(row[index]),
+      ),
+    );
     if (dataOf(reply).hasMore !== true) break;
   }
   return { keys: byPage.flat(), byPage, totals };
@@ -433,7 +441,7 @@ liveDescribe("MCP live matrix on MongoDB", () => {
         .collection("people")
         .find({}, { projection: { _id: 1 } })
         .toArray()
-    ).map((doc) => doc._id.toHexString());
+    ).map((doc) => JSON.stringify({ $oid: doc._id.toHexString() }));
     expect(truthIds).toHaveLength(peopleCount);
     for (const pageSize of [25, 100]) {
       const pass = await allPagesOf(
@@ -1218,6 +1226,81 @@ liveDescribe("MCP live matrix on Redis", () => {
     expect(described.data).not.toHaveProperty("errors");
   });
 
+  it("describes and reads a prefix holding a non-UTF-8 key, with a note on the key left out (final QA)", async () => {
+    const prefix = `opaque${RUN}`;
+    const binary = Buffer.concat([
+      Buffer.from(`${prefix}:bad`),
+      Buffer.from([0xff]),
+    ]);
+    const valid = `${prefix}:ok`;
+    await native.sendCommand(["SET", binary, "hidden"]);
+    await native.sendCommand(["SET", valid, "shown"]);
+    try {
+      const target = {
+        connectionId: exposed.id,
+        database: dbName,
+        schema: dbName,
+        table: prefix,
+      };
+      const note = expect.stringMatching(
+        /^One or more keys of this table have names that are not valid UTF-8 and were left out\./,
+      );
+      const described = await stack.call("describe_table", target);
+      expect(described.isError, described.text).toBe(false);
+      expect(columnNames(described)).toEqual(["key", "value", "ttl", "type"]);
+      expect(dataOf(described).notes).toEqual([note]);
+      for (const read of [
+        { includeTotalCount: true },
+        { filters: [{ column: "value", operator: "eq", value: "shown" }] },
+        { sort: { column: "value", direction: "asc" } },
+      ]) {
+        const page = await stack.call("read_table", {
+          ...target,
+          columns: ["key", "value"],
+          ...read,
+        });
+        expect(page.isError, page.text).toBe(false);
+        expect(rowsOf(page)).toEqual([[valid, "shown"]]);
+        expect(dataOf(page).notes).toEqual([note]);
+        if (read.includeTotalCount) expect(dataOf(page).totalCount).toBe(1);
+      }
+      // The way the note gives reaches the key.
+      const got = await stack.call("run_query", {
+        connectionId: exposed.id,
+        query: `GET "${prefix}:bad\\xff"`,
+      });
+      expect(got.isError, got.text).toBe(false);
+      expect(JSON.stringify(dataOf(got).rows)).toContain("hidden");
+    } finally {
+      await native.sendCommand(["DEL", binary, valid]);
+    }
+  });
+
+  it("says to narrow MATCH when Redis returns a compact hash whole whatever COUNT says (final QA)", async () => {
+    const key = `compact:${RUN}`;
+    await native.sendCommand([
+      "HSET",
+      key,
+      ...Array.from({ length: 6 }, (_, n) => [`f${n}`, "v"]).flat(),
+    ]);
+    try {
+      const reply = await stack.call("run_query", {
+        connectionId: exposed.id,
+        query: `HSCAN ${key} 0 COUNT 1`,
+        maxRows: 2,
+      });
+      expect(reply.isError, reply.text).toBe(false);
+      expect(dataOf(reply)).not.toHaveProperty("responseMetadata");
+      expect(dataOf(reply).notes).toEqual([
+        expect.stringContaining(
+          "Redis returned the whole collection in this page (6 elements for COUNT 1): it ignores COUNT for small hashes, sets and sorted sets, so a smaller COUNT does not help. Split the elements with narrower MATCH patterns",
+        ),
+      ]);
+    } finally {
+      await native.sendCommand(["DEL", key]);
+    }
+  });
+
   it("pages every key exactly once, with the true key count", async () => {
     const truth = await keys();
     expect(truth).toHaveLength(stringKeys.length + 4);
@@ -1778,6 +1861,47 @@ liveDescribe("MCP live matrix on Redis", () => {
     }
   });
 
+  it("tells literal RedisBinary(0x…) text from the bytes it names in read_table, as run_query does", async () => {
+    const literal = "RedisBinary(0x66ff)";
+    const literalLabel = `RedisBinary(0x${Buffer.from(literal).toString("hex")})`;
+    const binary = Buffer.from([0x66, 0xff]);
+    const hash = `labels:${RUN}:hash`;
+    const list = `labels:${RUN}:list`;
+    const text = `labels:${RUN}:text`;
+    await native.sendCommand(["HSET", hash, binary, "b", literal, "l"]);
+    await native.sendCommand(["RPUSH", list, binary, literal]);
+    await native.sendCommand(["SET", text, literal]);
+    try {
+      const read = async (key: string) =>
+        rowsOf(
+          await stack.call("read_table", {
+            connectionId: exposed.id,
+            database: dbName,
+            schema: dbName,
+            table: "__rapidb:all-keys",
+            columns: ["value"],
+            filters: [{ column: "key", operator: "eq", value: key }],
+          }),
+        );
+      expect(JSON.parse(String((await read(hash))[0]?.[0]))).toEqual({
+        [literal]: "b",
+        [literalLabel]: "l",
+      });
+      expect(await read(list)).toEqual([
+        [JSON.stringify([literal, literalLabel])],
+      ]);
+      expect(await read(text)).toEqual([[literalLabel]]);
+      // The same labels as run_query's.
+      const query = await stack.call("run_query", {
+        connectionId: exposed.id,
+        query: `LRANGE ${list} 0 -1`,
+      });
+      expect(rowsOf(query)).toEqual([[literal], [literalLabel]]);
+    } finally {
+      await native.sendCommand(["DEL", hash, list, text]);
+    }
+  });
+
   it("says which values a page's read budget left unread, and reads one alone", async () => {
     const keys = Array.from(
       { length: 20 },
@@ -1867,7 +1991,7 @@ liveDescribe("MCP live matrix on Redis", () => {
         connectionId: exposed.id,
         query: `LRANGE ${key} 1000 1000`,
       });
-      expect(rowsOf(tail)).toEqual([['["1000"]']]);
+      expect(rowsOf(tail)).toEqual([["1000"]]);
     } finally {
       await native.sendCommand(["DEL", key, streamKey]);
     }
@@ -1879,9 +2003,73 @@ liveDescribe("MCP live matrix on Redis", () => {
       query: `LRANGE ${listKey} 0 -1`,
     });
     expect(reply.isError).toBe(false);
-    expect(rowsOf(reply)).toEqual([['["draft","published"]']]);
+    expect(dataOf(reply).columns).toEqual(["value"]);
+    expect(rowsOf(reply)).toEqual([["draft"], ["published"]]);
     expect(dataOf(reply).truncated).toBe(false);
     expect(dataOf(reply)).not.toHaveProperty("truncationReasons");
+  });
+
+  it("returns SSCAN, HSCAN and ZSCAN elements as rows, with the cursor apart", async () => {
+    const members = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `SSCAN ${setKey} 0`,
+    });
+    expect(dataOf(members).columns).toEqual(["member"]);
+    expect(rowsOf(members).sort()).toEqual([["alpha"], ["beta"]]);
+    expect(dataOf(members).responseMetadata).toEqual([{ cursor: "0" }]);
+    const fields = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `HSCAN ${hashKey} 0`,
+    });
+    expect(dataOf(fields).columns).toEqual(["field", "value"]);
+    expect(rowsOf(fields)).toEqual([
+      ["first", "Ada"],
+      ["last", "Byron"],
+    ]);
+    const scored = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `ZSCAN ${zsetKey} 0`,
+    });
+    expect(dataOf(scored).columns).toEqual(["member", "score"]);
+    expect(rowsOf(scored)).toEqual([
+      ["one", 1],
+      ["two", 2],
+    ]);
+  });
+
+  it("enumerates every key with SCAN COUNT 1, long names whole, by following the cursor (QA w2-redis)", async () => {
+    const prefix = `scanrows:${RUN}:`;
+    const expected = [
+      `${prefix}long-${"x".repeat(1213 - prefix.length - 5)}`,
+      `${prefix}b`,
+      `${prefix}c`,
+      `${prefix}d`,
+    ];
+    expect(expected[0]).toHaveLength(1213);
+    for (const key of expected) await native.sendCommand(["SET", key, "1"]);
+    try {
+      const found: string[] = [];
+      let cursor = "0";
+      let pages = 0;
+      do {
+        const scan = await stack.call("run_query", {
+          connectionId: exposed.id,
+          query: `SCAN ${cursor} MATCH ${prefix}* COUNT 1`,
+        });
+        expect(scan.isError, scan.text).toBe(false);
+        expect(dataOf(scan).truncated, scan.text).toBe(false);
+        expect(dataOf(scan).columns).toEqual(["key"]);
+        for (const [key] of rowsOf(scan)) found.push(String(key));
+        const [{ cursor: next }] = dataOf(scan).responseMetadata as Array<{
+          cursor: string;
+        }>;
+        cursor = next;
+        pages += 1;
+      } while (cursor !== "0" && pages < 10_000);
+      expect(found.sort()).toEqual([...expected].sort());
+    } finally {
+      await native.sendCommand(["DEL", ...expected]);
+    }
   });
 
   it("refuses KEYS even in a script and leaves SCAN available", async () => {
@@ -1898,7 +2086,6 @@ liveDescribe("MCP live matrix on Redis", () => {
     const found = new Set<string>();
     let cursor = "0";
     do {
-      // Match one known key so MCP does not truncate the JSON reply cell.
       // Even with an exact MATCH, an intermediate SCAN page can be empty.
       const scan = await stack.call("run_query", {
         connectionId: exposed.id,
@@ -1906,14 +2093,11 @@ liveDescribe("MCP live matrix on Redis", () => {
       });
       expect(scan.isError).toBe(false);
       expect(dataOf(scan).truncated).toBe(false);
-      expect(rowsOf(scan)).toEqual([[expect.any(String)]]);
-      const [next, keys] = JSON.parse(String(rowsOf(scan)[0][0])) as [
-        string,
-        string[],
-      ];
+      const [{ cursor: next }] = dataOf(scan).responseMetadata as Array<{
+        cursor: string;
+      }>;
       expect(next).toMatch(/^\d+$/);
-      expect(Array.isArray(keys)).toBe(true);
-      for (const key of keys) found.add(key);
+      for (const [key] of rowsOf(scan)) found.add(String(key));
       cursor = next;
     } while (cursor !== "0");
     expect([...found]).toEqual([stringKeys[0]]);
@@ -2405,15 +2589,406 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       query: `POST /${people}/_search\n${JSON.stringify(body)}`,
     });
     expect(reply.isError, JSON.stringify(dataOf(reply))).toBe(false);
-    // Each hit is its id and its source document.
+    // Each hit is its id, its source document and, for search_after, the
+    // sort values of a sorted search.
     const names = columnNames(reply);
-    expect(names).toEqual(["_id", "_source"]);
+    expect(names).toEqual(["_id", "_source", "sort"]);
+    const json = (value: unknown) =>
+      typeof value === "string" ? JSON.parse(value) : value;
     expect(
-      rowsOf(reply).map(([id, source]) => [
-        id,
-        typeof source === "string" ? JSON.parse(source) : source,
-      ]),
-    ).toEqual(truth.hits.hits.map((hit) => [hit._id, hit._source]));
+      rowsOf(reply).map(([id, source, sort]) => [id, json(source), json(sort)]),
+    ).toEqual(truth.hits.hits.map((hit) => [hit._id, hit._source, hit.sort]));
+  });
+
+  it("pages through a point in time it opens and closes, passing sort values back as they are", async () => {
+    const run = (query: string) =>
+      stack.call("run_query", { connectionId: exposed.id, query });
+    const opened = await run(`POST /${people}/_pit?keep_alive=1m`);
+    expect(opened.isError, opened.text).toBe(false);
+    expect(columnNames(opened)).toEqual(["pit_id"]);
+    const [[pitId]] = rowsOf(opened) as string[][];
+    expect(typeof pitId).toBe("string");
+    expect(dataOf(opened).responseMetadata).toEqual([{ request: 1, pitId }]);
+
+    const truth = await native.search({
+      index: people,
+      size: 100,
+      sort: [{ n: "asc" }],
+    });
+    const ids: string[] = [];
+    let id = pitId;
+    let after: unknown;
+    for (let page = 0; page < 5; page++) {
+      const body = {
+        size: 3,
+        pit: { id, keep_alive: "1m" },
+        sort: [{ n: "asc" }],
+        ...(after !== undefined ? { search_after: after } : {}),
+      };
+      const reply = await run(`POST /_search\n${JSON.stringify(body)}`);
+      expect(reply.isError, reply.text).toBe(false);
+      const rows = rowsOf(reply);
+      if (rows.length === 0) break;
+      const sortAt = columnNames(reply).indexOf("sort");
+      for (const row of rows) {
+        expect(Array.isArray(row[sortAt])).toBe(true);
+        ids.push(String(row[0]));
+      }
+      after = rows[rows.length - 1][sortAt];
+      id = String(
+        (dataOf(reply).responseMetadata as Array<{ pitId?: string }>)[0]
+          ?.pitId ?? id,
+      );
+    }
+    expect(ids).toEqual(truth.hits.hits.map((hit) => hit._id));
+
+    const close = `DELETE /_pit\n${JSON.stringify({ id })}`;
+    const closed = await run(close);
+    expect(closed.isError, closed.text).toBe(false);
+    expect(columnNames(closed)).toEqual(["succeeded", "num_freed"]);
+    expect(rowsOf(closed)).toEqual([[true, 1]]);
+    // Closed, so no longer one run_query opened: a second close is refused.
+    const again = await run(close);
+    expect(again.isError).toBe(true);
+    expect(dataOf(again).error).toMatch(/opened on this connection/);
+
+    // Any other DELETE stays a write.
+    const index = await run(`DELETE /${people}\n${JSON.stringify({ id })}`);
+    expect(index.isError).toBe(true);
+    expect(await native.indices.exists({ index: people })).toBe(true);
+  });
+
+  it("closes only a point in time run_query opened, kept alive at most 10 minutes", async () => {
+    const run = (query: string) =>
+      stack.call("run_query", { connectionId: exposed.id, query });
+    // Someone else's point in time: run_query neither closes nor ends it.
+    const foreign = await native.openPointInTime({
+      index: people,
+      keep_alive: "1m",
+    });
+    try {
+      const refused = await run(
+        `DELETE /_pit\n${JSON.stringify({ id: foreign.id })}`,
+      );
+      expect(refused.isError).toBe(true);
+      expect(dataOf(refused).error).toMatch(
+        /closes only a point in time that a read-only query opened on this connection/,
+      );
+      const stillOpen = await native.search({
+        pit: { id: foreign.id },
+        size: 1,
+      });
+      expect(stillOpen.hits.hits).toHaveLength(1);
+    } finally {
+      await native.closePointInTime({ id: foreign.id });
+    }
+
+    const tooLong = await run(`POST /${people}/_pit?keep_alive=1h`);
+    expect(tooLong.isError).toBe(true);
+    expect(dataOf(tooLong).error).toMatch(/at most 10 minutes/);
+
+    // Without keep_alive, run_query keeps it alive for a minute.
+    const opened = await run(`POST /${people}/_pit`);
+    expect(opened.isError, opened.text).toBe(false);
+    const [[pitId]] = rowsOf(opened) as string[][];
+    const closed = await run(`DELETE /_pit\n${JSON.stringify({ id: pitId })}`);
+    expect(rowsOf(closed)).toEqual([[true, 1]]);
+  });
+
+  it("closes the points in time a read-only query opened when the driver disconnects", async () => {
+    const driver = new ElasticsearchDriver({
+      ...exposed,
+      id: `live-elasticsearch-pit-disconnect-${RUN}`,
+    });
+    await driver.connect();
+    let pitId: string | undefined;
+    try {
+      const opened = await driver.query(
+        `POST /${people}/_pit?keep_alive=1m`,
+        undefined,
+        { readOnly: true },
+      );
+      pitId = String(opened.rows[0]?.__col_0);
+      const open = await native.search({ pit: { id: pitId }, size: 1 });
+      expect(open.hits.hits).toHaveLength(1);
+    } finally {
+      await driver.disconnect();
+    }
+    await expect(
+      native.search({ pit: { id: pitId }, size: 1 }),
+    ).rejects.toThrow(/search_context_missing|No search context/);
+  });
+
+  it("pages by sort values beyond 2^53 and by negative zero, passing them back as search_after", async () => {
+    const index = `${indexPrefix}${RUN}-sort-values`;
+    await native.indices.create({
+      index,
+      settings: { number_of_shards: 1, number_of_replicas: 0 },
+      mappings: {
+        properties: {
+          k: { type: "keyword" },
+          l: { type: "long" },
+          u: { type: "unsigned_long" },
+          d: { type: "double" },
+          t: { type: "date_nanos" },
+        },
+      },
+    });
+    try {
+      // The client would round these numbers; the server gets their text.
+      const docs = [
+        '{"k":"a","l":9223372036854775807,"u":18446744073709551615,"d":-0.0,"t":"2024-01-01T00:00:00.000000001Z"}',
+        '{"k":"b","l":9223372036854775806,"u":18446744073709551614,"d":-0.0,"t":"2024-01-01T00:00:00.000000002Z"}',
+        '{"k":"c","l":9007199254740993,"u":9007199254740993,"d":0.0,"t":"2024-01-01T00:00:00.000000002Z"}',
+        '{"k":"d","l":9007199254740995,"u":9223372036854775808,"d":-0.0,"t":"2024-01-01T00:00:00.000000003Z"}',
+        '{"k":"e","l":-9223372036854775808,"u":0,"d":1.5,"t":"2023-12-31T23:59:59.999999999Z"}',
+      ];
+      for (const [n, doc] of docs.entries()) {
+        const stored = await fetch(
+          `http://127.0.0.1:9200/${index}/_doc/doc-${n}?refresh=true`,
+          {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: doc,
+          },
+        );
+        expect(stored.ok).toBe(true);
+      }
+      for (const field of ["l", "u", "d", "t"]) {
+        const sort = [{ [field]: "asc" }, { k: "asc" }];
+        const truth = await native.search<{ k: string }>({
+          index,
+          size: 10,
+          sort,
+        });
+        const expected = truth.hits.hits.map((hit) => hit._source?.k);
+        const keys: string[] = [];
+        // A cell that is not an array is the sort values' JSON text.
+        let after: string | undefined;
+        for (let page = 0; page < docs.length + 1; page++) {
+          const body = `{"size":1,"_source":["k"],"sort":${JSON.stringify(sort)}${
+            after !== undefined ? `,"search_after":${after}` : ""
+          }}`;
+          const reply = await stack.call("run_query", {
+            connectionId: exposed.id,
+            query: `POST /${index}/_search\n${body}`,
+          });
+          expect(reply.isError, reply.text).toBe(false);
+          const rows = rowsOf(reply);
+          if (rows.length === 0) break;
+          const names = columnNames(reply);
+          const [row] = rows;
+          keys.push(
+            (JSON.parse(String(row[names.indexOf("_source")])) as { k: string })
+              .k,
+          );
+          const cell = row[names.indexOf("sort")];
+          after = typeof cell === "string" ? cell : JSON.stringify(cell);
+        }
+        expect(keys, field).toEqual(expected);
+      }
+    } finally {
+      await native.indices.delete({ index, ignore_unavailable: true });
+    }
+  });
+
+  it("tells a number beyond 2^53 from a string of its digits in a GET, as a search does", async () => {
+    const index = `${indexPrefix}${RUN}-get-unsafe`;
+    try {
+      const docs = {
+        number: '{"serial":9007199254740993,"name":"n"}',
+        text: '{"serial":"9007199254740993","name":"t"}',
+      };
+      for (const [id, doc] of Object.entries(docs)) {
+        const stored = await fetch(
+          `http://127.0.0.1:9200/${index}/_doc/${id}?refresh=true`,
+          {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: doc,
+          },
+        );
+        expect(stored.ok).toBe(true);
+      }
+      const read = async (query: string) => {
+        const reply = await stack.call("run_query", {
+          connectionId: exposed.id,
+          query,
+        });
+        expect(reply.isError, reply.text).toBe(false);
+        const names = columnNames(reply);
+        return Object.fromEntries(
+          names.map((name, at) => [name, rowsOf(reply)[0][at]]),
+        );
+      };
+      const number = await read(`GET /${index}/_doc/number`);
+      const text = await read(`GET /${index}/_doc/text`);
+      expect(number._source).toBe(docs.number);
+      expect(number).not.toHaveProperty("serial");
+      expect(text).toMatchObject({ serial: "9007199254740993", name: "t" });
+      // A search hit gives the same exact source.
+      const hit = await read(
+        `POST /${index}/_search\n{"query":{"ids":{"values":["number"]}}}`,
+      );
+      expect(hit._source).toBe(number._source);
+    } finally {
+      await native.indices.delete({ index, ignore_unavailable: true });
+    }
+  });
+
+  it("returns the concurrency tokens of search hits and document GETs", async () => {
+    const truth = await native.get({ index: people, id: "person-3" });
+    const searched = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `POST /${people}/_search\n${JSON.stringify({
+        version: true,
+        seq_no_primary_term: true,
+        query: { ids: { values: ["person-3"] } },
+      })}`,
+    });
+    expect(searched.isError, searched.text).toBe(false);
+    expect(columnNames(searched)).toEqual([
+      "_id",
+      "_version",
+      "_seq_no",
+      "_primary_term",
+      "_source",
+    ]);
+    expect(rowsOf(searched)[0].slice(0, 4)).toEqual([
+      "person-3",
+      truth._version,
+      truth._seq_no,
+      truth._primary_term,
+    ]);
+    const got = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `GET /${people}/_doc/person-3?_source=false`,
+    });
+    expect(got.isError, got.text).toBe(false);
+    expect(columnNames(got)).toEqual([
+      "_id",
+      "_index",
+      "_version",
+      "_seq_no",
+      "_primary_term",
+      "found",
+    ]);
+    expect(rowsOf(got)).toEqual([
+      [
+        "person-3",
+        people,
+        truth._version,
+        truth._seq_no,
+        truth._primary_term,
+        true,
+      ],
+    ]);
+  });
+
+  it("reads a long beyond 2^53 with its exact value", async () => {
+    const index = `${indexPrefix}${RUN}-long-values`;
+    await native.indices.create({
+      index,
+      mappings: { properties: { serial: { type: "long" } } },
+    });
+    try {
+      // The client would round the number; the server gets its exact text.
+      const stored = await fetch(
+        `http://127.0.0.1:9200/${index}/_doc/e0?refresh=true`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: '{"serial":9007199254740993}',
+        },
+      );
+      expect(stored.ok).toBe(true);
+      const run = (query: string) =>
+        stack.call("run_query", { connectionId: exposed.id, query });
+      const searched = await run(
+        `POST /${index}/_search\n{"size":1,"_source":["serial"],"fields":["serial"],"query":{"ids":{"values":["e0"]}}}`,
+      );
+      expect(searched.isError, searched.text).toBe(false);
+      expect(columnNames(searched)).toEqual(["_id", "_source", "fields"]);
+      expect(rowsOf(searched)).toEqual([
+        ["e0", '{"serial":9007199254740993}', '{"serial":[9007199254740993]}'],
+      ]);
+      const got = await run(`GET /${index}/_doc/e0`);
+      expect(got.isError, got.text).toBe(false);
+      // As in a search: a serial column would show the number as a string.
+      expect(columnNames(got).at(-1)).toBe("_source");
+      expect(rowsOf(got)[0].at(-1)).toBe('{"serial":9007199254740993}');
+      const sorted = await run(
+        `POST /${index}/_search\n{"_source":false,"sort":["serial"]}`,
+      );
+      // "_source": false: no _source column, rather than a made-up "{}".
+      expect(columnNames(sorted)).toEqual(["_id", "sort"]);
+      // The exact number, as JSON text: search_after takes it back as it is.
+      expect(rowsOf(sorted)).toEqual([["e0", "[9007199254740993]"]]);
+      const read = await stack.call("read_table", {
+        connectionId: exposed.id,
+        database: "default",
+        schema: "indices",
+        table: index,
+        columns: ["_id", "_source"],
+      });
+      expect(read.isError, read.text).toBe(false);
+      expect(rowsOf(read)).toEqual([["e0", '{"serial":9007199254740993}']]);
+    } finally {
+      await native.indices.delete({ index, ignore_unavailable: true });
+    }
+  });
+
+  it("returns the same external _version beyond 2^53 through a GET and a search", async () => {
+    const index = `${indexPrefix}${RUN}-external-version`;
+    await native.indices.create({ index });
+    try {
+      const stored = await fetch(
+        `http://127.0.0.1:9200/${index}/_doc/v0?version=9007199254740993&version_type=external&refresh=true`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: '{"v":1}',
+        },
+      );
+      expect(stored.ok).toBe(true);
+      // A source field named like a column of a GET: found.
+      await native.index({
+        index,
+        id: "f0",
+        document: { found: false, v: 2 },
+        refresh: true,
+      });
+      const run = (query: string) =>
+        stack.call("run_query", { connectionId: exposed.id, query });
+      const got = await run(`GET /${index}/_doc/v0`);
+      expect(got.isError, got.text).toBe(false);
+      const searched = await run(
+        `POST /${index}/_search\n{"version":true,"query":{"ids":{"values":["v0"]}}}`,
+      );
+      expect(searched.isError, searched.text).toBe(false);
+      const version = (reply: typeof got) =>
+        rowsOf(reply)[0][columnNames(reply).indexOf("_version")];
+      expect(version(got)).toBe("9007199254740993");
+      expect(version(searched)).toBe(version(got));
+
+      const named = await run(`GET /${index}/_doc/f0`);
+      expect(named.isError, named.text).toBe(false);
+      expect(columnNames(named)).toEqual([
+        "_id",
+        "_index",
+        "_version",
+        "_seq_no",
+        "_primary_term",
+        "found",
+        "_source",
+      ]);
+      expect(rowsOf(named)[0].slice(5)).toEqual([
+        true,
+        '{"found":false,"v":2}',
+      ]);
+    } finally {
+      await native.indices.delete({ index, ignore_unavailable: true });
+    }
   });
 
   it("explains when the summary uses up maxRows before search hits", async () => {
@@ -2437,6 +3012,104 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
     ]);
   });
 
+  it("gives a count-only search in a script no row of maxRows", async () => {
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `POST /${people}/_search\n{"size":0}\nPOST /${people}/_search\n{"size":1}`,
+      maxRows: 1,
+    });
+    expect(reply.isError, reply.text).toBe(false);
+    const sets = dataOf(reply).resultSets as Array<{
+      columns: unknown[];
+      rows: unknown[];
+      truncated?: boolean;
+    }>;
+    expect(sets[0]).toMatchObject({ columns: [], rows: [] });
+    expect(sets[1].rows).toHaveLength(1);
+    expect(dataOf(reply).responseMetadata).toEqual([
+      expect.objectContaining({ request: 1, hits: expect.anything() }),
+      expect.objectContaining({ request: 2, hits: expect.anything() }),
+    ]);
+  });
+
+  it("refuses a reply format other than JSON, and profile, before sending (final QA)", async () => {
+    for (const query of [
+      `GET /${people}/_search?format=yaml`,
+      `POST /${people}/_search?format=cbor\n{}`,
+      `POST /${people}/_search?format=smile\n{}`,
+      `POST /${people}/_search\n{"profile":true}`,
+    ]) {
+      const reply = await stack.call("run_query", {
+        connectionId: exposed.id,
+        query,
+      });
+      expect(reply.isError, query).toBe(true);
+      expect(String(dataOf(reply).error), query).toMatch(
+        /^(GET|POST) \/\S+: (RapiDB reads Elasticsearch replies as JSON only: send the request without the format parameter \(or with format=json\)\.|RapiDB does not return a search profile, so "profile" is refused\. Send the search without it\.)$/,
+      );
+    }
+  });
+
+  it("never shows a search terminate_after stopped, or an untracked total, as complete (final QA)", async () => {
+    const early = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `POST /${people}/_search\n${JSON.stringify({ size: 20, track_total_hits: true, terminate_after: 1 })}`,
+    });
+    expect(early.isError, early.text).toBe(false);
+    expect(dataOf(early)).toMatchObject({
+      truncated: true,
+      truncationReasons: [
+        expect.stringMatching(/^Request 1 stopped early \(terminate_after\)/),
+      ],
+      responseMetadata: [expect.objectContaining({ terminatedEarly: true })],
+    });
+
+    const untracked = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `POST /${people}/_search?rest_total_hits_as_int=true\n{"size":0,"track_total_hits":false}`,
+    });
+    expect(untracked.isError, untracked.text).toBe(false);
+    expect(dataOf(untracked).responseMetadata).toEqual([
+      { request: 1, hits: { total: null } },
+    ]);
+    expect(dataOf(untracked).notes).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("the hit total is unknown"),
+        expect.stringContaining(
+          'did not count its hits ("track_total_hits": false)',
+        ),
+      ]),
+    );
+  });
+
+  it("leaves out a _source Elasticsearch omitted and returns the explanation (final QA)", async () => {
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: `POST /${people}/_search?explain=true\n${JSON.stringify({ size: 1, _source: false, query: { ids: { values: [peopleDocs[0].id] } } })}`,
+    });
+    expect(reply.isError, reply.text).toBe(false);
+    expect(columnNames(reply)).toEqual(["_id", "_explanation"]);
+    const [[id, explanation]] = rowsOf(reply) as [[string, string]];
+    expect(id).toBe(peopleDocs[0].id);
+    expect(JSON.parse(explanation)).toHaveProperty("description");
+  });
+
+  it("keeps a read script's earlier results when a later request fails (final QA)", async () => {
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: [
+        `GET /${people}/_doc/${peopleDocs[0].id}`,
+        `GET /${people}/_search?made_up_parameter=yes`,
+        `GET /${people}/_doc/${peopleDocs[1].id}`,
+      ].join("\n"),
+    });
+    expect(reply.isError).toBe(true);
+    expect(String(dataOf(reply).error)).toMatch(
+      /^The script stopped part-way: statement 2 of 3 failed; the 1 result set\(s\) shown came before the error\./,
+    );
+    expect(rowsOf(reply)[0]?.[0]).toBe(peopleDocs[0].id);
+  });
+
   it("refuses every write and leaves every index unchanged", async () => {
     const before = await checksum();
     const writes = [
@@ -2456,6 +3129,46 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       expect(String(dataOf(reply).error), query).toMatch(/^\[RapiDB\] /);
     }
     expect(await checksum()).toBe(before);
+  });
+
+  // GET /<index>/_doc/<id>?realtime=false&refresh=true refreshes the shard:
+  // searches would see a write they did not see before.
+  it("refuses a document GET that asks for a refresh, and refreshes nothing", async () => {
+    const index = `${indexPrefix}${RUN}-no-refresh`;
+    await native.indices.create({
+      index,
+      settings: {
+        number_of_shards: 1,
+        number_of_replicas: 0,
+        refresh_interval: "-1",
+      },
+    });
+    try {
+      await native.index({ index, id: "1", document: { a: 1 } });
+      const refreshes = async () =>
+        (await native.indices.stats({ index, metric: "refresh" }))._all
+          .primaries?.refresh?.external_total;
+      const before = await refreshes();
+      for (const query of [
+        `GET /${index}/_doc/1?refresh=true`,
+        `GET /${index}/_doc/1?realtime=false&refresh=true`,
+        `GET /${index}/_doc/1?realtime=false&refresh`,
+        `GET /${index}/_doc/1\nGET /${index}/_doc/1?realtime=false&refresh=true`,
+      ]) {
+        const reply = await stack.call("run_query", {
+          connectionId: exposed.id,
+          query,
+        });
+        expect(reply.isError, query).toBe(true);
+        expect(String(dataOf(reply).error), query).toMatch(
+          /^\[RapiDB\] Read-only Elasticsearch queries do not send the refresh query parameter \(GET \/\S+\/_doc\/1\): .*Send the request without it\.$/,
+        );
+      }
+      expect(await refreshes()).toBe(before);
+      expect((await native.count({ index })).count).toBe(0);
+    } finally {
+      await native.indices.delete({ index });
+    }
   });
 
   it("answers a wrong port with no host, port or secret", async () => {
@@ -2986,6 +3699,81 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
     expect(await checksum()).toBe(before);
   });
 
+  it("keeps a read script's earlier results when a later request fails (final QA)", async () => {
+    const get = (name: string) =>
+      JSON.stringify({
+        TableName: name,
+        Key: { pk: { S: "tenant-0" }, sk: { N: "0" } },
+        ProjectionExpression: "id",
+      });
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: [get(table), get(`${table}Missing`), get(table)].join("\n"),
+    });
+    expect(reply.isError).toBe(true);
+    expect(String(dataOf(reply).error)).toMatch(
+      /^The script stopped part-way: statement 2 of 3 failed; the 1 result set\(s\) shown came before the error\./,
+    );
+    expect(rowsOf(reply)).toEqual([["item-0"]]);
+  });
+
+  it("keeps a COUNT request's lastEvaluatedKey when maxRows cuts another request's rows (final QA)", async () => {
+    const query = {
+      TableName: table,
+      KeyConditionExpression: "pk = :p",
+      ExpressionAttributeValues: { ":p": { S: "tenant-0" } },
+      Limit: 2,
+    };
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: [
+        JSON.stringify({ ...query, ProjectionExpression: "sk" }),
+        JSON.stringify({ ...query, Select: "COUNT" }),
+      ].join("\n"),
+      maxRows: 1,
+    });
+    expect(reply.isError, reply.text).toBe(false);
+    const metadata = dataOf(reply).responseMetadata as Array<
+      Record<string, unknown>
+    >;
+    expect(metadata[0]).not.toHaveProperty("lastEvaluatedKey");
+    expect(metadata[1]).toMatchObject({
+      request: 2,
+      select: "COUNT",
+      count: 2,
+      lastEvaluatedKey: { pk: { S: "tenant-0" }, sk: { N: "3" } },
+    });
+    expect(dataOf(reply).notes).toEqual([
+      "To continue a DynamoDB native page, pass its lastEvaluatedKey (LastEvaluatedKey) as ExclusiveStartKey.",
+      expect.stringMatching(
+        /^The DynamoDB continuation key of request 1 was withheld because this response omitted rows of it;/,
+      ),
+    ]);
+  });
+
+  it("says how to go on when a script mixes actions (final QA)", async () => {
+    const reply = await stack.call("run_query", {
+      connectionId: exposed.id,
+      query: [
+        JSON.stringify({
+          TableName: table,
+          Key: { pk: { S: "tenant-0" }, sk: { N: "0" } },
+        }),
+        JSON.stringify({
+          TableName: table,
+          Limit: 1,
+          FilterExpression: "#s = :s",
+          ExpressionAttributeNames: { "#s": "status" },
+          ExpressionAttributeValues: { ":s": { S: "active" } },
+        }),
+      ].join("\n"),
+    });
+    expect(reply.isError).toBe(true);
+    expect(String(dataOf(reply).error)).toContain(
+      "a script runs one action for all of its requests (here GetItem and Scan). Send the requests of each action as a script of their own, one after the other.",
+    );
+  });
+
   it("answers a wrong port with no host, port or secret", async () => {
     const reply = await stack.call("list_databases", {
       connectionId: wrongPort.id,
@@ -3380,7 +4168,7 @@ registerNoSqlWriteCase(() => {
       },
       {
         title:
-          "reports an updateMany stopped by a write error as partial, and a rejected single-document write as nothing taking effect",
+          "reports an updateMany stopped by a write error as unknown, and a rejected single-document write as nothing taking effect",
         async run(execute) {
           const unique = db().collection("probe_unique");
           await unique.createIndex({ code: 1 }, { unique: true });
@@ -3394,10 +4182,12 @@ registerNoSqlWriteCase(() => {
               `db.probe_unique.updateMany({ _id: { $in: [2, 3] } }, { $set: { code: "U9" } })`,
             );
             expect(many.isError).toBe(true);
+            // The SDK throws only writeErrors[0] and drops the reply's counts,
+            // so nothing proves a change: the outcome is unknown, not partial.
             expect(many.data).toMatchObject({
-              outcome: "partial",
+              outcome: "unknown",
               error: expect.stringMatching(
-                /^MongoDB stopped updateMany at a write error\. Documents it changed before the error stay changed/,
+                /^MongoDB stopped updateMany at a write error\. Documents it changed before the error, if any, stay changed; the server's error does not say whether there were any\./,
               ),
               itemErrors: [{ code: 11000 }],
               databaseError: expect.stringMatching(/^E11000 duplicate key/),
@@ -3475,6 +4265,15 @@ registerNoSqlWriteCase(() => {
               `Collection "probe_never_created" does not exist in database "${database}". MongoDB answers a read of a missing collection with no documents (and countDocuments with 0), as the shell does. Check the name with list_objects.`,
             ]),
           );
+          // Naming the connection's own database changes nothing.
+          const sibling = await query(
+            `db.getSiblingDB(${JSON.stringify(database)}).probe_never_created.countDocuments({})`,
+          );
+          expect(sibling.data.notes).toEqual([
+            expect.stringContaining(
+              'Collection "probe_never_created" does not exist',
+            ),
+          ]);
           const missing = await query("db.probe_never_created.find({})");
           expect(missing.data).toMatchObject({ rows: [], rowCount: 0 });
           expect(missing.data.notes).toEqual([
@@ -3643,7 +4442,9 @@ registerNoSqlWriteCase(() => {
           expect(discarded.isError).toBe(true);
           expect(discarded.data).toMatchObject({
             outcome: "failed",
-            error: expect.stringMatching(/discarded them\. No command outside/),
+            error: expect.stringMatching(
+              /discarded them\. No command that ran changed anything\./,
+            ),
           });
 
           const open = await execute(`MULTI; SET ${key("open")} x`);
@@ -3668,26 +4469,33 @@ registerNoSqlWriteCase(() => {
           "reports an EXEC with a failed command and a WATCH-aborted EXEC by what ran",
         async run(execute) {
           await native.sendCommand(["SET", key("text"), "abc"]);
+          // The sibling INCR changed data, as its element of the EXEC reply
+          // shows.
           const execErrors = await execute(
-            `MULTI; INCR ${key("text")}; SET ${key("sibling")} ok; EXEC`,
+            `MULTI; INCR ${key("text")}; INCR ${key("sibling")}; EXEC`,
           );
           expect(execErrors.data).toMatchObject({
             outcome: "partial",
             error: expect.stringMatching(
-              /returned errors in the EXEC result at statement 4/,
+              /returned errors in the EXEC result at statement 4\. .*Commands that ran changed data, as their replies show\./,
             ),
           });
           expect(
             String(await native.sendCommand(["GET", key("sibling")])),
-          ).toBe("ok");
+          ).toBe("1");
+          // A SET answers OK whether or not the value changed.
+          const execSet = await execute(
+            `MULTI; INCR ${key("text")}; SET ${key("sibling")} 1; EXEC`,
+          );
+          expect(execSet.data).toMatchObject({ outcome: "unknown" });
 
           const watched = await execute(
             `WATCH ${key("watched")}; SET ${key("watched")} changed; MULTI; SET ${key("watched")} txn; EXEC`,
           );
           expect(watched.data).toMatchObject({
-            outcome: "partial",
+            outcome: "unknown",
             error: expect.stringMatching(
-              /returned nil \(a WATCHed key changed\)\. Commands outside those transactions ran/,
+              /returned nil \(a WATCHed key changed\)\. Commands that ran may have written/,
             ),
           });
           expect(
@@ -3725,18 +4533,65 @@ registerNoSqlWriteCase(() => {
             outcome: "failed",
             failedStatement: { number: 1, of: 3 },
           });
+          // A SET answers OK whether or not the value changed.
           const afterWrite = await execute(
             `SET ${key("written")} y; LPUSH ${key("plain")} x`,
           );
           expect(afterWrite.data).toMatchObject({
-            outcome: "partial",
+            outcome: "unknown",
             error: expect.stringMatching(/Earlier statements may have written/),
           });
-          // A script can write before its error.
+          // DEL says how many keys it removed: none, or one.
+          const deletedNothing = await execute(
+            `DEL ${key("absent")}; LPUSH ${key("plain")} x`,
+          );
+          expect(deletedNothing.data).toMatchObject({
+            outcome: "failed",
+            error: expect.stringMatching(
+              /Nothing took effect: the command wrote nothing before its error, and no earlier statement changed anything\./,
+            ),
+          });
+          const deletedOne = await execute(
+            `DEL ${key("written")}; LPUSH ${key("plain")} x`,
+          );
+          expect(deletedOne.data).toMatchObject({
+            outcome: "partial",
+            error: expect.stringMatching(
+              /Earlier statements changed data, as their replies show\./,
+            ),
+          });
+          expect(await native.sendCommand(["EXISTS", key("written")])).toBe(0);
+          // PEXPIREAT answers 1 also when it sets the deadline the key had;
+          // with GT it answers 1 only for a later one.
+          const deadline = Date.now() + 3_600_000;
+          await native.sendCommand(["SET", key("expiring"), "v"]);
+          await native.sendCommand([
+            "PEXPIREAT",
+            key("expiring"),
+            String(deadline),
+          ]);
+          const sameDeadline = await execute(
+            `PEXPIREAT ${key("expiring")} ${deadline}; LPUSH ${key("plain")} x`,
+          );
+          expect(sameDeadline.data).toMatchObject({ outcome: "unknown" });
+          const laterDeadline = await execute(
+            `PEXPIREAT ${key("expiring")} ${deadline + 1000} GT; LPUSH ${key("plain")} x`,
+          );
+          expect(laterDeadline.data).toMatchObject({ outcome: "partial" });
+          const persisted = await execute(
+            `PERSIST ${key("expiring")}; LPUSH ${key("plain")} x`,
+          );
+          expect(persisted.data).toMatchObject({ outcome: "partial" });
+          // A discarded transaction after a DEL that removed nothing: failed.
+          const discardedAfterNoop = await execute(
+            `DEL ${key("absent")}; MULTI; SET ${key("absent")} x; DISCARD`,
+          );
+          expect(discardedAfterNoop.data).toMatchObject({ outcome: "failed" });
+          // A script can write before its error, and its reply cannot say.
           const script = await execute(
             `EVAL "redis.call('SET', KEYS[1], 'by script') return redis.error_reply('stopped')" 1 ${key("scripted")}`,
           );
-          expect(script.data.outcome).toBe("partial");
+          expect(script.data.outcome).toBe("unknown");
           expect(String(await native.sendCommand(["GET", key("plain")]))).toBe(
             before,
           );
@@ -3767,6 +4622,20 @@ registerNoSqlWriteCase(() => {
           expect(write.data.error).toBe(
             '[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only read commands on Redis. "SET" is not a Redis read command RapiDB knows: a write, or a command name it does not know.',
           );
+          // A later wrong-type read keeps the earlier reply.
+          await native.sendCommand(["RPUSH", key("list"), "x"]);
+          const partWay = await query(
+            `GET ${key("bits")}; GET ${key("list")}; GET ${key("bits")}`,
+          );
+          expect(partWay.isError).toBe(true);
+          expect(partWay.data).toMatchObject({
+            columns: ["result"],
+            rows: [["a"]],
+            error: expect.stringMatching(
+              /^The script stopped part-way: statement 2 of 3 failed; the 1 result set\(s\) shown came before the error\./,
+            ),
+          });
+          expect(partWay.text).not.toMatch(/WRONGTYPE/);
         },
       },
     ],
@@ -3861,6 +4730,19 @@ registerNoSqlWriteCase(() => {
             (await native.indices.getSettings({ index }))[index].settings?.index
               ?.refresh_interval,
           ).toBe("5s");
+
+          // Re-applying the same setting is acknowledged without a change, so
+          // a later rejection leaves the script unknown, not partial.
+          const again = await execute(
+            [
+              `PUT /${index}/_settings\n{"index":{"refresh_interval":"5s"}}`,
+              `POST /${index}/_update/never-there-ack\n{"doc":{"note":"x"}}`,
+            ].join("\n"),
+          );
+          expect(again.data, again.text).toMatchObject({
+            outcome: "unknown",
+            databaseError: expect.stringMatching(/document_missing_exception/),
+          });
         },
       },
       {
@@ -3884,6 +4766,19 @@ registerNoSqlWriteCase(() => {
           expect(
             await native.indices.existsAlias({ name: `${index}-alias` }),
           ).toBe(true);
+
+          // Re-adding the same alias is acknowledged just the same, changing
+          // nothing: a later failure leaves what the script did unknown.
+          const again = await execute(
+            [
+              `POST /_aliases\n{"actions":[{"add":{"index":"${index}","alias":"${index}-alias"}}]}`,
+              `POST /${index}/_update/never-there-alias\n{"doc":{"note":"x"}}`,
+            ].join("\n"),
+          );
+          expect(again.data, again.text).toMatchObject({
+            outcome: "unknown",
+            databaseError: expect.stringMatching(/document_missing_exception/),
+          });
         },
       },
       {
@@ -3976,6 +4871,18 @@ registerNoSqlWriteCase(() => {
         title:
           "answers a GET of a missing document, a size 0 search and a script of searches as reads can use them (findings 2 and 11)",
         async run(execute, { query }) {
+          // A top-level -0.0 keeps its sign: the source is one exact _source.
+          const signed = await execute(
+            `PUT /${index}/_doc/negative-zero?refresh=true\n{"reading":-0.0}`,
+          );
+          expect(signed.data.outcome, signed.text).toBe("applied");
+          const zero = await query(`GET /${index}/_doc/negative-zero`);
+          expect(zero.isError, zero.text).toBe(false);
+          const zeroColumns = zero.data.columns as string[];
+          expect(
+            (zero.data.rows as unknown[][])[0][zeroColumns.indexOf("_source")],
+          ).toBe('{"reading":-0.0}');
+
           const missing = await query(`GET /${index}/_doc/never-there-m`);
           expect(missing.isError, missing.text).toBe(false);
           expect(missing.data).toMatchObject({
@@ -4171,6 +5078,9 @@ registerNoSqlWriteCase(() => {
               batch(table, "third-e2"),
             ].join("\n"),
           );
+          // DynamoDB rejected batch 2 on its first attempt (no such table):
+          // it did nothing. Batch 1's processed put stays, but a batch reply
+          // does not say whether it replaced an identical item.
           expect(reply.data).toMatchObject({
             outcome: "unknown",
             processedWriteRequests: 1,
@@ -4181,12 +5091,95 @@ registerNoSqlWriteCase(() => {
                 status: "applied",
                 counts: { processedWriteRequests: 1 },
               },
-              { statement: 2, status: "unknown" },
+              { statement: 2, status: "failed" },
             ],
           });
           const keys = (await items()).map(({ pk }) => pk);
           expect(keys).toContain("first-e2");
           expect(keys).not.toContain("third-e2");
+        },
+      },
+      {
+        title:
+          "decides a PutItem or UpdateItem before a rejected request by what its reply shows",
+        async run(execute) {
+          const missing = `${table}Missing`;
+          const put = (tableName: string, note: string, id = "same-e2") =>
+            JSON.stringify({
+              TableName: tableName,
+              Item: { pk: { S: id }, note: { S: note }, n: { N: "1.50" } },
+              ReturnValues: "ALL_OLD",
+            });
+          const update = (
+            tableName: string,
+            id: string,
+            returnValues?: string,
+          ) =>
+            JSON.stringify({
+              TableName: tableName,
+              Key: { pk: { S: id } },
+              UpdateExpression: "SET note = :n",
+              ExpressionAttributeValues: { ":n": { S: "y" } },
+              ...(returnValues ? { ReturnValues: returnValues } : {}),
+            });
+          const created = await execute(put(table, "x"));
+          expect(created.data.outcome, created.text).toBe("applied");
+
+          // The same item again (DynamoDB stores 1.50 as 1.5): no change.
+          const identical = await execute(
+            [put(table, "x"), put(missing, "x")].join("\n"),
+          );
+          expect(identical.data).toMatchObject({
+            outcome: "failed",
+            failedStatement: { number: 2, of: 2 },
+          });
+          const replaced = await execute(
+            [put(table, "y"), put(missing, "y")].join("\n"),
+          );
+          expect(replaced.data).toMatchObject({ outcome: "partial" });
+
+          // Setting the value the item already has succeeds with the same
+          // reply as a change.
+          const sameValue = await execute(
+            [update(table, "same-e2"), update(missing, "same-e2")].join("\n"),
+          );
+          expect(sameValue.data).toMatchObject({ outcome: "unknown" });
+          // No old item: the update created it.
+          const upsert = await execute(
+            [
+              update(table, "upsert-e2", "ALL_OLD"),
+              update(missing, "upsert-e2", "ALL_OLD"),
+            ].join("\n"),
+          );
+          expect(upsert.data).toMatchObject({ outcome: "partial" });
+          expect(
+            (await items()).filter((item) => item.pk === "upsert-e2"),
+          ).toEqual([{ pk: "upsert-e2", note: "y" }]);
+        },
+      },
+      {
+        title:
+          "calls a script failed when the request before the rejected one deleted no item",
+        async run(execute) {
+          const before = await items();
+          const remove = (tableName: string, id: string) =>
+            JSON.stringify({
+              TableName: tableName,
+              Key: { pk: { S: id } },
+              ReturnValues: "ALL_OLD",
+            });
+          const reply = await execute(
+            [
+              remove(table, "absent-delete"),
+              remove(`${table}Missing`, "absent-delete"),
+            ].join("\n"),
+          );
+          expect(reply.data).toMatchObject({
+            outcome: "failed",
+            affectedRows: 0,
+            failedStatement: { number: 2, of: 2 },
+          });
+          expect(await items()).toEqual(before);
         },
       },
       {
@@ -4239,10 +5232,20 @@ registerNoSqlWriteCase(() => {
           expect(whole.data.responseMetadata).toEqual([
             {
               request: 1,
+              select: "COUNT",
               count: (await items()).length,
               scannedCount: (await items()).length,
             },
           ]);
+          // A page of rows that ends with a key is not a partial count.
+          const rowsPage = await query(
+            JSON.stringify({ TableName: table, Limit: 2 }),
+          );
+          expect(rowsPage.data.truncationReasons ?? []).not.toEqual(
+            expect.arrayContaining([
+              expect.stringContaining("counted one native page only"),
+            ]),
+          );
         },
       },
       {
@@ -4313,6 +5316,21 @@ registerNoSqlWriteCase(() => {
           expect(String(admin.data.error)).toMatch(
             /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/,
           );
+          // The SDK drops a member a transaction item does not take, so a
+          // misspelled condition would make the put unconditional.
+          const transactPut = (Put: Record<string, unknown>) =>
+            execute(JSON.stringify({ TransactItems: [{ Put }] }));
+          const misspelledCondition = await transactPut({
+            TableName: table,
+            Item: { pk: { S: "seed-1" }, note: { S: "replaced" } },
+            ConditionExpresion: "attribute_not_exists(pk)",
+          });
+          expect(misspelledCondition.data).toEqual({
+            error: expect.stringMatching(
+              /^"TransactItems\[0\]\.Put\.ConditionExpresion" \(in Put\) in this TransactWriteItems request is a member Put does not take: the AWS SDK would drop it without a word\. Put takes: .*ConditionExpression.* RapiDB sends nothing\.$/,
+            ),
+          });
+          expect(sha(sortedJson(await items()).join("\n"))).toBe(before);
           expect(asked).toEqual([]);
 
           const conditional = await execute(
@@ -4328,6 +5346,25 @@ registerNoSqlWriteCase(() => {
             note: "The database reported this error. Nothing took effect: DynamoDB rejected the request as a whole.",
           });
           expect(sha(sortedJson(await items()).join("\n"))).toBe(before);
+
+          const conditionalTransact = await transactPut({
+            TableName: table,
+            Item: { pk: { S: "seed-1" }, note: { S: "replaced" } },
+            ConditionExpression: "attribute_not_exists(pk)",
+          });
+          expect(conditionalTransact.data).toMatchObject({
+            outcome: "failed",
+          });
+          expect(sha(sortedJson(await items()).join("\n"))).toBe(before);
+          const newTransact = await transactPut({
+            TableName: table,
+            Item: { pk: { S: "transact-new" } },
+            ConditionExpression: "attribute_not_exists(pk)",
+          });
+          expect(newTransact.isError, newTransact.text).toBe(false);
+          expect(
+            (await items()).filter((item) => item.pk === "transact-new"),
+          ).toHaveLength(1);
 
           const viaQuery = await query(
             JSON.stringify({ TableName: table, Item: { pk: { S: "q" } } }),

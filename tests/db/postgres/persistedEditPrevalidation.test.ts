@@ -228,6 +228,6 @@ describe("stage 4 C01/C02/B01 PostgreSQL persisted edits (live)", () => {
         `SELECT a,array_dims(a) AS dims FROM ${table} WHERE id=6`,
       ),
     );
-    expect(row).toEqual({ a: ["01", null, "NULL"], dims: "[-1:1]" });
+    expect(row).toEqual({ a: '[-1:1]={01,NULL,"NULL"}', dims: "[-1:1]" });
   });
 });

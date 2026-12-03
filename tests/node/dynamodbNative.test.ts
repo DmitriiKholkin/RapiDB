@@ -1,6 +1,8 @@
 import {
   ConditionalCheckFailedException,
+  DynamoDBServiceException,
   InternalServerError,
+  ResourceNotFoundException,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
 import { describe, expect, it, vi } from "vitest";
@@ -2002,8 +2004,9 @@ describe("DynamoDBDriver native API", () => {
     expect(transactGetResult.rowCount).toBe(1);
     expect(batchWriteResult.affectedRows).toBe(1);
     // What DynamoDB left unprocessed, by key, for the write's outcome.
+    // A processed PutRequest may have rewritten an identical item.
     expect(batchWriteResult.writeReport).toEqual({
-      status: "partial",
+      status: "unknown",
       summary: expect.stringMatching(
         /^DynamoDB did not process 1 of the 2 write request\(s\) in the replies it returned: they were not applied\./,
       ),
@@ -2015,7 +2018,7 @@ describe("DynamoDBDriver native API", () => {
       statements: [
         {
           statement: 1,
-          status: "partial",
+          status: "unknown",
           counts: {
             writeRequests: 2,
             processedWriteRequests: 1,
@@ -3933,6 +3936,46 @@ describe("DynamoDB driver review regressions", () => {
     expect(transactWrite.affectedRows).toBe(1);
   });
 
+  it("marks each COUNT request in a script's response metadata", async () => {
+    const { driver, queueResponses } = createDriver();
+    const lastKey = marshall({ tenant_id: "t", user_id: "1" });
+    queueResponses(
+      { Count: 1, ScannedCount: 1, LastEvaluatedKey: lastKey },
+      {
+        Items: [],
+        Count: 0,
+        ScannedCount: 1,
+        LastEvaluatedKey: lastKey,
+      },
+    );
+    const keyCondition = {
+      TableName: "users",
+      KeyConditionExpression: "tenant_id = :t",
+      ExpressionAttributeValues: { ":t": { S: "t" } },
+      Limit: 1,
+    };
+
+    const result = await driver.query(
+      [
+        JSON.stringify({ ...keyCondition, Select: "COUNT" }),
+        JSON.stringify({
+          ...keyCondition,
+          FilterExpression: "#c = :t",
+          ExpressionAttributeNames: { "#c": "category" },
+        }),
+      ].join("\n"),
+    );
+
+    expect(result.responseMetadata).toEqual([
+      expect.objectContaining({ request: 1, Select: "COUNT", Count: 1 }),
+      expect.not.objectContaining({ Select: expect.anything() }),
+    ]);
+    expect(result.responseMetadata?.[1]).toMatchObject({
+      request: 2,
+      Count: 0,
+    });
+  });
+
   it("decodes unprefixed binary input only as base64", () => {
     const { driver } = createDriver();
     const payload = binaryColumn("payload");
@@ -4006,6 +4049,151 @@ describe("DynamoDB driver review regressions", () => {
     expect(commandInputs(clientSend, "BatchWriteItemCommand")).toHaveLength(3);
   });
 
+  it("reports processed requests before a rejected batch as unknown: a batch reply never shows a change", async () => {
+    const { driver, clientSend } = createDriver();
+    const item = (id: string) => marshall({ tenant_id: "t", user_id: id });
+    const put = (id: string) => ({ PutRequest: { Item: item(id) } });
+    const del = (id: string) => ({ DeleteRequest: { Key: item(id) } });
+    const batch = (...requests: unknown[]) =>
+      JSON.stringify({ RequestItems: { users: requests } });
+    const rejected = () =>
+      new DynamoDBServiceException({
+        name: "ValidationException",
+        $fault: "client",
+        $metadata: { httpStatusCode: 400, attempts: 1 },
+        message: "Item size has exceeded the maximum allowed size",
+      });
+
+    // A processed Put, then a first-attempt rejection: the rejected batch
+    // did nothing, and the processed Put may have rewritten an identical
+    // item (a batch reply does not say).
+    clientSend
+      .mockResolvedValueOnce({ UnprocessedItems: {} })
+      .mockRejectedValueOnce(rejected());
+    const putThenRejected = await driver.query(
+      [batch(put("1")), batch(put("2"))].join("\n"),
+    );
+    expect(putThenRejected.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [
+        { statement: 1, status: "applied" },
+        { statement: 2, status: "failed" },
+      ],
+    });
+    expect(putThenRejected.writeReport?.summary).toMatch(
+      /DynamoDB rejected request 2 of 2 without applying it/,
+    );
+
+    // Only deletes processed in a partly processed batch: each may have
+    // removed nothing, so the batch and the script are both unknown.
+    clientSend.mockResolvedValueOnce({
+      UnprocessedItems: { users: [put("3")] },
+    });
+    const deletesOnly = await driver.query(batch(del("1"), put("3")));
+    expect(deletesOnly.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [{ statement: 1, status: "unknown" }],
+    });
+
+    // The same batch followed by a rejected one: still unknown, and the
+    // rejected batch is reported as not applied.
+    clientSend
+      .mockResolvedValueOnce({ UnprocessedItems: { users: [put("3")] } })
+      .mockRejectedValueOnce(rejected());
+    const deletesThenRejected = await driver.query(
+      [batch(del("1"), put("3")), batch(put("4"))].join("\n"),
+    );
+    expect(deletesThenRejected.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [
+        { statement: 1, status: "unknown" },
+        { statement: 2, status: "failed" },
+      ],
+    });
+
+    // A partly processed batch with a processed Put is unknown too.
+    clientSend.mockResolvedValueOnce({
+      UnprocessedItems: { users: [del("2")] },
+    });
+    const putProcessed = await driver.query(batch(put("5"), del("2")));
+    expect(putProcessed.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [{ statement: 1, status: "unknown" }],
+    });
+
+    // Nothing processed in the batch before the rejection: failed.
+    clientSend
+      .mockResolvedValueOnce({ UnprocessedItems: { users: [put("6")] } })
+      .mockRejectedValueOnce(rejected());
+    const nothingProcessed = await driver.query(
+      [batch(put("6")), batch(put("7"))].join("\n"),
+    );
+    expect(nothingProcessed.writeReport).toMatchObject({
+      status: "failed",
+      statements: [
+        { statement: 1, status: "failed" },
+        { statement: 2, status: "failed" },
+      ],
+    });
+  });
+
+  it("keeps a read script's earlier results when a later request fails", async () => {
+    const { driver, clientSend } = createDriver();
+    clientSend
+      .mockResolvedValueOnce({
+        Item: marshall({ tenant_id: "t", user_id: "1" }),
+      })
+      .mockRejectedValueOnce(
+        new ResourceNotFoundException({
+          message: "Cannot do operations on a non-existent table",
+          $metadata: { httpStatusCode: 400, attempts: 1 },
+        }),
+      );
+    const get = (table: string) =>
+      JSON.stringify({
+        TableName: table,
+        Key: marshall({ tenant_id: "t", user_id: "1" }),
+      });
+
+    const result = await driver.query(
+      [get("users"), get("missing"), get("users")].join("\n"),
+    );
+
+    expect(commandInputs(clientSend, "GetItemCommand")).toHaveLength(2);
+    expect(result.rowCount).toBe(1);
+    expect(result.failedStatement).toEqual({ number: 2, of: 3 });
+    expect(result.serverReportedError).toBe(true);
+    expect(result.error).toMatch(
+      /^DynamoDB GetItem request 2 of 3 failed after 1 of 3 requests returned a response; the remaining requests were not sent\. Cannot do operations on a non-existent table$/,
+    ); // Reads wrote nothing.
+    expect(result.writeReport?.status).toBe("failed");
+  });
+
+  it("says how to proceed when a script mixes actions", async () => {
+    const { driver, clientSend } = createDriver();
+    const error = await driver
+      .query(
+        [
+          JSON.stringify({
+            TableName: "users",
+            Key: marshall({ tenant_id: "t", user_id: "1" }),
+          }),
+          JSON.stringify({
+            TableName: "users",
+            Limit: 1,
+            FilterExpression: "email = :e",
+            ExpressionAttributeValues: { ":e": { S: "a" } },
+          }),
+        ].join("\n"),
+      )
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(
+      /one action for all of its requests \(here GetItem and Scan\)\. Send the requests of each action as a script of their own/,
+    );
+    expect(clientSend).not.toHaveBeenCalled();
+  });
+
   it("reports applied requests when a later write request fails", async () => {
     const { driver, clientSend } = createDriver();
     clientSend
@@ -4024,7 +4212,12 @@ describe("DynamoDB driver review regressions", () => {
     );
 
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(2);
+    // Request 2 may have been applied: the total is not verified
+    // (affectedRowsUnknown, so MCP leaves it out), while the completed
+    // request's count stays exact for the Query Editor's "in completed
+    // requests" line.
     expect(result.affectedRows).toBe(1);
+    expect(result.affectedRowsUnknown).toBe(true);
     expect(result.error).toMatch(
       /PutItem request 2 of 3 failed after 1 of 3 requests was applied\. Its outcome is unknown and the remaining requests were not sent\. ProvisionedThroughputExceededException/,
     );
@@ -4053,6 +4246,325 @@ describe("DynamoDB driver review regressions", () => {
     );
     // The completed response is a known outcome for the query run.
     expect(result.serverReportedError).toBe(true);
+    // The applied PutItem stays, but its empty reply does not say whether it
+    // replaced an identical item.
+    expect(result.writeReport).toMatchObject({ status: "unknown" });
+  });
+
+  describe("a later rejected request after requests with known or unknown effects", () => {
+    const rejected = () =>
+      new ResourceNotFoundException({
+        message: "Requested resource not found",
+        $metadata: { httpStatusCode: 400, attempts: 1 },
+      });
+    const del = (id: string, returnValues?: string) =>
+      JSON.stringify({
+        TableName: "users",
+        Key: marshall({ tenant_id: "t", user_id: id }),
+        ...(returnValues ? { ReturnValues: returnValues } : {}),
+      });
+
+    it("reports failed when the earlier delete returned no old item", async () => {
+      const { driver, clientSend } = createDriver();
+      clientSend
+        .mockResolvedValueOnce({ ConsumedCapacity: { CapacityUnits: 1 } })
+        .mockRejectedValueOnce(rejected());
+
+      const result = await driver.query(
+        [del("absent", "ALL_OLD"), del("2", "ALL_OLD")].join("\n"),
+        [],
+        { nativeWriteIntent: true },
+      );
+
+      expect(result.affectedRows).toBe(0);
+      expect(result.writeReport).toMatchObject({ status: "failed" });
+      expect(result.writeReport?.counts).toBeUndefined();
+    });
+
+    it("reports partial when the earlier delete returned the old item", async () => {
+      const { driver, clientSend } = createDriver();
+      clientSend
+        .mockResolvedValueOnce({
+          Attributes: marshall({ tenant_id: "t", user_id: "1" }),
+        })
+        .mockRejectedValueOnce(rejected());
+
+      const result = await driver.query(
+        [del("1", "ALL_OLD"), del("2", "ALL_OLD")].join("\n"),
+        [],
+        { nativeWriteIntent: true },
+      );
+
+      expect(result.writeReport).toMatchObject({
+        status: "partial",
+        counts: { appliedRequests: 1 },
+      });
+    });
+
+    it.each([
+      "connection",
+      "cancel",
+    ] as const)("keeps a confirmed earlier delete as partial when the next request ends by %s", async (ending) => {
+      const { driver, clientSend } = createDriver();
+      const controller = new AbortController();
+      clientSend
+        .mockResolvedValueOnce({
+          Attributes: marshall({ tenant_id: "t", user_id: "1" }),
+        })
+        .mockImplementationOnce(async () => {
+          if (ending === "cancel") {
+            controller.abort();
+            throw new Error("Request aborted");
+          }
+          throw new Error("socket hang up");
+        });
+
+      const result = await driver.query(
+        [del("1", "ALL_OLD"), del("2", "ALL_OLD"), del("3", "ALL_OLD")].join(
+          "\n",
+        ),
+        [],
+        { nativeWriteIntent: true, signal: controller.signal },
+      );
+
+      expect(result.error).toBeDefined();
+      // The completed request's count stays exact; the total is unknown.
+      expect(result.affectedRows).toBe(1);
+      expect(result.affectedRowsUnknown).toBe(true);
+      expect(result.writeReport).toMatchObject({
+        status: "partial",
+        counts: { appliedRequests: 1 },
+        statements: [
+          { statement: 1, status: "applied" },
+          { statement: 2, status: "unknown" },
+        ],
+      });
+    });
+
+    it("keeps a confirmed earlier delete as partial when cancelled between requests", async () => {
+      const { driver, clientSend } = createDriver();
+      const controller = new AbortController();
+      clientSend.mockImplementationOnce(async () => {
+        controller.abort();
+        return { Attributes: marshall({ tenant_id: "t", user_id: "1" }) };
+      });
+
+      const result = await driver.query(
+        [del("1", "ALL_OLD"), del("2", "ALL_OLD")].join("\n"),
+        [],
+        { nativeWriteIntent: true, signal: controller.signal },
+      );
+
+      expect(result.affectedRows).toBe(1);
+      expect(result.writeReport).toMatchObject({
+        status: "partial",
+        counts: { appliedRequests: 1 },
+        statements: [{ statement: 1, status: "applied" }],
+      });
+    });
+
+    it("leaves a transport error unknown when no earlier change is confirmed", async () => {
+      const { driver, clientSend } = createDriver();
+      clientSend
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(new Error("socket hang up"));
+
+      const result = await driver.query(
+        [del("absent", "ALL_OLD"), del("2", "ALL_OLD")].join("\n"),
+        [],
+        { nativeWriteIntent: true },
+      );
+
+      expect(result.writeReport).toBeUndefined();
+      expect(result.affectedRowsUnknown).toBe(true);
+    });
+
+    it("reports unknown when the earlier delete did not ask for the old item", async () => {
+      const { driver, clientSend } = createDriver();
+      clientSend.mockResolvedValueOnce({}).mockRejectedValueOnce(rejected());
+
+      const result = await driver.query([del("1"), del("2")].join("\n"), [], {
+        nativeWriteIntent: true,
+      });
+
+      expect(result.affectedRowsUnknown).toBe(true);
+      expect(result.writeReport).toMatchObject({ status: "unknown" });
+    });
+
+    const put = (
+      item: Record<string, unknown>,
+      returnValues?: string,
+    ): string =>
+      JSON.stringify({
+        TableName: "users",
+        Item: item,
+        ...(returnValues ? { ReturnValues: returnValues } : {}),
+      });
+    const update = (
+      expression: string,
+      returnValues?: string,
+      id = "1",
+    ): string =>
+      JSON.stringify({
+        TableName: "users",
+        Key: marshall({ tenant_id: "t", user_id: id }),
+        UpdateExpression: expression,
+        ...(expression.includes(":v")
+          ? { ExpressionAttributeValues: { ":v": { S: "same" } } }
+          : {}),
+        ...(returnValues ? { ReturnValues: returnValues } : {}),
+      });
+    const outcomeAfter = async (
+      script: string[],
+      firstReply: Record<string, unknown>,
+    ) => {
+      const { driver, clientSend } = createDriver();
+      clientSend
+        .mockResolvedValueOnce(firstReply)
+        .mockRejectedValueOnce(rejected());
+      return driver.query(script.join("\n"), [], { nativeWriteIntent: true });
+    };
+
+    it("reports unknown after an UpdateItem whose reply cannot show a change", async () => {
+      // Setting an attribute to the value it already has succeeds with the
+      // same empty reply as a real change.
+      const plain = await outcomeAfter(
+        [update("SET email = :v"), update("SET email = :v", undefined, "2")],
+        {},
+      );
+      expect(plain.affectedRows).toBe(1);
+      expect(plain.writeReport).toMatchObject({ status: "unknown" });
+      expect(plain.writeReport?.summary).toMatch(
+        /do not say whether they changed an item/,
+      );
+
+      // The old item, or new values, do not say what the update changed.
+      for (const returnValues of [
+        "ALL_OLD",
+        "UPDATED_OLD",
+        "ALL_NEW",
+        "UPDATED_NEW",
+      ]) {
+        const result = await outcomeAfter(
+          [
+            update("SET email = :v", returnValues),
+            update("SET email = :v", returnValues, "2"),
+          ],
+          { Attributes: marshall({ tenant_id: "t", user_id: "1" }) },
+        );
+        expect(result.writeReport, returnValues).toMatchObject({
+          status: "unknown",
+        });
+      }
+
+      // No old item and only REMOVE: DynamoDB does not create the item.
+      const removeOnly = await outcomeAfter(
+        [update("REMOVE email", "ALL_OLD"), update("REMOVE email", "ALL_OLD")],
+        {},
+      );
+      expect(removeOnly.writeReport).toMatchObject({ status: "unknown" });
+    });
+
+    it("reports partial after an UpdateItem that created the item", async () => {
+      const result = await outcomeAfter(
+        [
+          update("SET email = :v", "ALL_OLD"),
+          update("SET email = :v", "ALL_OLD", "2"),
+        ],
+        {},
+      );
+      expect(result.writeReport).toMatchObject({
+        status: "partial",
+        counts: { appliedRequests: 1 },
+      });
+    });
+
+    it("decides a PutItem by the old item ALL_OLD returns", async () => {
+      const item = {
+        tenant_id: { S: "t" },
+        user_id: { S: "1" },
+        score: { N: "1.50" },
+        tags: { SS: ["b", "a"] },
+        blob: { B: Buffer.from([1, 2]).toString("base64") },
+        nested: { M: { n: { N: "1e2" }, l: { L: [{ NULL: true }] } } },
+      };
+      const second = put(marshall({ tenant_id: "t", user_id: "2" }), "ALL_OLD");
+
+      // The same item as stored (DynamoDB normalizes numbers, sets have no
+      // order): the replacement changed nothing.
+      const identical = await outcomeAfter([put(item, "ALL_OLD"), second], {
+        Attributes: {
+          user_id: { S: "1" },
+          tenant_id: { S: "t" },
+          score: { N: "1.5" },
+          tags: { SS: ["a", "b"] },
+          blob: { B: new Uint8Array([1, 2]) },
+          nested: { M: { l: { L: [{ NULL: true }] }, n: { N: "100" } } },
+        },
+      });
+      expect(identical.writeReport).toMatchObject({ status: "failed" });
+      expect(identical.writeReport?.summary).toMatch(
+        /succeeded without changing an item/,
+      );
+
+      // A different old item, or none (the put created it), is a change.
+      const replaced = await outcomeAfter([put(item, "ALL_OLD"), second], {
+        Attributes: {
+          tenant_id: { S: "t" },
+          user_id: { S: "1" },
+          score: { N: "2" },
+        },
+      });
+      expect(replaced.writeReport).toMatchObject({ status: "partial" });
+      const created = await outcomeAfter([put(item, "ALL_OLD"), second], {});
+      expect(created.writeReport).toMatchObject({
+        status: "partial",
+        counts: { appliedRequests: 1 },
+      });
+
+      // Without the old item the reply cannot say.
+      const plain = await outcomeAfter([put(item), put(item)], {});
+      expect(plain.writeReport).toMatchObject({ status: "unknown" });
+    });
+
+    it("reports unknown after a TransactWriteItems with writes", async () => {
+      const transact = JSON.stringify({
+        TransactItems: [
+          {
+            Update: {
+              TableName: "users",
+              Key: marshall({ tenant_id: "t", user_id: "1" }),
+              UpdateExpression: "SET email = :v",
+              ExpressionAttributeValues: { ":v": { S: "same" } },
+            },
+          },
+        ],
+      });
+      const result = await outcomeAfter([transact, transact], {});
+      expect(result.affectedRows).toBe(1);
+      expect(result.writeReport).toMatchObject({ status: "unknown" });
+    });
+
+    it("reports a batch whose only processed requests are deletes as unknown", async () => {
+      const { driver, clientSend } = createDriver();
+      const deleteRequest = (id: string) => ({
+        DeleteRequest: { Key: marshall({ tenant_id: "t", user_id: id }) },
+      });
+      clientSend.mockResolvedValueOnce({
+        UnprocessedItems: { users: [deleteRequest("2")] },
+      });
+
+      const result = await driver.query(
+        JSON.stringify({
+          RequestItems: { users: [deleteRequest("1"), deleteRequest("2")] },
+        }),
+      );
+
+      expect(result.writeReport).toMatchObject({
+        status: "unknown",
+        counts: { processedWriteRequests: 1, unprocessedWriteRequests: 1 },
+      });
+    });
   });
 
   it("marks a later server fault as unknown and a malformed script as not sent", async () => {

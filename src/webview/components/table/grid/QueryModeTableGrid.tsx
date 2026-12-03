@@ -24,13 +24,24 @@ function formatRowCount(count: number): string {
 }
 
 function formatAffectedRows(result: QueryResult): string | undefined {
-  if (result.affectedRowsUnknown) return "Affected row count unavailable";
+  // A script that stopped part-way can know its completed requests' count
+  // even though the failing request's outcome (and so the total) is unknown.
+  const completedOnly =
+    result.error !== undefined &&
+    result.rowCountKind === "returned" &&
+    result.affectedRows !== undefined;
+  if (result.affectedRowsUnknown && !completedOnly)
+    return "Affected row count unavailable";
   const count = result.affectedRows;
   if (count === undefined) return undefined;
+  const inCompleted =
+    result.error && result.rowCountKind === "returned"
+      ? " in completed requests"
+      : "";
   if (result.affectedRowsKind === "processed-writes") {
-    return `${count.toLocaleString()} write request${count === 1 ? "" : "s"} processed`;
+    return `${count.toLocaleString()} write request${count === 1 ? "" : "s"} processed${inCompleted}`;
   }
-  return `${formatRowCount(count)} affected${result.error && result.rowCountKind === "returned" ? " in completed requests" : ""}`;
+  return `${formatRowCount(count)} affected${inCompleted}`;
 }
 
 export function QueryModeTableGrid({

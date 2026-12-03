@@ -53,6 +53,42 @@ it("only approves an explicit Run Once action, and never posts the statement bac
   expect(getPostedMessages().at(-1)).toEqual({ type: "cancelMcpWrite" });
 });
 
+it("names the parsed operation in the header, not only in the list", () => {
+  clearPostedMessages();
+  render(<McpWriteReviewView />);
+  act(() =>
+    dispatchIncomingMessage("mcpWriteReviewContent", {
+      ...review,
+      engine: "DynamoDB",
+      language: "json",
+      statement: '{"TableName":"t","Key":{"pk":{"S":"a"}}}',
+      operations: {
+        noun: "DynamoDB DeleteItem request",
+        items: ['{"TableName":"t","Key":{"pk":{"S":"a"}}}'],
+      },
+    }),
+  );
+  const dialog = screen.getByRole("dialog", { name: "Review MCP Write" });
+  expect(dialog.textContent).toContain(
+    "Will run: 1 × DynamoDB DeleteItem request",
+  );
+});
+
+it("says when the statement's line breaks are CRLF", () => {
+  clearPostedMessages();
+  render(<McpWriteReviewView />);
+  act(() =>
+    dispatchIncomingMessage("mcpWriteReviewContent", {
+      ...review,
+      statement: "INSERT INTO t VALUES ('a\r\nb')",
+      crlfLineBreaks: true,
+    }),
+  );
+  expect(
+    screen.getByRole("dialog", { name: "Review MCP Write" }).textContent,
+  ).toContain("Line breaks are CRLF");
+});
+
 it("shows formatted SQL with the original a click away, and no close icon", () => {
   const create = vi.spyOn(monaco.editor, "create");
   clearPostedMessages();
@@ -84,5 +120,61 @@ it("shows formatted SQL with the original a click away, and no close icon", () =
   fireEvent.click(screen.getByRole("button", { name: "Run Once" }));
   // The decision carries nothing: the host runs the text it holds.
   expect(getPostedMessages().at(-1)).toEqual({ type: "runMcpWrite" });
+  create.mockRestore();
+});
+
+it("shows a compact DynamoDB request as sent: formatting would add whitespace between its tokens", () => {
+  const create = vi.spyOn(monaco.editor, "create");
+  clearPostedMessages();
+  render(<McpWriteReviewView />);
+  const statement = '{"TableName":"T","Key":{"id":{"S":"x"}}}';
+  act(() =>
+    dispatchIncomingMessage("mcpWriteReviewContent", {
+      ...review,
+      engine: "DynamoDB",
+      language: "json",
+      statement,
+      operations: { noun: "DynamoDB DeleteItem request", items: [statement] },
+    }),
+  );
+  const editor = create.mock.results.at(-1)?.value as monaco.editor.ICodeEditor;
+  expect(editor.getValue()).toBe(statement);
+  expect(screen.queryByRole("button", { name: "Show Original" })).toBeNull();
+  create.mockRestore();
+});
+
+it.each([
+  "postgresql",
+  "mysql",
+  "sqlite",
+  "transactsql",
+  "plsql",
+] as const)("shows COUNT (*) and COUNT(*) as written, formatted and original (%s)", (sqlDialect) => {
+  const create = vi.spyOn(monaco.editor, "create");
+  clearPostedMessages();
+  render(<McpWriteReviewView />);
+  const statement =
+    "UPDATE t SET n = (SELECT COUNT (*) FROM u) WHERE m = (SELECT COUNT(*) FROM u)";
+  act(() =>
+    dispatchIncomingMessage("mcpWriteReviewContent", {
+      ...review,
+      statement,
+      sqlDialect,
+    }),
+  );
+  const editor = () =>
+    create.mock.results.at(-1)?.value as monaco.editor.ICodeEditor;
+  // The layout changes only how much whitespace there is.
+  const shown = () => editor().getValue().replace(/\s+/g, " ");
+  const dialog = screen.getByRole("dialog", { name: "Review MCP Write" });
+
+  expect(dialog.textContent).toContain("Run Once sends the original text.");
+  expect(editor().getValue()).toContain("\n      COUNT (*)\n");
+  expect(editor().getValue()).toContain("\n      COUNT(*)\n");
+  expect(shown()).toBe(
+    "UPDATE t SET n = (SELECT COUNT (*) FROM u) WHERE m = (SELECT COUNT(*) FROM u)",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Show Original" }));
+  expect(editor().getValue()).toBe(statement);
   create.mockRestore();
 });

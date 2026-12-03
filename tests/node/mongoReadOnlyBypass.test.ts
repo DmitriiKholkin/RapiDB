@@ -104,9 +104,10 @@ describe("mongo readonly bypass regressions (stage 2)", () => {
     expect(g("db.users.find({}).remove()").allowed).toBe(false);
   });
 
-  it("denies mutations and runCommand", () => {
+  it("denies mutations and runCommand except the read commands", () => {
     const g = guard();
     expect(g("db.users.deleteMany({})").allowed).toBe(false);
-    expect(g("db.runCommand({ ping: 1 })").allowed).toBe(false);
+    expect(g('db.runCommand({ drop: "users" })').allowed).toBe(false);
+    expect(g("db.runCommand({ ping: 1 })").allowed).toBe(true);
   });
 });

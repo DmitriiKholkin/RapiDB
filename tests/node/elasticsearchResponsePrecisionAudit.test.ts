@@ -99,13 +99,14 @@ describe("Elasticsearch response numeric precision audit (real SDK + HTTP)", () 
     "0.123456789012345678901",
     "1e400",
     "1e-400",
-  ])("rejects unsafe source %s before exporting a chunk and closes its PIT", async (token) => {
+  ])("exports unsafe source %s with its exact text and closes its PIT", async (token) => {
     const f = await fixture(`{"amount":${token}}`);
     try {
       await f.driver.connect();
-      await expect(
-        f.driver.exportTableChunks(exportRequest).next(),
-      ).rejects.toThrow(/numeric precision/i);
+      const rows: Record<string, unknown>[] = [];
+      for await (const chunk of f.driver.exportTableChunks(exportRequest))
+        rows.push(...chunk.rows);
+      expect(rows.map((row) => row._source)).toEqual([`{"amount":${token}}`]);
       expect(f.closedIds).toEqual(["precision-pit"]);
     } finally {
       await f.close();
@@ -113,17 +114,19 @@ describe("Elasticsearch response numeric precision audit (real SDK + HTTP)", () 
   });
 
   it.each([
-    "GET /records/_doc/doc-1",
-    "GET /records/_search",
-    "POST /_search",
-  ])("rejects unsafe numbers through query mode: %s", async (command) => {
-    const f = await fixture('{"nested":[{"amount":9007199254740993}]}');
+    ["GET /records/_doc/doc-1", "nested"],
+    ["GET /records/_search", "_source"],
+    ["POST /_search", "_source"],
+  ])("returns unsafe numbers with their exact text through query mode: %s", async (command, column) => {
+    const source = '{"nested":[{"amount":9007199254740993}]}';
+    const f = await fixture(source);
     try {
       await f.driver.connect();
-      await expect(f.driver.query(command)).rejects.toMatchObject({
-        name: "DeserializationError",
-        message: expect.stringMatching(/numeric precision/i),
-      });
+      const result = await f.driver.query(command);
+      const value = result.rows[0]?.[`__col_${result.columns.indexOf(column)}`];
+      expect(value).toBe(
+        column === "nested" ? '[{"amount":9007199254740993}]' : source,
+      );
       expect(f.requests.filter((r) => r.method !== "HEAD")).toHaveLength(1);
     } finally {
       await f.close();
@@ -133,21 +136,26 @@ describe("Elasticsearch response numeric precision audit (real SDK + HTTP)", () 
   it.each([
     false,
     true,
-  ])("fails closed for a table read (materialized=%s)", async (materialized) => {
-    const f = await fixture('{"amount":0.123456789012345678901}');
+  ])("returns a table read with the exact text and refuses to write it back (materialized=%s)", async (materialized) => {
+    const source = '{"amount":0.123456789012345678901}';
+    const f = await fixture(source);
     try {
       await f.driver.connect();
-      await expect(
-        f.driver.readTablePage({
-          ...exportRequest,
-          page: 1,
-          pageSize: 10,
-          filters: [],
-          skipCount: false,
-          sort: materialized ? { column: "_id", direction: "asc" } : null,
-        }),
-      ).rejects.toMatchObject({ name: "DeserializationError" });
+      const page = await f.driver.readTablePage({
+        ...exportRequest,
+        page: 1,
+        pageSize: 10,
+        filters: [],
+        skipCount: false,
+        sort: materialized ? { column: "_id", direction: "asc" } : null,
+      });
+      expect(page.rows.map((row) => row._source)).toEqual([source]);
       expect(f.closedIds).toEqual(["precision-pit"]);
+      const sent = f.requests.length;
+      await expect(
+        f.driver.insertRow({ ...exportRequest, values: page.rows[0] }),
+      ).rejects.toThrow(/numeric precision/i);
+      expect(f.requests).toHaveLength(sent);
     } finally {
       await f.close();
     }

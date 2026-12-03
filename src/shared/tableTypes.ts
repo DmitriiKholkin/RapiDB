@@ -297,6 +297,8 @@ export interface ColumnMeta {
   postgresIntervalPrimaryKey?: "scalar" | "array";
   /** PostgreSQL enum type, which only the catalog can tell from other named types. */
   postgresEnum?: boolean;
+  /** PostgreSQL array element delimiter (pg_type.typdelim) where it is not ",": ";" for box. */
+  postgresArrayDelimiter?: string;
   /** Schema of the citext extension whose type (or a domain over it) the column has. */
   postgresCitextSchema?: string;
   /** Schema-qualified enum under the column's domain, compared as that enum. */
@@ -368,6 +370,22 @@ export interface IndexMeta {
   expression?: boolean;
   /** The WHERE condition of a partial (filtered) index, where it is known. */
   predicate?: string;
+  /**
+   * The index's kind, as the engine names it, where it is not an ordinary
+   * one (SQL Server: XML, SPATIAL, CLUSTERED COLUMNSTORE and the like).
+   */
+  kind?: string;
+  /**
+   * False for a unique index that no UNIQUE or PRIMARY KEY constraint owns,
+   * where the engine tells the two apart (SQL Server).
+   */
+  uniqueConstraint?: boolean;
+  /**
+   * Further options the engine stores for the index, as JSON values
+   * (MongoDB: expireAfterSeconds, sparse, collation and the like, as typed
+   * Extended JSON).
+   */
+  options?: Record<string, unknown>;
   ddlSupport?: IndexDdlSupport;
 }
 

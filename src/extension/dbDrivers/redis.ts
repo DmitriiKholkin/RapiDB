@@ -77,6 +77,7 @@ import {
 import type {
   ColumnMeta,
   ColumnTypeMeta,
+  ColumnTypeMetaList,
   DatabaseExecutionScope,
   DatabaseInfoList,
   DriverDeleteRowsRequest,
@@ -84,6 +85,7 @@ import type {
   DriverInsertRowRequest,
   DriverMutationResult,
   DriverOperationContext,
+  DriverQueryResultSet,
   DriverTableExportChunk,
   DriverTableExportRequest,
   DriverTablePageRequest,
@@ -108,7 +110,7 @@ import type {
   TriggerMeta,
   TypeCategory,
 } from "./types";
-import { resolveFilterOperators } from "./types";
+import { colKey, resolveFilterOperators } from "./types";
 import {
   completeDriverUpdateRowsResult,
   failedDriverUpdateRows,
@@ -456,6 +458,12 @@ interface RedisLoadedValue {
     | RedisOversizedValueSnapshot
     | RedisBinaryValueSnapshot
     | RedisBinaryCollectionValueSnapshot;
+  /**
+   * The value with run_query's reversible labels, for MCP, where it differs
+   * from the grid's `value`: text of the form RedisBinary(0x…) is labelled
+   * with its own bytes.
+   */
+  labelled?: string;
   ttl?: number;
   deleteState?: RedisDeleteState;
 }
@@ -591,8 +599,17 @@ function isDisplayableRedisText(bytes: Buffer): boolean {
   return true;
 }
 
+// The form of the label a query reply gives bytes that are not text.
+const REDIS_BINARY_LABEL_FORM = /^RedisBinary\(0x[0-9a-f]*\)$/;
+
+// A query reply's text, or the label of its bytes. Text that has the form of
+// the label is labelled too, so that RedisBinary(0x…) always names exactly
+// the bytes stored and a binary name never looks like a text one.
 function formatRedisBlobString(bytes: Buffer): string {
-  if (isDisplayableRedisText(bytes)) return bytes.toString("utf8");
+  if (isDisplayableRedisText(bytes)) {
+    const text = bytes.toString("utf8");
+    if (!REDIS_BINARY_LABEL_FORM.test(text)) return text;
+  }
   return `RedisBinary(0x${bytes.toString("hex")})`;
 }
 
@@ -610,61 +627,61 @@ function formatRedisSortedSetScore(score: unknown): number | string {
       : parsed;
 }
 
+// The grid's text for a collection member: text as written, the label for
+// bytes that are not text (the grid keeps the hex apart for its edits).
 class RedisCollectionDecoder {
   binary = false;
+  // Text with the form of the label: the grid shows it like the bytes it
+  // names, so MCP gets the reversible labels instead (labelledRedisValue).
+  labelFormText = false;
 
   text(value: Buffer): string {
-    if (isDisplayableRedisText(value)) return value.toString("utf8");
+    if (isDisplayableRedisText(value)) {
+      const text = value.toString("utf8");
+      if (REDIS_BINARY_LABEL_FORM.test(text)) this.labelFormText = true;
+      return text;
+    }
     this.binary = true;
     return `RedisBinary(0x${value.toString("hex")})`;
   }
-
-  record(reply: Buffer[]): Record<string, string> {
-    const record: Record<string, string> = Object.create(null);
-    for (let i = 0; i < reply.length; i += 2) {
-      record[this.text(reply[i])] = this.text(reply[i + 1]);
-    }
-    return record;
-  }
 }
 
-function redisStringValue(bytes: Buffer): RedisLoadedValue["value"] {
-  if (isDisplayableRedisText(bytes)) return bytes.toString("utf8");
+function redisStringValue(bytes: Buffer): RedisLoadedValue {
+  if (isDisplayableRedisText(bytes)) {
+    const value = bytes.toString("utf8");
+    return REDIS_BINARY_LABEL_FORM.test(value)
+      ? { value, labelled: formatRedisBlobString(bytes) }
+      : { value };
+  }
   const binaryHex = bytes.toString("hex");
   return {
-    __rapidbRedisBinary: 1,
-    displayValue: `RedisBinary(0x${binaryHex})`,
-    binaryHex,
+    value: {
+      __rapidbRedisBinary: 1,
+      displayValue: `RedisBinary(0x${binaryHex})`,
+      binaryHex,
+    },
   };
 }
 
-function formatRedisCollection(
+// A collection's members as one JSON value, each member's text by `text`.
+function redisCollectionValue(
   type: string,
-  rawValue: unknown,
-): RedisLoadedValue["value"] | undefined {
-  const paired = type === "hash" || type === "zset";
-  if (
-    !Array.isArray(rawValue) ||
-    rawValue.length > REDIS_READ_BUDGET.maxValueEntries * (paired ? 2 : 1) ||
-    (paired && rawValue.length % 2 !== 0) ||
-    !rawValue.every(Buffer.isBuffer)
-  )
-    return undefined;
-  const decoder = new RedisCollectionDecoder();
-  let value: unknown;
+  rawValue: Buffer[],
+  text: (value: Buffer) => string,
+): unknown {
   if (type === "hash") {
-    value = decoder.record(rawValue);
-    // A literal "RedisBinary(0x...)" field can share the display label
-    // of a binary field. The grid would display only one of them.
-    if (Object.keys(value as object).length * 2 !== rawValue.length) {
-      return undefined;
+    const record: Record<string, string> = Object.create(null);
+    for (let i = 0; i < rawValue.length; i += 2) {
+      record[text(rawValue[i])] = text(rawValue[i + 1]);
     }
-  } else if (type === "zset") {
-    value = rawValue.flatMap((entry, index) =>
+    return record;
+  }
+  if (type === "zset") {
+    return rawValue.flatMap((entry, index) =>
       index % 2 === 0
         ? [
             {
-              value: decoder.text(entry),
+              value: text(entry),
               score: formatRedisSortedSetScore(
                 rawValue[index + 1].toString("ascii"),
               ),
@@ -672,15 +689,58 @@ function formatRedisCollection(
           ]
         : [],
     );
-  } else if (type === "list" || type === "set") {
-    value = rawValue.map((entry) => decoder.text(entry));
-  } else {
+  }
+  return rawValue.map(text);
+}
+
+function formatRedisCollection(
+  type: string,
+  rawValue: unknown,
+): (RedisLoadedValue & { collided?: true }) | undefined {
+  const paired = type === "hash" || type === "zset";
+  if (
+    !Array.isArray(rawValue) ||
+    rawValue.length > REDIS_READ_BUDGET.maxValueEntries * (paired ? 2 : 1) ||
+    (paired && rawValue.length % 2 !== 0) ||
+    !rawValue.every(Buffer.isBuffer) ||
+    !["hash", "zset", "list", "set"].includes(type)
+  )
     return undefined;
+  const decoder = new RedisCollectionDecoder();
+  const value = redisCollectionValue(type, rawValue, (entry) =>
+    decoder.text(entry),
+  );
+  // MCP's reversible form (run_query's), where it differs from the grid's.
+  const labelled = decoder.labelFormText
+    ? JSON.stringify(
+        redisCollectionValue(type, rawValue, formatRedisBlobString),
+      )
+    : undefined;
+  if (
+    type === "hash" &&
+    Object.keys(value as object).length * 2 !== rawValue.length
+  ) {
+    // A literal "RedisBinary(0x...)" field can share the display label of a
+    // binary field. The grid would display only one of them; the reversible
+    // labels of MCP keep both.
+    return labelled === undefined
+      ? undefined
+      : {
+          value: redisUnavailableValueSnapshot(
+            type,
+            "bounded read denied or unsupported",
+          ),
+          labelled,
+          collided: true,
+        };
   }
   const displayValue = JSON.stringify(value);
-  return decoder.binary
-    ? { __rapidbRedisBinaryCollection: 1, displayValue }
-    : displayValue;
+  return {
+    value: decoder.binary
+      ? { __rapidbRedisBinaryCollection: 1, displayValue }
+      : displayValue,
+    ...(labelled !== undefined ? { labelled } : {}),
+  };
 }
 
 // ZSCAN order is arbitrary. Present members in Redis rank order: by score,
@@ -735,7 +795,11 @@ function formatRedisReplyValue(value: unknown): unknown {
   if (value instanceof Map) {
     return Object.fromEntries(
       [...value].map(([key, entry]) => [
-        Buffer.isBuffer(key) ? formatRedisBlobString(key) : String(key),
+        Buffer.isBuffer(key)
+          ? formatRedisBlobString(key)
+          : REDIS_BINARY_LABEL_FORM.test(String(key))
+            ? formatRedisBlobString(Buffer.from(String(key)))
+            : String(key),
         formatRedisReplyValue(entry),
       ]),
     );
@@ -753,6 +817,220 @@ function formatRedisReplyValue(value: unknown): unknown {
     );
   }
   return value;
+}
+
+// node-redis always decodes RESP3 map keys as UTF-8 strings, so bytes that
+// are not valid UTF-8 are lost. These commands key their top-level map by
+// user data (hash fields, stream key names): read their maps as flat lists
+// and label the keys like HSCAN and read_table do.
+const REDIS_USER_KEYED_MAP_COMMANDS = new Set([
+  "HGETALL",
+  "XREAD",
+  "XREADGROUP",
+]);
+
+function formatRedisUserKeyedMapReply(value: unknown): unknown {
+  const formatted = formatRedisReplyValue(value);
+  if (!Array.isArray(value) || value.length % 2 !== 0) return formatted;
+  const entries = (formatted as unknown[]).flatMap((entry, index) =>
+    index % 2 === 0
+      ? [[String(entry), (formatted as unknown[])[index + 1]] as const]
+      : [],
+  );
+  const record = Object.fromEntries(entries);
+  // Labels name distinct bytes (see formatRedisBlobString); keep the flat
+  // list anyway rather than ever drop a field.
+  return Object.keys(record).length === entries.length ? record : formatted;
+}
+
+/** One statement's reply as MCP returns it: rows, not one JSON cell. */
+export interface RedisStatementReply {
+  set: DriverQueryResultSet;
+  /**
+   * SCAN, SSCAN, HSCAN or ZSCAN: the cursor its reply returned and the
+   * columns of the set that hold names (key, member, field).
+   */
+  scan?: {
+    command: string;
+    cursor: string;
+    nameColumns: number[];
+    /**
+     * SSCAN, HSCAN or ZSCAN from cursor 0 that returned the whole collection
+     * with more elements than its COUNT (10 when not given): Redis ignores
+     * COUNT for a collection in a compact encoding, so a smaller one does
+     * not shrink the page.
+     */
+    countIgnored?: { elements: number; count: number };
+  };
+}
+
+function redisScanCountIgnored(
+  command: readonly (string | Buffer)[],
+  cursor: string,
+  elements: number,
+): { elements: number; count: number } | undefined {
+  const name = String(command[0] ?? "").toUpperCase();
+  if (name === "SCAN" || String(command[2]) !== "0" || cursor !== "0") {
+    return undefined;
+  }
+  let count = 10;
+  for (let index = 3; index < command.length; index += 1) {
+    const option = String(command[index]).toUpperCase();
+    if (option === "COUNT") count = Number(String(command[index + 1]));
+    if (option === "MATCH" || option === "COUNT") index += 1;
+  }
+  return Number.isSafeInteger(count) && elements > count
+    ? { elements, count }
+    : undefined;
+}
+
+const REDIS_STATEMENT_REPLIES = Symbol("rapidb.redisStatementReplies");
+
+const REDIS_SCAN_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  SCAN: ["key"],
+  SSCAN: ["member"],
+  HSCAN: ["field", "value"],
+  ZSCAN: ["member", "score"],
+};
+
+function redisScanColumns(
+  command: readonly (string | Buffer)[],
+): readonly string[] | undefined {
+  const name = String(command[0] ?? "").toUpperCase();
+  if (!Object.hasOwn(REDIS_SCAN_COLUMNS, name)) return undefined;
+  if (name === "HSCAN") {
+    // HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]
+    for (let index = 3; index < command.length; index += 1) {
+      const option = String(command[index]).toUpperCase();
+      if (option === "NOVALUES") return ["field"];
+      if (option === "MATCH" || option === "COUNT") index += 1;
+    }
+  }
+  return REDIS_SCAN_COLUMNS[name];
+}
+
+function redisReplySet(
+  statement: number,
+  columns: readonly string[],
+  rows: readonly (readonly unknown[])[],
+): DriverQueryResultSet {
+  return {
+    id: `redis-statement-${statement}`,
+    columns: [...columns],
+    // A nested array or map stays one JSON cell, as in the Query Editor.
+    rows: rows.map((row) =>
+      Object.fromEntries(
+        row.map((cell, index) => [
+          colKey(index),
+          cell !== null && typeof cell === "object"
+            ? JSON.stringify(cell)
+            : cell,
+        ]),
+      ),
+    ),
+    rowCount: rows.length,
+  };
+}
+
+function redisStatementReply(
+  statement: number,
+  command: readonly (string | Buffer)[],
+  reply: unknown,
+): RedisStatementReply {
+  const scanColumns = redisScanColumns(command);
+  const [cursor, elements] = Array.isArray(reply) ? reply : [];
+  if (
+    scanColumns &&
+    Array.isArray(reply) &&
+    reply.length === 2 &&
+    typeof cursor === "string" &&
+    Array.isArray(elements) &&
+    elements.length % scanColumns.length === 0
+  ) {
+    const rows: unknown[][] = [];
+    for (let index = 0; index < elements.length; index += scanColumns.length) {
+      const row = elements.slice(index, index + scanColumns.length);
+      if (scanColumns[1] === "score")
+        row[1] = formatRedisSortedSetScore(row[1]);
+      rows.push(row);
+    }
+    const countIgnored = redisScanCountIgnored(command, cursor, rows.length);
+    return {
+      set: redisReplySet(statement, scanColumns, rows),
+      scan: {
+        command: String(command[0]).toUpperCase(),
+        cursor,
+        nameColumns: [0],
+        ...(countIgnored ? { countIgnored } : {}),
+      },
+    };
+  }
+  if (Array.isArray(reply)) {
+    return {
+      set: redisReplySet(
+        statement,
+        ["value"],
+        reply.map((element) => [element]),
+      ),
+    };
+  }
+  if (reply !== null && typeof reply === "object") {
+    const name = String(command[0]).toUpperCase();
+    return {
+      set: redisReplySet(
+        statement,
+        [name === "HGETALL" ? "field" : "key", "value"],
+        Object.entries(reply),
+      ),
+    };
+  }
+  return { set: redisReplySet(statement, ["result"], [[reply]]) };
+}
+
+/**
+ * Attaches each statement's reply as rows: one per element of an array
+ * reply, so that MCP cuts and counts elements, not a whole reply. Built
+ * only when asked for, and not enumerable: the Query Editor shows each
+ * reply as one JSON cell.
+ */
+export function withRedisStatementReplies<T extends QueryResult>(
+  result: T,
+  statements: readonly {
+    command: readonly (string | Buffer)[];
+    reply: unknown;
+  }[],
+): T {
+  let replies: RedisStatementReply[] | undefined;
+  Object.defineProperty(result, REDIS_STATEMENT_REPLIES, {
+    value: () =>
+      (replies ??= statements.map(({ command, reply }, index) =>
+        redisStatementReply(index + 1, command, reply),
+      )),
+    enumerable: false,
+  });
+  return result;
+}
+
+export function redisStatementRepliesOf(
+  result: QueryResult,
+): RedisStatementReply[] | undefined {
+  return (
+    result as { [REDIS_STATEMENT_REPLIES]?: () => RedisStatementReply[] }
+  )[REDIS_STATEMENT_REPLIES]?.();
+}
+
+// U+FFFD in a decoded map key usually means the key bytes were not UTF-8.
+function hasLossyRedisMapKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasLossyRedisMapKey);
+  if (!(value instanceof Map)) return false;
+  for (const [key, entry] of value) {
+    if (
+      (typeof key === "string" && key.includes("�")) ||
+      hasLossyRedisMapKey(entry)
+    )
+      return true;
+  }
+  return false;
 }
 
 function compareRedisValueTypes(left: string, right: string): number {
@@ -1193,22 +1471,356 @@ export function redisCommandMayWrite([command, subcommand]: readonly (
   );
 }
 
-function redisCompletedCommandsMayWrite(
-  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
-  skipped: readonly RedisClosedTransaction[],
-  end: number,
+/**
+ * What a command that ran did, as its reply shows: it changed data, it
+ * changed nothing, or the reply does not say. A command that can write is
+ * not proof of a change: DEL of a missing key removes nothing, and a SET may
+ * store the value the key already holds.
+ */
+type RedisWriteEffect = "changed" | "none" | "possible";
+
+function redisReplyInteger(reply: unknown): number | undefined {
+  if (typeof reply === "number" && Number.isInteger(reply)) return reply;
+  if (typeof reply === "bigint") return Number(reply);
+  const text = Buffer.isBuffer(reply) ? reply.toString() : reply;
+  return typeof text === "string" && /^-?\d+$/.test(text)
+    ? Number(text)
+    : undefined;
+}
+
+function redisNonZeroArgument(value: string | Buffer | undefined): boolean {
+  const number = Number(String(value ?? ""));
+  return Number.isFinite(number) && number !== 0;
+}
+
+function redisSameBytes(
+  left: unknown,
+  right: string | Buffer | undefined,
 ): boolean {
-  let span = 0;
-  for (let index = 0; index < end; index++) {
-    const transaction = skipped[span];
-    if (transaction && index === transaction.multiIndex) {
-      index = transaction.closeIndex;
-      span++;
-    } else if (redisCommandMayWrite(commands[index])) {
-      return true;
+  const bytes = (value: unknown) =>
+    Buffer.isBuffer(value)
+      ? value
+      : typeof value === "string"
+        ? Buffer.from(value)
+        : undefined;
+  const a = bytes(left);
+  const b = bytes(right);
+  return a !== undefined && b !== undefined && a.equals(b);
+}
+
+// The options between a key and the first score of ZADD or longitude of
+// GEOADD (NX, XX, GT, LT, CH, INCR); a member named like one comes after a
+// number, so it is not read as one.
+function redisLeadingOptions(
+  parts: ReadonlyArray<string | Buffer>,
+): Set<string> {
+  const options = new Set<string>();
+  for (const part of parts.slice(2)) {
+    const name = String(part).toUpperCase();
+    if (!["NX", "XX", "GT", "LT", "CH", "INCR"].includes(name)) break;
+    options.add(name);
+  }
+  return options;
+}
+
+// Integer replies that count what the command changed: 0 means nothing.
+const REDIS_EXACT_COUNT_REPLIES = new Set([
+  "COPY",
+  "DEL",
+  "HDEL",
+  "HSETNX",
+  "LINSERT",
+  "LPUSHX",
+  "LREM",
+  "MOVE",
+  "MSETNX",
+  "PERSIST",
+  "PFADD",
+  "RENAMENX",
+  "RPUSHX",
+  "SADD",
+  "SETNX",
+  "SREM",
+  "UNLINK",
+  "XACK",
+  "XDEL",
+  "XTRIM",
+  "ZREM",
+  "ZREMRANGEBYLEX",
+  "ZREMRANGEBYRANK",
+  "ZREMRANGEBYSCORE",
+]);
+// Replies that are nil (or an empty array) when there was nothing to take.
+const REDIS_POP_REPLIES = new Set([
+  "GETDEL",
+  "LMPOP",
+  "LPOP",
+  "RPOP",
+  "SPOP",
+  "ZMPOP",
+  "ZPOPMAX",
+  "ZPOPMIN",
+]);
+// The argument a command adds to an integer: a non-zero one changes it (an
+// overflow is an error). Adding to a float (INCRBYFLOAT, HINCRBYFLOAT,
+// ZINCRBY) can round to the same value, or leave an infinity, so those only
+// possibly wrote.
+const REDIS_INCREMENT_ARGUMENT: Readonly<Record<string, number>> = {
+  DECRBY: 2,
+  HINCRBY: 3,
+  INCRBY: 2,
+};
+
+// What a set expiry (EXPIRE, PEXPIREAT, HEXPIRE…, reply 1) proves it changed.
+// Redis stores the deadline without comparing it with the one the key or field
+// had, so re-applying a deadline changes nothing, unless NX (only where there
+// was none), GT or LT (strictly later or earlier) ruled that out. A time not
+// above 0 is never ahead of now: Redis deleted the key or field instead.
+function redisExpiryEffect(
+  parts: ReadonlyArray<string | Buffer>,
+): RedisWriteEffect {
+  const time = String(parts[2] ?? "");
+  if (/^-?\d+$/.test(time) && BigInt(time) <= 0n) return "changed";
+  const options = new Set<string>();
+  for (const part of parts.slice(3)) {
+    const name = String(part).toUpperCase();
+    if (name === "FIELDS") break;
+    options.add(name);
+  }
+  return ["NX", "GT", "LT"].some((option) => options.has(option))
+    ? "changed"
+    : "possible";
+}
+
+// The options of HSETEX and HGETEX, between the key and FIELDS (after which
+// come field names that may read like options), with the time that EX, PX,
+// EXAT or PXAT takes.
+function redisHashFieldOptions(parts: ReadonlyArray<string | Buffer>): {
+  options: Set<string>;
+  time?: string;
+} {
+  const options = new Set<string>();
+  let time: string | undefined;
+  for (let index = 2; index < parts.length; index++) {
+    const name = String(parts[index]).toUpperCase();
+    if (name === "FIELDS") break;
+    options.add(name);
+    if (["EX", "PX", "EXAT", "PXAT"].includes(name)) {
+      index++;
+      time = String(parts[index] ?? "");
     }
   }
-  return false;
+  return { options, ...(time !== undefined ? { time } : {}) };
+}
+
+function redisReplyEffect(
+  parts: ReadonlyArray<string | Buffer>,
+  reply: unknown,
+): RedisWriteEffect {
+  if (!redisCommandMayWrite(parts)) return "none";
+  const name = String(parts[0] ?? "").toUpperCase();
+  const count = redisReplyInteger(reply);
+  const countEffect = (orZero: RedisWriteEffect): RedisWriteEffect =>
+    count === undefined ? "possible" : count > 0 ? "changed" : orZero;
+  if (REDIS_EXACT_COUNT_REPLIES.has(name)) return countEffect("none");
+  if (REDIS_POP_REPLIES.has(name))
+    return reply === null || (Array.isArray(reply) && reply.length === 0)
+      ? "none"
+      : "changed";
+  if (name in REDIS_INCREMENT_ARGUMENT)
+    return redisNonZeroArgument(parts[REDIS_INCREMENT_ARGUMENT[name]])
+      ? "changed"
+      : "possible";
+  switch (name) {
+    case "INCR":
+    case "DECR":
+    case "LPUSH":
+    case "RPUSH":
+      return "changed";
+    case "XADD":
+      return reply === null ? "none" : "changed";
+    // A count of new fields or members: 0 can still have updated some.
+    case "HSET":
+      return countEffect("possible");
+    case "ZADD":
+    case "GEOADD": {
+      const options = redisLeadingOptions(parts);
+      if (options.has("INCR")) return reply === null ? "none" : "possible";
+      return countEffect(options.has("CH") ? "none" : "possible");
+    }
+    // 1 when it set every field, also to the value and deadline a field
+    // already had (KEEPTTL, or the same values): only with FNX, where none
+    // of them existed, does it prove a change. 0: FNX or FXX was not met.
+    case "HSETEX":
+      return count === undefined
+        ? "possible"
+        : count === 0
+          ? "none"
+          : redisHashFieldOptions(parts).options.has("FNX")
+            ? "changed"
+            : "possible";
+    // The values of the fields, nil for a missing one. Without EX, PX, EXAT,
+    // PXAT or PERSIST it only reads; with one it sets (or removes) the
+    // deadline of the fields it found, which may be the one they had. A
+    // time not above 0 deletes them.
+    case "HGETEX": {
+      const { options, time } = redisHashFieldOptions(parts);
+      if (
+        !["EX", "PX", "EXAT", "PXAT", "PERSIST"].some((option) =>
+          options.has(option),
+        )
+      )
+        return "none";
+      if (!Array.isArray(reply)) return "possible";
+      if (reply.every((value) => value === null)) return "none";
+      return time !== undefined && /^-?\d+$/.test(time) && BigInt(time) <= 0n
+        ? "changed"
+        : "possible";
+    }
+    case "HGETDEL":
+      return Array.isArray(reply)
+        ? reply.some((value) => value !== null)
+          ? "changed"
+          : "none"
+        : "possible";
+    case "EXPIRE":
+    case "EXPIREAT":
+    case "PEXPIRE":
+    case "PEXPIREAT":
+      return count === undefined
+        ? "possible"
+        : count === 0
+          ? "none"
+          : redisExpiryEffect(parts);
+    // One code per field: 2 when it deleted the field, 1 when it set an
+    // expiry (or HPERSIST removed one).
+    case "HEXPIRE":
+    case "HEXPIREAT":
+    case "HPEXPIRE":
+    case "HPEXPIREAT":
+    case "HPERSIST": {
+      if (!Array.isArray(reply)) return "possible";
+      const codes = reply.map(redisReplyInteger);
+      if (codes.includes(2)) return "changed";
+      if (codes.includes(1))
+        return name === "HPERSIST" ? "changed" : redisExpiryEffect(parts);
+      return codes.every((code) => code !== undefined) ? "none" : "possible";
+    }
+    case "RPOPLPUSH":
+    case "BRPOPLPUSH":
+    case "LMOVE":
+    case "BLMOVE":
+    case "SMOVE":
+      // A list move replies with the moved element (which may read "0") or
+      // nil; SMOVE replies 1 or 0. Within one key a move can leave it as it
+      // was.
+      if (reply === null || (name === "SMOVE" && count === 0)) return "none";
+      return redisSameBytes(parts[1], parts[2]) ? "possible" : "changed";
+    case "RENAME":
+      return redisSameBytes(parts[1], parts[2]) ? "possible" : "changed";
+    case "APPEND":
+      return String(parts[2] ?? "").length > 0 ? "changed" : "possible";
+    case "SETBIT":
+      return count === undefined
+        ? "possible"
+        : String(count) === String(parts[3] ?? "")
+          ? "possible"
+          : "changed";
+    case "SETEX":
+    case "PSETEX":
+      // A new expiry from now.
+      return "changed";
+    case "GETSET":
+      return reply === null || !redisSameBytes(reply, parts[2])
+        ? "changed"
+        : "possible";
+    case "SET": {
+      const options = new Set(
+        parts.slice(3).map((part) => String(part).toUpperCase()),
+      );
+      if (options.has("GET")) {
+        // nil: there was no value, so the key was set, unless XX needed one.
+        if (reply === null) return options.has("XX") ? "none" : "changed";
+        // A value: with NX the key existed and was left alone.
+        if (options.has("NX")) return "none";
+        if (!redisSameBytes(reply, parts[2])) return "changed";
+      } else if (reply === null) {
+        // NX or XX was not met.
+        return "none";
+      } else if (options.has("NX")) {
+        // OK: the key did not exist and was created.
+        return "changed";
+      }
+      return options.has("EX") || options.has("PX") ? "changed" : "possible";
+    }
+    default:
+      // Overwrites that may store what is there (MSET, LSET, HMSET, …),
+      // scripts, functions and module commands.
+      return "possible";
+  }
+}
+
+/**
+ * What the commands before `end` did, by their replies. A transaction that
+ * ran nothing is skipped; the commands of one whose EXEC ran are read from
+ * the EXEC reply (their own reply was QUEUED).
+ */
+function redisCompletedEffects(
+  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  replies: readonly unknown[],
+  closedTransactions: readonly RedisClosedTransaction[],
+  end: number,
+): { changed: boolean; possible: boolean } {
+  const effects = { changed: false, possible: false };
+  const add = (effect: RedisWriteEffect) => {
+    if (effect === "changed") effects.changed = true;
+    else if (effect === "possible") effects.possible = true;
+  };
+  let span = 0;
+  for (let index = 0; index < end; index++) {
+    const transaction = closedTransactions[span];
+    if (transaction && index === transaction.multiIndex) {
+      span++;
+      if (
+        transaction.outcome === "applied" ||
+        transaction.outcome === "partial"
+      ) {
+        const execReply = replies[transaction.closeIndex];
+        for (let queued = index + 1; queued < transaction.closeIndex; queued++)
+          add(
+            Array.isArray(execReply) && queued - index - 1 < execReply.length
+              ? redisCompletedReplyEffect(
+                  commands[queued],
+                  execReply[queued - index - 1],
+                )
+              : redisCommandMayWrite(commands[queued])
+                ? "possible"
+                : "none",
+          );
+      }
+      index = transaction.closeIndex;
+    } else {
+      add(redisCompletedReplyEffect(commands[index], replies[index]));
+    }
+  }
+  return effects;
+}
+
+// The effect of a command whose reply came back, an error reply included.
+function redisCompletedReplyEffect(
+  parts: ReadonlyArray<string | Buffer>,
+  reply: unknown,
+): RedisWriteEffect {
+  if (reply instanceof ErrorReply) {
+    // Redis's own write commands write nothing before an error.
+    const name = String(parts[0] ?? "").toUpperCase();
+    return REDIS_ATOMIC_ON_ERROR.has(name) ||
+      REDIS_REFUSED_BEFORE_RUNNING.test(reply.message) ||
+      !redisCommandMayWrite(parts)
+      ? "none"
+      : "possible";
+  }
+  return redisReplyEffect(parts, reply);
 }
 
 // What a script's transactions did where the replies say more than that it
@@ -1217,6 +1829,7 @@ function redisCompletedCommandsMayWrite(
 // its end.
 function describeRedisWriteReport(
   commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  replies: readonly unknown[],
   closedTransactions: readonly RedisClosedTransaction[],
 ): QueryWriteReport | undefined {
   const notApplied = closedTransactions.filter(
@@ -1226,42 +1839,47 @@ function describeRedisWriteReport(
     ({ outcome }) => outcome === "partial",
   );
   if (notApplied.length === 0 && !partial) return undefined;
-  // A command that can write and ran outside the transactions that ran
-  // nothing, applied transactions included.
-  const wroteOutside = redisCompletedCommandsMayWrite(
+  // What the commands that ran did, those of applied transactions included.
+  const { changed, possible } = redisCompletedEffects(
     commands,
-    notApplied,
+    replies,
+    closedTransactions,
     commands.length,
   );
   const described = closedTransactions
     .filter(({ outcome }) => outcome !== "applied")
     .flatMap((transaction) => describeClosedTransaction(transaction) ?? []);
   return {
-    status: partial || wroteOutside ? "partial" : "failed",
+    status: changed ? "partial" : possible ? "unknown" : "failed",
     summary: `${capitalize(described.join("; "))}.${
-      notApplied.length === 0
-        ? ""
-        : wroteOutside
-          ? " Commands outside those transactions ran and may have written."
-          : " No command outside those transactions wrote anything."
-    }${partial ? " Redis does not roll back successful commands or writes a failing command made before returning its error." : ""}`,
+      partial
+        ? " Redis does not roll back successful commands or writes a failing command made before returning its error."
+        : ""
+    }${
+      changed
+        ? " Commands that ran changed data, as their replies show."
+        : possible
+          ? " Commands that ran may have written: their replies do not show whether they changed data."
+          : " No command that ran changed anything."
+    }`,
   };
 }
 
 function describeRedisRejectedCommand(
   commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  replies: readonly unknown[],
   closedTransactions: readonly RedisClosedTransaction[],
   index: number,
   multiIndex: number | undefined,
   error: ErrorReply,
 ): QueryWriteReport {
-  const earlierWrites = redisCompletedCommandsMayWrite(
+  const earlier = redisCompletedEffects(
     commands,
-    closedTransactions.filter(
-      ({ outcome }) => outcome !== "applied" && outcome !== "partial",
-    ),
+    replies,
+    closedTransactions,
     multiIndex ?? index,
   );
+  const earlierWrites = earlier.changed || earlier.possible;
   // A script/module can return an arbitrary error (including one that looks
   // like an arity or ACL error) after writing.
   const name = String(commands[index][0] ?? "").toUpperCase();
@@ -1273,11 +1891,23 @@ function describeRedisRejectedCommand(
     redisCommandMayWrite(commands[index]);
   const unfinished = multiIndex !== undefined;
   return {
-    status: earlierWrites || failingMayWrite ? "partial" : "failed",
+    // A change the replies show stays; a write they cannot rule out, by an
+    // earlier statement or the failing one, leaves the outcome unknown.
+    status: earlier.changed
+      ? "partial"
+      : earlierWrites || failingMayWrite
+        ? "unknown"
+        : "failed",
     summary: [
       `Redis statement ${index + 1} of ${commands.length} failed.`,
       ...(unfinished ? ["Nothing in the unfinished transaction ran."] : []),
-      ...(earlierWrites ? ["Earlier statements may have written."] : []),
+      ...(earlier.changed
+        ? ["Earlier statements changed data, as their replies show."]
+        : earlier.possible
+          ? [
+              "Earlier statements may have written: their replies do not show whether they changed data.",
+            ]
+          : []),
       ...(failingMayWrite
         ? [
             "The failing statement itself may have written before returning the error.",
@@ -1286,8 +1916,8 @@ function describeRedisRejectedCommand(
           ? []
           : [
               refusedBeforeRunning
-                ? "Nothing took effect: Redis refused the command before running it, and no earlier statement wrote."
-                : "Nothing took effect: the command wrote nothing before its error, and no earlier statement wrote.",
+                ? "Nothing took effect: Redis refused the command before running it, and no earlier statement changed anything."
+                : "Nothing took effect: the command wrote nothing before its error, and no earlier statement changed anything.",
             ]),
       ...(name === "EXEC" && error.message.startsWith("EXECABORT")
         ? ["Redis aborted EXEC without applying its queued commands."]
@@ -1296,6 +1926,47 @@ function describeRedisRejectedCommand(
         ? ["Later statements were not run."]
         : []),
     ].join(" "),
+  };
+}
+
+// A script stopped by a cancellation or a lost reply. A change an earlier
+// reply shows stays whatever became of the interrupted statement (its outcome
+// is unknown when `interrupted` was sent); without one there is no report and
+// the outcome is unknown.
+function describeRedisInterruptedScript(
+  commands: ReadonlyArray<ReadonlyArray<string | Buffer>>,
+  replies: readonly unknown[],
+  closedTransactions: readonly RedisClosedTransaction[],
+  index: number,
+  multiIndex: number | undefined,
+  interrupted: boolean,
+): QueryWriteReport | undefined {
+  const earlier = redisCompletedEffects(
+    commands,
+    replies,
+    closedTransactions,
+    multiIndex ?? index,
+  );
+  if (!earlier.changed) return undefined;
+  return {
+    status: "partial",
+    summary: [
+      interrupted
+        ? `The outcome of Redis statement ${index + 1} of ${commands.length} is unknown.`
+        : `The Redis script was cancelled before statement ${index + 1} of ${commands.length}.`,
+      ...(multiIndex !== undefined
+        ? [
+            `The transaction started by MULTI at statement ${multiIndex + 1} ${interrupted && String(commands[index][0] ?? "").toUpperCase() === "EXEC" ? "has an unknown outcome" : "did not run"}.`,
+          ]
+        : []),
+      "Earlier statements changed data, as their replies show.",
+      ...(index + 1 < commands.length || !interrupted
+        ? ["Later statements were not run."]
+        : []),
+    ].join(" "),
+    ...(interrupted
+      ? { statements: [{ statement: index + 1, status: "unknown" as const }] }
+      : {}),
   };
 }
 
@@ -1910,34 +2581,33 @@ export class RedisDriver implements IDBDriver {
     _schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
-    const rows = await this.readRows(
-      await this.getDatabaseClient(database),
-      table,
-      200,
+    const sampled = await this.describeSampledColumns(database, table);
+    const columns: ColumnMeta[] & { omittedBinaryKeys?: boolean } = sampled.map(
+      (column) => ({
+        name: column.name,
+        type: column.nativeType,
+        nullable: column.nullable,
+        defaultValue: undefined,
+        ...(column.isReadOnly ? { isReadOnly: true } : {}),
+        isPrimaryKey: column.isPrimaryKey,
+        primaryKeyOrdinal: column.primaryKeyOrdinal,
+        isForeignKey: false,
+      }),
     );
-    return this.inferRedisColumns(rows).map((column) => ({
-      name: column.name,
-      type: column.nativeType,
-      nullable: column.nullable,
-      defaultValue: undefined,
-      ...(column.isReadOnly ? { isReadOnly: true } : {}),
-      isPrimaryKey: column.isPrimaryKey,
-      primaryKeyOrdinal: column.primaryKeyOrdinal,
-      isForeignKey: false,
-    }));
+    if (sampled.omittedBinaryKeys) columns.omittedBinaryKeys = true;
+    return columns;
   }
 
+  /**
+   * Sampled from the keys whose names are valid UTF-8; `omittedBinaryKeys`
+   * says the sample left others out.
+   */
   async describeColumns(
     database: string,
     _schema: string,
     table: string,
-  ): Promise<ColumnTypeMeta[]> {
-    const rows = await this.readRows(
-      await this.getDatabaseClient(database),
-      table,
-      200,
-    );
-    return this.inferRedisColumns(rows);
+  ): Promise<ColumnTypeMetaList> {
+    return this.describeSampledColumns(database, table);
   }
 
   // Only the value column's category and type label come from the sample.
@@ -2001,6 +2671,8 @@ export class RedisDriver implements IDBDriver {
           }
           return false;
         },
+        // A sample for the column metadata: the page read reports them.
+        () => undefined,
       );
     }
     const rows = this.rowsStillMatching(
@@ -2108,6 +2780,8 @@ export class RedisDriver implements IDBDriver {
     const startedAt = Date.now();
     const commands = statements.map(tokenizeRedisCommand);
     const results: unknown[] = [];
+    // The replies as received, for what a write report can tell from them.
+    const rawReplies: unknown[] = [];
     const abort = new AbortController();
     const externalSignal = signal ?? options?.signal;
     const querySignal = externalSignal
@@ -2158,6 +2832,7 @@ export class RedisDriver implements IDBDriver {
       let rejectedWriteReport: QueryWriteReport | undefined;
       let rejectedError: ErrorReply | undefined;
       let multiIndex: number | undefined;
+      let lossyMapKeys = false;
       const closedTransactions: RedisClosedTransaction[] = [];
       for (const [index, parts] of commands.entries()) {
         const statement = `statement ${index + 1} of ${commands.length}`;
@@ -2182,8 +2857,17 @@ export class RedisDriver implements IDBDriver {
         } catch (error) {
           if (results.length === 0) throw error;
           partialError = `Redis script was cancelled before ${statement}. ${progress("notRun")}`;
+          rejectedWriteReport = describeRedisInterruptedScript(
+            commands,
+            rawReplies,
+            closedTransactions,
+            index,
+            multiIndex,
+            false,
+          );
           break;
         }
+        const userKeyedMap = REDIS_USER_KEYED_MAP_COMMANDS.has(commandName);
         let result: unknown;
         try {
           dispatched = true;
@@ -2202,7 +2886,7 @@ export class RedisDriver implements IDBDriver {
                   // node-redis supports String, but not BigInt, for RESP NUMBER.
                   [RESP_TYPES.NUMBER]: String,
                   [RESP_TYPES.BIG_NUMBER]: String,
-                  [RESP_TYPES.MAP]: Map,
+                  [RESP_TYPES.MAP]: userKeyedMap ? Array : Map,
                 },
               },
             ),
@@ -2219,6 +2903,7 @@ export class RedisDriver implements IDBDriver {
             rejectedError = error;
             rejectedWriteReport = describeRedisRejectedCommand(
               commands,
+              rawReplies,
               closedTransactions,
               index,
               multiIndex,
@@ -2239,10 +2924,24 @@ export class RedisDriver implements IDBDriver {
                 ? "was cancelled"
                 : `failed: ${stripTrailingPeriod(error instanceof Error ? error.message : String(error))}`;
             partialError = `Redis ${statement} ${failure}. ${progress("unknown")}`;
+            rejectedWriteReport = describeRedisInterruptedScript(
+              commands,
+              rawReplies,
+              closedTransactions,
+              index,
+              multiIndex,
+              true,
+            );
           }
           break;
         }
-        results.push(formatRedisReplyValue(result));
+        lossyMapKeys ||= hasLossyRedisMapKey(result);
+        rawReplies.push(result);
+        results.push(
+          userKeyedMap
+            ? formatRedisUserKeyedMapReply(result)
+            : formatRedisReplyValue(result),
+        );
         if (closesTransaction && multiIndex !== undefined) {
           closedTransactions.push({
             multiIndex,
@@ -2291,14 +2990,22 @@ export class RedisDriver implements IDBDriver {
       const columns = Object.keys(row);
       // If execution stopped early, partialError already includes the
       // completed transaction outcomes. Otherwise all replies are available.
-      const warnings = partialError
-        ? []
-        : closedTransactions.flatMap(
-            (transaction) => describeRedisTransactionWarning(transaction) ?? [],
-          );
+      const warnings = [
+        ...(partialError
+          ? []
+          : closedTransactions.flatMap(
+              (transaction) =>
+                describeRedisTransactionWarning(transaction) ?? [],
+            )),
+        ...(lossyMapKeys
+          ? [
+              "A map reply has field names that are not valid UTF-8; they are shown with U+FFFD replacement characters and do not match the stored bytes. Run HGETALL or HSCAN as its own statement to see them as RedisBinary(0x...).",
+            ]
+          : []),
+      ];
       const writeReport = partialError
         ? rejectedWriteReport
-        : describeRedisWriteReport(commands, closedTransactions);
+        : describeRedisWriteReport(commands, rawReplies, closedTransactions);
       const queryResult: QueryResult = {
         columns,
         columnMeta: [
@@ -2329,6 +3036,14 @@ export class RedisDriver implements IDBDriver {
         ...(warnings.length > 0 ? { warnings } : {}),
         ...(writeReport ? { writeReport } : {}),
       };
+      // The replies of the commands that completed: a script that stopped
+      // part-way keeps those before the failure, never the error reply.
+      withRedisStatementReplies(
+        queryResult,
+        results
+          .slice(0, rawReplies.length)
+          .map((reply, index) => ({ command: commands[index], reply })),
+      );
       return withReportedQueryError(queryResult, rejectedError);
     } catch (error) {
       throw dispatched ? error : markQueryNotSent(error);
@@ -2389,6 +3104,7 @@ export class RedisDriver implements IDBDriver {
         rows: plan.rows,
         ...observations(plan.rows),
         totalCount: request.skipCount ? 0 : plan.totalCount,
+        ...(plan.omittedBinaryKeys ? { omittedBinaryKeys: true } : {}),
         executionTimeMs: Math.round(performance.now() - startTime),
       };
     }
@@ -2405,6 +3121,7 @@ export class RedisDriver implements IDBDriver {
       totalCount: request.skipCount
         ? 0
         : plan.totalCount - (read.length - rows.length),
+      ...(plan.omittedBinaryKeys ? { omittedBinaryKeys: true } : {}),
       executionTimeMs: Math.round(performance.now() - startTime),
     };
   }
@@ -2527,12 +3244,14 @@ export class RedisDriver implements IDBDriver {
     request: DriverTablePageRequest,
     deleteReadScope?: RedisDeleteReadScope,
   ): Promise<
-    | { client: RedisClient; keys: string[]; totalCount: number }
-    | {
-        columns: ColumnTypeMeta[];
-        rows: Record<string, unknown>[];
-        totalCount: number;
-      }
+    (
+      | { client: RedisClient; keys: string[]; totalCount: number }
+      | {
+          columns: ColumnTypeMeta[];
+          rows: Record<string, unknown>[];
+          totalCount: number;
+        }
+    ) & { omittedBinaryKeys?: boolean }
   > {
     throwIfQueryCancelled(request);
     assertRedisValueRangeOperands(
@@ -2548,6 +3267,16 @@ export class RedisDriver implements IDBDriver {
     const client = request.signal
       ? baseClient.withAbortSignal(request.signal)
       : baseClient;
+    // A read without row identities (MCP) is never edited: it leaves out
+    // keys whose names are not valid UTF-8 and says so. The Table Viewer
+    // refuses the keyspace instead.
+    let omittedBinaryKeys = false;
+    const onBinaryKey = request.omitRowIdentity
+      ? () => {
+          omittedBinaryKeys = true;
+        }
+      : undefined;
+    const omitted = () => (omittedBinaryKeys ? { omittedBinaryKeys } : {});
     if (this.canUseKeyOnlyPaging(request)) {
       const offset = Math.max(0, (request.page - 1) * request.pageSize);
       const keys = (
@@ -2557,6 +3286,8 @@ export class RedisDriver implements IDBDriver {
           REDIS_READ_BUDGET.maxScanKeys,
           "paging",
           request,
+          undefined,
+          onBinaryKey,
         )
       ).sort(compareRedisKeys);
       if (request.sort?.direction === "desc") keys.reverse();
@@ -2564,6 +3295,7 @@ export class RedisDriver implements IDBDriver {
         client,
         keys: keys.slice(offset, offset + request.pageSize),
         totalCount: keys.length,
+        ...omitted(),
       };
     }
 
@@ -2585,6 +3317,8 @@ export class RedisDriver implements IDBDriver {
           boundedReadLimit,
           "filtering",
           request,
+          undefined,
+          onBinaryKey,
         ))
       ).sort(compareRedisKeys);
       // A key that expired or was deleted after SCAN or that was never there.
@@ -2611,6 +3345,7 @@ export class RedisDriver implements IDBDriver {
           String(row.key),
         ),
         totalCount: sorted.length,
+        ...omitted(),
       };
     }
     // eq or in on key names the only keys a row can have: their values
@@ -2623,6 +3358,8 @@ export class RedisDriver implements IDBDriver {
         boundedReadLimit,
         "filtering",
         request,
+        undefined,
+        onBinaryKey,
       ))
     ).sort(compareRedisKeys);
     const rows = this.rowsStillMatching(
@@ -2671,6 +3408,7 @@ export class RedisDriver implements IDBDriver {
       columns,
       rows: paged.map((row) => displayToOriginal.get(row) ?? row),
       totalCount: sorted.length,
+      ...omitted(),
     };
   }
 
@@ -3056,6 +3794,23 @@ export class RedisDriver implements IDBDriver {
     return this.resolveDeleteKeys(
       data.primaryKeyValuesList ?? (data.primaryKeys ? [data.primaryKeys] : []),
     ).map((key) => formatRedisPreviewCommand("DEL", [key]));
+  }
+
+  // The value of a table row with run_query's reversible labels, where it
+  // differs from the grid's (see RedisLoadedValue.labelled).
+  private readonly tableRowLabelledValues = new WeakMap<
+    Record<string, unknown>,
+    string
+  >();
+
+  /**
+   * The value of a row of readTablePage as MCP returns it: with run_query's
+   * reversible labels, so that text of the form RedisBinary(0x…) does not
+   * look like the bytes it names. Undefined where the row's value already
+   * is that (the grid keeps its own representation for its edits).
+   */
+  tableRowLabelledValue(row: Record<string, unknown>): string | undefined {
+    return this.tableRowLabelledValues.get(row);
   }
 
   private readonly observedDeleteRows = new WeakMap<
@@ -3461,29 +4216,51 @@ export class RedisDriver implements IDBDriver {
     }
   }
 
-  private async readRows(
+  /** A sample of the table's rows; keys that are not valid UTF-8 are left out. */
+  private async readSampleRows(
     client: RedisClient,
     table: string,
     maxRows: number,
-    failOnTruncation: RedisKeyLimitPurpose | false = false,
-    context?: QueryExecutionOptions,
-    deleteReadScope?: RedisDeleteReadScope,
-  ): Promise<RedisSampleRow[]> {
+  ): Promise<{ rows: RedisSampleRow[]; omittedBinaryKeys: boolean }> {
     const readLimit = Math.min(maxRows, REDIS_READ_BUDGET.maxValueReads);
+    let omittedBinaryKeys = false;
     const keys = (
       await this.scanTableKeys(
         client,
         table,
         readLimit,
-        failOnTruncation,
-        context,
+        false,
+        undefined,
+        undefined,
+        () => {
+          omittedBinaryKeys = true;
+        },
       )
     ).sort(compareRedisKeys);
-    return await this.readRowsForKeys(client, keys, context, {
-      deleteReadScope,
-    });
+    return {
+      rows: await this.readRowsForKeys(client, keys),
+      omittedBinaryKeys,
+    };
   }
 
+  private async describeSampledColumns(
+    database: string,
+    table: string,
+  ): Promise<ColumnTypeMetaList> {
+    const { rows, omittedBinaryKeys } = await this.readSampleRows(
+      await this.getDatabaseClient(database),
+      table,
+      200,
+    );
+    const columns: ColumnTypeMetaList = this.inferRedisColumns(rows);
+    if (omittedBinaryKeys) columns.omittedBinaryKeys = true;
+    return columns;
+  }
+
+  /**
+   * With `onBinaryKey`, keys whose names are not valid UTF-8 are left out
+   * and reported to it; without it, such a key fails the whole scan.
+   */
   private async scanTableKeys(
     client: RedisClient,
     table: string,
@@ -3491,6 +4268,7 @@ export class RedisDriver implements IDBDriver {
     failOnTruncation: RedisKeyLimitPurpose | false = false,
     context?: QueryExecutionOptions,
     stopAfterBatch?: (keys: readonly string[]) => Promise<boolean>,
+    onBinaryKey?: () => void,
   ): Promise<string[]> {
     return this.scanKeys(
       client,
@@ -3503,6 +4281,7 @@ export class RedisDriver implements IDBDriver {
           ? { matches: (bytes: Buffer) => !bytes.includes(0x3a) }
           : {}),
         stopAfterBatch,
+        ...(onBinaryKey ? { skipBinaryKeys: true, onBinaryKey } : {}),
       },
     );
   }
@@ -3634,6 +4413,7 @@ export class RedisDriver implements IDBDriver {
         try {
           const {
             value,
+            labelled,
             ttl: currentTtl,
             deleteState,
           } = await this.readBoundedRedisValue(
@@ -3648,6 +4428,10 @@ export class RedisDriver implements IDBDriver {
           throwIfQueryCancelled(context);
           const result = loadedRow(value, currentTtl);
           spentBytes += redisRowValueBytes(value);
+          if (labelled !== undefined) {
+            this.tableRowLabelledValues.set(result.row, labelled);
+            spentBytes += Buffer.byteLength(labelled);
+          }
           if (deleteState && deleteState.client === this.client) {
             const observation = { backend: "redis" } as const;
             this.observedDeleteRows.set(result.row, observation);
@@ -3764,10 +4548,14 @@ export class RedisDriver implements IDBDriver {
     if (type === "string") {
       if (!Buffer.isBuffer(rawValue) || rawValue.length > size)
         return undefined;
-      return { deleteState, ttl, value: redisStringValue(rawValue) };
+      return { deleteState, ttl, ...redisStringValue(rawValue) };
     }
-    const value = formatRedisCollection(type, rawValue);
-    return value === undefined ? undefined : { deleteState, ttl, value };
+    const formatted = formatRedisCollection(type, rawValue);
+    if (formatted === undefined) return undefined;
+    const { collided, ...loaded } = formatted;
+    // A value the grid cannot show carries no delete evidence, as when the
+    // paged read does not show it either.
+    return { ...(collided ? {} : { deleteState }), ttl, ...loaded };
   }
 
   // Reads a collection in pages without an atomic snapshot (a quicklist list
@@ -3980,10 +4768,12 @@ export class RedisDriver implements IDBDriver {
         } while (cursor !== "0");
       }
       if (type === "zset") sortRedisSortedSetPairs(collected);
-      const value = formatRedisCollection(type, collected);
-      return value === undefined
-        ? unavailable("bounded read denied or unsupported")
-        : { value };
+      const formatted = formatRedisCollection(type, collected);
+      if (formatted === undefined) {
+        return unavailable("bounded read denied or unsupported");
+      }
+      const { collided: _collided, ...loaded } = formatted;
+      return loaded;
     } catch (error) {
       if (!(error instanceof ErrorReply)) throw error;
       return error.message.startsWith("WRONGTYPE")
@@ -4043,7 +4833,7 @@ export class RedisDriver implements IDBDriver {
       ) {
         return changed;
       }
-      return { value: redisStringValue(bytes) };
+      return redisStringValue(bytes);
     } catch (error) {
       if (!(error instanceof ErrorReply)) throw error;
       return error.message.startsWith("WRONGTYPE") ? changed : unavailable;

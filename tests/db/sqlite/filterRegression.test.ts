@@ -248,11 +248,17 @@ describe.each([
       (item) => item.name === "event",
     );
     if (!column) throw new Error("Expected TIME column");
-    for (const value of ["12:30, 12:30+0200", "12:30, invalid"]) {
-      expect(() => driver.buildFilterCondition(column, "in", value, 1)).toThrow(
-        /valid time/,
-      );
-    }
+    expect(() =>
+      driver.buildFilterCondition(column, "in", "12:30, 12:30+0200", 1),
+    ).toThrow(/valid time/);
+    // A value that is not a time at all is compared with the stored text:
+    // a TIME column is never STRICT.
+    expect(
+      driver.buildFilterCondition(column, "in", "12:30, invalid", 1),
+    ).toEqual({
+      sql: '(COALESCE(RAPIDB_TIME_KEY("event"), RAPIDB_TIME_KEY(TIME("event"))) IN (RAPIDB_TIME_KEY(?)) OR "event" IN (?))',
+      params: ["12:30:00", "invalid"],
+    });
     expect(() => driver.buildFilterCondition(column, "in", ", ,", 1)).toThrow(
       /expects a filter value/,
     );
@@ -578,11 +584,13 @@ describe.each([
     expect(await ids("amount", "between", [".125", "42"])).toEqual([1, 2]);
   });
 
-  it("rejects invalid decimal input before executing a filter", async () => {
-    const { driver, page } = await setup(
+  it("compares decimal text that is not a number as stored text, and refuses it in ranges", async () => {
+    const { driver, page, ids } = await setup(
       mode,
-      "CREATE TABLE items (id INTEGER PRIMARY KEY, amount DECIMAL); INSERT INTO items VALUES (1, 1)",
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, amount DECIMAL); INSERT INTO items VALUES (1, 1), (2, 'NaN'), (3, '1 OR 1=1')",
     );
+    // NUMERIC affinity keeps such text as text: eq, neq and in compare it
+    // with what is stored, as on INTEGER and REAL columns.
     for (const value of [
       "NaN",
       "Infinity",
@@ -592,11 +600,17 @@ describe.each([
       "1 OR 1=1",
       "1); DROP TABLE items; --",
     ]) {
+      const stored = value === "NaN" ? [2] : value === "1 OR 1=1" ? [3] : [];
+      expect(await ids("amount", "eq", value), value).toEqual(stored);
+      expect(await ids("amount", "neq", value), value).toEqual(
+        [1, 2, 3].filter((id) => !stored.includes(id)),
+      );
+      expect(await ids("amount", "in", `1, ${value}`), value).toEqual([
+        1,
+        ...stored,
+      ]);
       for (const [operator, input] of [
-        ["eq", value],
-        ["neq", value],
         ["gt", value],
-        ["in", `1, ${value}`],
         ["between", ["1", value]],
       ] as [FilterOperator, string | [string, string]][]) {
         await expect(page("amount", operator, input)).rejects.toThrow(
@@ -606,7 +620,7 @@ describe.each([
     }
     expect(
       (await driver.query("SELECT count(*) FROM items")).rows[0].__col_0,
-    ).toBe(1);
+    ).toBe(3);
   });
 
   it.each([

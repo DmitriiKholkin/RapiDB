@@ -261,10 +261,17 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
       [{}, new Error("Connection interrupted")],
     );
     expect(commands).toEqual(["PutItemCommand", "PutItemCommand"]);
-    expectCounts(result, { rowCount: 0, affectedRows: 1 });
+    // The failing request's outcome, and so the total, is unknown; the
+    // completed requests' count is still shown as such.
+    expectCounts(result, {
+      rowCount: 0,
+      affectedRows: 1,
+      affectedRowsUnknown: true,
+    });
     expect(screen.getByRole("alert").textContent).toContain(
       "Its outcome is unknown and the remaining requests were not sent.",
     );
+    expect(screen.queryByText(/count unavailable/)).toBeNull();
     expect(
       screen.getByText(
         /0 rows returned · 1 row affected in completed requests/,
@@ -326,8 +333,12 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
       rowCount: 0,
       affectedRows: 3,
       affectedRowsKind: "processed-writes",
+      affectedRowsUnknown: true,
     });
-    expect(screen.getByText(/3 write requests processed/)).toBeTruthy();
+    // Only the completed requests' count is known: say so.
+    expect(
+      screen.getByText(/3 write requests processed in completed requests/),
+    ).toBeTruthy();
     const alert = screen.getByRole("alert").textContent;
     expect(alert).toContain("2 of 4 batch requests returned a response");
     expect(alert).toContain("did not process 1 write request");

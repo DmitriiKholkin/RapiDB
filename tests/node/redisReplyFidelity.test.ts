@@ -2,7 +2,10 @@ import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RedisDriver } from "../../src/extension/dbDrivers/redis";
+import {
+  RedisDriver,
+  redisStatementRepliesOf,
+} from "../../src/extension/dbDrivers/redis";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import { DriverUpdateRowsError } from "../../src/extension/dbDrivers/updateRowOutcomes";
@@ -410,6 +413,107 @@ describe("Redis query reply fidelity", () => {
       ["__proto__"]: "polluted",
       name: "ok",
     });
+  });
+
+  it("keeps non-UTF-8 hash field names lossless in HGETALL results", async () => {
+    server.replies.set(
+      "HGETALL",
+      Buffer.concat([
+        Buffer.from("%2\r\n"),
+        bulk(Buffer.from([0x66, 0xff])),
+        bulk(Buffer.from([0x76, 0xfe])),
+        bulk("name"),
+        bulk("ok"),
+      ]),
+    );
+    const result = await driver.query("HGETALL h:binary");
+    expect(result.warnings).toBeUndefined();
+    expect(JSON.parse(String(result.rows[0].__col_0))).toEqual({
+      "RedisBinary(0x66ff)": "RedisBinary(0x76fe)",
+      name: "ok",
+    });
+  });
+
+  // Text with the form of the label is shown as the label of its own bytes:
+  // RedisBinary(0x…) always names exactly the bytes stored.
+  const literalLabel = "RedisBinary(0x66ff)";
+  const literalLabelBytes = `RedisBinary(0x${Buffer.from(literalLabel).toString("hex")})`;
+
+  it("tells a binary HGETALL field from a literal one with the text of its label", async () => {
+    server.replies.set(
+      "HGETALL",
+      Buffer.concat([
+        Buffer.from("%2\r\n"),
+        bulk(Buffer.from([0x66, 0xff])),
+        bulk("binary"),
+        bulk(literalLabel),
+        bulk("literal"),
+      ]),
+    );
+    const result = await driver.query("HGETALL h:binary");
+    expect(JSON.parse(String(result.rows[0].__col_0))).toEqual({
+      "RedisBinary(0x66ff)": "binary",
+      [literalLabelBytes]: "literal",
+    });
+    expect(redisStatementRepliesOf(result)?.[0].set.rows).toEqual([
+      { __col_0: "RedisBinary(0x66ff)", __col_1: "binary" },
+      { __col_0: literalLabelBytes, __col_1: "literal" },
+    ]);
+  });
+
+  it("tells a binary SCAN key from a literal one with the text of its label", async () => {
+    server.replies.set(
+      "SCAN",
+      array([
+        bulk("0"),
+        array([
+          bulk(Buffer.from([0x66, 0xff])),
+          bulk(literalLabel),
+          bulk("RedisBinary(plain)"),
+        ]),
+      ]),
+    );
+    const result = await driver.query("SCAN 0");
+    expect(redisStatementRepliesOf(result)?.[0].set.rows).toEqual([
+      { __col_0: "RedisBinary(0x66ff)" },
+      { __col_0: literalLabelBytes },
+      // Not the form of a label: shown as it is.
+      { __col_0: "RedisBinary(plain)" },
+    ]);
+  });
+
+  it("keys XREAD stream maps by lossless key names", async () => {
+    server.replies.set(
+      "XREAD",
+      Buffer.concat([
+        Buffer.from("%1\r\n"),
+        bulk(Buffer.from([0x73, 0xff])),
+        array([array([bulk("1-0"), array([bulk("f"), bulk("v")])])]),
+      ]),
+    );
+    const result = await driver.query("XREAD STREAMS s 0");
+    expect(JSON.parse(String(result.rows[0].__col_0))).toEqual({
+      "RedisBinary(0x73ff)": [["1-0", ["f", "v"]]],
+    });
+  });
+
+  it("warns when a nested map reply has field names that are not valid UTF-8", async () => {
+    server.replies.set("HGETALL", "+QUEUED\r\n");
+    server.replies.set(
+      "EXEC",
+      array([
+        Buffer.concat([
+          Buffer.from("%1\r\n"),
+          bulk(Buffer.from([0x66, 0xff])),
+          bulk("v"),
+        ]),
+      ]),
+    );
+    const result = await driver.query("MULTI; HGETALL h:binary; EXEC");
+    expect(result.error).toBeUndefined();
+    expect(result.warnings).toEqual([
+      expect.stringContaining("not valid UTF-8"),
+    ]);
   });
 
   it("returns completed statements with the error when a later statement fails", async () => {

@@ -107,6 +107,7 @@ describe("MSSQL DDL generation", () => {
       if (sql.includes("INFORMATION_SCHEMA.TABLES")) {
         return { recordset: [{ TABLE_TYPE: "BASE TABLE" }] };
       }
+      if (sql.includes("AS idx_name")) return { recordset: [] };
       if (sql.includes("sys.columns")) {
         return {
           recordset: [

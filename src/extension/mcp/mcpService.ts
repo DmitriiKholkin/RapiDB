@@ -268,13 +268,18 @@ export class McpService {
         port: settings.port,
         getToken: () => this.token,
         createMcpServer: (request) =>
-          createRapiDbMcpServer(this.tools, this.version, {
-            // Read again before a confirmed write runs.
-            isCurrent: () =>
-              request.isStillAuthorized() &&
-              !this.disposed &&
-              vscode.workspace.isTrusted === true,
-          }),
+          createRapiDbMcpServer(
+            this.tools,
+            this.version,
+            {
+              // Read again before a confirmed write runs.
+              isCurrent: () =>
+                request.isStillAuthorized() &&
+                !this.disposed &&
+                vscode.workspace.isTrusted === true,
+            },
+            request.signal,
+          ),
         onError: (error) => logger.warn(`RapiDB MCP server: ${error.message}`),
       });
     } catch (error) {

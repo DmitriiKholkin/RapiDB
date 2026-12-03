@@ -246,6 +246,30 @@ describe("DynamoDBDriver metadata", () => {
     ]);
   });
 
+  it.each([
+    [true, "--deletion-protection-enabled"],
+    [false, "--no-deletion-protection-enabled"],
+  ])("writes deletion protection %s as an AWS CLI boolean flag", async (enabled, flag) => {
+    const driver = createDriver();
+    (
+      driver as unknown as { client: { send: ReturnType<typeof vi.fn> } }
+    ).client.send = vi.fn(async () => ({
+      Table: {
+        TableName: "users",
+        KeySchema: [{ AttributeName: "id", KeyType: "HASH" }],
+        AttributeDefinitions: [{ AttributeName: "id", AttributeType: "S" }],
+        DeletionProtectionEnabled: enabled,
+      },
+    }));
+
+    const ddl = await driver.getCreateTableDDL("us-east-1", "", "users");
+
+    const lines = ddl.split("\n");
+    expect(lines.at(-1)).toBe(`  ${flag}`);
+    expect(lines.at(-2)).toMatch(/ \\$/);
+    expect(ddl).not.toMatch(/\b(?:true|false)\b/);
+  });
+
   it("distinguishes partition and sort keys in described and paged columns", async () => {
     const driver = createDriver();
 

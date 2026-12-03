@@ -531,6 +531,28 @@ describe("getStructuredCellDraftValidationError", () => {
     });
   });
 
+  it("validates PostgreSQL array literals with the column's element delimiter", () => {
+    const box = {
+      category: "array",
+      nativeType: "box[]",
+      postgresArrayDelimiter: ";",
+    } as const;
+    expect(
+      getStructuredCellDraftValidationError(
+        "[0:1]={(2,2),(1,1);(4,4),(3,3)}",
+        box,
+      ),
+    ).toBeNull();
+    expect(
+      getStructuredCellDraftValidationError(
+        "[0:1]={(2,2),(1,1),(4,4),(3,3)}",
+        box,
+      ),
+    ).toBe(
+      "Enter a valid PostgreSQL array literal before applying this value.",
+    );
+  });
+
   it("blocks invalid JSON drafts while preserving valid raw JSON tokens", () => {
     const mongoObject = { category: "json", nativeType: "object" } as const;
 

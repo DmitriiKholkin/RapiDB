@@ -750,3 +750,80 @@ describe("MySQL bounded callback-free queries", () => {
     expect(driver.getCapabilities().boundedQueryResults).toBe(true);
   });
 });
+
+describe("MySQL checks after a write's error", () => {
+  const duplicate = () =>
+    Object.assign(new Error("Duplicate entry '1' for key 'PRIMARY'"), {
+      code: "ER_DUP_ENTRY",
+      errno: 1062,
+      sqlState: "23000",
+      fatal: false,
+    });
+  const sqlOf = (input: unknown) =>
+    typeof input === "string"
+      ? input
+      : String(Reflect.get(Object(input), "sql"));
+
+  it("leaves the outcome unknown, without waiting, when a catalog check hangs", async () => {
+    const { driver, connection } = harness((command) =>
+      command.emit("error", duplicate()),
+    );
+    connection.query.mockImplementation((input?: unknown) =>
+      sqlOf(input) === "DO 0"
+        ? Promise.resolve([{ serverStatus: 2 }, []])
+        : new Promise(() => undefined),
+    );
+    const started = Date.now();
+    const result = await driver.query("INSERT INTO t VALUES (1)", undefined, {
+      ownSession: true,
+      hardCap: 10,
+    });
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(result.writeReport?.status).toBe("unknown");
+    expect(connection.destroy).toHaveBeenCalled();
+  });
+
+  it("stops a hanging catalog check when the call is cancelled", async () => {
+    const { driver, connection } = harness((command) =>
+      command.emit("error", duplicate()),
+    );
+    const controller = new AbortController();
+    connection.query.mockImplementation((input?: unknown) => {
+      if (sqlOf(input) === "DO 0") {
+        return Promise.resolve([{ serverStatus: 2 }, []]);
+      }
+      queueMicrotask(() => controller.abort());
+      return new Promise(() => undefined);
+    });
+    const started = Date.now();
+    await expect(
+      driver.query("INSERT INTO t VALUES (1)", undefined, {
+        ownSession: true,
+        hardCap: 10,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(/cancelled/);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it("skips the catalog check for an error raised before the statement ran", async () => {
+    const { driver, connection } = harness((command) =>
+      command.emit(
+        "error",
+        Object.assign(new Error("Table 't' doesn't exist"), {
+          code: "ER_NO_SUCH_TABLE",
+          errno: 1146,
+          sqlState: "42S02",
+          fatal: false,
+        }),
+      ),
+    );
+    await expect(
+      driver.query("INSERT INTO t VALUES (1)", undefined, {
+        ownSession: true,
+        hardCap: 10,
+      }),
+    ).rejects.toThrow(/doesn't exist/);
+    expect(connection.query).not.toHaveBeenCalled();
+  });
+});

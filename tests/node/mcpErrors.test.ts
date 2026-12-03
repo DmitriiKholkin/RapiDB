@@ -5,6 +5,7 @@ import { DatabaseError } from "pg";
 import { ErrorReply } from "redis";
 import { describe, expect, it } from "vitest";
 import { markQueryNotSent } from "../../src/extension/dbDrivers/queryErrorOutcome";
+import { markRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import {
   boundErrorText,
   describeDatabaseReportedError,
@@ -260,12 +261,67 @@ describe("describeDatabaseReportedError", () => {
   });
 
   it("returns RapiDB's own answer about a request it never sent", () => {
-    const refused = markQueryNotSent(new Error("Invalid JSON in request"));
+    const refused = markQueryNotSent(
+      markRequestRefusal(new Error("Invalid JSON in request")),
+    );
 
     expect(describeDatabaseReportedError(refused)).toEqual({
       message: "Invalid JSON in request",
       code: "no code",
     });
+  });
+
+  // A connection that could not be opened, or was lost before the request
+  // was sent, is "not sent" too: its outcome is known, its text is not the
+  // request's (it names hosts and ports).
+  it.each([
+    [
+      "a SQL Server connect timeout",
+      Object.assign(
+        new Error("Failed to connect to localhost:1433 in 15000ms"),
+        {
+          name: "ConnectionError",
+          code: "ETIMEOUT",
+        },
+      ),
+    ],
+    [
+      "a SQL Server connection loss",
+      Object.assign(new Error("Connection lost - socket hang up"), {
+        name: "ConnectionError",
+        code: "ESOCKET",
+      }),
+    ],
+    ["a plain error", new Error("Connection lost - read ECONNRESET")],
+    [
+      "a PostgreSQL login refusal",
+      pg('password authentication failed for user "app"', "28P01", "FATAL"),
+    ],
+    [
+      "a MySQL login refusal",
+      Object.assign(new Error("Access denied for user 'app'@'10.0.0.2'"), {
+        errno: 1045,
+        sqlState: "28000",
+        code: "ER_ACCESS_DENIED_ERROR",
+      }),
+    ],
+  ])("hides %s that left the request unsent", (_label, error) => {
+    expect(describeDatabaseReportedError(markQueryNotSent(error))).toBe(
+      undefined,
+    );
+  });
+
+  it("judges a database error raised before the request was sent by its class", () => {
+    expect(
+      describeDatabaseReportedError(
+        markQueryNotSent(pg('database "nope" does not exist', "3D000")),
+      ),
+    ).toBe(undefined);
+    expect(
+      describeDatabaseReportedError(
+        markQueryNotSent(pg('relation "t" does not exist', "42P01")),
+      )?.message,
+    ).toBe('relation "t" does not exist');
   });
 
   it.each([

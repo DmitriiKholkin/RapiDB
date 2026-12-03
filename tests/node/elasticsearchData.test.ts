@@ -1,6 +1,11 @@
+import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
-import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
+import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
+import {
+  type ColumnTypeMeta,
+  statementResultSetsOf,
+} from "../../src/extension/dbDrivers/types";
 import { formatQueryResult } from "../../src/extension/utils/queryResultFormatting";
 import { ELASTICSEARCH_READ_BUDGET } from "../../src/shared/safetyContracts";
 import {
@@ -23,6 +28,28 @@ const elasticDatetimeColumn: ColumnTypeMeta = {
   filterOperators: ["eq", "like", "is_null", "is_not_null"],
   valueSemantics: "plain",
 };
+
+// A rejection the server reported for one document: nothing of it applied.
+function rejectedUpdate() {
+  return new errors.ResponseError({
+    body: { error: { type: "document_missing_exception", reason: "missing" } },
+    statusCode: 404,
+    headers: {},
+    warnings: null,
+    meta: {
+      context: null,
+      name: "elasticsearch-js",
+      request: {
+        params: { method: "POST", path: "/notes/_update/missing" },
+        options: {},
+        id: 1,
+      },
+      connection: null,
+      attempts: 0,
+      aborted: false,
+    },
+  } as never);
+}
 
 function createDriver() {
   const driver = new ElasticsearchDriver({
@@ -383,6 +410,208 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     ]);
   });
 
+  it("returns each hit's sort values for search_after paging", async () => {
+    const { driver, search } = createDriver();
+    search.mockResolvedValue({
+      hits: {
+        total: { value: 2, relation: "eq" },
+        hits: [
+          { _id: "a", _source: {}, sort: ["SKU-00001", "9007199254740993"] },
+          { _id: "b", _source: {}, sort: ["SKU-00002", 7] },
+        ],
+      },
+    });
+
+    const result = await driver.query(
+      'POST /products/_search\n{"size":2,"sort":[{"sku":"asc"},{"n":"asc"}],"_source":false}',
+    );
+
+    expect(result.columns).toEqual(["_id", "_source", "sort"]);
+    expect(result.rows).toEqual([
+      {
+        __col_0: "a",
+        __col_1: "{}",
+        __col_2: '["SKU-00001","9007199254740993"]',
+      },
+      { __col_0: "b", __col_1: "{}", __col_2: '["SKU-00002",7]' },
+    ]);
+  });
+
+  it("reports the point-in-time id a PIT search returns", async () => {
+    const { driver, search } = createDriver();
+    search.mockResolvedValue({
+      pit_id: "next-pit",
+      hits: {
+        total: { value: 1, relation: "eq" },
+        hits: [{ _index: "products", _id: "a", _source: {}, sort: [1, 5] }],
+      },
+    });
+
+    const result = await driver.query(
+      'POST /_search\n{"size":1,"pit":{"id":"old-pit","keep_alive":"1m"},"sort":["_shard_doc"]}',
+    );
+
+    expect(result.responseMetadata).toEqual([
+      { hits: { total: { value: 1, relation: "eq" } }, pit_id: "next-pit" },
+    ]);
+    expect(result.columns).toEqual(["_id", "_index", "_source", "sort"]);
+  });
+
+  it.each([
+    "POST /products/_search?filter_path=aggregations.total\n{}",
+    "GET /products/_doc/a?filter_path=_source",
+    "GET /products/_mapping?filter_path=*.mappings",
+    'PUT /products/_doc/a?filter_path=_id\n{"n":1}',
+    "POST /products/_search?scroll=1m\n{}",
+  ])("refuses response-shaping or scroll parameters it cannot follow: %s", async (query) => {
+    const { driver, search, get, getMapping, index } = createDriver();
+
+    await expect(driver.query(query)).rejects.toThrow(
+      /does not support the (filter_path|scroll) query parameter/,
+    );
+    for (const call of [search, get, getMapping, index]) {
+      expect(call).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    "GET /products/_search?format=yaml",
+    "POST /products/_search?format=cbor\n{}",
+    "POST /_search?format=smile\n{}",
+    "GET /products/_doc/a?format=yaml",
+    "GET /products/_mapping?format=yaml",
+    'POST /products/_update/a?format=yaml\n{"doc":{"n":1}}',
+    'PUT /products/_doc/a?format=yaml\n{"n":1}',
+  ])("refuses a reply format other than JSON before sending: %s", async (query) => {
+    const { driver, search, get, getMapping, index, update } = createDriver();
+
+    await expect(driver.query(query)).rejects.toThrow(
+      /RapiDB reads Elasticsearch replies as JSON only: send the request without the format parameter \(or with format=json\)\./,
+    );
+    for (const call of [search, get, getMapping, index, update]) {
+      expect(call).not.toHaveBeenCalled();
+    }
+  });
+
+  it("accepts format=json", async () => {
+    const { driver, search } = createDriver();
+    search.mockResolvedValueOnce({
+      hits: { total: { value: 0, relation: "eq" }, hits: [] },
+    });
+    await driver.query("GET /products/_search?format=JSON");
+    expect(search).toHaveBeenCalledOnce();
+  });
+
+  it("marks a search that terminate_after stopped early", async () => {
+    const { driver, search } = createDriver();
+    search.mockResolvedValueOnce({
+      terminated_early: true,
+      hits: {
+        total: { value: 1, relation: "eq" },
+        hits: [{ _id: "a", _source: { n: 1 } }],
+      },
+    });
+    const result = await driver.query(
+      'POST /products/_search\n{"terminate_after":1}',
+    );
+    expect(result.responseMetadata).toEqual([
+      {
+        hits: { total: { value: 1, relation: "eq" } },
+        terminated_early: true,
+      },
+    ]);
+  });
+
+  it("refuses with its own words a search that timed out or lost a shard", async () => {
+    const { driver, search } = createDriver();
+    for (const reply of [
+      { timed_out: true },
+      { _shards: { total: 2, successful: 1, failed: 1 } },
+    ]) {
+      search.mockResolvedValueOnce({
+        ...reply,
+        hits: { total: { value: 1, relation: "eq" }, hits: [] },
+      });
+      const error = await driver
+        .query("POST /products/_search\n{}")
+        .catch((caught: unknown) => caught);
+      expect(isRequestRefusal(error)).toBe(true);
+      expect((error as Error).message).toMatch(
+        /^Elasticsearch search returned incomplete results/,
+      );
+    }
+  });
+
+  it("gives an untracked hit total as null, not -1", async () => {
+    const { driver, search } = createDriver();
+    search.mockResolvedValueOnce({ hits: { total: -1, hits: [] } });
+    const legacy = await driver.query(
+      'POST /products/_search?rest_total_hits_as_int=true\n{"size":0,"track_total_hits":false}',
+    );
+    expect(legacy.responseMetadata).toEqual([{ hits: { total: null } }]);
+    expect(legacy.rows).toEqual([{ __col_0: null }]);
+
+    search.mockResolvedValueOnce({ hits: { hits: [] } });
+    const current = await driver.query(
+      'POST /products/_search\n{"size":0,"track_total_hits":false}',
+    );
+    expect(current.responseMetadata).toEqual([{ hits: { total: null } }]);
+  });
+
+  it("returns each hit's explanation, refuses profile and leaves out a _source Elasticsearch omitted", async () => {
+    const { driver, search } = createDriver();
+    const explanation = { value: 1, description: "ConstantScore", details: [] };
+    search.mockResolvedValueOnce({
+      hits: {
+        total: { value: 1, relation: "eq" },
+        hits: [{ _id: "a", _explanation: explanation }],
+      },
+    });
+    const explained = await driver.query(
+      'POST /products/_search?explain=true\n{"_source":false}',
+    );
+    expect(explained.columns).toEqual(["_id", "_explanation"]);
+    expect(JSON.parse(String(explained.rows[0].__col_1))).toEqual(explanation);
+
+    await expect(
+      driver.query('POST /products/_search\n{"profile":true}'),
+    ).rejects.toThrow(/does not return a search profile/);
+    expect(search).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a read script's earlier results when a later request fails", async () => {
+    const { driver, search, get } = createDriver();
+    get.mockResolvedValue({
+      _index: "products",
+      _id: "a",
+      found: true,
+      _seq_no: 0,
+      _primary_term: 1,
+      _source: { n: 1 },
+    });
+    search.mockRejectedValueOnce(new Error("illegal_argument_exception"));
+    const result = await driver.query(
+      [
+        "GET /products/_doc/a",
+        "GET /products/_search?made_up=yes",
+        "GET /products/_doc/b",
+      ].join("\n"),
+    );
+    expect(get).toHaveBeenCalledOnce();
+    expect(result.failedStatement).toEqual({ number: 2, of: 3 });
+    expect(result.error).toMatch(
+      /^Elasticsearch statement 2 of 3 failed after 1 of 3 statements returned results; the remaining statements were not sent\. illegal_argument_exception$/,
+    );
+    // Only reads ran: an explicit "failed" (nothing was written), never the
+    // generic outcome of a script that stopped part-way.
+    expect(result.writeReport).toMatchObject({
+      status: "failed",
+      statements: [{ statement: 2, status: "failed" }],
+    });
+    expect(result.writeReport?.summary).toMatch(/nothing was written/);
+    expect(statementResultSetsOf(result)).toHaveLength(1);
+  });
+
   it("returns aggregations, suggestions and totals from REST-style searches", async () => {
     const { driver, search } = createDriver();
     search.mockResolvedValueOnce({
@@ -678,10 +907,12 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     });
     const partial = await driver.query(body);
     expect(partial.affectedRows).toBeUndefined();
+    // Re-adding an alias that is already there is acknowledged as well (seen
+    // live): the actions that did not fail need not have changed anything.
     expect(partial.writeReport).toEqual({
-      status: "partial",
+      status: "unknown",
       summary:
-        "Elasticsearch reported that 1 of the 2 listed alias action(s) failed; the others were applied.",
+        "Elasticsearch reported that 1 of the 2 listed alias action(s) failed; the others were acknowledged, which does not show that they changed anything (an alias that is already there is acknowledged too).",
       counts: { actions: 2, failedActions: 1 },
       itemErrors: [
         {
@@ -721,6 +952,134 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     );
     expect(settings.affectedRows).toBeUndefined();
     expect(settings.writeReport).toBeUndefined();
+  });
+
+  it.each([
+    ['PUT /notes/_settings\n{"index":{"refresh_interval":"1s"}}', "unknown"],
+    [
+      'PUT /notes/_mapping\n{"properties":{"tag":{"type":"keyword"}}}',
+      "unknown",
+    ],
+    [
+      'POST /_aliases\n{"actions":[{"add":{"index":"notes","alias":"x"}}]}',
+      "unknown",
+    ],
+    ["DELETE /notes-*", "unknown"],
+    ["DELETE /notes?ignore_unavailable=true", "unknown"],
+    ["DELETE /notes", "partial"],
+    ['PUT /fresh\n{"settings":{}}', "partial"],
+    ['PUT /notes/_doc/1\n{"x":1}', "partial"],
+    ['POST /notes/_update/1\n{"doc":{"x":1}}', "partial"],
+    ["DELETE /notes/_doc/1", "partial"],
+  ] as const)("classifies a later failure after %j as %s: an acknowledgement does not prove a change", async (first, expected) => {
+    const { driver, update, createIndex } = createDriver();
+    createIndex.mockResolvedValue({ acknowledged: true, index: "fresh" });
+    update.mockImplementation(async ({ id }: { id: string }) => {
+      if (id === "missing") throw rejectedUpdate();
+      return { result: "updated" };
+    });
+    const script = await driver.query(
+      `${first}\nPOST /notes/_update/missing\n{"doc":{"x":1}}`,
+    );
+    expect(script.writeReport).toMatchObject({
+      status: expected,
+      statements: [
+        expect.objectContaining({ statement: 1, status: "applied" }),
+        { statement: 2, status: "failed" },
+      ],
+    });
+  });
+
+  it("leaves a script unknown when a later request fails after alias actions some of which failed", async () => {
+    const { driver, update } = createDriver();
+    const updateAliases = (
+      driver as unknown as {
+        client: { indices: { updateAliases: ReturnType<typeof vi.fn> } };
+      }
+    ).client.indices.updateAliases;
+    updateAliases.mockResolvedValueOnce({
+      acknowledged: true,
+      errors: true,
+      action_results: [
+        { action: { type: "add" }, status: 200 },
+        {
+          action: { type: "remove" },
+          status: 404,
+          error: { type: "aliases_not_found_exception" },
+        },
+      ],
+    });
+    update.mockRejectedValue(rejectedUpdate());
+    const script = await driver.query(
+      'POST /_aliases\n{"actions":[{"add":{"index":"notes","alias":"x"}},{"remove":{"index":"notes","alias":"gone","must_exist":false}}]}\nPOST /notes/_update/missing\n{"doc":{"x":1}}',
+    );
+    expect(script.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [
+        expect.objectContaining({ statement: 1, status: "unknown" }),
+        { statement: 2, status: "failed" },
+      ],
+    });
+  });
+
+  it("counts a noop update or a delete of a missing document before a failure as no work", async () => {
+    const { driver, update } = createDriver();
+    update.mockImplementation(async ({ id }: { id: string }) => {
+      if (id === "missing") throw rejectedUpdate();
+      return { result: "noop" };
+    });
+    const script = await driver.query(
+      'POST /notes/_update/1\n{"doc":{"x":1}}\nPOST /notes/_update/missing\n{"doc":{"x":1}}',
+    );
+    expect(script.writeReport?.status).toBe("failed");
+  });
+
+  it.each([
+    ['PUT /fresh\n{"settings":{}}', "connection"],
+    ['PUT /notes/_doc/1\n{"x":1}', "connection"],
+    ['PUT /fresh\n{"settings":{}}', "cancel"],
+    ['PUT /notes/_doc/1\n{"x":1}', "cancel"],
+  ] as const)("keeps confirmed work after %j as partial when a later request ends by %s", async (first, ending) => {
+    const { driver, update, createIndex } = createDriver();
+    createIndex.mockResolvedValue({ acknowledged: true, index: "fresh" });
+    const controller = new AbortController();
+    update.mockImplementation(async () => {
+      if (ending === "cancel") {
+        controller.abort();
+        throw new Error("Request aborted");
+      }
+      throw new errors.ConnectionError("socket hang up");
+    });
+    const script = await driver.query(
+      `${first}\nPOST /notes/_update/2\n{"doc":{"x":1}}`,
+      undefined,
+      { signal: controller.signal },
+    );
+    expect(script.error).toBeDefined();
+    expect(script.writeReport).toMatchObject({
+      status: "partial",
+      statements: [
+        expect.objectContaining({ statement: 1, status: "applied" }),
+        { statement: 2, status: "unknown" },
+      ],
+    });
+    // The interrupted request may have changed rows: no verified total.
+    expect(script.affectedRowsUnknown).toBe(true);
+  });
+
+  it("leaves a later transport error unknown when no earlier change is confirmed", async () => {
+    const { driver, update } = createDriver();
+    update.mockRejectedValue(new errors.ConnectionError("socket hang up"));
+    const script = await driver.query(
+      'PUT /notes/_settings\n{"index":{"refresh_interval":"1s"}}\nPOST /notes/_update/2\n{"doc":{"x":1}}',
+    );
+    expect(script.writeReport).toMatchObject({
+      status: "unknown",
+      statements: [
+        { statement: 1, status: "applied" },
+        { statement: 2, status: "unknown" },
+      ],
+    });
   });
 
   it("does not convert missing alias diagnostics or an earlier read into applied work", async () => {

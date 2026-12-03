@@ -1,6 +1,12 @@
+/**
+ * Parses PostgreSQL array text. `delimiter` is the element type's
+ * `pg_type.typdelim`: "," for every built-in type except `box`, which uses
+ * ";" as its values contain commas.
+ */
 export function parsePostgresArrayLiteral(
   input: string,
   parseElement: (token: string) => unknown = (token) => token,
+  delimiter = ",",
 ): unknown[] {
   let pos = 0;
   const fail = (): never => {
@@ -64,7 +70,11 @@ export function parsePostgresArrayLiteral(
       return fail();
     }
     let whitespace = "";
-    while (pos < input.length && input[pos] !== "," && input[pos] !== "}") {
+    while (
+      pos < input.length &&
+      input[pos] !== delimiter &&
+      input[pos] !== "}"
+    ) {
       const ch = input[pos++];
       if (ch === "{" || ch === '"') fail();
       if (ch === "\\") {
@@ -117,7 +127,7 @@ export function parsePostgresArrayLiteral(
         pos++;
         return { values, shape: [values.length, ...(childShape ?? [])] };
       }
-      if (input[pos] !== ",") fail();
+      if (input[pos] !== delimiter) fail();
       pos++;
     }
     return fail();

@@ -1,3 +1,4 @@
+import { stringifyJsonKeepingNegativeZero as stringifyJson } from "../utils/jsonNegativeZero";
 import type { McpLimits } from "./mcpLimits";
 
 // Left for the JSON envelope around the rows: keys, counters and notes.
@@ -17,10 +18,18 @@ export function formatBytes(bytes: number): string {
 }
 
 export function jsonByteLength(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
+  return Buffer.byteLength(stringifyJson(value) ?? "null", "utf8");
 }
 
 /** Counts down the bytes one tool response may still spend. */
+// One more byte per separator that joins items to their siblings.
+function chargeOf(values: readonly unknown[]): number {
+  return values.reduce<number>(
+    (sum, value) => sum + jsonByteLength(value) + 1,
+    0,
+  );
+}
+
 export class McpByteBudget {
   private remaining: number;
 
@@ -32,14 +41,25 @@ export class McpByteBudget {
   }
 
   take(...values: unknown[]): boolean {
-    // One more byte per separator that joins items to their siblings.
-    const bytes = values.reduce<number>(
-      (sum, value) => sum + jsonByteLength(value) + 1,
-      0,
-    );
+    const bytes = chargeOf(values);
     if (bytes > this.remaining) return false;
     this.remaining -= bytes;
     return true;
+  }
+
+  /**
+   * Gives back what `take` charged for `charged` beyond what `used` costs:
+   * for a reservation made at its largest before the actual value was known.
+   */
+  refund(charged: readonly unknown[], used: readonly unknown[]): void {
+    this.remaining += Math.max(0, chargeOf(charged) - chargeOf(used));
+  }
+
+  /** A copy with the same bytes left: spending from it tries, not spends. */
+  fork(): McpByteBudget {
+    const copy = Object.create(McpByteBudget.prototype) as McpByteBudget;
+    copy.remaining = this.remaining;
+    return copy;
   }
 
   /**
@@ -104,13 +124,23 @@ function serializeObject(value: object): {
 } {
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value, jsonSafe);
+    serialized = stringifyJson(value, jsonSafe);
   } catch {
     serialized = undefined;
   }
   return serialized === undefined
     ? { text: String(value), json: false }
     : { text: serialized, json: true };
+}
+
+/**
+ * A short marker that stands for a value RapiDB did not read (such as Redis's
+ * RedisValueTooLarge(…)). It is returned whole: it is not stored data, so it
+ * is neither cut nor read in parts with valueOffset. Also wraps a name that
+ * is no use cut (a key a Redis SCAN returned), where the response fits it.
+ */
+export class McpMarkerCell {
+  constructor(readonly text: string) {}
 }
 
 /** Makes one cell JSON-safe and bounded, marking what was cut explicitly. */
@@ -120,6 +150,7 @@ export function shapeCell(
   onTruncated?: () => void,
 ): unknown {
   if (value === null || value === undefined) return null;
+  if (value instanceof McpMarkerCell) return value.text;
   if (typeof value === "string") {
     return truncateText(value, limits.cellChars, onTruncated);
   }
@@ -214,7 +245,8 @@ export function sliceCell(
     value === null ||
     value === undefined ||
     typeof value === "number" ||
-    typeof value === "boolean"
+    typeof value === "boolean" ||
+    value instanceof McpMarkerCell
   ) {
     return shapeCell(value, limits) as number | string | boolean | null;
   }
@@ -296,12 +328,65 @@ export function fitItems<T>(
   return { items: kept, dropped: items.length - kept.length };
 }
 
+/**
+ * Request or statement numbers as compact ranges: "1–3, 5, 7–9", the first
+ * `maxRanges` ranges only, then "and N more" numbers.
+ */
+export function describeNumberList(
+  numbers: readonly number[],
+  maxRanges = 10,
+): string {
+  const sorted = [...new Set(numbers)].sort((left, right) => left - right);
+  const ranges: Array<[number, number]> = [];
+  for (const number of sorted) {
+    const last = ranges.at(-1);
+    if (last && number === last[1] + 1) last[1] = number;
+    else ranges.push([number, number]);
+  }
+  const shown = ranges.slice(0, maxRanges);
+  const more = ranges
+    .slice(maxRanges)
+    .reduce((count, [first, end]) => count + end - first + 1, 0);
+  const text = shown
+    .map(([first, end]) => (first === end ? `${first}` : `${first}–${end}`))
+    .join(", ");
+  return more > 0 ? `${text} and ${more} more` : text;
+}
+
+/**
+ * The notes that fit the response limit next to the rest of `payload`, in
+ * order, with a last note that counts the ones left out: notes about each of
+ * many requests must not cost the rows that fitted.
+ */
+export function fitNotes(
+  payload: Record<string, unknown>,
+  notes: readonly string[],
+  limits: Pick<McpLimits, "responseBytes">,
+): string[] {
+  const omitted = (count: number) =>
+    `${count} more note${count === 1 ? " was" : "s were"} left out to keep the response under the size limit of ${formatBytes(limits.responseBytes)}.`;
+  // Each note costs its JSON text and the comma before it.
+  let left = limits.responseBytes - jsonByteLength({ ...payload, notes: [] });
+  const cost = (note: string) => jsonByteLength(note) + 1;
+  if (notes.reduce((sum, note) => sum + cost(note), 0) <= left + 1)
+    return [...notes];
+  const reserve = cost(omitted(notes.length));
+  const kept: string[] = [];
+  for (const note of notes) {
+    if (cost(note) + reserve > left + 1) break;
+    left -= cost(note);
+    kept.push(note);
+  }
+  const last = omitted(notes.length - kept.length);
+  return cost(last) <= left + 1 ? [...kept, last] : kept;
+}
+
 /** The JSON text of one tool response, never above the byte cap. */
 export function encodeResponse(
   payload: unknown,
   limits: Pick<McpLimits, "responseBytes">,
 ): string {
-  const text = JSON.stringify(payload);
+  const text = stringifyJson(payload) ?? "null";
   if (Buffer.byteLength(text, "utf8") > limits.responseBytes) {
     throw new McpResponseTooLargeError(limits.responseBytes);
   }

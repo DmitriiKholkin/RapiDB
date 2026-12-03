@@ -733,46 +733,64 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     ]);
   });
 
+  // createCollection and createView run one create command, options as
+  // written: MongoDB's createCollection helper takes some for itself.
   it("executes createCollection", async () => {
-    const { driver, mockCreateCollection } = createMockDriver();
+    const { driver, mockCommand, mockCreateCollection } = createMockDriver();
     const result = await driver.query('db.createCollection("newcoll")');
-    expect(mockCreateCollection).toHaveBeenCalledWith("newcoll");
+    expect(mockCommand).toHaveBeenCalledWith(
+      { create: "newcoll" },
+      expect.anything(),
+    );
+    expect(mockCreateCollection).not.toHaveBeenCalled();
     expect(result.columns).toContain("ok");
   });
 
   it("executes createCollection with options from generated DDL", async () => {
-    const { driver, mockCreateCollection } = createMockDriver();
+    const { driver, mockCommand } = createMockDriver();
     await driver.query(
       'db.createCollection("users", { validator: { $jsonSchema: { bsonType: "object" } } })',
     );
-    expect(mockCreateCollection).toHaveBeenCalledWith("users", {
-      validator: { $jsonSchema: { bsonType: "object" } },
-    });
+    expect(mockCommand).toHaveBeenCalledWith(
+      {
+        create: "users",
+        validator: { $jsonSchema: { bsonType: "object" } },
+      },
+      expect.anything(),
+    );
   });
 
-  it("does not forward query AbortSignal as a createCollection command field", async () => {
-    const { driver, mockCreateCollection } = createMockDriver();
+  it("forwards query AbortSignal to createCollection as an SDK option, not a command field", async () => {
+    const { driver, mockCommand } = createMockDriver();
     const signal = new AbortController().signal;
 
     await driver.query('db.createCollection("newcoll")', [], { signal });
 
-    expect(mockCreateCollection).toHaveBeenCalledWith("newcoll");
+    expect(mockCommand).toHaveBeenCalledWith(
+      { create: "newcoll" },
+      expect.objectContaining({ signal }),
+    );
   });
 
   it("executes createView from generated DDL", async () => {
-    const { driver, mockCreateCollection } = createMockDriver();
+    const { driver, mockClient, mockCommand } = createMockDriver();
     const result = await driver.query(
       'db.getSiblingDB("otherdb").createView("active_users", "users", [{ $match: { active: true } }])',
     );
-    expect(mockCreateCollection).toHaveBeenCalledWith("active_users", {
-      viewOn: "users",
-      pipeline: [{ $match: { active: true } }],
-    });
+    expect(mockClient.db).toHaveBeenLastCalledWith("otherdb");
+    expect(mockCommand).toHaveBeenCalledWith(
+      {
+        create: "active_users",
+        viewOn: "users",
+        pipeline: [{ $match: { active: true } }],
+      },
+      expect.anything(),
+    );
     expect(result.columns).toContain("viewOn");
   });
 
-  it("does not forward query AbortSignal as a createView command field", async () => {
-    const { driver, mockCreateCollection } = createMockDriver();
+  it("forwards query AbortSignal to createView as an SDK option, not a command field", async () => {
+    const { driver, mockCommand } = createMockDriver();
     const signal = new AbortController().signal;
 
     await driver.query(
@@ -781,10 +799,14 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
       { signal },
     );
 
-    expect(mockCreateCollection).toHaveBeenCalledWith("active_users", {
-      viewOn: "users",
-      pipeline: [{ $match: { active: true } }],
-    });
+    expect(mockCommand).toHaveBeenCalledWith(
+      {
+        create: "active_users",
+        viewOn: "users",
+        pipeline: [{ $match: { active: true } }],
+      },
+      expect.objectContaining({ signal }),
+    );
   });
 
   it("executes createIndex via getCollection from generated DDL", async () => {
@@ -924,7 +946,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
           t_symbol: new BSONSymbol("alpha"),
           t_minkey: new MinKey(),
           t_maxkey: new MaxKey(),
-          t_undefined: undefined,
         },
       },
     );
@@ -963,7 +984,11 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     expect(setClause.t_symbol).toBeInstanceOf(BSONSymbol);
     expect(setClause.t_minkey).toBeInstanceOf(MinKey);
     expect(setClause.t_maxkey).toBeInstanceOf(MaxKey);
-    expect(setClause).toHaveProperty("t_undefined", undefined);
+    // A statement holding undefined is refused: BSON writes it as null or
+    // leaves it out by the connection's ignoreUndefined option.
+    await expect(
+      driver.query("db.bson_types.updateOne({_id: 1}, {$set: {t: undefined}})"),
+    ).rejects.toThrow(/undefined/);
   });
 
   it("returns empty result for empty input", async () => {

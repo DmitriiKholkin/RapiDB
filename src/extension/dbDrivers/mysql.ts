@@ -24,12 +24,19 @@ import { logger } from "../utils/logger";
 import { splitMySQLScript } from "../utils/mysqlScriptSplit";
 import {
   isMysqlDashCommentStart,
+  type SqlCapToken,
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import { BaseDBDriver, formatDatetimeForDisplay } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { closeDriverResource } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
+import {
+  interruptedAfterCommitFields,
+  interruptedAfterCommitReport,
+  isInterruptedAfterCommit,
+  markInterruptedAfterCommit,
+} from "./interruptedWriteReport";
 import { literalContainsPattern } from "./literalContains";
 import {
   getMetadataContext,
@@ -57,6 +64,7 @@ import {
   markQueryNoEffect,
   markQueryNotSent,
   OpenTransactionRolledBackError,
+  reportedQueryErrorOf,
   withReportedQueryError,
 } from "./queryErrorOutcome";
 import { markRequestRefusal } from "./requestRefusal";
@@ -1550,6 +1558,124 @@ interface MysqlQueryOperation {
 // Statements that commit nothing on their own, outside a transaction they
 // end. A SET of autocommit can commit one, which the status bits show.
 const MYSQL_NON_COMMITTING_HEADS = /^(SET|USE|ROLLBACK|START|BEGIN)$/;
+
+/**
+ * How the session reads a backslash in a quoted string: "literal" under
+ * NO_BACKSLASH_ESCAPES, "escape" otherwise. A script is read with one mode
+ * throughout; undefined where it is not known, and text with such a
+ * backslash then cannot be read.
+ */
+type MysqlBackslashes = "literal" | "escape" | undefined;
+
+/**
+ * The statement a MariaDB SET STATEMENT var = value[, ...] FOR <statement>
+ * runs, as tokens, with the variables it sets for that statement (lower
+ * case); the tokens as they are, with none, for other statements.
+ * Undefined for a SET STATEMENT whose FOR and statement RapiDB cannot find.
+ */
+function mysqlUnwrapSetStatement(
+  tokens: SqlCapToken[],
+): { tokens: SqlCapToken[]; variables: Set<string> } | undefined {
+  const word = (index: number) =>
+    tokens[index]?.kind === "word" ? tokens[index].text.toUpperCase() : "";
+  // SET statement = ... (or := ...) assigns a variable of that name.
+  if (
+    word(0) !== "SET" ||
+    word(1) !== "STATEMENT" ||
+    /^[:=]$/.test(tokens[2]?.text ?? "")
+  ) {
+    return { tokens, variables: new Set() };
+  }
+  const variables = new Set<string>();
+  let target = true;
+  for (let index = 2; index < tokens.length; index++) {
+    const token = tokens[index];
+    // Values hold commas and FOR only inside brackets.
+    if (token.depth !== 0) continue;
+    if (word(index) === "FOR") {
+      const inner = mysqlUnwrapSetStatement(tokens.slice(index + 1));
+      if (!inner || inner.tokens.length === 0) return undefined;
+      for (const name of inner.variables) variables.add(name);
+      return { tokens: inner.tokens, variables };
+    }
+    if (token.text === ",") target = true;
+    else if (token.text === "=" || token.text === ":") target = false;
+    else if (target && token.kind === "word") {
+      variables.add(token.text.toLowerCase());
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The tokens of the statement that runs (that of a MariaDB SET STATEMENT
+ * ... FOR, mysqlUnwrapSetStatement); undefined where it cannot be read.
+ */
+function mysqlTokens(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): SqlCapToken[] | undefined {
+  try {
+    return mysqlUnwrapSetStatement(scanSqlForCap(sql, "mysql", { backslashes }))
+      ?.tokens;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The variables a MariaDB SET STATEMENT ... FOR sets for its statement. */
+function mysqlStatementVariables(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): Set<string> | undefined {
+  try {
+    return mysqlUnwrapSetStatement(scanSqlForCap(sql, "mysql", { backslashes }))
+      ?.variables;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The savepoint a SAVEPOINT, RELEASE SAVEPOINT or ROLLBACK statement names,
+ * in lower case (MySQL compares the names without regard to case); null for
+ * a ROLLBACK of the whole transaction; undefined where RapiDB cannot tell.
+ */
+function mysqlSavepointOf(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): string | null | undefined {
+  const tokens = mysqlTokens(sql, backslashes)?.filter(
+    (token) => token.kind === "word" || token.kind === "quoted",
+  );
+  if (!tokens) return undefined;
+  const words = tokens.map((token) =>
+    token.kind === "word" ? token.text.toLowerCase() : "",
+  );
+  let index = 1;
+  if (words[0] === "rollback") {
+    if (words[index] === "work") index++;
+    if (words[index] !== "to") {
+      // ROLLBACK [WORK] [AND [NO] CHAIN] [[NO] RELEASE]
+      return words
+        .slice(index)
+        .every((word) => ["and", "no", "chain", "release"].includes(word))
+        ? null
+        : undefined;
+    }
+    index++;
+  }
+  if (words[index] === "savepoint" && tokens.length === index + 2) index++;
+  const token = tokens[index];
+  if (!token || tokens.length !== index + 1) return undefined;
+  return (
+    token.kind === "word"
+      ? token.text
+      : token.text
+          .slice(1, -1)
+          .replaceAll(token.text[0].repeat(2), token.text[0])
+  ).toLowerCase();
+}
 // Errors MySQL raises before a statement does anything: it could not parse
 // it, or it names an object, column or privilege that is not there.
 const MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS = new Set([
@@ -1567,8 +1693,699 @@ const MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS = new Set([
   1146, // ER_NO_SUCH_TABLE
   1305, // ER_SP_DOES_NOT_EXIST
 ]);
+// Errors a DDL statement raises after MySQL committed the open transaction:
+// the implicit commit comes before the statement runs, and these come from
+// running it. A statement that does not parse fails before that commit.
+const MYSQL_DDL_RUN_ERRNOS = new Set([
+  1007, // ER_DB_CREATE_EXISTS
+  1008, // ER_DB_DROP_EXISTS
+  1050, // ER_TABLE_EXISTS_ERROR
+  1051, // ER_BAD_TABLE_ERROR
+  1054, // ER_BAD_FIELD_ERROR
+  1060, // ER_DUP_FIELDNAME
+  1061, // ER_DUP_KEYNAME
+  1091, // ER_CANT_DROP_FIELD_OR_KEY
+  1146, // ER_NO_SUCH_TABLE
+]);
+const MYSQL_PARSE_ERRNOS = new Set([
+  1064, // ER_PARSE_ERROR
+  1149, // ER_SYNTAX_ERROR
+]);
+/** The first words of a statement in upper case; undefined if not lexable. */
+function mysqlLeadingWords(
+  sql: string,
+  backslashes: MysqlBackslashes,
+  count = 5,
+): string[] | undefined {
+  return mysqlTokens(sql, backslashes)
+    ?.filter((token) => token.kind === "word")
+    .slice(0, count)
+    .map((token) => token.text.toUpperCase());
+}
+/**
+ * Statements other than DDL, GRANT and REVOKE that MySQL documents as
+ * committing the open transaction before they run (account management,
+ * LOCK/UNLOCK TABLES, START TRANSACTION/BEGIN, administrative and
+ * replication statements, plugins and components).
+ */
+function mysqlOtherImplicitCommit(words: string[]): boolean {
+  const [first = "", second = ""] = words;
+  switch (first) {
+    case "BEGIN":
+    case "ANALYZE":
+    case "CACHE":
+    case "CHECK":
+    case "FLUSH":
+    case "OPTIMIZE":
+    case "REPAIR":
+    case "INSTALL":
+    case "UNINSTALL":
+    case "IMPORT":
+    case "CHANGE":
+      return true;
+    case "START":
+      return /^(TRANSACTION|REPLICA|SLAVE)$/.test(second);
+    case "STOP":
+      return /^(REPLICA|SLAVE)$/.test(second);
+    case "LOCK":
+    case "UNLOCK":
+      return /^(TABLE|TABLES)$/.test(second);
+    case "LOAD":
+      return second === "INDEX";
+    case "RESET":
+      return second !== "PERSIST";
+    case "SET":
+      return second === "PASSWORD";
+    default:
+      return false;
+  }
+}
+/**
+ * Whether a failing statement committed the transaction open before it:
+ * DDL (other than on a TEMPORARY table), GRANT and REVOKE commit it before
+ * they run, and so do the statements of mysqlOtherImplicitCommit. "no" for
+ * other statements and for those that did not parse; "unknown" where the
+ * error does not show whether it came before the commit.
+ */
+function mysqlFailedStatementCommitted(
+  sql: string,
+  errno: unknown,
+  backslashes: MysqlBackslashes,
+): "yes" | "no" | "unknown" {
+  const words = mysqlLeadingWords(sql, backslashes);
+  if (!words) return "unknown";
+  const ddl =
+    /^(CREATE|ALTER|DROP|RENAME|TRUNCATE|GRANT|REVOKE)$/.test(words[0] ?? "") &&
+    !words.includes("TEMPORARY");
+  if (!ddl && !mysqlOtherImplicitCommit(words)) return "no";
+  if (MYSQL_PARSE_ERRNOS.has(errno as number)) return "no";
+  return ddl && MYSQL_DDL_RUN_ERRNOS.has(errno as number) ? "yes" : "unknown";
+}
+/**
+ * The verb of a statement that is DML changing rows itself: INSERT and
+ * REPLACE (whatever their rows come from: VALUES, SELECT, TABLE), UPDATE and
+ * DELETE, also after a WITH clause, and LOAD (DATA/XML). Null for other
+ * statements; a WITH clause before SELECT, TABLE or VALUES is a read.
+ * Undefined where RapiDB cannot tell: the text cannot be read, or the
+ * statement after a WITH clause is not found.
+ */
+function mysqlRowWriteVerb(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): string | null | undefined {
+  const tokens = mysqlTokens(sql, backslashes);
+  if (!tokens) return undefined;
+  const word = (index: number) =>
+    tokens[index]?.kind === "word" ? tokens[index].text.toUpperCase() : "";
+  const first = word(0);
+  if (/^(INSERT|UPDATE|DELETE|REPLACE)$/.test(first)) return first;
+  if (first === "LOAD") return word(1) !== "INDEX" ? first : null;
+  if (first !== "WITH") return null;
+  // The statement follows the common table expressions, outside brackets.
+  let depth = 0;
+  for (const [index, token] of tokens.entries()) {
+    if (token.text === "(") depth++;
+    else if (token.text === ")") depth--;
+    else if (depth === 0 && index > 0) {
+      const next = word(index);
+      if (/^(SELECT|TABLE|VALUES)$/.test(next)) return null;
+      if (/^(UPDATE|DELETE)$/.test(next)) return next;
+    }
+  }
+  return undefined;
+}
+// Engines whose TEMPORARY tables hold their own rows: those of MERGE,
+// FEDERATED, CONNECT and others write to tables that stay.
+const MYSQL_SELF_CONTAINED_ENGINES =
+  /^(INNODB|MYISAM|MEMORY|HEAP|ARIA|BLACKHOLE)$/;
+/**
+ * Whether a statement that completes writes only to TEMPORARY tables, which
+ * end with the session: CREATE and DROP TEMPORARY TABLE, and INSERT,
+ * REPLACE, LOAD and single-table UPDATE and DELETE (also after WITH) of a
+ * table the script made TEMPORARY (`temporary`, the names as written; one
+ * shadows a table of its name). MySQL allows no trigger on a TEMPORARY
+ * table. Updates `temporary` for the statement, which completed: RapiDB
+ * forgets them all where a statement may drop or rename one (ALTER, RENAME,
+ * DROP, CALL, ...) or USE changes what unqualified names refer to.
+ */
+function mysqlTemporaryOnlyWrite(
+  sql: string,
+  backslashes: MysqlBackslashes,
+  temporary: Set<string>,
+): boolean {
+  const all = mysqlTokens(sql, backslashes);
+  if (!all) {
+    temporary.clear();
+    return false;
+  }
+  const tokens = all.filter((token) => token.depth === 0 && token.text !== ";");
+  const word = (index: number) =>
+    tokens[index]?.kind === "word" ? tokens[index].text.toUpperCase() : "";
+  // A table name at `index` (name or database.name, backticks off), and the
+  // index after it.
+  const nameAt = (index: number): [string, number] | undefined => {
+    const part = (at: number) => {
+      const token = tokens[at];
+      if (token?.kind === "word") return token.text;
+      if (token?.kind === "quoted" && token.text.startsWith("`")) {
+        return token.text.slice(1, -1).replaceAll("``", "`");
+      }
+      return undefined;
+    };
+    const first = part(index);
+    if (first === undefined) return undefined;
+    if (tokens[index + 1]?.text !== ".") return [first, index + 1];
+    const second = part(index + 2);
+    return second === undefined ? undefined : [`${first}.${second}`, index + 3];
+  };
+  const skip = (index: number, words: RegExp) => {
+    while (words.test(word(index))) index++;
+    return index;
+  };
+  let at = 0;
+  if (word(0) === "WITH") {
+    at = tokens.findIndex(
+      (_, index) => index > 0 && /^(UPDATE|DELETE)$/.test(word(index)),
+    );
+    if (at < 0) return false;
+  }
+  const head = word(at);
+  if (head === "CREATE") {
+    at = skip(at + 1, /^(OR|REPLACE)$/);
+    if (word(at) !== "TEMPORARY") return false;
+    if (word(at + 1) !== "TABLE") return true;
+    const name = nameAt(skip(at + 2, /^(IF|NOT|EXISTS)$/));
+    const engine = tokens.findIndex((_, index) => word(index) === "ENGINE");
+    const engineName =
+      tokens[engine + 1]?.text === "=" ? engine + 2 : engine + 1;
+    if (
+      name &&
+      // MERGE and FEDERATED tables name the tables they write to.
+      !tokens.some((_, index) => /^(UNION|CONNECTION)$/.test(word(index))) &&
+      (engine < 0 ||
+        MYSQL_SELF_CONTAINED_ENGINES.test(
+          tokens[engineName]?.text.replace(/[`'"]/g, "").toUpperCase() ?? "",
+        ))
+    ) {
+      temporary.add(name[0]);
+    }
+    return true;
+  }
+  if (head === "DROP" && word(at + 1) === "TEMPORARY") {
+    let index = skip(at + 3, /^(IF|EXISTS)$/);
+    for (let name = nameAt(index); name; name = nameAt(index)) {
+      temporary.delete(name[0]);
+      if (tokens[name[1]]?.text !== ",") break;
+      index = name[1] + 1;
+    }
+    return true;
+  }
+  let target: [string, number] | undefined;
+  if (head === "INSERT" || head === "REPLACE") {
+    target = nameAt(
+      skip(at + 1, /^(LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE|INTO)$/),
+    );
+  } else if (head === "LOAD" && /^(DATA|XML)$/.test(word(at + 1))) {
+    const into = tokens.findIndex(
+      (_, index) => word(index) === "INTO" && word(index + 1) === "TABLE",
+    );
+    if (into >= 0) target = nameAt(into + 2);
+  } else if (head === "UPDATE" || head === "DELETE") {
+    let index = skip(at + 1, /^(LOW_PRIORITY|QUICK|IGNORE)$/);
+    if (head === "DELETE" && word(index++) !== "FROM") return false;
+    target = nameAt(index);
+    // One table, with an alias or none, before SET or the conditions: a
+    // comma, JOIN or USING names more tables, which it may write too.
+    const ends = head === "UPDATE" ? /^SET$/ : /^(WHERE|ORDER|LIMIT)$/;
+    if (target) {
+      index = target[1];
+      if (word(index) === "AS") index++;
+      if (!ends.test(word(index)) && nameAt(index)?.[1] === index + 1) index++;
+      if (
+        !ends.test(word(index)) &&
+        !(head === "DELETE" && tokens[index] === undefined)
+      ) {
+        target = undefined;
+      }
+    }
+  } else {
+    if (
+      /^(ALTER|RENAME|DROP|USE)$/.test(head) ||
+      mysqlStatementChanges(sql, backslashes) === "unknown"
+    ) {
+      temporary.clear();
+    }
+    return false;
+  }
+  return target !== undefined && temporary.has(target[0]);
+}
+/** Whether a statement is DML that changes rows itself (mysqlRowWriteVerb). */
+function mysqlRowWrite(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): boolean | undefined {
+  const verb = mysqlRowWriteVerb(sql, backslashes);
+  return verb === undefined ? undefined : verb !== null;
+}
+/**
+ * Whether a SET statement assigns a variable for every session: GLOBAL,
+ * PERSIST or PERSIST_ONLY as the scope of one of its assignment targets
+ * (SET GLOBAL x = ..., SET @@GLOBAL.x = ..., SET GLOBAL TRANSACTION ...),
+ * not in the values it assigns (SET @saved = @@GLOBAL.sql_mode).
+ */
+function mysqlSetsGlobalScope(tokens: SqlCapToken[]): boolean {
+  const scope = (index: number) =>
+    tokens[index]?.kind === "word" &&
+    /^(GLOBAL|PERSIST|PERSIST_ONLY)$/i.test(tokens[index].text);
+  // Each assignment starts after SET or a comma outside brackets.
+  for (let at = 1; at < tokens.length; at++) {
+    if (
+      scope(at) ||
+      (tokens[at].text === "@" &&
+        tokens[at + 1]?.text === "@" &&
+        tokens[at + 1]?.start === tokens[at].end &&
+        scope(at + 2) &&
+        tokens[at + 3]?.text === ".")
+    ) {
+      return true;
+    }
+    while (
+      at < tokens.length &&
+      !(tokens[at].text === "," && tokens[at].depth === 0)
+    ) {
+      at++;
+    }
+  }
+  return false;
+}
+/**
+ * What a statement that completed may have changed: "rows" where its
+ * affected-row count shows it (DML), "yes" for statements that change the
+ * database, its accounts or the server without counting rows (DDL, GRANT,
+ * REVOKE, SET PASSWORD, plugins, ...), "unknown" for statements that run
+ * other statements or that RapiDB does not recognize, "no" otherwise.
+ */
+function mysqlStatementChanges(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): "rows" | "yes" | "unknown" | "no" {
+  const tokens = mysqlTokens(sql, backslashes);
+  if (!tokens) return "unknown";
+  const words = tokens
+    .filter((token) => token.kind === "word")
+    .slice(0, 5)
+    .map((token) => token.text.toUpperCase());
+  const [first = "", second = ""] = words;
+  if (/^(INSERT|UPDATE|DELETE|REPLACE|WITH|LOAD)$/.test(first)) {
+    const rowWrite = mysqlRowWrite(sql, backslashes);
+    // Rows a WITH ... statement RapiDB could not find counts still show.
+    return rowWrite === false ? "no" : "rows";
+  }
+  // A TEMPORARY table ends with the session.
+  if (/^(CREATE|DROP)$/.test(first) && second === "TEMPORARY") return "no";
+  if (
+    /^(CREATE|ALTER|DROP|RENAME|TRUNCATE|GRANT|REVOKE|INSTALL|UNINSTALL|IMPORT|PURGE|CLONE|BINLOG|CHANGE)$/.test(
+      first,
+    ) ||
+    (first === "RESET" && second !== "QUERY")
+  ) {
+    return "yes";
+  }
+  if (first === "SET") {
+    // SET PASSWORD and SET DEFAULT ROLE change accounts; SET GLOBAL and
+    // SET PERSIST (also as @@GLOBAL.name) change the server for every session.
+    return second === "PASSWORD" ||
+      (second === "DEFAULT" && words[2] === "ROLE") ||
+      mysqlSetsGlobalScope(tokens)
+      ? "yes"
+      : "no";
+  }
+  // A procedure, prepared statement or XA transaction can change anything;
+  // REPAIR TABLE can drop rows it cannot read.
+  if (/^(CALL|EXECUTE|XA|REPAIR)$/.test(first)) return "unknown";
+  return /^(SELECT|TABLE|VALUES|SHOW|DESCRIBE|DESC|EXPLAIN|HELP|DO|USE|START|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|LOCK|UNLOCK|HANDLER|PREPARE|DEALLOCATE|ANALYZE|CHECK|CHECKSUM|OPTIMIZE|CACHE|FLUSH|KILL|STOP|SHUTDOWN|RESTART|GET|SIGNAL|RESIGNAL)$/.test(
+    first,
+  )
+    ? "no"
+    : "unknown";
+}
+/**
+ * Whether a DML statement's OK packet shows it changed rows. mysql2 connects
+ * with CLIENT_FOUND_ROWS, so affectedRows counts the rows an UPDATE matched,
+ * and 1 for each row an upsert left as it was; UPDATE triggers ran for them
+ * all the same. Only the packet's text tells how many of them changed, and
+ * MySQL writes it in the session's lc_messages language (mysql2's
+ * changedRows reads the English text, and is 0 for any other): "possible"
+ * where rows were matched but no change shows in English text.
+ */
+function mysqlHeaderChanges(
+  header: ResultSetHeader,
+  kind: "update" | "upsert" | "other",
+): "yes" | "possible" | "no" {
+  const rows = header.affectedRows ?? 0;
+  if (rows <= 0) return "no";
+  if (kind === "other") return "yes";
+  const info = typeof header.info === "string" ? header.info : "";
+  if (kind === "update") {
+    const matched = /Rows matched:\s*\d+\s+Changed:\s*(\d+)/.exec(info);
+    return matched && Number(matched[1]) > 0 ? "yes" : "possible";
+  }
+  // An upsert counts 1 for a row it inserted or left, 2 for one it changed.
+  const records = /Records:\s*(\d+)\s+Duplicates:\s*(\d+)/.exec(info);
+  if (records) {
+    const [total, duplicates] = [Number(records[1]), Number(records[2])];
+    return total > duplicates || rows > total ? "yes" : "possible";
+  }
+  // A single-row upsert sends no text; localized text for several rows
+  // cannot be read.
+  return rows > 1 && info === "" ? "yes" : "possible";
+}
+// The notes CREATE ... IF NOT EXISTS and DROP ... IF EXISTS raise for an
+// object they leave as it is: it exists (database, table, routine, trigger,
+// event, account; MariaDB index) or does not. MariaDB has its own for
+// accounts, roles, sequences and views (ER_USER_CREATE_EXISTS 1973,
+// ER_USER_DROP_EXISTS 1974, ER_ROLE_CREATE_EXISTS 1975, ER_ROLE_DROP_EXISTS
+// 1976, ER_UNKNOWN_SEQUENCES 4091, ER_UNKNOWN_VIEW 4092).
+const MYSQL_NO_OP_DDL_NOTES = new Set([
+  1007, 1008, 1050, 1051, 1061, 1091, 1304, 1305, 1359, 1360, 1537, 1539, 3162,
+  3163, 1973, 1974, 1975, 1976, 4091, 4092,
+]);
+// The notes MariaDB raises for an ALTER TABLE clause with IF [NOT] EXISTS it
+// skips, with the code of the error the clause would raise (sql_table.cc,
+// handle_if_exists_options): ER_BAD_FIELD_ERROR 1054 (CHANGE, MODIFY, ALTER
+// and RENAME COLUMN), ER_DUP_FIELDNAME 1060 (ADD COLUMN, ADD PERIOD),
+// ER_DUP_KEYNAME 1061 (ADD INDEX, KEY, UNIQUE, PRIMARY KEY, FOREIGN KEY),
+// ER_CANT_DROP_FIELD_OR_KEY 1091 (DROP COLUMN, INDEX, FOREIGN KEY,
+// CONSTRAINT), ER_KEY_DOES_NOT_EXISTS 1176 (RENAME and ALTER INDEX),
+// ER_PARTITION_DOES_NOT_EXIST 1507 (DROP PARTITION), ER_SAME_NAME_PARTITION
+// 1517 (ADD PARTITION), ER_DUP_CONSTRAINT_NAME 1826 (ADD CONSTRAINT CHECK).
+const MARIADB_NO_OP_ALTER_TABLE_NOTES = new Set([
+  1054, 1060, 1061, 1091, 1176, 1507, 1517, 1826,
+]);
+// ALTER USER IF EXISTS of an account that does not exist: MySQL
+// ER_USER_DOES_NOT_EXIST (3162), MariaDB ER_CANNOT_USER (1396).
+const MYSQL_NO_OP_ALTER_USER_NOTES = new Set([3162, 1396]);
+// MariaDB ALTER SEQUENCE IF EXISTS of a missing sequence.
+const MARIADB_NO_OP_ALTER_SEQUENCE_NOTES = new Set([4091]);
+// MariaDB RENAME TABLE IF EXISTS of a missing table.
+const MARIADB_NO_OP_RENAME_TABLE_NOTES = new Set([1146]);
+type MysqlConditionalNotes = { count: number; codes: ReadonlySet<number> };
+/** Items of a list the tokens hold: commas outside brackets, plus one. */
+function mysqlTopLevelItems(tokens: SqlCapToken[]): number {
+  let depth = 0;
+  let items = 1;
+  for (const token of tokens) {
+    if (token.text === "(") depth++;
+    else if (token.text === ")") depth--;
+    else if (token.text === "," && depth === 0) items++;
+  }
+  return items;
+}
+/**
+ * The notes a MariaDB ALTER TABLE clause raises where its IF [NOT] EXISTS
+ * makes MariaDB skip it: one, or one for each column of ADD COLUMN IF NOT
+ * EXISTS (...). 0 for ALGORITHM and LOCK, which change nothing themselves;
+ * undefined for a clause without IF [NOT] EXISTS.
+ */
+function mariaDbAlterClauseNotes(clause: SqlCapToken[]): number | undefined {
+  const word = (index: number) =>
+    clause[index]?.kind === "word" ? clause[index].text.toUpperCase() : "";
+  const verb = word(0);
+  if ((verb === "ALGORITHM" || verb === "LOCK") && clause.length <= 3) {
+    return 0;
+  }
+  if (!/^(ADD|DROP|CHANGE|MODIFY|ALTER|RENAME)$/.test(verb)) return undefined;
+  // IF [NOT] EXISTS comes before the clause's first bracket.
+  const open = clause.findIndex((token) => token.text === "(");
+  const head = open < 0 ? clause : clause.slice(0, open);
+  const at = head.findIndex(
+    (token, index) =>
+      token.kind === "word" &&
+      token.text.toUpperCase() === "IF" &&
+      (verb === "ADD"
+        ? word(index + 1) === "NOT" && word(index + 2) === "EXISTS"
+        : word(index + 1) === "EXISTS"),
+  );
+  if (at < 0) return undefined;
+  // ADD [COLUMN] IF NOT EXISTS (column, ...): each column is checked.
+  if (open === at + 3 && (at === 1 || (at === 2 && word(1) === "COLUMN"))) {
+    let depth = 0;
+    const columns = clause.slice(open + 1).filter((token) => {
+      if (token.text === "(") depth++;
+      else if (token.text === ")") depth--;
+      return depth === 0;
+    });
+    return mysqlTopLevelItems(columns);
+  }
+  return 1;
+}
+/**
+ * The notes a MariaDB ALTER TABLE raises where IF [NOT] EXISTS makes it skip
+ * every clause: undefined where a clause has none (or the statement
+ * repartitions the table), as such a clause changes the table.
+ */
+function mariaDbConditionalAlterTableNotes(
+  tokens: SqlCapToken[],
+  at: number,
+): number | undefined {
+  const word = (index: number) =>
+    tokens[index]?.kind === "word" ? tokens[index].text.toUpperCase() : "";
+  // ALTER [ONLINE] [IGNORE] TABLE [IF EXISTS] name [WAIT n | NOWAIT] ...
+  if (word(at) === "IF" && word(at + 1) === "EXISTS") at += 2;
+  if (tokens[at]?.kind !== "word" && tokens[at]?.kind !== "quoted") {
+    return undefined;
+  }
+  at++;
+  if (tokens[at]?.text === ".") at += 2;
+  if (word(at) === "NOWAIT") at++;
+  else if (word(at) === "WAIT") at += 2;
+  const clauses: SqlCapToken[][] = [[]];
+  let depth = 0;
+  for (const [index, token] of tokens.entries()) {
+    if (index < at) continue;
+    if (token.text === "(") depth++;
+    else if (token.text === ")") depth--;
+    else if (depth === 0) {
+      // Partition options follow the clauses without a comma.
+      const next = tokens[index + 1];
+      if (
+        token.kind === "word" &&
+        token.text.toUpperCase() === "PARTITION" &&
+        next?.kind === "word" &&
+        next.text.toUpperCase() === "BY"
+      ) {
+        return undefined;
+      }
+      if (token.text === ",") {
+        clauses.push([]);
+        continue;
+      }
+    }
+    clauses[clauses.length - 1].push(token);
+  }
+  let notes = 0;
+  let conditional = false;
+  let partitionList = false;
+  for (const clause of clauses) {
+    // DROP PARTITION IF EXISTS p1, p2: each name is checked.
+    if (
+      partitionList &&
+      clause.length === 1 &&
+      (clause[0].kind === "quoted" ||
+        (clause[0].kind === "word" && clause[0].text.toUpperCase() !== "FORCE"))
+    ) {
+      notes++;
+      continue;
+    }
+    const clauseNotes = mariaDbAlterClauseNotes(clause);
+    if (clauseNotes === undefined) return undefined;
+    notes += clauseNotes;
+    conditional ||= clauseNotes > 0;
+    partitionList =
+      clause[0]?.text.toUpperCase() === "DROP" &&
+      clause[1]?.text.toUpperCase() === "PARTITION";
+  }
+  return conditional ? notes : undefined;
+}
+/**
+ * For statements whose IF [NOT] EXISTS can make them leave everything as it
+ * is, the notes that show they did: as many as `count`, each of `codes`.
+ * CREATE ... IF NOT EXISTS and DROP ... IF EXISTS raise one for each object
+ * they name and leave as it is; on MariaDB also ALTER TABLE with IF [NOT]
+ * EXISTS on each clause, ALTER SEQUENCE IF EXISTS and RENAME TABLE IF
+ * EXISTS; ALTER USER IF EXISTS on both. Undefined for other statements.
+ */
+function mysqlConditionalDdlNotes(
+  sql: string,
+  backslashes: MysqlBackslashes,
+): MysqlConditionalNotes | undefined {
+  const tokens = mysqlTokens(sql, backslashes);
+  if (!tokens) return undefined;
+  const words = tokens
+    .filter((token) => token.kind === "word")
+    .slice(0, 8)
+    .map((token) => token.text.toUpperCase());
+  const [first, second] = words;
+  if (first === "ALTER") {
+    let at = 1;
+    const word = (index: number) =>
+      tokens[index]?.kind === "word" ? tokens[index].text.toUpperCase() : "";
+    while (word(at) === "ONLINE" || word(at) === "IGNORE") at++;
+    const kind = word(at);
+    if (kind === "TABLE") {
+      const count = mariaDbConditionalAlterTableNotes(tokens, at + 1);
+      return count === undefined
+        ? undefined
+        : { count, codes: MARIADB_NO_OP_ALTER_TABLE_NOTES };
+    }
+    if (word(at + 1) !== "IF" || word(at + 2) !== "EXISTS") return undefined;
+    // ALTER USER takes a list of accounts.
+    if (kind === "USER") {
+      return {
+        count: mysqlTopLevelItems(tokens),
+        codes: MYSQL_NO_OP_ALTER_USER_NOTES,
+      };
+    }
+    return kind === "SEQUENCE"
+      ? { count: 1, codes: MARIADB_NO_OP_ALTER_SEQUENCE_NOTES }
+      : undefined;
+  }
+  if (first === "RENAME") {
+    // RENAME TABLE[S] IF EXISTS a TO b, c TO d
+    return (second === "TABLE" || second === "TABLES") &&
+      words[2] === "IF" &&
+      words[3] === "EXISTS"
+      ? {
+          count: mysqlTopLevelItems(tokens),
+          codes: MARIADB_NO_OP_RENAME_TABLE_NOTES,
+        }
+      : undefined;
+  }
+  if (first !== "CREATE" && first !== "DROP") return undefined;
+  const at = words.indexOf("IF");
+  const exists =
+    at > 0 &&
+    (first === "DROP"
+      ? words[at + 1] === "EXISTS"
+      : words[at + 1] === "NOT" && words[at + 2] === "EXISTS");
+  if (!exists) return undefined;
+  // DROP and CREATE USER/ROLE take a list of objects; other CREATE
+  // statements one (commas there separate columns or options).
+  return {
+    count:
+      first === "CREATE" && second !== "USER" && second !== "ROLE"
+        ? 1
+        : mysqlTopLevelItems(tokens),
+    codes: MYSQL_NO_OP_DDL_NOTES,
+  };
+}
+// More names than this in the statements checked: RapiDB does not check.
+const MYSQL_MAX_CHECKED_NAMES = 1000;
+/**
+ * Every name the statements can refer to an object by, in lower case (all
+ * identifiers: over-collecting only checks more objects), and the names that
+ * can be a database (a qualifier before ".", the database of a USE).
+ * Undefined where the text cannot be read or names a TEMPORARY table, which
+ * the catalog does not list.
+ */
+function mysqlReferencedNames(
+  statements: string[],
+  backslashes: "literal" | "escape",
+): { names: Set<string>; databases: Set<string> } | undefined {
+  const names = new Set<string>();
+  const databases = new Set<string>();
+  for (const sql of statements) {
+    let tokens: ReturnType<typeof scanSqlForCap>;
+    try {
+      tokens = scanSqlForCap(sql, "mysql", { backslashes });
+    } catch {
+      return undefined;
+    }
+    for (const [index, token] of tokens.entries()) {
+      let name: string;
+      if (token.kind === "quoted") {
+        const quote = token.text[0];
+        name = token.text.slice(1, -1).replaceAll(quote + quote, quote);
+      } else if (token.kind === "word") {
+        // A MySQL name can start with digits or "$", which are not part
+        // of the scanner's word.
+        let start = token.start;
+        for (let before = index - 1; before >= 0; before--) {
+          const previous = tokens[before];
+          if (
+            previous.kind !== "symbol" ||
+            previous.end !== start ||
+            !/^[0-9$]$/.test(previous.text)
+          )
+            break;
+          start = previous.start;
+        }
+        name = sql.slice(start, token.end);
+      } else {
+        continue;
+      }
+      const lower = name.toLowerCase();
+      if (lower === "temporary") return undefined;
+      names.add(lower);
+      if (
+        tokens[index + 1]?.text === "." ||
+        (index === 1 && tokens[0].text.toUpperCase() === "USE")
+      ) {
+        databases.add(lower);
+      }
+    }
+  }
+  return names.size > MYSQL_MAX_CHECKED_NAMES
+    ? undefined
+    : { names, databases };
+}
+// Whether, among the objects of those names, one keeps changes a rollback
+// does not undo or can make some elsewhere: a table in an engine that does
+// not declare transactions (MyISAM, MEMORY, CSV, Aria...) or of no known
+// engine, a view or sequence, a table with a trigger, or a stored function.
+// Triggers are listed only to an account with the TRIGGER privilege: each
+// row is an object of those names, risky = 1 where it is one of the above
+// (those first), else a transactional base table whose triggers must be
+// visible to the account for the empty trigger list to count.
+const MYSQL_NON_TRANSACTIONAL_OBJECT_SQL = `(SELECT t.TABLE_SCHEMA, t.TABLE_NAME,
+  (t.TABLE_TYPE NOT IN ('BASE TABLE', 'SYSTEM VERSIONED')
+    OR e.TRANSACTIONS IS NULL OR e.TRANSACTIONS <> 'YES'
+    OR EXISTS (SELECT 1 FROM information_schema.TRIGGERS g
+      WHERE g.EVENT_OBJECT_SCHEMA = t.TABLE_SCHEMA
+        AND g.EVENT_OBJECT_TABLE = t.TABLE_NAME)) AS risky
+FROM information_schema.TABLES t
+LEFT JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE
+WHERE LOWER(t.TABLE_SCHEMA) IN (?) AND LOWER(t.TABLE_NAME) IN (?)
+  AND t.TABLE_TYPE <> 'SYSTEM VIEW')
+UNION ALL
+(SELECT r.ROUTINE_SCHEMA, r.ROUTINE_NAME, 1 FROM information_schema.ROUTINES r
+WHERE r.ROUTINE_TYPE = 'FUNCTION'
+  AND LOWER(r.ROUTINE_SCHEMA) IN (?) AND LOWER(r.ROUTINE_NAME) IN (?))
+ORDER BY risky DESC
+LIMIT ${MYSQL_MAX_CHECKED_NAMES + 1}`;
+// The post-error catalog checks share this time, and leave the outcome
+// unknown when they run out of it.
+const MYSQL_DIAGNOSTIC_BUDGET_MS = 5_000;
+const MYSQL_PROCEDURE_EFFECT_UNKNOWN = (statement: number) =>
+  `Statement ${statement} runs other statements (such as CALL or EXECUTE), which may have committed work of their own before its error.`;
+const MYSQL_NON_TRANSACTIONAL_EFFECT_UNKNOWN = (statement: number) =>
+  `A table it names, or one the transaction rolled back with the session wrote, may keep changes a rollback does not undo: it is in an engine without transactions (such as MyISAM or MEMORY), or it is a view, a TEMPORARY table, a table with a trigger or a stored function that can write elsewhere, or RapiDB could not tell. Whether statement ${statement}, or that transaction, left changes is not known.`;
+const MYSQL_UNSEEN_TRIGGERS_EFFECT_UNKNOWN = (
+  statement: number,
+  tables: string[],
+) =>
+  `RapiDB cannot see the triggers of ${tables.join(", ")}: MySQL lists a table's triggers only to an account with the TRIGGER privilege on it, and this account's grants do not show one. A trigger can write to tables a rollback does not undo, so whether statement ${statement}, or that transaction, left changes is not known.`;
+const MYSQL_ROLLBACK_KEPT_CHANGES =
+  " MySQL warned that a ROLLBACK in the script did not undo every change (non-transactional tables, such as MyISAM, keep theirs).";
+// Statements that return rows and commit the open transaction before and
+// after they run: no OK packet reports the transaction state after them.
+const MYSQL_ROW_COMMIT_HEADS = /^(ANALYZE|CHECK|OPTIMIZE|REPAIR|CACHE|LOAD)$/;
+// Statements that return rows, without the OK packet that reports the
+// transaction state. None of them can commit or end a transaction.
+const MYSQL_ROW_HEADS =
+  /^(SELECT|WITH|TABLE|VALUES|SHOW|DESCRIBE|DESC|EXPLAIN|HELP|CHECKSUM)$/;
 const MYSQL_ROLLED_BACK_DML =
-  "MySQL rolled the statement back, and nothing before it in this script committed. This holds for transactional tables (InnoDB); a non-transactional table (such as MyISAM) keeps the rows a statement wrote before its error.";
+  "MySQL rolled the statement back, and nothing before it in this script committed: every table the script names up to it uses an engine with transactions (such as InnoDB) and has no trigger RapiDB can see.";
 const MYSQL_REFUSED_BEFORE_RUNNING =
   "MySQL refused the statement before running it, and nothing before it in this script committed.";
 // MySQL 8 makes each DDL statement atomic: one that fails leaves the schema
@@ -2514,6 +3331,7 @@ export class MySQLDriver extends BaseDBDriver {
     }
     return this.withTrackedQueryConnection(async (connection) => {
       let statements: string[];
+      let backslashes: MysqlBackslashes;
       if (Array.isArray(split)) {
         statements = split;
       } else {
@@ -2523,7 +3341,11 @@ export class MySQLDriver extends BaseDBDriver {
             "Cannot determine the session SQL mode needed to split a script containing backslashes; script was not submitted.",
           );
         }
-        statements = split(!modes.includes("NO_BACKSLASH_ESCAPES"));
+        // The script does not change sql_mode (splitMySQLQueryScript).
+        backslashes = modes.includes("NO_BACKSLASH_ESCAPES")
+          ? "literal"
+          : "escape";
+        statements = split(backslashes === "escape");
         if (statements.length === 0) return emptyMysqlQueryResult(hardCap);
       }
       return this.executeQueryStatements(
@@ -2533,6 +3355,7 @@ export class MySQLDriver extends BaseDBDriver {
         hardCap,
         operationContext,
         start,
+        backslashes,
       );
     }, operationContext);
   }
@@ -2544,6 +3367,7 @@ export class MySQLDriver extends BaseDBDriver {
     hardCap: number | undefined,
     operationContext: QueryExecutionOptions | undefined,
     start: number,
+    backslashes?: MysqlBackslashes,
   ): Promise<QueryResult> {
     if (hardCap !== undefined) {
       createMysqlStreamingQuery(
@@ -2566,6 +3390,7 @@ export class MySQLDriver extends BaseDBDriver {
             hardCap,
             start,
             operationContext?.ownSession === true,
+            backslashes,
           );
         },
       );
@@ -2617,6 +3442,322 @@ export class MySQLDriver extends BaseDBDriver {
       : undefined;
   }
 
+  /**
+   * A query of the checks RapiDB runs after a script's error: bounded by
+   * the deadline they share, and settled at once by a cancellation. A
+   * query that did not end with a server error leaves the session in an
+   * unknown state: the connection is discarded.
+   */
+  private diagnosticRows(
+    connection: PoolConnection,
+    deadline: number,
+    sql: string,
+    values?: unknown[],
+  ): Promise<unknown[]> {
+    const operation = [...this.activeQueryOperations].find(
+      (entry) => entry.connection === connection,
+    );
+    if (operation?.cancelled) {
+      return Promise.reject(new Error("SQL query cancelled."));
+    }
+    const remaining = Math.ceil(deadline - Date.now());
+    if (remaining <= 0) {
+      return Promise.reject(
+        new DriverTimeoutError(
+          "dbOperation",
+          "query",
+          MYSQL_DIAGNOSTIC_BUDGET_MS,
+        ),
+      );
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return new Promise<unknown[]>((resolve, reject) => {
+      if (operation) operation.reject = reject;
+      timer = setTimeout(
+        () =>
+          reject(
+            new DriverTimeoutError(
+              "dbOperation",
+              "query",
+              MYSQL_DIAGNOSTIC_BUDGET_MS,
+            ),
+          ),
+        remaining,
+      );
+      connection
+        .query({
+          ...this.createQueryOptions(sql, values as QueryOptions["values"]),
+          timeout: remaining,
+          rowsAsArray: true,
+        })
+        .then(([rows]) => resolve(Array.isArray(rows) ? rows : []), reject);
+    })
+      .catch((error: unknown) => {
+        if (
+          !isMysqlServerQueryError(error) &&
+          this.activeQueryConnections.delete(connection)
+        ) {
+          this.interruptAndDestroyConnection(connection);
+        }
+        throw error;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (operation) operation.reject = undefined;
+      });
+  }
+
+  /**
+   * Whether MySQL cannot parse the statement itself, by preparing it
+   * (which runs nothing): a parse error of a CALL can also come from a
+   * statement its procedure prepared. False where it parses, where it
+   * cannot be prepared (EXECUTE, ...) and where the check fails.
+   */
+  private async mysqlStatementFailsToParse(
+    connection: PoolConnection,
+    sql: string,
+  ): Promise<boolean> {
+    const deadline =
+      Date.now() +
+      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    const read = (text: string) =>
+      this.diagnosticRows(connection, deadline, text);
+    if (!sql.trim()) return false;
+    try {
+      // Hex leaves the text as it is under any SQL mode.
+      await read(
+        `SET @rapidb_parse_check = CONVERT(0x${Buffer.from(sql, "utf8").toString("hex")} USING utf8mb4)`,
+      );
+    } catch {
+      return false;
+    }
+    try {
+      await read("PREPARE rapidb_parse_check FROM @rapidb_parse_check");
+    } catch (error) {
+      return MYSQL_PARSE_ERRNOS.has(Reflect.get(Object(error), "errno"));
+    }
+    await read("DEALLOCATE PREPARE rapidb_parse_check").catch(() => undefined);
+    return false;
+  }
+
+  /**
+   * The warnings of the statement that just completed, as level and code,
+   * and whether they are all of the `count` its OK packet reported: MySQL
+   * stores at most max_error_count of them (none at 0), and counts them all.
+   * Undefined where they cannot be read.
+   */
+  private async readStatementWarnings(
+    connection: PoolConnection,
+    count: number,
+  ): Promise<
+    | { warnings: { level: string; code: number }[]; complete: boolean }
+    | undefined
+  > {
+    const deadline =
+      Date.now() +
+      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    try {
+      const rows = await this.diagnosticRows(
+        connection,
+        deadline,
+        "SHOW WARNINGS",
+      );
+      const warnings = rows.map((row) => {
+        const [level, code]: unknown[] = Array.isArray(row) ? row : [];
+        return { level: String(level), code: Number(code) };
+      });
+      return { warnings, complete: warnings.length >= count };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether an IF [NOT] EXISTS statement (mysqlConditionalDdlNotes) that
+   * just completed, with `rows` affected and `count` warnings, changed
+   * anything: "no" where a no-op note shows for each object or clause it
+   * names, "yes" where no note or another warning shows that some did
+   * change, "possible" where its warnings cannot all be read or notes may be
+   * off (sql_notes = 0 neither counts nor stores them). Undefined for other
+   * statements. MySQL commits an open transaction before it all the same.
+   */
+  private async conditionalDdlChanged(
+    connection: PoolConnection,
+    sql: string,
+    backslashes: MysqlBackslashes,
+    rows: number,
+    count: number,
+    notesOn: () => Promise<boolean | undefined>,
+  ): Promise<"yes" | "no" | "possible" | undefined> {
+    const expected = mysqlConditionalDdlNotes(sql, backslashes);
+    if (expected === undefined) return undefined;
+    // CREATE TABLE IF NOT EXISTS ... SELECT can insert into a table found;
+    // an ALTER TABLE that copies the table counts the rows it copied.
+    if (rows > 0) return "yes";
+    if (count === 0) {
+      // A SET STATEMENT sql_notes = ... FOR sets notes for this statement
+      // only: the session's setting does not show them.
+      const ownNotes = mysqlStatementVariables(sql, backslashes)?.has(
+        "sql_notes",
+      );
+      return ownNotes === false && (await notesOn()) === true
+        ? "yes"
+        : "possible";
+    }
+    const read = await this.readStatementWarnings(connection, count);
+    if (!read?.complete) return "possible";
+    return read.warnings.length === expected.count &&
+      read.warnings.every(
+        ({ level, code }) =>
+          level.toLowerCase() === "note" && expected.codes.has(code),
+      )
+      ? "no"
+      : "yes";
+  }
+
+  /**
+   * Whether the warnings of the ROLLBACK that just completed, `count` of
+   * them, include ER_WARNING_NOT_COMPLETE_ROLLBACK (1196): changes to
+   * non-transactional tables stay. "unknown" where they cannot be read, or
+   * not all of them (one MySQL did not store can be that warning).
+   */
+  private async rollbackKeptChanges(
+    connection: PoolConnection,
+    count: number,
+  ): Promise<"yes" | "no" | "unknown"> {
+    const read = await this.readStatementWarnings(connection, count);
+    if (!read) return "unknown";
+    if (read.warnings.some(({ code }) => code === 1196)) return "yes";
+    return read.complete ? "no" : "unknown";
+  }
+
+  /**
+   * The account's grants with those of its active roles (MySQL 8 expands
+   * them with USING; MariaDB lists each, nested, role), as rows of one
+   * statement each.
+   */
+  private async readAccountGrants(
+    read: (sql: string) => Promise<unknown[]>,
+    mariaDb: boolean,
+  ): Promise<unknown[]> {
+    let roles: string[] | undefined = [];
+    try {
+      const [row] = await read("SELECT CURRENT_ROLE()");
+      roles = parseMysqlCurrentRoles(
+        Array.isArray(row) ? row[0] : undefined,
+        mariaDb,
+      );
+    } catch (error) {
+      // MySQL 5.7 has no roles; any other failure leaves roles unexpanded.
+      if (!isMysqlServerQueryError(error)) throw error;
+    }
+    if (!mariaDb) {
+      if (roles && roles.length > 0) {
+        try {
+          return await read(
+            `SHOW GRANTS FOR CURRENT_USER() USING ${roles.join(", ")}`,
+          );
+        } catch (error) {
+          if (!isMysqlServerQueryError(error)) throw error;
+        }
+      }
+      return read("SHOW GRANTS FOR CURRENT_USER()");
+    }
+    const rows: unknown[] = [...(await read("SHOW GRANTS FOR CURRENT_USER()"))];
+    const pending = [...(roles ?? [])];
+    const seen = new Set<string>();
+    while (pending.length > 0 && seen.size < 16) {
+      const role = pending.shift() as string;
+      if (seen.has(role)) continue;
+      seen.add(role);
+      const roleRows = await read(`SHOW GRANTS FOR ${role}`);
+      rows.push(...roleRows);
+      pending.push(...mariaDbGrantedRoles(roleRows));
+    }
+    return rows;
+  }
+
+  /**
+   * Whether the checked statements can have left changes a rollback does
+   * not undo, by the objects they name (see MYSQL_NON_TRANSACTIONAL_OBJECT_SQL):
+   * an unqualified name is looked up in the current database and in those
+   * the checked statements ran in (`databases`, where a USE changed it), a
+   * qualified one in its own, a name after USE as a database. True where
+   * the script so far names a TEMPORARY table, where the names or a
+   * statement's database cannot be read, and where the check fails or runs
+   * out of time; the tables whose triggers the account's grants do not
+   * show it.
+   */
+  private async mayHoldNonTransactionalTables(
+    connection: PoolConnection,
+    script: string[],
+    checked: string[],
+    databasesOfChecked?: (string | null | undefined)[],
+  ): Promise<boolean | { unseenTriggers: string[] }> {
+    if (databasesOfChecked?.includes(undefined)) return true;
+    const deadline =
+      Date.now() +
+      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    const read = (sql: string, values?: unknown[]) =>
+      this.diagnosticRows(connection, deadline, sql, values);
+    try {
+      const [session] = await read("SELECT @@SESSION.sql_mode, DATABASE()");
+      const [mode, database]: unknown[] = Array.isArray(session) ? session : [];
+      if (typeof mode !== "string") return true;
+      const backslashes = mode
+        .split(",")
+        .some((part) => part.trim().toUpperCase() === "NO_BACKSLASH_ESCAPES")
+        ? "literal"
+        : "escape";
+      if (!mysqlReferencedNames(script, backslashes)) return true;
+      const referenced = mysqlReferencedNames(checked, backslashes);
+      if (!referenced) return true;
+      const searched = new Set(referenced.databases);
+      if (typeof database === "string") searched.add(database.toLowerCase());
+      for (const name of databasesOfChecked ?? []) {
+        if (typeof name === "string") searched.add(name);
+      }
+      const databases = [...searched];
+      const names = [...referenced.names];
+      if (databases.length === 0 || names.length === 0) return false;
+      const rows = await read(MYSQL_NON_TRANSACTIONAL_OBJECT_SQL, [
+        databases,
+        names,
+        databases,
+        names,
+      ]);
+      if (rows.length > MYSQL_MAX_CHECKED_NAMES) return true;
+      const tables: { database: string; table: string }[] = [];
+      for (const row of rows) {
+        const [schema, table, risky]: unknown[] = Array.isArray(row) ? row : [];
+        if (Number(risky) !== 0) return true;
+        if (typeof schema !== "string" || typeof table !== "string") {
+          return true;
+        }
+        tables.push({ database: schema, table });
+      }
+      if (tables.length === 0) return false;
+      // An empty trigger list counts only where the account can see them.
+      // Grants are read in this session (a round trip): the active roles,
+      // and so the privileges, differ from one session to the next.
+      const grants = await this.readAccountGrants(
+        (sql) => read(sql),
+        isMariaDbConnection(connection.connection),
+      );
+      const unseen = tables
+        .filter(
+          ({ database, table }) =>
+            !mysqlGrantsShowTriggerAccess(grants, database, table),
+        )
+        .map(({ database, table }) =>
+          this.qualifiedTableName(database, "", table),
+        );
+      return unseen.length > 0 ? { unseenTriggers: unseen } : false;
+    } catch {
+      return true;
+    }
+  }
+
   override getCapabilities() {
     return { ...super.getCapabilities(), boundedQueryResults: true };
   }
@@ -2628,6 +3769,7 @@ export class MySQLDriver extends BaseDBDriver {
     limit: number,
     start: number,
     reportWriteProgress: boolean,
+    resolvedBackslashes?: MysqlBackslashes,
   ): Promise<QueryResult> {
     const capturedResultSets: MysqlCapturedResultSet[] = [];
     let retainedRowCount = 0;
@@ -2637,7 +3779,33 @@ export class MySQLDriver extends BaseDBDriver {
     let affectedRows = 0;
     let committedRows = 0;
     let committedWork = false;
-    let transactionWork = false;
+    // Whether work may have been committed that RapiDB could not follow: a
+    // ROLLBACK to a savepoint it could not tell preceded the commit, or a
+    // statement whose changes it cannot see (CALL, EXECUTE, ...).
+    let committedUnclear = false;
+    // Why the failing statement took no effect, where nothing before it
+    // committed and the engine's rules settle that.
+    let failedNoEffect: string | undefined;
+    // Why what the failing statement, or a transaction rolled back with the
+    // session, left is not known, where nothing before it committed.
+    let failedEffectUnknown: string | undefined;
+    // Set where a failing statement that commits implicitly committed the
+    // open transaction's work ("yes"), or may have ("unknown").
+    let failingDdlCommit: "yes" | "unknown" | undefined;
+    // Set where a ROLLBACK of the script left non-transactional changes in
+    // place ("yes"), or warned of something RapiDB could not read.
+    let rollbackKept: "yes" | "unknown" | undefined;
+    // The open transaction's work and rows, and those before each of its
+    // savepoints (ROLLBACK TO SAVEPOINT undoes only the work after one).
+    type TransactionWork = { work: boolean; rows: number; unclear: boolean };
+    let transaction: TransactionWork = { work: false, rows: 0, unclear: false };
+    let savepoints: (TransactionWork & { name: string })[] = [];
+    let savepointSeen = false;
+    const endTransaction = () => {
+      transaction = { work: false, rows: 0, unclear: false };
+      savepoints = [];
+      savepointSeen = false;
+    };
     let completedStatements = 0;
     // Statements that report rows changed: their count is reported even at 0.
     let countedDml = false;
@@ -2645,21 +3813,109 @@ export class MySQLDriver extends BaseDBDriver {
     // whether a transaction was open after the previous statement.
     let mayHaveCommitted = false;
     let wasInTransaction = false;
+    // The TEMPORARY tables the script made (mysqlTemporaryOnlyWrite): they,
+    // and what it wrote to them, end with the session.
+    const temporaryTables = new Set<string>();
     const operation = [...this.activeQueryOperations].find(
       (entry) => entry.connection === connection,
     );
     if (operation && reportWriteProgress) operation.earlierWork = "none";
-    const headOf = (sql: string): string | undefined => {
+    // How the statements' backslashes read, for the checks of what they
+    // changed: one mode for the whole script, read from the session where
+    // its split did not need it. Not known where the script can change
+    // sql_mode; its statements with such backslashes then count as unknown.
+    let backslashes = resolvedBackslashes;
+    if (
+      backslashes === undefined &&
+      reportWriteProgress &&
+      statements.some((sql) => sql.includes("\\")) &&
+      !statements.some(
+        (sql) =>
+          mayChangeSessionSqlMode(sql, true) ||
+          mayChangeSessionSqlMode(sql, false),
+      )
+    ) {
       try {
-        return scanSqlForCap(sql, "mysql")[0]?.text.toUpperCase();
+        const [row] = await this.diagnosticRows(
+          connection,
+          Date.now() +
+            Math.min(
+              MYSQL_DIAGNOSTIC_BUDGET_MS,
+              this.getDbOperationTimeoutMs(),
+            ),
+          "SELECT @@SESSION.sql_mode",
+        );
+        const mode: unknown = Array.isArray(row) ? row[0] : undefined;
+        if (typeof mode === "string") {
+          backslashes = mode
+            .split(",")
+            .some(
+              (part) => part.trim().toUpperCase() === "NO_BACKSLASH_ESCAPES",
+            )
+            ? "literal"
+            : "escape";
+        }
       } catch {
-        // SQL modes can change the lexer rules. This estimate must never
-        // fail a statement that the server already completed.
-        return undefined;
+        backslashes = undefined;
       }
+    }
+    // This estimate must never fail a statement the server already completed.
+    const headOf = (sql: string): string | undefined =>
+      mysqlTokens(sql, backslashes)?.[0]?.text.toUpperCase();
+    // In a script with USE, the database each statement ran in, in lower
+    // case (null: none selected; undefined: not known), for the checks after
+    // an error: its unqualified names refer to that one. USE is the only
+    // statement that changes it (stored programs cannot run USE).
+    let currentDatabase: string | null | undefined;
+    const statementDatabases: (string | null | undefined)[] = [];
+    const tracksDatabase =
+      reportWriteProgress && statements.some((sql) => headOf(sql) === "USE");
+    if (tracksDatabase) {
+      try {
+        const [row] = await this.diagnosticRows(
+          connection,
+          Date.now() +
+            Math.min(
+              MYSQL_DIAGNOSTIC_BUDGET_MS,
+              this.getDbOperationTimeoutMs(),
+            ),
+          "SELECT DATABASE()",
+        );
+        const name: unknown = Array.isArray(row) ? row[0] : undefined;
+        currentDatabase =
+          typeof name === "string"
+            ? name.toLowerCase()
+            : name === null
+              ? null
+              : undefined;
+      } catch {
+        currentDatabase = undefined;
+      }
+    }
+    // Whether the session counts notes (sql_notes), read when a statement
+    // needs it, until one may change it (SET, or a CALL or EXECUTE).
+    let notesOn: Promise<boolean | undefined> | undefined;
+    const readNotesOn = () => {
+      notesOn ??= this.diagnosticRows(
+        connection,
+        Date.now() +
+          Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs()),
+        "SELECT @@SESSION.sql_notes",
+      ).then(
+        ([row]) => (Array.isArray(row) ? Number(row[0]) === 1 : undefined),
+        () => undefined,
+      );
+      return notesOn;
     };
 
     const createResult = (error?: unknown): QueryResult => {
+      // The statement got no answer of the server's (a lost connection, a
+      // timeout, a cancellation) after work it confirmed committed.
+      const interrupted =
+        error !== undefined &&
+        reportWriteProgress &&
+        committedWork &&
+        !isServerReportedQueryError(error);
       const resultSets: QueryResultSet[] = capturedResultSets.map(
         (captured, index) => {
           const parsed = this._parseQueryResult(
@@ -2679,7 +3935,7 @@ export class MySQLDriver extends BaseDBDriver {
         },
       );
       const firstResultSet = resultSets[0];
-      return {
+      const result: QueryResult = {
         columns: firstResultSet?.columns ?? [],
         columnMeta: firstResultSet?.columnMeta ?? [],
         rows: firstResultSet?.rows ?? [],
@@ -2697,7 +3953,9 @@ export class MySQLDriver extends BaseDBDriver {
         ...(resultSets.some((resultSet) => resultSet.truncated)
           ? { truncated: true }
           : { truncated: false }),
-        ...(resultSets.length === 0 && (affectedRows > 0 || countedDml)
+        // A write reports the rows its DML counted, also beside result sets.
+        ...((resultSets.length === 0 || reportWriteProgress) &&
+        (affectedRows > 0 || countedDml)
           ? { affectedRows }
           : {}),
         ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
@@ -2707,30 +3965,121 @@ export class MySQLDriver extends BaseDBDriver {
               ...(isServerReportedQueryError(error)
                 ? { serverReportedError: true }
                 : {}),
-              ...(committedWork
-                ? {
-                    affectedRows: committedRows,
-                    failedStatement: {
+              // Each statement is a request of its own: the one that failed
+              // is known, also when it is the only one.
+              failedStatement: {
+                number: completedStatements + 1,
+                of: statements.length,
+              },
+              ...(interrupted
+                ? interruptedAfterCommitFields(
+                    interruptedAfterCommitReport({
+                      engine: "MySQL/MariaDB",
+                      unit: "statement",
+                      completed: completedStatements,
+                      total: statements.length,
+                      committed: `Statements before it committed work (in autocommit mode, or by ending a transaction), and that work stays.${committedUnclear ? " Some of what they did may also have been committed: RapiDB could not follow all of it." : ""}`,
+                      ...(rollbackKept === "yes"
+                        ? { remark: MYSQL_ROLLBACK_KEPT_CHANGES.trim() }
+                        : {}),
+                    }),
+                    {
                       number: completedStatements + 1,
                       of: statements.length,
                     },
-                    writeReport: {
-                      status: "partial" as const,
-                      summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. Earlier work was committed.`,
-                      counts: { completedStatements },
-                    },
-                  }
-                : {}),
+                  )
+                : committedWork
+                  ? {
+                      // Rows of work that may have committed are not known.
+                      ...(committedUnclear
+                        ? { affectedRows: undefined, affectedRowsUnknown: true }
+                        : { affectedRows: committedRows }),
+                      writeReport: {
+                        status: "partial" as const,
+                        summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. Earlier work was committed.${
+                          failingDdlCommit === "yes"
+                            ? ` MySQL committed the open transaction before it ran statement ${completedStatements + 1}, a statement that commits implicitly, so that transaction's work stays.`
+                            : failingDdlCommit === "unknown"
+                              ? ` Statement ${completedStatements + 1}, a statement that commits implicitly, may have committed the open transaction before its error.`
+                              : ""
+                        }${rollbackKept === "yes" ? MYSQL_ROLLBACK_KEPT_CHANGES : ""}`,
+                        counts: { completedStatements },
+                      },
+                    }
+                  : committedUnclear
+                    ? {
+                        // What of the counted rows committed is not known.
+                        affectedRows: undefined,
+                        affectedRowsUnknown: true,
+                        writeReport: {
+                          status: "unknown" as const,
+                          summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. ${
+                            failingDdlCommit === "unknown"
+                              ? `MySQL commits an open transaction before it runs statement ${completedStatements + 1} (DDL, account management and some other statements commit implicitly), and its error does not show whether it came before or after that commit, so the transaction's work may have been committed.`
+                              : "Earlier statements may have committed changes RapiDB could not follow: a statement whose changes it cannot see (such as CALL or EXECUTE), an UPDATE or upsert that matched rows without changing them (its triggers ran all the same), or a commit after a ROLLBACK to a savepoint it could not follow."
+                          }${rollbackKept === "unknown" ? " MySQL raised warnings RapiDB could not read on a ROLLBACK in the script, which may have left changes to non-transactional tables (such as MyISAM) in place." : ""}`,
+                          counts: { completedStatements },
+                        },
+                      }
+                    : reportWriteProgress && failedEffectUnknown !== undefined
+                      ? {
+                          affectedRows: undefined,
+                          affectedRowsUnknown: true,
+                          writeReport: {
+                            status: "unknown" as const,
+                            summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. Nothing before statement ${completedStatements + 1} committed. ${failedEffectUnknown}`,
+                            counts: { completedStatements },
+                          },
+                        }
+                      : reportWriteProgress && isServerReportedQueryError(error)
+                        ? {
+                            // Nothing committed: rows the statements counted
+                            // were rolled back with their transaction.
+                            affectedRows: undefined,
+                            writeReport: {
+                              status: "failed" as const,
+                              summary: `MySQL/MariaDB stopped after ${completedStatements} of ${statements.length} statements completed. Nothing before statement ${completedStatements + 1} committed, and a transaction it left open is rolled back with the session. ${
+                                failedNoEffect !== undefined
+                                  ? `Nothing took effect: ${failedNoEffect}`
+                                  : "The failing statement itself may have kept changes of its own (in a non-transactional table, or work a procedure committed)."
+                              }`,
+                              counts: { completedStatements },
+                            },
+                          }
+                        : {}),
             }
           : {}),
       };
+      return interrupted ? markInterruptedAfterCommit(result) : result;
     };
 
     for (const sql of statements) {
-      if (operation?.cancelled) throw new Error("SQL query cancelled.");
+      if (operation?.cancelled) {
+        const cancelled = new Error("SQL query cancelled.");
+        if (reportWriteProgress && committedWork)
+          return createResult(cancelled);
+        throw cancelled;
+      }
+      if (tracksDatabase) statementDatabases.push(currentDatabase);
       let activeResultSet: MysqlCapturedResultSet | undefined;
       let finalStatus: number | undefined;
       let statementRows = 0;
+      let statementWarnings = 0;
+      // Whether the statement's OK packets show changed rows.
+      // (Set in a callback: the cast keeps TypeScript from narrowing it.)
+      let statementChanged = "no" as "yes" | "possible" | "no";
+      // What its affected-row count means (mysqlHeaderChanges); an UPDATE
+      // where the statement cannot be read.
+      const verb = mysqlRowWriteVerb(sql, backslashes);
+      const rowsKind =
+        verb === "INSERT" &&
+        (
+          mysqlLeadingWords(sql, backslashes, Number.POSITIVE_INFINITY) ?? []
+        ).includes("DUPLICATE")
+          ? "upsert"
+          : verb === "UPDATE" || verb === undefined
+            ? "update"
+            : "other";
       try {
         await new Promise<void>((resolve, reject) => {
           const native =
@@ -2747,6 +4096,13 @@ export class MySQLDriver extends BaseDBDriver {
               fail(new DriverTimeoutError("dbOperation", "query", timeoutMs)),
             timeoutMs,
           );
+          // mysql2 reports a lost connection (a closed socket, a session
+          // the server killed) to a command without a callback only on the
+          // connection: without this the statement waits for the timeout.
+          const session = native as unknown as {
+            on?(event: "error", listener: (error: Error) => void): unknown;
+            off?(event: "error", listener: (error: Error) => void): unknown;
+          };
           const cleanup = () => {
             clearTimeout(timer);
             command.off("fields", onFields);
@@ -2754,6 +4110,7 @@ export class MySQLDriver extends BaseDBDriver {
             command.off("end", onEnd);
             command.off("error", fail);
             command.on("error", () => undefined);
+            session.off?.("error", fail);
             if (operation) operation.reject = undefined;
           };
           const fail = (error: Error) => {
@@ -2823,6 +4180,11 @@ export class MySQLDriver extends BaseDBDriver {
             } else {
               affectedRows += row.affectedRows ?? 0;
               statementRows += row.affectedRows ?? 0;
+              statementWarnings += Number(row.warningStatus) || 0;
+              const changed = mysqlHeaderChanges(row, rowsKind);
+              if (changed === "yes" || statementChanged === "no") {
+                statementChanged = changed;
+              }
               finalStatus = row.serverStatus;
             }
           };
@@ -2837,6 +4199,7 @@ export class MySQLDriver extends BaseDBDriver {
           command.on("result", onResult);
           command.on("error", fail);
           command.on("end", onEnd);
+          session.on?.("error", fail);
           try {
             const submit = native.query as unknown as (command: Query) => Query;
             submit.call(native, command);
@@ -2846,41 +4209,141 @@ export class MySQLDriver extends BaseDBDriver {
         });
       } catch (error) {
         if (
+          reportWriteProgress &&
+          wasInTransaction &&
+          (transaction.work || transaction.unclear) &&
+          isMysqlServerQueryError(error)
+        ) {
+          // DDL commits the open transaction before it runs, also when it
+          // then fails: that transaction's work stays.
+          const committed = mysqlFailedStatementCommitted(
+            sql,
+            Reflect.get(Object(error), "errno"),
+            backslashes,
+          );
+          if (committed === "yes") {
+            // Only a transaction with work makes this commit worth naming.
+            if (transaction.work) failingDdlCommit = "yes";
+            committedWork ||= transaction.work;
+            committedUnclear ||= transaction.unclear;
+            committedRows += transaction.rows;
+            endTransaction();
+          } else if (committed === "unknown") {
+            failingDdlCommit = "unknown";
+            committedUnclear = true;
+          }
+        }
+        if (
+          reportWriteProgress &&
+          !committedWork &&
+          !committedUnclear &&
+          isServerReportedQueryError(error)
+        ) {
+          // No work before committed; the open transaction, if any, ends
+          // with the session. What of the failing statement itself remains?
+          const errno = Reflect.get(Object(error), "errno");
+          // The same DML as the rows counted on success (WITH ... UPDATE too).
+          const changes = mysqlStatementChanges(sql, backslashes);
+          const dml = changes === "rows";
+          // Claims of no effect also say that nothing before committed.
+          if (mayHaveCommitted) {
+            failedNoEffect = undefined;
+          } else if (MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS.has(errno)) {
+            failedNoEffect = MYSQL_REFUSED_BEFORE_RUNNING;
+          } else if (dml) {
+            failedNoEffect = MYSQL_ROLLED_BACK_DML;
+          } else if (
+            /^(CREATE|ALTER|DROP|RENAME|TRUNCATE)$/.test(headOf(sql) ?? "") &&
+            !isMariaDbConnection(connection.connection)
+          ) {
+            failedNoEffect = MYSQL_ATOMIC_DDL;
+          }
+          if (
+            changes === "unknown" &&
+            // A statement a procedure prepares raises the same parse
+            // errors as the CALL itself.
+            (!MYSQL_PARSE_ERRNOS.has(errno) ||
+              !(await this.mysqlStatementFailsToParse(connection, sql)))
+          ) {
+            // A procedure commits each statement in autocommit mode, and
+            // any error it raises can come after some of them.
+            failedEffectUnknown = MYSQL_PROCEDURE_EFFECT_UNKNOWN(
+              completedStatements + 1,
+            );
+          } else if (
+            (dml &&
+              !MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS.has(errno) &&
+              !MYSQL_PARSE_ERRNOS.has(errno)) ||
+            transaction.work ||
+            transaction.unclear
+          ) {
+            // What a CALL in the transaction wrote is not known; otherwise
+            // the failing statement, and those of a transaction with work.
+            const held =
+              transaction.unclear ||
+              (await this.mayHoldNonTransactionalTables(
+                connection,
+                statements.slice(0, completedStatements + 1),
+                transaction.work
+                  ? statements.slice(0, completedStatements + 1)
+                  : [sql],
+                tracksDatabase
+                  ? transaction.work
+                    ? statementDatabases
+                    : statementDatabases.slice(-1)
+                  : undefined,
+              ));
+            // Only transactional tables undo a statement's or a rolled
+            // back transaction's rows.
+            if (held === true) {
+              failedEffectUnknown = MYSQL_NON_TRANSACTIONAL_EFFECT_UNKNOWN(
+                completedStatements + 1,
+              );
+            } else if (held !== false) {
+              failedEffectUnknown = MYSQL_UNSEEN_TRIGGERS_EFFECT_UNKNOWN(
+                completedStatements + 1,
+                held.unseenTriggers,
+              );
+            }
+          }
+          if (failedEffectUnknown !== undefined) failedNoEffect = undefined;
+        }
+        if (
+          reportWriteProgress &&
+          committedWork &&
+          !isServerReportedQueryError(error)
+        ) {
+          // Work the server confirmed committed stays, whatever became of
+          // the statement that got no answer.
+          return createResult(error);
+        }
+        if (
           isMysqlServerQueryError(error) &&
           (committedWork ||
+            committedUnclear ||
+            failedEffectUnknown !== undefined ||
             capturedResultSets.length > 0 ||
             resultSetsTruncated)
         ) {
           return withReportedQueryError(createResult(error), error);
         }
-        if (
-          reportWriteProgress &&
-          !mayHaveCommitted &&
-          isServerReportedQueryError(error)
-        ) {
-          // Nothing before committed; the open transaction, if any, ends
-          // with the session. What of the failing statement itself remains?
-          const errno = Reflect.get(Object(error), "errno");
-          if (MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS.has(errno)) {
-            markQueryNoEffect(error, MYSQL_REFUSED_BEFORE_RUNNING);
-          } else if (
-            /^(INSERT|UPDATE|DELETE|REPLACE)$/.test(headOf(sql) ?? "")
-          ) {
-            markQueryNoEffect(error, MYSQL_ROLLED_BACK_DML);
-          } else if (
-            /^(CREATE|ALTER|DROP|RENAME|TRUNCATE)$/.test(headOf(sql) ?? "") &&
-            !isMariaDbConnection(connection.connection)
-          ) {
-            markQueryNoEffect(error, MYSQL_ATOMIC_DDL);
-          }
+        if (failedNoEffect !== undefined) {
+          markQueryNoEffect(error, failedNoEffect);
         }
         throw error;
       }
       completedStatements++;
       const statementHead = headOf(sql);
+      if (tracksDatabase && statementHead === "USE") {
+        const target = mysqlReferencedNames(
+          [sql],
+          backslashes ?? "escape",
+        )?.databases;
+        currentDatabase = target?.size === 1 ? [...target][0] : undefined;
+      }
       if (
         finalStatus !== undefined &&
-        /^(INSERT|UPDATE|DELETE|REPLACE)$/.test(statementHead ?? "")
+        mysqlRowWrite(sql, backslashes) === true
       ) {
         countedDml = true;
       }
@@ -2889,42 +4352,187 @@ export class MySQLDriver extends BaseDBDriver {
         // run in autocommit mode, or one that ends an open transaction other
         // than by ROLLBACK (COMMIT, DDL, a new START TRANSACTION, SET
         // autocommit = 1). Without an OK packet the state is not known.
-        const nowInTransaction =
-          finalStatus === undefined ? undefined : (finalStatus & 0x0001) !== 0;
         const head = statementHead ?? "";
-        if (head !== "ROLLBACK") {
+        const changes = mysqlStatementChanges(sql, backslashes);
+        if (head === "SET" || changes === "unknown") notesOn = undefined;
+        // A write that only TEMPORARY tables took neither commits nor stays.
+        const temporaryOnly = mysqlTemporaryOnlyWrite(
+          sql,
+          backslashes,
+          temporaryTables,
+        );
+        // An IF [NOT] EXISTS DDL statement that found its objects as asked.
+        const ddlChanged =
+          changes === "yes" && finalStatus !== undefined
+            ? await this.conditionalDdlChanged(
+                connection,
+                sql,
+                backslashes,
+                statementRows,
+                statementWarnings,
+                readNotesOn,
+              )
+            : undefined;
+        const nowInTransaction: boolean | undefined =
+          finalStatus !== undefined
+            ? (finalStatus & 0x0001) !== 0
+            : wasInTransaction && MYSQL_ROW_HEADS.test(head)
+              ? // A query that returned rows left the transaction open.
+                true
+              : MYSQL_ROW_COMMIT_HEADS.test(head) &&
+                  mysqlOtherImplicitCommit(
+                    mysqlLeadingWords(sql, backslashes) ?? [],
+                  )
+                ? // ANALYZE TABLE and the like commit before and after.
+                  false
+                : undefined;
+        // A no-op DDL statement commits only a transaction open before it.
+        if (
+          head !== "ROLLBACK" &&
+          !temporaryOnly &&
+          (ddlChanged !== "no" || wasInTransaction)
+        ) {
           mayHaveCommitted ||=
             nowInTransaction === undefined
-              ? !/^(SET|USE)$/.test(head)
+              ? // A query that returned rows commits nothing.
+                !/^(SET|USE)$/.test(head) && !MYSQL_ROW_HEADS.test(head)
               : (!nowInTransaction &&
                   (wasInTransaction ||
                     !MYSQL_NON_COMMITTING_HEADS.test(head))) ||
                 (/^(START|BEGIN)$/.test(head) && wasInTransaction);
         }
-        wasInTransaction = nowInTransaction ?? true;
-      }
-      if (reportWriteProgress && finalStatus !== undefined) {
-        const head = statementHead;
-        const inTransaction = (finalStatus & 0x0001) !== 0;
-        const autocommit = (finalStatus & 0x0002) !== 0;
         // Status comes from the completed command's OK packet, not from
         // the pool's defaults (the script or server may turn autocommit off).
-        if (head === "ROLLBACK") transactionWork = false;
-        const writes =
-          (statementRows > 0 &&
-            /^(INSERT|UPDATE|DELETE|REPLACE|WITH)$/.test(head ?? "")) ||
-          /^(CREATE|ALTER|DROP|RENAME|TRUNCATE)$/.test(head ?? "");
-        if (inTransaction) transactionWork ||= writes;
-        if (!inTransaction && (autocommit || head === "COMMIT")) {
-          committedWork ||= writes || (head === "COMMIT" && transactionWork);
-          if (writes && autocommit) committedRows += statementRows;
-          transactionWork = false;
+        if (nowInTransaction !== undefined) {
+          const savepoint = /^(SAVEPOINT|RELEASE|ROLLBACK)$/.test(head)
+            ? mysqlSavepointOf(sql, backslashes)
+            : undefined;
+          let index = savepoints.length - 1;
+          while (index >= 0 && savepoints[index].name !== savepoint) index--;
+          if (head === "ROLLBACK") {
+            if (statementWarnings > 0) {
+              // Changes MySQL warned the rollback did not undo stay (in
+              // non-transactional tables); which of the rows is not known.
+              const kept = await this.rollbackKeptChanges(
+                connection,
+                statementWarnings,
+              );
+              if (kept !== "no") {
+                if (rollbackKept !== "yes") rollbackKept = kept;
+                committedWork ||= kept === "yes";
+                committedUnclear = true;
+                mayHaveCommitted = true;
+              }
+            }
+            if (
+              savepoint === null ||
+              // ROLLBACK TO needs a savepoint of the transaction.
+              !savepointSeen
+            ) {
+              endTransaction();
+            } else if (index >= 0) {
+              // Work done before the savepoint stays in the transaction.
+              const { name: _, ...before } = savepoints[index];
+              transaction = before;
+              savepoints.length = index + 1;
+            } else {
+              // A savepoint RapiDB could not follow: what of the
+              // transaction's work stays is not known.
+              transaction = {
+                work: false,
+                rows: 0,
+                unclear: transaction.unclear || transaction.work,
+              };
+            }
+          } else {
+            // A statement that runs others (CALL, EXECUTE, XA, ...) can
+            // commit or roll back the open transaction, or roll it back to a
+            // savepoint, and its reply does not show which: the work held
+            // so far may have been committed, or undone.
+            const opaque = changes === "unknown" && head !== "REPAIR";
+            if (opaque && wasInTransaction) {
+              const possible = (work: TransactionWork): TransactionWork => ({
+                work: false,
+                rows: work.rows,
+                unclear: work.unclear || work.work,
+              });
+              if (nowInTransaction) {
+                transaction = possible(transaction);
+                savepoints = savepoints.map((entry) => ({
+                  ...possible(entry),
+                  name: entry.name,
+                }));
+              } else {
+                committedUnclear ||= transaction.work || transaction.unclear;
+                endTransaction();
+              }
+            }
+            // The open transaction ended other than by ROLLBACK: by COMMIT,
+            // or by a statement that commits it implicitly (DDL, START
+            // TRANSACTION, BEGIN, SET autocommit = 1 and others).
+            if (
+              !opaque &&
+              wasInTransaction &&
+              (!nowInTransaction || /^(START|BEGIN|COMMIT)$/.test(head))
+            ) {
+              committedWork ||= transaction.work;
+              committedUnclear ||= transaction.unclear;
+              committedRows += transaction.rows;
+              endTransaction();
+            }
+            // Statements that change things without counting rows (DDL,
+            // GRANT, SET PASSWORD, ...) are work too; what a CALL or
+            // EXECUTE changed is not known.
+            // A DML statement's rows count as work where its OK packet shows
+            // a change, and as possible work where it only matched rows.
+            // IF [NOT] EXISTS DDL counts as its warnings show.
+            const writes =
+              !temporaryOnly &&
+              (changes === "yes"
+                ? ddlChanged === undefined || ddlChanged === "yes"
+                : changes === "rows"
+                  ? statementChanged === "yes"
+                  : changes !== "no" && statementRows > 0);
+            const unclear =
+              !temporaryOnly &&
+              (changes === "unknown" ||
+                ddlChanged === "possible" ||
+                (changes === "rows" && statementChanged === "possible"));
+            if ((writes || unclear) && nowInTransaction) {
+              transaction.work ||= writes;
+              transaction.unclear ||= unclear;
+              transaction.rows += statementRows;
+            } else if (writes || unclear) {
+              // Autocommit, or a statement that commits on its own.
+              committedWork ||= writes;
+              committedUnclear ||= unclear;
+              committedRows += statementRows;
+            }
+            if (head === "SAVEPOINT") {
+              savepointSeen = true;
+              // A savepoint of the same name replaces the earlier one.
+              if (index >= 0) savepoints.splice(index, 1);
+              if (typeof savepoint === "string")
+                savepoints.push({ ...transaction, name: savepoint });
+            } else if (head === "RELEASE" && index >= 0) {
+              savepoints.length = index;
+            }
+          }
         }
+        if (
+          nowInTransaction === undefined &&
+          (changes !== "no" ||
+            (wasInTransaction && (transaction.work || transaction.unclear)))
+        ) {
+          // No OK packet showed whether this statement wrote or committed.
+          committedUnclear = true;
+        }
+        wasInTransaction = nowInTransaction ?? true;
       }
       if (operation && reportWriteProgress) {
         operation.earlierWork = committedWork
           ? "some"
-          : mayHaveCommitted
+          : mayHaveCommitted || committedUnclear
             ? "possible"
             : "none";
       }
@@ -3000,6 +4608,8 @@ export class MySQLDriver extends BaseDBDriver {
     let connection: PoolConnection | undefined;
     let slotAcquired = false;
     let interrupted = false;
+    // Whether RapiDB's rollback of an open transaction left changes.
+    let rollbackLeftChanges = false;
     const signal = operationContext?.signal;
     const onAbort = () => this.cancelQueryOperation(queryOperation);
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -3020,7 +4630,9 @@ export class MySQLDriver extends BaseDBDriver {
       }
       this.activeQueryConnections.add(connection);
       const result = await operation(connection);
-      if (queryOperation.cancelled) throw new Error("SQL query cancelled.");
+      // A cancelled write still reports work that committed before it.
+      if (queryOperation.cancelled && !isInterruptedAfterCommit(result))
+        throw new Error("SQL query cancelled.");
       if (!this.activeQueryConnections.has(connection)) return result;
       const activeConnection = connection;
       const cleanupQuery = (sql: string): Promise<ResultSetHeader> => {
@@ -3074,6 +4686,7 @@ export class MySQLDriver extends BaseDBDriver {
               earlierWork: queryOperation.earlierWork,
             });
           }
+          rollbackLeftChanges = warnings !== 0;
           throw new Error(message);
         }
       } catch (cleanupError) {
@@ -3084,12 +4697,27 @@ export class MySQLDriver extends BaseDBDriver {
         ) {
           throw cleanupError;
         }
-        return {
-          ...result,
-          error: `${result.error}; Query cleanup: ${
-            normalizeUnknownError(cleanupError, this.config).message
-          }`,
-        } as T;
+        // The copy keeps the database's error behind the result.
+        return withReportedQueryError(
+          {
+            ...result,
+            error: `${result.error}; Query cleanup: ${
+              normalizeUnknownError(cleanupError, this.config).message
+            }`,
+            // A rollback MySQL warned about (ER_WARNING_NOT_COMPLETE_ROLLBACK)
+            // left changes to non-transactional tables in place.
+            ...(rollbackLeftChanges && result.writeReport?.status === "failed"
+              ? {
+                  writeReport: {
+                    ...result.writeReport,
+                    status: "unknown" as const,
+                    summary: `${result.writeReport.summary} MySQL warned that the rollback of the open transaction did not undo every change (non-transactional tables, such as MyISAM, keep theirs).`,
+                  },
+                }
+              : {}),
+          },
+          reportedQueryErrorOf(result),
+        ) as T;
       }
       if (queryOperation.cancelled) throw new Error("SQL query cancelled.");
       return result;
@@ -3577,6 +5205,7 @@ export class MySQLDriver extends BaseDBDriver {
     let retainedColumnCount = 0;
     let resultSetsTruncated = false;
     let totalAffected = 0;
+    let completedStatements = 0;
     const createResult = (error?: unknown): QueryResult => {
       const firstResultSet = resultSets[0];
       return {
@@ -3602,6 +5231,10 @@ export class MySQLDriver extends BaseDBDriver {
               ...(isServerReportedQueryError(error)
                 ? { serverReportedError: true }
                 : {}),
+              failedStatement: {
+                number: completedStatements + 1,
+                of: stmts.length,
+              },
             }
           : {}),
       };
@@ -3653,10 +5286,11 @@ export class MySQLDriver extends BaseDBDriver {
           isMysqlServerQueryError(error) &&
           (resultSets.length > 0 || resultSetsTruncated)
         ) {
-          return createResult(error);
+          return withReportedQueryError(createResult(error), error);
         }
         throw error;
       }
+      completedStatements++;
     }
     return createResult();
   }
@@ -4430,45 +6064,8 @@ export class MySQLDriver extends BaseDBDriver {
     }
     const mariaDb = isMariaDbConnection(Reflect.get(conn, "connection"));
     // Privileges of active roles are not part of the account's own listing.
-    // MySQL 8 expands them with USING; MariaDB lists each (nested) role.
-    const readGrants = async (): Promise<unknown[]> => {
-      let roles: string[] | undefined = [];
-      try {
-        const [row] = await read("SELECT CURRENT_ROLE()", undefined, true);
-        roles = parseMysqlCurrentRoles(row?.[0], mariaDb);
-      } catch (error) {
-        // MySQL 5.7 has no roles; any other failure leaves roles unexpanded.
-        if (!isMysqlServerQueryError(error)) throw error;
-      }
-      if (!mariaDb) {
-        if (roles && roles.length > 0) {
-          try {
-            return await read(
-              `SHOW GRANTS FOR CURRENT_USER() USING ${roles.join(", ")}`,
-              undefined,
-              true,
-            );
-          } catch (error) {
-            if (!isMysqlServerQueryError(error)) throw error;
-          }
-        }
-        return read("SHOW GRANTS FOR CURRENT_USER()", undefined, true);
-      }
-      const rows: unknown[] = [
-        ...(await read("SHOW GRANTS FOR CURRENT_USER()", undefined, true)),
-      ];
-      const pending = [...(roles ?? [])];
-      const seen = new Set<string>();
-      while (pending.length > 0 && seen.size < 16) {
-        const role = pending.shift() as string;
-        if (seen.has(role)) continue;
-        seen.add(role);
-        const roleRows = await read(`SHOW GRANTS FOR ${role}`, undefined, true);
-        rows.push(...roleRows);
-        pending.push(...mariaDbGrantedRoles(roleRows));
-      }
-      return rows;
-    };
+    const readGrants = () =>
+      this.readAccountGrants((sql) => read(sql, undefined, true), mariaDb);
     const accepted = new Set(acceptUnverifiedTriggerVisibility ?? []);
     const assertTriggerAccess = (grants: unknown) => {
       const unverified = ordered
@@ -5272,7 +6869,10 @@ export class MySQLDriver extends BaseDBDriver {
       };
     }
     if (this.hasBitSemantics(column)) {
-      const parseFilterValue = (raw: string): number | string => {
+      // MySQL compares BIT with a string parameter as DOUBLE, so values past
+      // 2^53 would match their neighbours; an UNSIGNED operand stays exact.
+      const bitOperand = "CAST(? AS UNSIGNED)";
+      const parseFilterValue = (raw: string): string => {
         const parsed = parseMysqlBitValue(raw, column.nativeType);
         if (!parsed) {
           throw markRequestRefusal(
@@ -5281,24 +6881,27 @@ export class MySQLDriver extends BaseDBDriver {
             ),
           );
         }
-        return parsed.parameter;
+        return parsed.canonical;
       };
       if (typeof val === "string") {
         if (operator === "in") {
           const parts = splitSqlFilterList(val);
           return {
-            sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
+            sql: `${col} IN (${parts.map(() => bitOperand).join(", ")})`,
             params: parts.map(parseFilterValue),
           };
         }
         if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
           const op = this.sqlOperator(operator);
-          return { sql: `${col} ${op} ?`, params: [parseFilterValue(val)] };
+          return {
+            sql: `${col} ${op} ${bitOperand}`,
+            params: [parseFilterValue(val)],
+          };
         }
       }
       if (operator === "between" && Array.isArray(val)) {
         return {
-          sql: `${col} BETWEEN ? AND ?`,
+          sql: `${col} BETWEEN ${bitOperand} AND ${bitOperand}`,
           params: [parseFilterValue(val[0]), parseFilterValue(val[1])],
         };
       }

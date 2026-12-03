@@ -3,6 +3,7 @@ import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { normalizeNumericToken } from "../../shared/numericNormalization";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
 import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
+import { type SqlCapToken, scanSqlForCap } from "../utils/sqlStatementScan";
 import { BaseDBDriver, looksLikeDateInput } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { literalContainsPattern } from "./literalContains";
@@ -382,6 +383,198 @@ function isSQLiteDmlStatement(sql: string): boolean {
       ? sqliteWithMainKeyword(sql, leadingKeyword.next)
       : leadingKeyword?.keyword;
   return keyword !== undefined && SQLITE_DML_STARTERS.has(keyword);
+}
+/**
+ * Whether a statement that failed outside a transaction, after
+ * total_changes() counted changes of it, kept them: "yes" only for an
+ * INSERT or UPDATE OR FAIL whose own constraint check failed. RAISE(ABORT)
+ * and the default ABORT resolution undo the statement's changes, triggers'
+ * included; RAISE(FAIL) and an ON CONFLICT FAIL of the schema keep them; the
+ * error does not tell these apart ("unknown"). Nor does it where the
+ * constraint error may come from an UPSERT's DO UPDATE, which always
+ * resolves with ABORT (the statement's own, or one in a trigger the
+ * statement reached), so an UPSERT is "unknown" too, as is a statement that
+ * can reach a trigger: one on its table, or, for an UPDATE, one on a table
+ * its foreign-key ON UPDATE actions change (reachesOtherWork).
+ */
+function sqliteFailedStatementKept(
+  sql: string,
+  error: unknown,
+  reachesOtherWork: (table: string, update: boolean) => boolean,
+): "yes" | "unknown" {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(sql, "sqlite");
+  } catch {
+    return "unknown";
+  }
+  const words = tokens.map((token) =>
+    token.kind === "word" ? token.text.toUpperCase() : "",
+  );
+  const code = Reflect.get(Object(error), "code");
+  if (
+    !/^(INSERT|UPDATE)$/.test(words[0] ?? "") ||
+    words[1] !== "OR" ||
+    words[2] !== "FAIL" ||
+    (words[0] === "INSERT" && words[3] !== "INTO") ||
+    typeof code !== "string" ||
+    !/^SQLITE_CONSTRAINT_(UNIQUE|PRIMARYKEY|NOTNULL|CHECK|ROWID)$/.test(code) ||
+    words.some(
+      (word, index) => word === "ON" && words[index + 1] === "CONFLICT",
+    )
+  ) {
+    return "unknown";
+  }
+  // INSERT OR FAIL INTO [schema.]table, UPDATE OR FAIL [schema.]table.
+  let index = words[0] === "INSERT" ? 4 : 3;
+  if (tokens[index + 1]?.text === ".") {
+    if (sqliteNameOf(tokens[index]) === undefined) return "unknown";
+    index += 2;
+  }
+  const table = sqliteNameOf(tokens[index]);
+  if (table === undefined) return "unknown";
+  try {
+    return reachesOtherWork(table, words[0] === "UPDATE") ? "unknown" : "yes";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The table an INSERT, REPLACE, UPDATE or DELETE (also after a WITH clause)
+ * writes, with its schema where the statement names one; undefined for
+ * other statements and text RapiDB cannot read.
+ */
+function sqliteDmlTarget(
+  sql: string,
+): { schema?: string; table: string } | undefined {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(sql, "sqlite");
+  } catch {
+    return undefined;
+  }
+  const word = (index: number) => {
+    const token = tokens[index];
+    return token?.kind === "word" ? token.text.toUpperCase() : "";
+  };
+  const isHead = (index: number) =>
+    /^(INSERT|REPLACE|UPDATE|DELETE)$/.test(word(index));
+  let index = 0;
+  if (word(0) === "WITH") {
+    index = tokens.findIndex(
+      (token, at) => at > 0 && token.depth === 0 && isHead(at),
+    );
+  }
+  if (index < 0 || !isHead(index)) return undefined;
+  const head = word(index++);
+  if ((head === "INSERT" || head === "UPDATE") && word(index) === "OR")
+    index += 2;
+  if (head === "INSERT" || head === "REPLACE") {
+    if (word(index++) !== "INTO") return undefined;
+  } else if (head === "DELETE" && word(index++) !== "FROM") {
+    return undefined;
+  }
+  const first = sqliteNameOf(tokens[index]);
+  if (first === undefined) return undefined;
+  if (tokens[index + 1]?.text !== ".") return { table: first };
+  const table = sqliteNameOf(tokens[index + 2]);
+  return table === undefined ? undefined : { schema: first, table };
+}
+
+/**
+ * The name a token spells where SQLite's grammar takes a name (an
+ * identifier, or a string in single quotes), unquoted; undefined for any
+ * other token.
+ */
+function sqliteNameOf(token: SqlCapToken | undefined): string | undefined {
+  if (token?.kind === "word") return token.text;
+  if (token?.kind !== "quoted" && token?.kind !== "literal") return undefined;
+  const text = token.text;
+  if (text.startsWith("[")) return text.slice(1, -1);
+  if (!/^['"`]/.test(text)) return undefined;
+  return text.slice(1, -1).replaceAll(text[0].repeat(2), text[0]);
+}
+
+/** Lower case of ASCII letters only, as SQLite folds names. */
+function sqliteFoldCase(name: string): string {
+  return name.replace(/[A-Z]/g, (char) => char.toLowerCase());
+}
+
+// PRAGMAs whose assignment changes the database file, not the connection:
+// header fields, the journal mode (WAL persists, and changes outside any
+// transaction), page size and auto-vacuum (on an empty database or at the
+// next VACUUM). PRAGMA optimize can run ANALYZE, which writes statistics.
+const SQLITE_PERSISTENT_PRAGMAS = new Set([
+  "application_id",
+  "user_version",
+  "schema_version",
+  "journal_mode",
+  "page_size",
+  "auto_vacuum",
+  "encoding",
+]);
+
+/**
+ * Whether the statement is a PRAGMA that can change the database file:
+ * an assignment of a persistent setting, or PRAGMA optimize. Unreadable
+ * PRAGMA text counts as one.
+ */
+function isSqlitePersistentPragma(sql: string): boolean {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(sql, "sqlite");
+  } catch {
+    return readSqlKeyword(sql, 0)?.keyword === "PRAGMA";
+  }
+  if (tokens[0]?.kind !== "word" || sqliteFoldCase(tokens[0].text) !== "pragma")
+    return false;
+  // PRAGMA [schema.]name, then "= value" or "(value)" for an assignment.
+  // Either name may be quoted in any way SQLite takes a name, also as a
+  // string ('user_version').
+  const index = tokens[2]?.text === "." ? 3 : 1;
+  const name = sqliteFoldCase(sqliteNameOf(tokens[index]) ?? "");
+  if (name === "optimize") return true;
+  const next = tokens[index + 1]?.text;
+  return SQLITE_PERSISTENT_PRAGMAS.has(name) && (next === "=" || next === "(");
+}
+
+/**
+ * The savepoint a SAVEPOINT, RELEASE [SAVEPOINT] or ROLLBACK … TO statement
+ * names, with ASCII letters in lower case (SQLite compares the names
+ * without regard to ASCII case only: "Ä" and "ä" are two savepoints);
+ * null for a ROLLBACK of the whole transaction; undefined where RapiDB
+ * cannot tell.
+ */
+function sqliteSavepointOf(sql: string): string | null | undefined {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(sql, "sqlite").filter(
+      (token) => token.kind !== "symbol",
+    );
+  } catch {
+    return undefined;
+  }
+  const words = tokens.map((token) =>
+    token.kind === "word" ? sqliteFoldCase(token.text) : "",
+  );
+  let index = 1;
+  if (words[0] === "rollback") {
+    if (words[index] === "transaction") index++;
+    if (index === tokens.length) return null;
+    if (words[index] !== "to") return undefined;
+    index++;
+  }
+  if (
+    words[0] !== "savepoint" &&
+    words[index] === "savepoint" &&
+    tokens.length === index + 2
+  ) {
+    index++;
+  }
+  if (tokens.length !== index + 1) return undefined;
+  const name = sqliteNameOf(tokens[index]);
+  return name === undefined ? undefined : sqliteFoldCase(name);
 }
 function skipSqlTrivia(sql: string, start: number): number {
   let index = start;
@@ -901,6 +1094,89 @@ function normalizeSqliteDatetimeLiteral(value: string): string | null {
 function sqliteDatetimeKeyExpression(column: string): string {
   return `COALESCE(RAPIDB_DATETIME_KEY(${column}), RAPIDB_DATETIME_KEY(DATETIME(${column})))`;
 }
+/**
+ * DATE, DATETIME and TIME columns are never STRICT, so they keep any text as
+ * stored: eq, neq and in compare an operand that is not a date (time,
+ * datetime) with the stored text. A malformed date such as 2024-13-45 is not
+ * such text: it is refused.
+ */
+export function isSqliteStoredTextTemporalOperand(
+  category: "date" | "time" | "datetime",
+  value: string,
+): boolean {
+  if (category === "date") return !looksLikeDateInput(value);
+  if (category === "time") return normalizeSqliteTimeLiteral(value) === null;
+  return normalizeSqliteDatetimeLiteral(value) === null;
+}
+/**
+ * The operands of eq, neq or in on a NUMERIC-affinity (decimal) column:
+ * numbers, and text that is not a number, which SQLite stores as text.
+ */
+function splitSqliteDecimalOperands(
+  operator: FilterOperator,
+  value: string,
+): { numeric: string[]; text: string[] } {
+  const parts = operator === "in" ? splitSqlFilterList(value) : [value.trim()];
+  const text = parts.filter(
+    (part) => part !== "" && normalizeNumericToken(part) === null,
+  );
+  return {
+    numeric: parts.filter((part) => !text.includes(part)),
+    text,
+  };
+}
+function isSqliteTemporalCategory(
+  category: string,
+): category is "date" | "time" | "datetime" {
+  return category === "date" || category === "time" || category === "datetime";
+}
+/**
+ * In an in list, text is a value that does not look like the column's type
+ * at all: a malformed date, datetime or time among the values is refused.
+ */
+function isSqliteTextInTemporalList(
+  category: "date" | "time" | "datetime",
+  value: string,
+): boolean {
+  return category === "time"
+    ? !/^\d{1,2}:\d{2}/.test(value.trim())
+    : !looksLikeDateInput(value);
+}
+/**
+ * in on a temporal column: temporal operands compare by their key, the others
+ * with the stored text.
+ */
+function sqliteTemporalInCondition(
+  category: "date" | "time" | "datetime",
+  column: string,
+  columnKey: string,
+  operandKey: string,
+  parts: readonly string[],
+  bind: (part: string) => unknown[],
+): FilterConditionResult {
+  const text = parts.filter((part) =>
+    isSqliteTextInTemporalList(category, part),
+  );
+  const temporal = parts.filter(
+    (part) => !isSqliteTextInTemporalList(category, part),
+  );
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (temporal.length > 0) {
+    clauses.push(
+      `${columnKey} IN (${temporal.map(() => operandKey).join(", ")})`,
+    );
+    params.push(...temporal.flatMap(bind));
+  }
+  if (text.length > 0) {
+    clauses.push(`${column} IN (${text.map(() => "?").join(", ")})`);
+    params.push(...text);
+  }
+  return {
+    sql: clauses.length === 1 ? clauses[0] : `(${clauses.join(" OR ")})`,
+    params,
+  };
+}
 // DATE filters use the calendar day of RapiDB's datetime key, not SQLite's
 // DATE(): SQLite >= 3.54 returns NULL for an hour of 24 other than 24:00:00,
 // while RapiDB treats 24:MM[:SS] as the next day in every filter. Formats the
@@ -1389,7 +1665,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     this.scriptEarlierWork = "none";
     try {
       const result = await this.executeQuery(sql, params, operationContext);
-      if (result.writeReport?.status === "partial") {
+      if (result.writeReport) {
         // The reported commits cannot be undone; do not leave unfinished
         // work from a later explicit transaction in the worker.
         if (db.inTransaction) db.exec("ROLLBACK");
@@ -1470,6 +1746,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       start,
       hardCap,
       operationContext?.ownSession,
+      operationContext?.readOnly === true,
     );
   }
   private _executeSingle(
@@ -1553,6 +1830,8 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     start: number,
     hardCap?: number,
     reportWriteProgress?: boolean,
+    // A read: a failing statement ends it with the result sets before it.
+    readOnly?: boolean,
   ): QueryResult {
     const resultSets: DriverQueryResultSet[] = [];
     let retainedRows = 0;
@@ -1562,19 +1841,152 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     let completedStatements = 0;
     let pendingWork = false;
     let committedWork = false;
+    // Work that may have taken effect and stayed, which RapiDB cannot
+    // confirm: a persistent PRAGMA assignment, DDL whose schema change could
+    // not be read, a REINDEX or an ANALYZE that left the schema as it was.
+    let possibleWork = false;
+    // Possible work of the open transaction: a COMMIT keeps it.
+    let pendingPossibleWork = false;
+    // The open transaction's savepoints, with whether work was pending at
+    // each (ROLLBACK TO undoes only the work after one).
+    let savepoints: {
+      name: string;
+      pendingWork: boolean;
+      pendingPossibleWork: boolean;
+    }[] = [];
+    // Whether DML statements reported their row counts (0 included).
+    let dmlCounted = false;
+    let dmlUncounted = false;
     let mayHaveCommitted = false;
     let wasInTransaction = this.requireDb().inTransaction;
     let scriptFailure: Error | undefined;
+    // Whether the failing statement kept changes it made before its error.
+    let failureKeptChanges: "yes" | "unknown" | undefined;
     const db = this.requireDb();
+    const totalChanges = () =>
+      Number(
+        (db.get("SELECT total_changes() AS changes") as { changes: number })
+          .changes,
+      );
+    // Every attached schema's version, which SQLite changes with each schema
+    // change: DDL with IF [NOT] EXISTS can find nothing to do. TEMP is left
+    // out: it ends with the session (the MCP write worker's is discarded).
+    // Undefined where it cannot be read.
+    const schemaVersions = (): string | undefined => {
+      try {
+        return JSON.stringify(
+          (db.all("PRAGMA database_list") as { name: string }[])
+            .filter(({ name }) => name !== "temp")
+            .map(({ name }) =>
+              db.get(`PRAGMA ${quoteSqliteIdentifier(name)}.schema_version`),
+            ),
+        );
+      } catch {
+        return undefined;
+      }
+    };
+    // Whether an index of a schema other than TEMP exists (true where it
+    // cannot be read): one a REINDEX can have rebuilt.
+    const hasPersistentIndex = () => {
+      try {
+        return (db.all("PRAGMA database_list") as { name: string }[]).some(
+          ({ name }) =>
+            name !== "temp" &&
+            db.get(
+              `SELECT 1 FROM ${quoteSqliteIdentifier(name)}.sqlite_master WHERE type = 'index' LIMIT 1`,
+            ) !== undefined,
+        );
+      } catch {
+        return true;
+      }
+    };
+    // Whether a trigger of any schema (TEMP triggers can be on tables of
+    // others) is on a table of that name, compared as SQLite does.
+    const hasTriggers = (table: string) =>
+      (db.all("PRAGMA database_list") as { name: string }[]).some(
+        ({ name }) =>
+          db.get(
+            `SELECT 1 FROM ${quoteSqliteIdentifier(name)}.sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE LIMIT 1`,
+            [table],
+          ) !== undefined,
+      );
+    // Whether a statement on the table can change rows of others: through a
+    // trigger, or, for an UPDATE with foreign keys enforced, through an
+    // ON UPDATE action of a key referencing a table of that name.
+    const reachesOtherWork = (table: string, update: boolean) =>
+      hasTriggers(table) ||
+      (update &&
+        Number(
+          (db.get("PRAGMA foreign_keys") as { foreign_keys: number })
+            .foreign_keys,
+        ) !== 0 &&
+        (db.all("PRAGMA database_list") as { name: string }[]).some(
+          ({ name }) =>
+            db.get(
+              `SELECT 1 FROM ${quoteSqliteIdentifier(name)}.sqlite_master AS m, pragma_foreign_key_list(m.name, ?) AS f WHERE m.type = 'table' AND f."table" = ? COLLATE NOCASE AND f.on_update NOT IN ('NO ACTION', 'RESTRICT') LIMIT 1`,
+              [name, table],
+            ) !== undefined,
+        ));
+    // Whether the statement writes only a TEMP table (or view) without
+    // triggers, whose changes end with the session. A TEMP trigger can
+    // write other schemas; foreign keys stay within their schema.
+    const writesOnlyTemp = (sql: string) => {
+      const target = sqliteDmlTarget(sql);
+      if (!target) return false;
+      if (
+        target.schema !== undefined &&
+        sqliteFoldCase(target.schema) !== "temp"
+      )
+        return false;
+      try {
+        // An unqualified name finds a TEMP object first.
+        return (
+          db.get(
+            "SELECT 1 FROM temp.sqlite_master WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE LIMIT 1",
+            [target.table],
+          ) !== undefined &&
+          db.get(
+            "SELECT 1 FROM temp.sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE LIMIT 1",
+            [target.table],
+          ) === undefined
+        );
+      } catch {
+        return false;
+      }
+    };
     for (const stmt of stmts) {
       const remainingHardCap =
         hardCap === undefined ? undefined : Math.max(1, hardCap - retainedRows);
+      const totalBefore = reportWriteProgress ? totalChanges() : undefined;
+      const changesBefore = db.inTransaction ? undefined : totalBefore;
+      const onlyTemp = reportWriteProgress === true && writesOnlyTemp(stmt);
+      const ddl =
+        reportWriteProgress && /^\s*(CREATE|ALTER|DROP)\b/i.test(stmt);
+      // Maintenance that changes what the database holds only where it
+      // changes the schema: ANALYZE creating sqlite_stat1, VACUUM (which
+      // rewrites the file with a new schema version). Otherwise ANALYZE can
+      // write the statistics there were, and REINDEX rebuilds indexes as they
+      // were, or none: possible work, or none without a persistent index.
+      const maintenance = reportWriteProgress
+        ? /^\s*(ANALYZE|REINDEX|VACUUM)\b/i.exec(stmt)?.[1].toUpperCase()
+        : undefined;
+      const schemaBefore = ddl || maintenance ? schemaVersions() : undefined;
       let r: QueryResult;
       try {
         r = this._executeSingle(stmt, [], start, remainingHardCap);
       } catch (error) {
+        // Outside a transaction a statement that stops at an error keeps
+        // what it changed before it where the conflict resolution is FAIL;
+        // the change counter also counts changes ABORT undid.
+        failureKeptChanges =
+          changesBefore !== undefined &&
+          !onlyTemp &&
+          !db.inTransaction &&
+          totalChanges() > changesBefore
+            ? sqliteFailedStatementKept(stmt, error, reachesOtherWork)
+            : undefined;
         if (
-          !committedWork ||
+          !(committedWork || possibleWork || failureKeptChanges || readOnly) ||
           !(error instanceof Error) ||
           error.name !== "SqliteError" ||
           /interrupt/i.test(error.message)
@@ -1601,18 +2013,71 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       }
       if (reportWriteProgress) {
         const head = /^\s*([a-z]+)/i.exec(stmt)?.[1].toUpperCase();
-        if (head === "ROLLBACK") pendingWork = false;
-        pendingWork ||=
-          (r.affectedRows ?? 0) > 0 ||
-          /^(CREATE|ALTER|DROP|REINDEX|VACUUM)$/.test(head ?? "");
-        if (!db.inTransaction) {
-          committedWork ||= pendingWork;
-          pendingWork = false;
+        const savepoint = /^(SAVEPOINT|RELEASE|ROLLBACK)$/.test(head ?? "")
+          ? sqliteSavepointOf(stmt)
+          : undefined;
+        // The most recent savepoint of that name, as SQLite picks it.
+        let index = savepoints.length - 1;
+        while (index >= 0 && savepoints[index].name !== savepoint) index--;
+        if (head === "ROLLBACK") {
+          if (savepoint === null) {
+            pendingWork = false;
+            pendingPossibleWork = false;
+            savepoints = [];
+          } else if (index >= 0) {
+            // Work done before the savepoint stays in the transaction.
+            pendingWork = savepoints[index].pendingWork;
+            pendingPossibleWork = savepoints[index].pendingPossibleWork;
+            savepoints.length = index + 1;
+          }
+          // Otherwise a savepoint RapiDB could not follow: keep counting
+          // the work as pending, never as undone.
         }
+        const schemaAfter = ddl || maintenance ? schemaVersions() : undefined;
+        const schemaRead =
+          schemaBefore !== undefined && schemaAfter !== undefined;
+        if (ddl && !schemaRead) possibleWork = true;
+        if (
+          maintenance &&
+          !(schemaRead && schemaBefore !== schemaAfter) &&
+          (maintenance !== "REINDEX" || hasPersistentIndex())
+        )
+          pendingPossibleWork = true;
+        // A completed statement keeps every change total_changes() counted,
+        // also its triggers' (an INSTEAD OF trigger's insert through a view
+        // leaves changes() at 0). A statement that failed is handled above.
+        // Changes to TEMP objects alone are not durable.
+        pendingWork ||=
+          (!onlyTemp &&
+            ((r.affectedRows ?? 0) > 0 ||
+              (totalBefore !== undefined && totalChanges() > totalBefore))) ||
+          (schemaRead && schemaBefore !== schemaAfter);
+        if (isSqlitePersistentPragma(stmt)) possibleWork = true;
+        if (head === "SAVEPOINT" && typeof savepoint === "string") {
+          savepoints.push({
+            name: savepoint,
+            pendingWork,
+            pendingPossibleWork,
+          });
+        } else if (head === "RELEASE" && index >= 0) {
+          savepoints.length = index;
+        }
+        if (!db.inTransaction) {
+          // COMMIT, or RELEASE of the transaction's outermost savepoint.
+          committedWork ||= pendingWork;
+          possibleWork ||= pendingPossibleWork;
+          pendingWork = false;
+          pendingPossibleWork = false;
+          savepoints = [];
+        }
+      }
+      if (isSQLiteDmlStatement(stmt)) {
+        if (r.affectedRows === undefined) dmlUncounted = true;
+        else dmlCounted = true;
       }
       this.scriptEarlierWork = committedWork
         ? "some"
-        : mayHaveCommitted
+        : mayHaveCommitted || possibleWork
           ? "possible"
           : "none";
       totalAffected += r.affectedRows ?? 0;
@@ -1672,7 +2137,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         ? { truncated: true }
         : {}),
       ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
-      ...(resultSets.length === 0 && totalAffected > 0
+      // A write reports the rows its DML counted, also beside result sets,
+      // and 0 where every DML statement counted none.
+      ...((resultSets.length === 0 || reportWriteProgress) &&
+      (totalAffected > 0 || (dmlCounted && !dmlUncounted))
         ? { affectedRows: totalAffected }
         : {}),
       ...(scriptFailure
@@ -1684,9 +2152,27 @@ export class SQLiteCoreDriver extends BaseDBDriver {
               number: completedStatements + 1,
               of: stmts.length,
             },
+          }
+        : {}),
+      // A read that stopped part-way did no work to report.
+      ...(scriptFailure && (committedWork || possibleWork || failureKeptChanges)
+        ? {
             writeReport: {
-              status: "partial" as const,
-              summary: `SQLite stopped after ${completedStatements} of ${stmts.length} statements completed. Earlier work was committed.`,
+              status:
+                committedWork || failureKeptChanges === "yes"
+                  ? ("partial" as const)
+                  : ("unknown" as const),
+              summary: `SQLite stopped after ${completedStatements} of ${stmts.length} statements completed.${committedWork ? " Earlier work was committed." : ""}${
+                possibleWork
+                  ? " An earlier statement may have changed the database in a way RapiDB cannot confirm: a PRAGMA that sets a persistent value (user_version, application_id, journal_mode and the like), DDL whose schema change could not be read, or a REINDEX or ANALYZE, which can rewrite indexes or statistics as they were."
+                  : ""
+              }${
+                failureKeptChanges === "yes"
+                  ? ` Statement ${completedStatements + 1} kept the changes it made before the error (as INSERT OR FAIL does), outside a transaction.`
+                  : failureKeptChanges === "unknown"
+                    ? ` Statement ${completedStatements + 1} made changes before its error, outside a transaction. SQLite keeps them where the conflict resolution is FAIL (an ON CONFLICT FAIL constraint, RAISE(FAIL)) and undoes them where it is ABORT (the default, and always for an UPSERT's DO UPDATE) or ROLLBACK; the error does not show which applied.`
+                    : ""
+              }`,
               counts: { completedStatements },
             },
           }
@@ -2461,14 +2947,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     return null;
   }
   // A column that is not STRICT stores any value type, so eq and neq compare
-  // text that is not a date with what is stored, as entered.
+  // text that is not a date with what is stored, as entered (in: below).
   protected override acceptsTemporalFilterKeyword(
     _column: ColumnTypeMeta,
     value: string,
     operator: FilterOperator,
   ): boolean {
     return (
-      (operator === "eq" || operator === "neq") && !looksLikeDateInput(value)
+      (operator === "eq" || operator === "neq") &&
+      isSqliteStoredTextTemporalOperand("date", value)
     );
   }
   // DATETIME and TIME values are checked below, with SQLite's own rules.
@@ -2478,6 +2965,31 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     operator: FilterOperator,
     value: string | [string, string] | undefined,
   ): string | [string, string] | undefined {
+    const { category } = column;
+    if (
+      isSqliteTemporalCategory(category) &&
+      operator === "in" &&
+      typeof value === "string"
+    ) {
+      // Text operands stay as entered; the temporal ones are checked as usual.
+      const parts = splitSqlFilterList(value);
+      const text = parts.filter((part) =>
+        isSqliteTextInTemporalList(category, part),
+      );
+      if (text.length > 0) {
+        const temporal = parts.filter(
+          (part) => !isSqliteTextInTemporalList(category, part),
+        );
+        const normalized =
+          temporal.length === 0
+            ? undefined
+            : this.normalizeFilterValue(column, operator, temporal.join(", "));
+        return [
+          ...(typeof normalized === "string" ? [normalized] : []),
+          ...text,
+        ].join(", ");
+      }
+    }
     if (
       column.category === "integer" &&
       !this.hasBooleanSemantics(column) &&
@@ -2497,6 +3009,26 @@ export class SQLiteCoreDriver extends BaseDBDriver {
                 .map(normalizeSqliteIntegerTrailingDot)
                 .join(",")
             : normalizeSqliteIntegerTrailingDot(value);
+      }
+    }
+    if (
+      column.category === "decimal" &&
+      typeof value === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      // NUMERIC affinity keeps text that is not a number as text: compare
+      // such an operand with the stored text, as INTEGER and REAL columns
+      // do. A number is still checked as one.
+      const { numeric, text } = splitSqliteDecimalOperands(operator, value);
+      if (text.length > 0) {
+        const normalized =
+          numeric.length === 0
+            ? undefined
+            : super.normalizeFilterValue(column, operator, numeric.join(", "));
+        return [
+          ...(typeof normalized === "string" ? [normalized] : []),
+          ...text,
+        ].join(", ");
       }
     }
     if (
@@ -2646,6 +3178,33 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
     if (
       column.category === "decimal" &&
+      typeof val === "string" &&
+      (operator === "eq" || operator === "neq" || operator === "in")
+    ) {
+      const { numeric, text } = splitSqliteDecimalOperands(operator, val);
+      if (text.length > 0) {
+        // The column's NUMERIC affinity turns a numeric operand into a
+        // number and leaves the text ones as text.
+        const values = [
+          ...(numeric.length > 0
+            ? splitSqlFilterList(
+                String(
+                  super.normalizeFilterValue(column, "in", numeric.join(", ")),
+                ),
+              )
+            : []),
+          ...text,
+        ];
+        return operator === "in"
+          ? {
+              sql: `${col} IN (${values.map(() => "?").join(", ")})`,
+              params: values,
+            }
+          : { sql: `${col} ${this.sqlOperator(operator)} ?`, params: values };
+      }
+    }
+    if (
+      column.category === "decimal" &&
       ["eq", "neq", "gt", "gte", "lt", "lte", "between", "in"].includes(
         operator,
       )
@@ -2765,10 +3324,23 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (typeof val === "string" && operator === "in") {
-        const parts = splitSqlFilterList(val);
+        return sqliteTemporalInCondition(
+          "date",
+          col,
+          sqliteDateKeyExpression(col),
+          literal,
+          splitSqlFilterList(val),
+          (part) => [part, part],
+        );
+      }
+      if (
+        typeof val === "string" &&
+        (operator === "eq" || operator === "neq") &&
+        isSqliteStoredTextTemporalOperand("date", val)
+      ) {
         return {
-          sql: `${sqliteDateKeyExpression(col)} IN (${parts.map(() => literal).join(", ")})`,
-          params: parts.flatMap((part) => [part, part]),
+          sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
+          params: [val],
         };
       }
       if (
@@ -2795,20 +3367,24 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = splitSqlFilterList(val).map((part) => {
-          const literal = normalizeSqliteTimeLiteral(part);
-          if (!literal) {
-            throw invalidSqliteTemporalFilterError(column.name, "time");
-          }
-          return literal;
-        });
+        const parts = splitSqlFilterList(val);
         if (parts.length === 0) {
           throw invalidSqliteTemporalFilterError(column.name, "time");
         }
-        return {
-          sql: `${sqliteTimeKeyExpression(col)} IN (${parts.map(() => "RAPIDB_TIME_KEY(?)").join(", ")})`,
-          params: parts,
-        };
+        return sqliteTemporalInCondition(
+          "time",
+          col,
+          sqliteTimeKeyExpression(col),
+          "RAPIDB_TIME_KEY(?)",
+          parts,
+          (part) => {
+            const literal = normalizeSqliteTimeLiteral(part);
+            if (!literal) {
+              throw invalidSqliteTemporalFilterError(column.name, "time");
+            }
+            return [literal];
+          },
+        );
       }
       if (
         ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
@@ -2844,19 +3420,20 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
       if (operator === "in" && typeof val === "string") {
-        const parts = splitSqlFilterList(val).map((part) => {
-          const literal = normalizeSqliteDatetimeLiteral(part);
-          if (!literal) {
-            throw invalidSqliteTemporalFilterError(column.name, "datetime");
-          }
-          return literal;
-        });
-        return {
-          sql: `${sqliteDatetimeKeyExpression(col)} IN (${parts
-            .map(() => "RAPIDB_DATETIME_KEY(?)")
-            .join(", ")})`,
-          params: parts,
-        };
+        return sqliteTemporalInCondition(
+          "datetime",
+          col,
+          sqliteDatetimeKeyExpression(col),
+          "RAPIDB_DATETIME_KEY(?)",
+          splitSqlFilterList(val),
+          (part) => {
+            const literal = normalizeSqliteDatetimeLiteral(part);
+            if (!literal) {
+              throw invalidSqliteTemporalFilterError(column.name, "datetime");
+            }
+            return [literal];
+          },
+        );
       }
       if (
         ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&

@@ -156,6 +156,22 @@ function validate(tokens: readonly JsonToken[]): void {
 }
 
 /**
+ * The tokens of strictly valid JSON, each with its offset; null when the
+ * text is not strictly valid JSON.
+ */
+export function jsonTokenSpans(
+  input: string,
+): { text: string; start: number }[] | null {
+  try {
+    const tokens = tokenize(input);
+    validate(tokens);
+    return tokens.map(({ text, offset }) => ({ text, start: offset }));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Pretty-prints JSON with 2-space indentation without round-tripping through
  * JSON.parse, so number literals, duplicate keys and string escapes are kept
  * byte-for-byte. Input must be strictly valid JSON.

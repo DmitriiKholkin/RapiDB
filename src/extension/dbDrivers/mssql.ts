@@ -9,6 +9,7 @@ import {
 } from "../../shared/mssqlSqlVariantRowIdentity";
 import { isMssqlQueryDatabase } from "../../shared/queryDatabaseTarget";
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
+import { MSSQL_GO_LINE_SOURCE } from "../../shared/sqlScriptSeparators";
 import type { QueryResultSet } from "../../shared/webviewContracts";
 import type { ConnectionConfig } from "../connectionManager";
 import {
@@ -32,6 +33,10 @@ import {
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { closeDriverResource } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
+import {
+  interruptedAfterCommitFields,
+  interruptedAfterCommitReport,
+} from "./interruptedWriteReport";
 import { literalContainsPattern } from "./literalContains";
 import {
   getMetadataContext,
@@ -71,32 +76,114 @@ import { markRequestRefusal } from "./requestRefusal";
  */
 // CurCmd values SQL Server sends for statements that change no data, as
 // observed: a SET of a session option (0xB9), an IF condition (0xC0), USE
-// (0xE2) and PRINT (0xF7). Only for telling what a write kept.
-const MSSQL_NON_WRITING_COMMANDS = new Set([0xb9, 0xc0, 0xe2, 0xf7]);
+// (0xE2), PRINT (0xF7) and SAVE TRANSACTION (0xD6). Only for telling what a
+// write kept.
+const MSSQL_SAVE_TRANSACTION_COMMAND = 0xd6;
+const MSSQL_SET_OPTION_COMMAND = 0xb9;
+const MSSQL_NON_WRITING_COMMANDS = new Set([
+  MSSQL_SET_OPTION_COMMAND,
+  0xc0,
+  0xe2,
+  0xf7,
+  MSSQL_SAVE_TRANSACTION_COMMAND,
+]);
+// ROLLBACK TRANSACTION (ABORT). One after which the transaction is still
+// open went back to a savepoint: it undid only the work after it.
+const MSSQL_ROLLBACK_COMMAND = 0xd2;
+// EXECUTE, as observed on the DONEPROC that ends a procedure. The end of a
+// procedure shows no change of its own, and SET NOCOUNT ON keeps SQL Server
+// from reporting the statements it ran (DONEINPROC).
+const MSSQL_EXECUTE_COMMAND = 0xe0;
+
+type MssqlPendingWork = { dml: boolean; other: boolean; unclear: boolean };
 
 class MssqlWriteWork {
   private keptDml = false;
   private keptOther = false;
+  private keptUnclear = false;
   private pendingDml = false;
   private pendingOther = false;
+  // Work that a ROLLBACK to a savepoint RapiDB could not tell may have left.
+  private pendingUnclear = false;
+  // What was pending at each SAVE TRANSACTION of the open transaction. Their
+  // names are not known: a rollback to one is followed exactly only where
+  // every savepoint holds the same.
+  private savepoints: MssqlPendingWork[] = [];
   private wasInTransaction = false;
   private rolledBackSince = false;
-  rolledBackTransaction = false;
+  // A rollback SQL Server reported that no ROLLBACK statement of the script
+  // has completed after: until one does, it is SQL Server's, at an error.
+  private rollbackUnexplained = false;
+  private rolledBackAtError = false;
+  /** Whether a transaction was open when a statement failed. */
+  openAtError = false;
+  /** Whether a procedure ran, whose changes SQL Server may not have shown. */
+  ranProcedure = false;
 
   constructor(private readonly inTransaction: () => boolean) {}
+
+  /** Whether SQL Server, not the script's ROLLBACK, rolled one back. */
+  get rolledBackTransaction(): boolean {
+    return this.rolledBackAtError || this.rollbackUnexplained;
+  }
 
   rolledBack(): void {
     this.pendingDml = false;
     this.pendingOther = false;
+    this.pendingUnclear = false;
+    this.savepoints = [];
     this.rolledBackSince = true;
-    this.rolledBackTransaction = true;
+    this.rollbackUnexplained = true;
+  }
+
+  /**
+   * The error may have come from a procedure: what it did before its error,
+   * and committed on its own, is not known.
+   */
+  failedInProcedure(): void {
+    this.ranProcedure = true;
+    this.keptUnclear = true;
+  }
+
+  /** A statement failed; SQL Server reports a rollback it caused first. */
+  failed(): void {
+    this.rolledBackAtError ||= this.rollbackUnexplained;
+    this.rollbackUnexplained = false;
+    this.openAtError ||= this.inTransaction();
   }
 
   completed(metadata: MssqlStatementCompletionMetadata | undefined): void {
+    if (this.rollbackUnexplained) {
+      // The script's own ROLLBACK reports its rollback before it completes.
+      this.rolledBackAtError ||= metadata?.curCmd !== MSSQL_ROLLBACK_COMMAND;
+      this.rollbackUnexplained = false;
+    }
     const nowInTransaction = this.inTransaction();
     this.settle(nowInTransaction);
-    const dml = isMssqlDmlCompletion(metadata);
-    const changed = dml
+    if (nowInTransaction && metadata?.curCmd === MSSQL_SAVE_TRANSACTION_COMMAND)
+      this.savepoints.push({
+        dml: this.pendingDml,
+        other: this.pendingOther,
+        unclear: this.pendingUnclear,
+      });
+    if (nowInTransaction && metadata?.curCmd === MSSQL_ROLLBACK_COMMAND) {
+      this.rolledBackToSavepoint();
+      return;
+    }
+    if (metadata?.curCmd === MSSQL_EXECUTE_COMMAND) {
+      // What the procedure changed is not known: it may have committed it.
+      this.ranProcedure = true;
+      if (nowInTransaction) this.pendingUnclear = true;
+      else this.keptUnclear = true;
+      return;
+    }
+    // Only a positive count shows DML changed rows. With SET NOCOUNT ON it
+    // completes without one: it may have changed rows (possible work).
+    const dml =
+      isMssqlDmlCompletion(metadata) &&
+      typeof metadata?.rowCount === "number" &&
+      metadata.rowCount > 0;
+    const changed = isMssqlDmlCompletion(metadata)
       ? metadata?.rowCount !== 0
       : !isMssqlNonDmlCompletion(metadata) &&
         !MSSQL_NON_WRITING_COMMANDS.has(metadata?.curCmd ?? -1);
@@ -109,21 +196,66 @@ class MssqlWriteWork {
     }
   }
 
+  // The work pending again is what was pending at the savepoint; with
+  // several savepoints, at one of them.
+  private rolledBackToSavepoint(): void {
+    const candidates = this.savepoints;
+    const all = (key: keyof MssqlPendingWork) =>
+      candidates.length > 0 && candidates.every((work) => work[key]);
+    const differ = (key: keyof MssqlPendingWork) =>
+      candidates.some((work) => work[key]) && !all(key);
+    const pendingBefore =
+      this.pendingDml || this.pendingOther || this.pendingUnclear;
+    this.pendingUnclear =
+      candidates.length === 0
+        ? pendingBefore
+        : all("unclear") ||
+          differ("unclear") ||
+          differ("dml") ||
+          differ("other");
+    this.pendingDml = all("dml");
+    this.pendingOther = all("other");
+  }
+
   // A transaction that ended without SQL Server rolling it back committed.
   private settle(nowInTransaction: boolean): void {
     if (this.wasInTransaction && !nowInTransaction && !this.rolledBackSince) {
       this.keptDml ||= this.pendingDml;
       this.keptOther ||= this.pendingOther;
+      this.keptUnclear ||= this.pendingUnclear;
+    }
+    if (!nowInTransaction) {
       this.pendingDml = false;
       this.pendingOther = false;
+      this.pendingUnclear = false;
+      this.savepoints = [];
     }
     this.wasInTransaction = nowInTransaction;
     this.rolledBackSince = false;
   }
 
+  /**
+   * Whether DML SQL Server reported changing rows was committed, as of the
+   * last statement it completed: outside a transaction, or in one that ended
+   * other than by a rollback. Unlike kept(), this reads nothing of the
+   * session's state now, which a lost connection leaves unknown.
+   */
+  get committedDml(): boolean {
+    return this.keptDml;
+  }
+
   kept(): "none" | "some" | "possible" {
     this.settle(this.inTransaction());
-    return this.keptDml ? "some" : this.keptOther ? "possible" : "none";
+    return this.keptDml
+      ? "some"
+      : this.keptOther || this.keptUnclear
+        ? "possible"
+        : "none";
+  }
+
+  /** Whether all that may have been kept is work whose savepoint was unclear. */
+  get onlyUnclear(): boolean {
+    return !this.keptDml && !this.keptOther && this.keptUnclear;
   }
 }
 
@@ -199,9 +331,7 @@ export function parseMssqlBatches(sql: string): MssqlBatch[] {
   );
   const batches: MssqlBatch[] = [];
   let start = 0;
-  for (const match of sql.matchAll(
-    /^[\t ]*GO(?:[\t ]+(-?\d+))?(?:[\t ]*\/\*(?:(?!\*\/).)*\*\/)*(?:[\t ]*--[^\r\n]*)?[\t \r]*$/gim,
-  )) {
+  for (const match of sql.matchAll(new RegExp(MSSQL_GO_LINE_SOURCE, "gim"))) {
     if (!separators.has(match.index + match[0].search(/\S/))) continue;
     const repeatCount = match[1] === undefined ? 1 : Number(match[1]);
     if (!Number.isSafeInteger(repeatCount) || repeatCount < 1) {
@@ -216,6 +346,56 @@ export function parseMssqlBatches(sql: string): MssqlBatch[] {
   const finalBatch = sql.slice(start).trim();
   if (finalBatch) batches.push({ sql: finalBatch, repeatCount: 1 });
   return batches;
+}
+
+// Whether the script's code turns XACT_ABORT off: the words in a comment or
+// a string do not.
+export function setsMssqlXactAbortOff(sql: string): boolean {
+  const words = scanSqlForCap(sql, "mssql").map((token) =>
+    token.kind === "word" ? token.text.toUpperCase() : "",
+  );
+  return words.some(
+    (word, index) =>
+      word === "SET" &&
+      words[index + 1] === "XACT_ABORT" &&
+      words[index + 2] === "OFF",
+  );
+}
+
+// The words that start a T-SQL statement other than a procedure call: a
+// batch that starts with any other name calls that procedure (EXEC may be
+// left out of the first statement of a batch).
+const MSSQL_STATEMENT_HEADS = new Set(
+  `ADD ALTER BACKUP BEGIN BREAK BULK CHECKPOINT CLOSE COMMIT CONTINUE CREATE
+  DBCC DEALLOCATE DECLARE DELETE DENY DISABLE DROP ELSE ENABLE END EXEC EXECUTE
+  FETCH GET GOTO GRANT IF INSERT KILL MERGE MOVE OPEN PRINT RAISERROR READTEXT
+  RECEIVE RECONFIGURE RESTORE RETURN REVERT REVOKE ROLLBACK SAVE SELECT SEND SET
+  SETUSER SHUTDOWN THROW TRUNCATE UPDATE UPDATETEXT USE WAITFOR WHILE WITH
+  WRITETEXT`.split(/\s+/),
+);
+
+// Whether a batch's code runs a procedure or dynamic SQL (EXEC, EXECUTE, or
+// a procedure called without EXEC as the batch's first statement): its error
+// may come from within one. Unreadable text may.
+function runsMssqlProcedure(sql: string): boolean {
+  try {
+    const tokens = scanSqlForCap(sql, "mssql");
+    const first = tokens.findIndex((token) => token.text !== ";");
+    const head = tokens[first];
+    return (
+      (head !== undefined &&
+        // A name (not a label, name:) that does not start a statement.
+        ((head.kind === "word" &&
+          !MSSQL_STATEMENT_HEADS.has(head.text.toUpperCase())) ||
+          head.kind === "quoted") &&
+        tokens[first + 1]?.text !== ":") ||
+      tokens.some(
+        (token) => token.kind === "word" && /^EXEC(UTE)?$/i.test(token.text),
+      )
+    );
+  } catch {
+    return true;
+  }
 }
 
 type TediousReadValueResult = {
@@ -489,7 +669,10 @@ interface IndexRow {
   col_name: string;
   is_unique: boolean | number;
   is_pk: boolean | number;
+  is_uq?: boolean | number | null;
   has_filter?: boolean | number | null;
+  index_type?: number;
+  type_desc?: string | null;
 }
 interface IndexDdlRow {
   index_type: number;
@@ -501,6 +684,11 @@ interface IndexDdlRow {
   column_name: string;
   is_descending_key: boolean | number;
   is_included_column: boolean | number;
+  type_desc?: string | null;
+  /** sys.xml_indexes: 0 primary, 1 secondary, 2 and 3 selective. */
+  xml_index_type?: number | null;
+  secondary_type_desc?: string | null;
+  using_xml_index?: string | null;
 }
 interface ForeignKeyRow {
   constraint_name: string;
@@ -2678,6 +2866,9 @@ export class MSSQLDriver extends BaseDBDriver {
     this.querySessions.add(session);
     let failedResult: QueryResult | undefined;
     let resultError: Error | undefined;
+    // Set where the failed result reports work committed before a batch
+    // that got no answer: it stands also after a cancellation.
+    let interruptedAfterCommit = false;
     let dispatched = false;
     try {
       return await session.run(async () => {
@@ -2745,7 +2936,9 @@ export class MSSQLDriver extends BaseDBDriver {
           ? session.onTransactionRollback(() => work.rolledBack())
           : () => {};
         try {
-          for (const { sql: batch, repeatCount } of batches) {
+          for (const [batchIndex, { sql: batch, repeatCount }] of [
+            ...batches.entries(),
+          ]) {
             const currentParams = batches.length === 1 ? params : undefined;
             for (let repetition = 0; repetition < repeatCount; repetition++) {
               const remainingHardCap =
@@ -2754,6 +2947,11 @@ export class MSSQLDriver extends BaseDBDriver {
                   : Math.max(0, hardCap - retainedRows);
               let batchResult: QueryResult;
               let batchDmlCompleted = false;
+              // Whether SQL Server completed any statement of this batch
+              // (also one inside a procedure, or the procedure itself).
+              let batchStatementCompleted = false;
+              // What SQL Server completed in this batch after an error.
+              const afterError = { error: false, completed: false, set: false };
               submittedBatches++;
               try {
                 batchResult = await this._executeBatch(
@@ -2771,31 +2969,90 @@ export class MSSQLDriver extends BaseDBDriver {
                     onDmlComplete: () => {
                       batchDmlCompleted = true;
                     },
-                    onStatementComplete: (metadata) =>
-                      work?.completed(metadata),
+                    onStatementComplete: (metadata) => {
+                      work?.completed(metadata);
+                      batchStatementCompleted = true;
+                      if (!afterError.error) return;
+                      afterError.completed = true;
+                      // A SET of some option (which one is not reported).
+                      afterError.set ||=
+                        metadata?.curCmd === undefined ||
+                        metadata.curCmd === MSSQL_SET_OPTION_COMMAND;
+                    },
+                    onStatementError: () => {
+                      work?.failed();
+                      afterError.error = true;
+                    },
                   },
                 );
               } catch (error) {
                 if (
-                  (!earlierWork &&
-                    resultSets.length === 0 &&
-                    !resultSetsTruncated) ||
-                  session.hasStopped()
-                )
-                  throw error;
-                batchResult = withReportedQueryError(
-                  {
+                  work?.committedDml &&
+                  (session.hasStopped() || !isServerReportedQueryError(error))
+                ) {
+                  // Reported below, with the work committed before it.
+                  batchResult = {
                     columns: [],
                     rows: [],
                     rowCount: 0,
                     executionTimeMs: Date.now() - start,
                     error: normalizeUnknownError(error, this.config).message,
-                    ...(isServerReportedQueryError(error)
-                      ? { serverReportedError: true }
-                      : {}),
-                  },
-                  error,
-                );
+                  };
+                } else if (
+                  (!earlierWork &&
+                    resultSets.length === 0 &&
+                    !resultSetsTruncated) ||
+                  session.hasStopped()
+                ) {
+                  throw error;
+                } else
+                  batchResult = withReportedQueryError(
+                    {
+                      columns: [],
+                      rows: [],
+                      rowCount: 0,
+                      executionTimeMs: Date.now() - start,
+                      error: normalizeUnknownError(error, this.config).message,
+                      ...(isServerReportedQueryError(error)
+                        ? { serverReportedError: true }
+                        : {}),
+                    },
+                    error,
+                  );
+              }
+              if (
+                batchResult.error !== undefined &&
+                work?.committedDml &&
+                (session.hasStopped() ||
+                  batchResult.serverReportedError !== true)
+              ) {
+                // The batch got no answer of the server's (a lost connection,
+                // a session it killed, a timeout, a cancellation), thrown or
+                // after its result sets, once rows SQL Server reported were
+                // committed: that work stays, whatever became of the rest.
+                // The copy leaves the error behind the result out.
+                interruptedAfterCommit = true;
+                batchResult = {
+                  ...batchResult,
+                  ...interruptedAfterCommitFields(
+                    interruptedAfterCommitReport({
+                      engine: "SQL Server",
+                      unit: "batch",
+                      completed: submittedBatches - 1,
+                      total: totalBatches,
+                      committed:
+                        "Statements of the script changed rows outside a transaction, or in one that was committed, and that work stays.",
+                      ...(submittedBatches < totalBatches
+                        ? { remark: "Later GO batches were not submitted." }
+                        : {}),
+                    }),
+                  ),
+                };
+              }
+              // A read-only query is the one SELECT it was checked to be:
+              // an error after its first rows is that statement's.
+              if (batchResult.error && read) {
+                batchResult.failedStatement = { number: 1, of: 1 };
               }
               const priorAffectedRows = affectedRowsUnknown
                 ? undefined
@@ -2852,17 +3109,65 @@ export class MSSQLDriver extends BaseDBDriver {
                   // when RapiDB resets the session; a failed reset reports an
                   // unknown outcome instead of this result.
                   const open = session.hasOpenTransaction();
+                  const reportedError = reportedQueryErrorOf(batchResult);
+                  const procName = Reflect.get(
+                    Object(reportedError),
+                    "procName",
+                  );
+                  if (
+                    (typeof procName === "string" && procName !== "") ||
+                    (runsMssqlProcedure(batch) &&
+                      // A batch whose own text does not parse never ran:
+                      // the EXEC in it did not either. Its error alone
+                      // cannot tell (a procedure can rethrow the same
+                      // syntax error of its dynamic SQL, with no procedure
+                      // name and, under SET NOCOUNT ON, no completion).
+                      !(
+                        !batchStatementCompleted &&
+                        currentParams === undefined &&
+                        (await this.batchFailsToParse(
+                          session,
+                          batch,
+                          reportedError,
+                        ))
+                      ))
+                  ) {
+                    work.failedInProcedure();
+                  }
                   const kept = work.kept();
+                  const xactAbortOff =
+                    !afterError.set &&
+                    setsMssqlXactAbortOff(
+                      batches
+                        .slice(0, batchIndex + 1)
+                        .map((submitted) => submitted.sql)
+                        .join("\n"),
+                    ) &&
+                    (await this.sessionXactAbortOff(session));
+                  const continued = afterError.completed
+                    ? `SQL Server went on with the batch${work.openAtError ? `, and the transaction open at the error stayed open${open ? "" : " until the script ended it"}` : ""}.`
+                    : "";
                   lastResult.affectedRows = undefined;
                   lastResult.writeReport = {
-                    status: kept === "none" ? "failed" : "partial",
+                    // Only DML that SQL Server reported changing rows shows
+                    // that work stays.
+                    status:
+                      kept === "none"
+                        ? "failed"
+                        : kept === "some"
+                          ? "partial"
+                          : "unknown",
                     summary: `SQL Server reported an error in submitted batch ${submittedBatches} of ${totalBatches}.${priorBatches} ${
                       kept === "none"
                         ? "Nothing took effect: no statement of the script changed data outside a transaction that was rolled back."
                         : kept === "some"
                           ? "Statements of the script changed data that no rollback undid (outside a transaction, or in one that was committed), and that stays."
-                          : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like) may have taken effect."
-                    }${work.rolledBackTransaction ? " SQL Server rolled back the open transaction at the error." : ""}${/\bSET\s+XACT_ABORT\s+OFF\b/i.test(sql) ? " The script sets XACT_ABORT OFF: after a run-time error SQL Server went on with the batch, and a transaction stayed open until the script ended it." : ""}${open ? " The transaction the batch left open was rolled back when RapiDB reset the session." : ""}${submittedBatches < totalBatches ? " Later GO batches were not submitted." : ""}`,
+                          : work.ranProcedure
+                            ? "A procedure the script ran (EXEC) may have changed data and committed it, also before an error it raised: SQL Server does not report what a procedure changed (SET NOCOUNT ON hides even its statements)."
+                            : work.onlyUnclear
+                              ? "A ROLLBACK TRANSACTION went back to a savepoint, and RapiDB cannot tell which one: changes in the transaction the script then committed may have taken effect."
+                              : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like), or DML it completed without a row count (SET NOCOUNT ON), may have taken effect."
+                    }${work.rolledBackTransaction ? " SQL Server rolled back the open transaction at the error." : ""}${xactAbortOff ? ` XACT_ABORT was OFF at the error${continued ? `: ${continued}` : "."}` : continued ? ` After the error, ${continued}` : ""}${open ? " The transaction the batch left open was rolled back when RapiDB reset the session." : ""}${submittedBatches < totalBatches ? " Later GO batches were not submitted." : ""}`,
                   };
                 }
                 stopBatches = true;
@@ -2898,6 +3203,7 @@ export class MSSQLDriver extends BaseDBDriver {
         return lastResult;
       });
     } catch (error) {
+      if (failedResult && interruptedAfterCommit) return failedResult;
       if (failedResult) {
         this.assertConnectionEpoch(epoch);
         throwIfQueryCancelled(operationContext);
@@ -2919,6 +3225,68 @@ export class MSSQLDriver extends BaseDBDriver {
       this.querySessions.delete(session);
     }
   }
+  // XACT_ABORT as the session has it now; false when that cannot be read.
+  // Asked after a failed batch: with no SET completed after the error, it is
+  // the setting the failing statement ran under.
+  private async sessionXactAbortOff(
+    session: MssqlQuerySession,
+  ): Promise<boolean> {
+    try {
+      const result = await session.execute(session.request(), (request) =>
+        request.batch<{ xactAbort: number }>(
+          "SELECT CAST(@@OPTIONS & 16384 AS int) AS xactAbort;",
+        ),
+      );
+      return result.recordset?.[0]?.xactAbort === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether SQL Server cannot compile the batch's own text, with the error it
+   * reported for the batch among the reasons: then none of it ran. Asked of
+   * sp_describe_undeclared_parameters, which compiles the text in this
+   * session (its settings) without running it or the procedures and dynamic
+   * SQL it names, and fails such a text with error 11501 ("could not be
+   * analyzed because of compile errors") after the compile errors. False
+   * where it cannot tell. Only a parse error comes wrapped in 11501: one of
+   * name resolution, which SQL Server can also raise while running a batch
+   * (a table missing at compile time, a temporary table or table the batch
+   * creates), comes alone (208, 207) and never matches.
+   */
+  private async batchFailsToParse(
+    session: MssqlQuerySession,
+    batch: string,
+    error: unknown,
+  ): Promise<boolean> {
+    const number = Reflect.get(Object(error), "number");
+    const message = Reflect.get(Object(error), "message");
+    if (typeof number !== "number" || typeof message !== "string") return false;
+    try {
+      await session.execute(session.request(), (request) =>
+        request
+          .input("batch", mssql.NVarChar(mssql.MAX), batch)
+          .query("EXEC sys.sp_describe_undeclared_parameters @tsql = @batch;"),
+      );
+      return false;
+    } catch (probeError) {
+      const probe = Object(probeError) as {
+        number?: unknown;
+        precedingErrors?: unknown;
+      };
+      return (
+        probe.number === 11501 &&
+        Array.isArray(probe.precedingErrors) &&
+        probe.precedingErrors.some(
+          (preceding) =>
+            Reflect.get(Object(preceding), "number") === number &&
+            Reflect.get(Object(preceding), "message") === message,
+        )
+      );
+    }
+  }
+
   private async _executeBatch(
     session: MssqlQuerySession,
     sql: string,
@@ -2936,6 +3304,8 @@ export class MSSQLDriver extends BaseDBDriver {
       onStatementComplete?: (
         metadata: MssqlStatementCompletionMetadata | undefined,
       ) => void;
+      /** A statement completed with an error. */
+      onStatementError?: () => void;
     },
   ): Promise<QueryResult> {
     const req = session.request();
@@ -3034,6 +3404,8 @@ export class MSSQLDriver extends BaseDBDriver {
         recordsetOpen = false;
         if (metadata?.sqlError !== true) {
           telemetry?.onStatementComplete?.(metadata);
+        } else {
+          telemetry?.onStatementError?.();
         }
         if (event === "done" && pending && isMssqlDmlCompletion(metadata)) {
           dmlCounted = true;
@@ -3205,24 +3577,41 @@ export class MSSQLDriver extends BaseDBDriver {
       .input("table", mssql.NVarChar, table)
       .query<IndexRow>(`SELECT i.name AS idx_name, c.name AS col_name,
                 i.is_unique AS is_unique, i.is_primary_key AS is_pk,
-                i.has_filter AS has_filter
+                i.is_unique_constraint AS is_uq,
+                i.has_filter AS has_filter,
+                i.type AS index_type, i.type_desc AS type_desc
          FROM [${escapeMssqlId(database)}].sys.indexes i
          JOIN [${escapeMssqlId(database)}].sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
          JOIN [${escapeMssqlId(database)}].sys.columns c ON c.object_id = i.object_id AND c.column_id = ic.column_id
          JOIN [${escapeMssqlId(database)}].sys.objects o ON o.object_id = i.object_id
          JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = o.schema_id
          WHERE s.name = @schema AND o.name = @table
-           AND (ic.key_ordinal > 0 OR i.type IN (5, 6))
+           AND (ic.key_ordinal > 0 OR i.type IN (3, 4, 5, 6))
          ORDER BY i.name, ic.key_ordinal, ic.index_column_id`);
     const map = new Map<string, import("./types").IndexMeta>();
     for (const row of res.recordset) {
       if (!map.has(row.idx_name)) {
+        const unique = isSetFlag(row.is_unique);
+        const primary = isSetFlag(row.is_pk);
+        // Heaps and B-tree indexes are ordinary; XML, spatial, columnstore
+        // and hash indexes are named by their kind.
+        const kind =
+          row.index_type !== undefined &&
+          ![0, 1, 2].includes(Number(row.index_type)) &&
+          row.type_desc
+            ? row.type_desc
+            : undefined;
         map.set(row.idx_name, {
           name: row.idx_name,
           columns: [],
-          unique: isSetFlag(row.is_unique),
-          primary: isSetFlag(row.is_pk),
+          unique,
+          primary,
           ...(isSetFlag(row.has_filter) ? { partial: true } : {}),
+          ...(kind ? { kind } : {}),
+          // A UNIQUE index of its own is not a constraint.
+          ...(unique && !primary
+            ? { uniqueConstraint: isSetFlag(row.is_uq) }
+            : {}),
         });
       }
       const entry = map.get(row.idx_name);
@@ -3258,17 +3647,21 @@ export class MSSQLDriver extends BaseDBDriver {
       .input("schema", mssql.NVarChar, schema)
       .input("table", mssql.NVarChar, table)
       .input("index", mssql.NVarChar, indexName)
-      .query<IndexDdlRow>(`SELECT i.type AS index_type, i.is_unique,
+      .query<IndexDdlRow>(`SELECT i.type AS index_type, i.type_desc, i.is_unique,
                 i.is_primary_key, i.is_unique_constraint, i.ignore_dup_key,
                 i.filter_definition, c.name AS column_name,
-                ic.is_descending_key, ic.is_included_column
+                ic.is_descending_key, ic.is_included_column,
+                xi.xml_index_type, xi.secondary_type_desc,
+                pxi.name AS using_xml_index
          FROM [${escapeMssqlId(database)}].sys.indexes i
          JOIN [${escapeMssqlId(database)}].sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
          JOIN [${escapeMssqlId(database)}].sys.columns c ON c.object_id = i.object_id AND c.column_id = ic.column_id
          JOIN [${escapeMssqlId(database)}].sys.objects o ON o.object_id = i.object_id
          JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = o.schema_id
+         LEFT JOIN [${escapeMssqlId(database)}].sys.xml_indexes xi ON xi.object_id = i.object_id AND xi.index_id = i.index_id
+         LEFT JOIN [${escapeMssqlId(database)}].sys.indexes pxi ON pxi.object_id = xi.object_id AND pxi.index_id = xi.using_xml_index_id
          WHERE s.name = @schema AND o.name = @table AND i.name = @index
-           AND (ic.key_ordinal > 0 OR ic.is_included_column = 1 OR i.type IN (5, 6))
+           AND (ic.key_ordinal > 0 OR ic.is_included_column = 1 OR i.type IN (3, 4, 5, 6))
          ORDER BY CASE WHEN ic.key_ordinal > 0 THEN 0 ELSE 1 END,
                   ic.key_ordinal, ic.index_column_id`);
     const rows = res.recordset;
@@ -3277,10 +3670,26 @@ export class MSSQLDriver extends BaseDBDriver {
       throw new Error(`Index "${indexName}" not found`);
     }
     const indexType = Number(first.index_type);
-    if (![1, 2, 5, 6].includes(indexType)) {
-      return super.getIndexDDL(database, schema, table, indexName);
-    }
     const quotedName = this.quoteIdentifier(indexName);
+    const xmlIndexType =
+      first.xml_index_type == null ? undefined : Number(first.xml_index_type);
+    if (indexType === 3 && (xmlIndexType === 0 || xmlIndexType === 1)) {
+      const column = this.quoteIdentifier(first.column_name);
+      if (xmlIndexType === 0) {
+        return `CREATE PRIMARY XML INDEX ${quotedName} ON ${qualifiedTableName} (${column});`;
+      }
+      const secondary = String(first.secondary_type_desc ?? "").toUpperCase();
+      if (first.using_xml_index && /^(PATH|VALUE|PROPERTY)$/.test(secondary)) {
+        return `CREATE XML INDEX ${quotedName} ON ${qualifiedTableName} (${column}) USING XML INDEX ${this.quoteIdentifier(first.using_xml_index)} FOR ${secondary};`;
+      }
+    }
+    if (![1, 2, 5, 6].includes(indexType)) {
+      // A plain CREATE INDEX would describe another index (spatial, hash,
+      // selective XML and the like need options this does not read).
+      throw new Error(
+        `RapiDB does not generate the definition of the ${first.type_desc ?? `type ${indexType}`} index "${indexName}".`,
+      );
+    }
     const clustering =
       indexType === 1 || indexType === 5 ? "CLUSTERED" : "NONCLUSTERED";
     const filter = first.filter_definition
@@ -3663,6 +4072,7 @@ export class MSSQLDriver extends BaseDBDriver {
       colDefs.push(`  PRIMARY KEY (${pkCols.join(", ")})`);
     }
     const indexDdl: string[] = [];
+    const usingOthers: string[] = [];
     for (const index of indexes) {
       if (index.primary) continue;
       const ddl = await this.indexDdl(
@@ -3672,11 +4082,28 @@ export class MSSQLDriver extends BaseDBDriver {
         index.name,
         qualifiedName,
       ).catch(() => undefined);
-      if (ddl) indexDdl.push(ddl);
+      // An index left out is named, not dropped without a word. A line
+      // break in its name would end the comment: it is written as an escape.
+      if (ddl === undefined) {
+        const name = this.quoteIdentifier(index.name).replace(
+          /[\n\r\u0085\u2028\u2029]/g,
+          (character) =>
+            `\\u${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+        );
+        indexDdl.push(
+          `-- Index ${name}${index.kind ? ` (${index.kind})` : ""} is not included: RapiDB could not generate its definition.`,
+        );
+      } else if (ddl.startsWith("CREATE XML INDEX ")) {
+        // A secondary XML index needs the primary one it uses.
+        usingOthers.push(ddl);
+      } else {
+        indexDdl.push(ddl);
+      }
     }
     return [
       `CREATE TABLE ${qualifiedName} (\n${colDefs.join(",\n")}\n);`,
       ...indexDdl,
+      ...usingOthers,
     ].join("\n");
   }
   async getObjectDefinition(

@@ -76,7 +76,9 @@ describe("DynamoDB native request safety", () => {
     };
     await expect(
       driver.query(`${JSON.stringify(valid)}\n${JSON.stringify(invalid)}`),
-    ).rejects.toThrow(/base64/i);
+    ).rejects.toThrow(
+      value === null ? /"Item\["data"\]\.B".* is null/ : /base64/i,
+    );
     expect(send).not.toHaveBeenCalled();
   });
 

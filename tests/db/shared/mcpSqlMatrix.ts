@@ -1806,8 +1806,8 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             query: `${statement}; ${statement}`,
           });
           expect(refused.isError).toBe(true);
-          expect(String(refused.data.error)).toContain(
-            "only one supported SELECT",
+          expect(String(refused.data.error)).toBe(
+            `[RapiDB] run_query runs one SELECT per call on ${engine === "oracle" ? "Oracle" : "SQL Server"}, and this text holds 2: send each SELECT in a call of its own. Nothing ran.`,
           );
           expect(fresh.manager.isConnected(profile.exposed.id)).toBe(false);
           const reply = await fresh.call("run_query", {
@@ -1841,22 +1841,15 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             connectionId: id(),
             query,
           });
-          if (engine === "sqlite") {
-            // SQLite fails a script as a whole (sqliteCore runs it as one
-            // request and throws on the first error), so no earlier result
-            // set comes back to be shown: the fixed text says so.
-            expect(reply.isError, query).toBe(true);
-            expect(dataOf(reply), query).toEqual({
-              error:
-                "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.",
-            });
-          } else {
-            expect(String(dataOf(reply).error), query).toMatch(
-              /^The script stopped part-way: the statement that follows the 1 result set\(s\) shown failed\./,
-            );
-            // What the first statement returned is kept.
-            expect(mcpRows(reply), query).toEqual([["1"]]);
-          }
+          // MySQL sends each statement as a request of its own, and
+          // PostgreSQL and SQLite count the statements they completed: the
+          // driver knows which failed.
+          expect(String(dataOf(reply).error), query).toMatch(
+            /^The script stopped part-way: statement 2 of 2 failed; the 1 result set\(s\) shown came before the error\./,
+          );
+          // What the first statement returned is kept, in an error.
+          expect(mcpRows(reply), query).toEqual([["1"]]);
+          expect(reply.isError, query).toBe(true);
           expect(reply.text, query).not.toMatch(
             /letmein|password_|missing_table|no_col_zz|no such/i,
           );
@@ -2356,14 +2349,15 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         });
         expect(await probeState()).toBe(before);
 
-        // Committed part-way by the script itself: only "may" is known.
+        // Committed part-way by the script itself: the driver reports the
+        // COMMIT that the server confirmed.
         const committed = await execute(
           `INSERT INTO ${probe()} (id, note) VALUES (52, 'kept') RETURNING id; COMMIT; INSERT INTO ${probe()} (id, note) VALUES (52, 'dup')`,
         );
         expect(committed.data).toMatchObject({
           outcome: "partial",
           error: expect.stringMatching(
-            /Statements before it may have taken effect; .* Check what took effect .* before any retry/,
+            /A COMMIT of the script committed earlier work, which stays\..* Check what took effect .* before any retry/,
           ),
         });
         expect(String(committed.data.error)).not.toMatch(/one at a time/);
@@ -2379,14 +2373,57 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         await native.exec(`DELETE FROM ${probe()} WHERE id = 52`);
       });
 
+      it("reports CREATE TABLE AS committed before a failing statement as partial", async () => {
+        answer = async () => true;
+        const before = await probeState();
+        const created = profile.qualified("mcp_write_probe_ctas");
+        try {
+          // Its tag is SELECT 1, though it returns no rows.
+          const reply = await execute(
+            `BEGIN; CREATE TABLE ${created} AS SELECT 1 AS value; COMMIT; INSERT INTO ${profile.qualified("mcp_write_probe_missing")} VALUES (1)`,
+          );
+          expect(reply.isError).toBe(true);
+          expect(reply.data.outcome).toBe("partial");
+          expect(await native.rows(`SELECT value FROM ${created}`)).toEqual([
+            { value: 1 },
+          ]);
+        } finally {
+          await native.exec(`DROP TABLE IF EXISTS ${created}`);
+        }
+        expect(await probeState()).toBe(before);
+      });
+
+      it("refuses COPY FROM STDIN before asking the user", async () => {
+        let asked = false;
+        answer = async () => {
+          asked = true;
+          return true;
+        };
+        const before = await probeState();
+
+        const reply = await execute(`COPY ${probe()} (id, note) FROM STDIN`);
+
+        expect(reply.isError).toBe(true);
+        expect(reply.data.error).toMatch(
+          /COPY \.\.\. FROM STDIN.*INSERT \.\.\. VALUES/,
+        );
+        expect(reply.data).not.toHaveProperty("outcome");
+        expect(asked).toBe(false);
+        expect(await probeState()).toBe(before);
+      });
+
       it("does not claim a rollback for statements that commit on their own", async () => {
         answer = async () => true;
         const before = await probeState();
         const proc = profile.qualified("mcp_write_probe_proc");
         const index = profile.qualified("mcp_write_probe_cic");
-        const mayHave = {
-          outcome: "failed",
-          note: expect.stringMatching(/may have taken effect/),
+        // A CALL or DO sent on its own can COMMIT inside: the driver cannot
+        // tell whether it did before its error.
+        const mayHaveCommitted = {
+          outcome: "unknown",
+          error: expect.stringMatching(
+            /CALL or DO sent on its own.*may have committed work before its error/,
+          ),
         };
         await native.exec(
           `CREATE PROCEDURE ${proc}() LANGUAGE plpgsql AS $$
@@ -2398,7 +2435,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         );
         try {
           const called = await execute(`CALL ${proc}()`);
-          expect(called.data).toMatchObject(mayHave);
+          expect(called.data).toMatchObject(mayHaveCommitted);
           expect(await probeRows()).toContain("60:by call");
 
           const block = await execute(
@@ -2408,7 +2445,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
                INSERT INTO ${probe()} (id, note) VALUES (61, 'dup');
              END $$`,
           );
-          expect(block.data).toMatchObject(mayHave);
+          expect(block.data).toMatchObject(mayHaveCommitted);
           expect(await probeRows()).toContain("61:by do");
 
           await native.exec(
@@ -2417,7 +2454,13 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           const concurrent = await execute(
             `CREATE UNIQUE INDEX CONCURRENTLY mcp_write_probe_cic ON ${probe()} (note)`,
           );
-          expect(concurrent.data).toMatchObject(mayHave);
+          // It commits in steps: the failed build leaves its index.
+          expect(concurrent.data).toMatchObject({
+            outcome: "unknown",
+            error: expect.stringMatching(
+              /CREATE INDEX CONCURRENTLY.*invalid index.*pg_index\.indisvalid/,
+            ),
+          });
           // The failed build leaves an invalid index behind.
           expect(
             await native.rows(
@@ -2854,8 +2897,9 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           const block = await execute(
             `BEGIN INSERT INTO ${probe()} (ID, NOTE) VALUES (172, 'block'); COMMIT; INSERT INTO ${probe()} (ID, NOTE) VALUES (172, 'dup'); END;`,
           );
+          // Nothing shows what the block committed: its outcome is unknown.
           expect(block.data).toMatchObject({
-            outcome: "partial",
+            outcome: "unknown",
             error: expect.stringMatching(
               /The failing PL\/SQL block or procedure call may have committed work of its own/,
             ),
@@ -2872,7 +2916,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           expect(afterDdl.data).toMatchObject({
             outcome: "partial",
             error: expect.stringMatching(
-              /Statements 1–1 were committed \(by COMMIT, or by DDL, which commits on its own\); RapiDB rolled back the uncommitted work after them\./,
+              /Statement 1 \(CREATE\) was the last to commit \(DDL commits on its own\): the work committed up to it stays\. RapiDB rolled back the uncommitted work after it\./,
             ),
           });
           expect(await probeRows()).toEqual([...before, "172:block"].sort());
