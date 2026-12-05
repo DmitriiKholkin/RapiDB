@@ -7,6 +7,8 @@ import {
   DescribeTableCommand,
   DynamoDBClient,
   ListTablesCommand,
+  ProvisionedThroughputExceededException,
+  PutItemCommand,
   ScanCommand,
   waitUntilTableExists,
   waitUntilTableNotExists,
@@ -5062,6 +5064,62 @@ registerNoSqlWriteCase(() => {
     }),
     outcomes: [
       {
+        title: "says the throttled DynamoDB request itself may have applied",
+        async run(execute) {
+          const put = (id: string) =>
+            JSON.stringify({ TableName: table, Item: { pk: { S: id } } });
+          const send = DynamoDBClient.prototype.send;
+          const spy = vi.spyOn(DynamoDBClient.prototype, "send");
+          spy.mockImplementation(function (
+            this: DynamoDBClient,
+            ...args: unknown[]
+          ) {
+            const [command] = args;
+            if (
+              command instanceof PutItemCommand &&
+              command.input.TableName === table &&
+              command.input.Item?.pk.S === "hk_throttled"
+            ) {
+              return Promise.reject(
+                new ProvisionedThroughputExceededException({
+                  message: "Rate exceeded",
+                  $metadata: { httpStatusCode: 400, attempts: 1 },
+                }),
+              );
+            }
+            return Reflect.apply(send, this, args);
+          });
+          try {
+            const reply = await execute(
+              [
+                put("hk_put_first"),
+                put("hk_throttled"),
+                put("hk_put_unsent"),
+              ].join("\n"),
+            );
+            expect(reply.isError).toBe(true);
+            expect(reply.data).toMatchObject({
+              outcome: "unknown",
+              failedStatement: { number: 2, of: 3 },
+              counts: { succeededRequests: 1 },
+              statements: [
+                { statement: 1, status: "unknown" },
+                { statement: 2, status: "unknown" },
+              ],
+              error: expect.stringMatching(
+                /1 of 3 requests succeeded.*Request 2 of 3 may have applied.*remaining requests were not sent/is,
+              ),
+            });
+            expect(reply.data).not.toHaveProperty("affectedRows");
+            const keys = (await items()).map((item) => item.pk);
+            expect(keys).toContain("hk_put_first");
+            expect(keys).not.toContain("hk_put_unsent");
+          } finally {
+            spy.mockRestore();
+          }
+        },
+      },
+      {
         title:
           "keeps the first DynamoDB batch's known counts if a later request fails",
         async run(execute) {
@@ -5088,7 +5146,7 @@ registerNoSqlWriteCase(() => {
             statements: [
               {
                 statement: 1,
-                status: "applied",
+                status: "processed",
                 counts: { processedWriteRequests: 1 },
               },
               { statement: 2, status: "failed" },
@@ -5104,11 +5162,16 @@ registerNoSqlWriteCase(() => {
           "decides a PutItem or UpdateItem before a rejected request by what its reply shows",
         async run(execute) {
           const missing = `${table}Missing`;
-          const put = (tableName: string, note: string, id = "same-e2") =>
+          const put = (
+            tableName: string,
+            note: string,
+            id = "same-e2",
+            returnOld = true,
+          ) =>
             JSON.stringify({
               TableName: tableName,
               Item: { pk: { S: id }, note: { S: note }, n: { N: "1.50" } },
-              ReturnValues: "ALL_OLD",
+              ...(returnOld ? { ReturnValues: "ALL_OLD" } : {}),
             });
           const update = (
             tableName: string,
@@ -5131,12 +5194,35 @@ registerNoSqlWriteCase(() => {
           );
           expect(identical.data).toMatchObject({
             outcome: "failed",
+            affectedRows: 0,
             failedStatement: { number: 2, of: 2 },
           });
           const replaced = await execute(
             [put(table, "y"), put(missing, "y")].join("\n"),
           );
-          expect(replaced.data).toMatchObject({ outcome: "partial" });
+          expect(replaced.data).toMatchObject({
+            outcome: "partial",
+            affectedRows: 1,
+          });
+
+          const mixed = await execute(
+            [
+              put(table, "x", "hk_confirmed"),
+              put(table, "x", "hk_unverified", false),
+              put(missing, "x", "hk_rejected"),
+            ].join("\n"),
+          );
+          expect(mixed.data).toMatchObject({
+            outcome: "partial",
+            counts: { succeededRequests: 2, appliedRequests: 1 },
+            failedStatement: { number: 3, of: 3 },
+            statements: [
+              { statement: 1, status: "applied" },
+              { statement: 2, status: "unknown" },
+              { statement: 3, status: "failed" },
+            ],
+          });
+          expect(mixed.data).not.toHaveProperty("affectedRows");
 
           // Setting the value the item already has succeeds with the same
           // reply as a change.
@@ -5208,7 +5294,7 @@ registerNoSqlWriteCase(() => {
           expect(deleted.isError, deleted.text).toBe(false);
           expect(deleted.data).toMatchObject({ outcome: "applied" });
           expect(deleted.data.notes).toEqual([
-            'affectedRows is left out: DynamoDB does not say whether a DeleteItem found an item. Add "ReturnValues": "ALL_OLD" to get the deleted item back and a count of 1 or 0. It is not 0.',
+            'affectedRows is left out: at least one DynamoDB reply does not say whether it changed an item. "ReturnValues": "ALL_OLD" can confirm the effect of a PutItem or DeleteItem, or that an UpdateItem created an item.',
           ]);
           expect(asked[0].operations?.noun).toBe("DynamoDB DeleteItem request");
           expect(

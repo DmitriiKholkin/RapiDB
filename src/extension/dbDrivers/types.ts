@@ -103,6 +103,8 @@ export interface QueryResult
   /** Execution warnings that do not imply an incomplete response. */
   warnings?: string[];
   error?: string;
+  /** The Query Editor stopped a read-only request or one that was never sent. */
+  cancelledRead?: true;
   /**
    * The database answered `error` for the request on a live session, so the
    * run's outcome is known (earlier statements may have taken effect).
@@ -120,6 +122,10 @@ export interface QueryResult
    * sends each statement as one request and so knows which one it was.
    */
   failedStatement?: { number: number; of: number };
+  /** With `error`: all script statements ran, but RapiDB's closing COMMIT failed. */
+  closingCommitFailed?: true;
+  /** With `error`: all SQLite statements ran, but the closing savepoint release failed. */
+  closingReleaseFailed?: true;
   /**
    * Set instead of `affectedRows` when the script ran transaction control
    * of its own (BEGIN, COMMIT, ROLLBACK, a savepoint, or code that can run
@@ -151,7 +157,8 @@ export interface QueryWriteReport {
   /** Per-statement reports when an engine issues a script in parts. */
   statements?: {
     statement: number;
-    status: QueryWriteReport["status"] | "applied";
+    /** "processed": the batch was handled, without evidence of an item change. */
+    status: QueryWriteReport["status"] | "applied" | "processed";
     counts?: Record<string, number>;
   }[];
   diagnosticsTruncated?: boolean;
@@ -181,6 +188,10 @@ export interface QueryExecutionOptions extends DatabaseExecutionScope {
   signal?: AbortSignal;
   deadline?: number;
   hardCap?: number;
+  /** Return a failed script's statement position and earlier results to the editor. */
+  retainScriptFailure?: boolean;
+  /** SQLite: return the failed statement and earlier rows, including after a savepoint rollback. */
+  retainRolledBackResults?: boolean;
   /**
    * How many rows a read without a limit of its own returns, for a driver
    * that would otherwise return its default sample (MongoDB: 100).

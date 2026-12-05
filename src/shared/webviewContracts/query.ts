@@ -449,7 +449,10 @@ export type QueryPanelMessage =
   | WebviewMessageEnvelope<"exportResultsJSON", QueryResultExportPayload>
   | WebviewMessageEnvelope<"readClipboard", ClipboardReadPayload>
   | WebviewMessageEnvelope<"writeClipboard", ClipboardWritePayload>
-  | WebviewMessageEnvelope<"addBookmark", QueryBookmarkPayload>;
+  | WebviewMessageEnvelope<
+      "addBookmark" | "checkBookmark",
+      QueryBookmarkPayload
+    >;
 
 export function parseQueryPanelMessage(
   input: unknown,
@@ -482,7 +485,8 @@ export function parseQueryPanelMessage(
         : null;
     }
 
-    case "addBookmark": {
+    case "addBookmark":
+    case "checkBookmark": {
       const payload = parseEnvelopeQueryPayload(envelope);
       if (!payload || !isRecord(envelope.payload)) {
         return null;

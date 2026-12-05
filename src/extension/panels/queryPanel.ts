@@ -34,6 +34,7 @@ import {
 } from "./webviewShell";
 
 const QUERY_PANEL_RETENTION_MODE = "retain" as const;
+const QUERY_PANEL_RESOURCES = { includeMediaRoot: true };
 
 interface QueryPanelSerializedState {
   panelId: string;
@@ -198,6 +199,9 @@ export class QueryPanel {
     const sessionWatcher = connectionManager.onDidChangeConnectionSession?.(
       () => this.controller.handleConnectionsChanged(),
     );
+    const bookmarksWatcher = connectionManager.onDidChangeBookmarks?.(() =>
+      this.controller.handleBookmarksChanged(),
+    );
 
     attachPanelDisposables(
       this.panel,
@@ -207,6 +211,7 @@ export class QueryPanel {
       disconnectWatcher,
       schemaRefreshWatcher,
       ...(sessionWatcher ? [sessionWatcher] : []),
+      ...(bookmarksWatcher ? [bookmarksWatcher] : []),
     );
     this.panel.onDidDispose(() => {
       void this.controller.dispose().catch((error: unknown) => {
@@ -356,7 +361,10 @@ export class QueryPanel {
       QueryPanel.viewType,
       title,
       vscode.ViewColumn.One,
-      createPanelWebviewOptions(QUERY_PANEL_RETENTION_MODE),
+      createPanelWebviewOptions(QUERY_PANEL_RETENTION_MODE, {
+        extensionUri: context.extensionUri,
+        ...QUERY_PANEL_RESOURCES,
+      }),
     );
 
     const instance = new QueryPanel(
@@ -445,7 +453,7 @@ export class QueryPanel {
         editorPresentation,
         panelRetentionMode: QUERY_PANEL_RETENTION_MODE,
       },
-      includeMediaRoot: true,
+      ...QUERY_PANEL_RESOURCES,
       extraCspDirectives: ["worker-src blob:"],
       ...APP_WEBVIEW_SHELL_LAYOUT,
       extraStyles: `

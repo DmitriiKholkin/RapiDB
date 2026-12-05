@@ -2,6 +2,7 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { ConnectionFormSubmission } from "../../src/shared/webviewContracts/connection";
+import { App } from "../../src/webview/components/App";
 import { ConnectionFormView } from "../../src/webview/components/ConnectionFormView";
 import { SSH_HOST_FINGERPRINT_SHA256 as PIN } from "../support/sshFingerprints";
 import { dispatchIncomingMessage, getLastPostedMessage } from "./testUtils";
@@ -33,6 +34,29 @@ async function save(user: ReturnType<typeof userEvent.setup>) {
 
 const payload = () =>
   getLastPostedMessage()?.payload as ConnectionFormSubmission;
+
+it("shows the credential repair message when opening a mismatched profile", () => {
+  const initial = window.__RAPIDB_INITIAL_STATE__;
+  try {
+    window.__RAPIDB_INITIAL_STATE__ = {
+      view: "connection",
+      existing: {
+        ...pinnedProfile,
+        hasStoredSecret: true,
+        credentialBindingMismatch: true,
+      },
+    };
+    render(<App />);
+    expect(screen.getByRole("status").textContent).toMatch(
+      /Saved credentials do not match.*Re-enter/,
+    );
+    expect(
+      screen.queryByText(/Leave blank to keep the stored password/),
+    ).toBeNull();
+  } finally {
+    window.__RAPIDB_INITIAL_STATE__ = initial;
+  }
+});
 
 describe("trust-on-first-use SSH fingerprint pin", () => {
   it("keeps the pin while the SSH target is unchanged", async () => {
@@ -146,6 +170,12 @@ describe("stored password across a type change", () => {
     );
     expect(
       screen.getByText("Leave blank to keep the stored password unchanged."),
+    ).toBeTruthy();
+    const database = screen.getByLabelText("Database");
+    await user.clear(database);
+    await user.type(database, "other");
+    expect(
+      screen.getByText(/saved password will not be reused for the new target/i),
     ).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "MySQL / MariaDB" }));

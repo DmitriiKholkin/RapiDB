@@ -654,7 +654,9 @@ describe("INSERT verification contracts (B02)", () => {
       service.executePreparedInsertPlan(
         await prepare({ id: 3, amount: "1.25" }),
       ),
-    ).rejects.toThrow(/already existing primary key/);
+    ).rejects.toThrow(
+      /Duplicate primary key: a row with that key already exists/,
+    );
     expect(events).toEqual(["SERIALIZABLE", "BEGIN", "KEY_GUARD", "ROLLBACK"]);
   });
 

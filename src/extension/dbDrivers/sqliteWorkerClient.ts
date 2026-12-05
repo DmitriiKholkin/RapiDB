@@ -4,6 +4,7 @@ import type { OperationCancellationContext } from "../../shared/safetyContracts"
 import { ensureSQLiteRuntimeInstalled } from "../utils/sqliteInstaller";
 import {
   markQueryNoEffect,
+  markQueryNotSent,
   OpenTransactionRolledBackError,
 } from "./queryOutcomeMarks";
 import {
@@ -71,6 +72,7 @@ export class SQLiteWorkerNotExecutedError extends Error {
       `[RapiDB] SQLite operation ${method} was NOT_EXECUTED (not executed): ${explanation}.${detail ? ` ${detail}` : ""}`,
     );
     this.name = "SQLiteWorkerNotExecutedError";
+    markQueryNotSent(this);
   }
 }
 
@@ -352,6 +354,7 @@ export class SQLiteWorkerClient {
         executionState: "not-executed",
         reason: "expired" satisfies SQLiteWorkerNotExecutedReason,
       });
+      markQueryNotSent(error);
       this.queue = this.queue.filter((entry) => entry !== pending);
       this.finish(pending, error);
     }
@@ -443,7 +446,10 @@ export class SQLiteWorkerClient {
                       ? { code: "NOT_EXECUTED" }
                       : {}),
                     ...(response.error.engineReported === true
-                      ? { sqliteEngineReported: true }
+                      ? {
+                          sqliteEngineReported: true,
+                          sqliteEngineCode: response.error.engineCode,
+                        }
                       : {}),
                   }),
                   response.error.noEffectReason,
@@ -530,7 +536,7 @@ export class SQLiteWorkerClient {
       (entry) => entry && !entry.settled && matches(entry),
     );
     const error = new Error(
-      `[RapiDB] SQLite operation cancelled (${context?.reason ?? "manual"})`,
+      `[RapiDB] SQLite operation cancelled (${context?.reason ?? "manual"}).`,
     );
     if (
       context?.requestToken === undefined &&

@@ -229,6 +229,25 @@ describe("QueryView", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it("leaves room for the results grid, controls and outcome when dragging the splitter down", () => {
+    const { container } = render(
+      <QueryView connectionId="conn-1" initialQueryText="select 1" />,
+    );
+    const divider = screen.getByRole("button", {
+      name: "Resize editor and results panels",
+    });
+    const root = container.firstElementChild;
+    expect(root).toBe(divider.parentElement);
+    Object.defineProperty(root, "clientHeight", { value: 600 });
+    const editor = divider.previousElementSibling as HTMLElement;
+    fireEvent.mouseDown(divider, { clientY: 250 });
+    fireEvent.mouseMove(window, { clientY: 700 });
+    fireEvent.mouseUp(window);
+    // 600 minus the 36 px query toolbar, 5 px divider, 96 px grid,
+    // 28 px results controls, and two 36 px rows of scrollable notices.
+    expect(editor.style.height).toBe("363px");
+  });
+
   it("auto-formats on open for SQL editors", async () => {
     render(
       <QueryView
@@ -375,6 +394,56 @@ describe("QueryView", () => {
     receiveBookmark({ ...(retry as object), ok: false, error: "Duplicate" });
     expect(button.title).toBe("Already bookmarked");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a failed script's statement and outcome with the error", () => {
+    render(
+      <QueryView panelId="query" connectionId="conn-1" initialQueryText="" />,
+    );
+    const operation = { operationId: "query:7", connectionId: "conn-1" };
+    const reply = {
+      columns: [],
+      columnMeta: [],
+      rows: [],
+      rowCount: 1,
+      affectedRows: 1,
+      executionTimeMs: 7,
+      error: "Duplicate entry '7' for key 'PRIMARY'",
+      ...operation,
+    };
+    act(() => {
+      useQueryStore.getState().setRunning(operation);
+      dispatchIncomingMessage("queryResult", {
+        ...reply,
+        failedStatement: { number: 2, of: 2 },
+      });
+    });
+    // The results grid is mocked here; queryScriptOutcome.test.tsx covers
+    // how it presents these fields.
+    expect(useQueryStore.getState()).toMatchObject({
+      status: "error",
+      result: { error: reply.error, failedStatement: { number: 2, of: 2 } },
+    });
+
+    // Malformed outcome fields are dropped, valid ones kept.
+    act(() => {
+      useQueryStore.getState().setRunning(operation);
+      dispatchIncomingMessage("queryResult", {
+        ...reply,
+        failedStatement: { number: "2", of: 2 },
+        writeReport: {
+          status: "partial",
+          summary: "Earlier work was committed.",
+        },
+      });
+    });
+    expect(useQueryStore.getState().result).toMatchObject({
+      writeReport: {
+        status: "partial",
+        summary: "Earlier work was committed.",
+      },
+    });
+    expect(useQueryStore.getState().result?.failedStatement).toBeUndefined();
   });
 
   it.each([
@@ -693,6 +762,62 @@ describe("QueryView", () => {
     });
   });
 
+  it("refreshes the bookmark button after the Explorer deletes the matching bookmark", () => {
+    render(
+      <QueryView
+        panelId="bookmark-tab"
+        connectionId="conn-1"
+        initialQueryText="select 1"
+        isBookmarked
+      />,
+    );
+    expect(screen.getByTitle("Already bookmarked")).toBeTruthy();
+    act(() => dispatchIncomingMessage("bookmarksChanged", {}));
+    const request = getLastPostedMessage();
+    expect(request).toMatchObject({
+      type: "checkBookmark",
+      payload: { connectionId: "conn-1", queryText: "select 1" },
+    });
+    act(() =>
+      dispatchIncomingMessage("bookmarkChecked", {
+        ...(request?.payload as object),
+        bookmarked: false,
+      }),
+    );
+    expect(screen.getByTitle("Add to Bookmarks")).toBeTruthy();
+  });
+
+  it.each([
+    false,
+    true,
+  ])("checks bookmark membership on restore (bookmark exists: %s)", (bookmarked) => {
+    render(
+      <QueryView
+        panelId="restored-bookmark"
+        connectionId="conn-1"
+        initialQueryText="select 1"
+        isBookmarked={!bookmarked}
+      />,
+    );
+    const check = getPostedMessages().find(
+      ({ type }) => type === "checkBookmark",
+    );
+    expect(check?.payload).toMatchObject({
+      queryText: "select 1",
+      connectionId: "conn-1",
+      requestId: expect.any(String),
+    });
+    act(() =>
+      dispatchIncomingMessage("bookmarkChecked", {
+        ...(check?.payload as object),
+        bookmarked,
+      }),
+    );
+    expect(
+      screen.getByTitle(bookmarked ? "Already bookmarked" : "Add to Bookmarks"),
+    ).toBeTruthy();
+  });
+
   it("recovers a running pinned query after reload and reconciles a dropped result without replay", () => {
     vi.useFakeTimers();
     const api = mockDurableRunState();
@@ -721,9 +846,16 @@ describe("QueryView", () => {
     sendConnections();
     api.postMessage.mockImplementation((message) => {
       if (message.type === "executeQuery") {
-        expect(api.getState()).toEqual({
+        expect(api.getState()).toMatchObject({
           initialState: { view: "query" },
-          queryRun: { phase: "pending", run: message.payload.run },
+          queryRun: {
+            phase: "pending",
+            run: message.payload.run,
+            target: {
+              name: "Pinned",
+              label: 'Pinned / "Original DB" (SQL Server)',
+            },
+          },
         });
       }
     });
@@ -1301,19 +1433,32 @@ describe("QueryView", () => {
   });
 
   it.each([
-    undefined,
-    "Pinned DB",
-  ])("preserves a retargeted draft and ignores its late result (database %s)", (postgresDatabase) => {
+    { database: undefined, duplicateName: false, type: "pg" },
+    { database: "Pinned DB", duplicateName: false, type: "pg" },
+    { database: "Pinned DB", duplicateName: true, type: "pg" },
+    { database: "Pinned DB", duplicateName: true, type: "mssql" },
+  ])("preserves a retargeted draft and identifies the original connection ($type, duplicate name: $duplicateName)", ({
+    database,
+    duplicateName,
+    type,
+  }) => {
     const connectionId = "existing";
     const oldKey = "a".repeat(64);
     const nextKey = "b".repeat(64);
-    const connection = { id: connectionId, name: "Same name", type: "pg" };
+    const connection = {
+      id: connectionId,
+      name: type === "mssql" ? "SQL Server" : "Same name",
+      type,
+      duplicateName,
+    };
     const api = mockDurableRunState();
     render(
       <QueryView
         panelId="managed-draft"
         connectionId={connectionId}
-        postgresDatabase={postgresDatabase}
+        {...(type === "pg"
+          ? { postgresDatabase: database }
+          : { mssqlDatabase: database })}
         targetBinding={{ connectionId, sessionKey: oldKey }}
         initialQueryText="select 1"
       />,
@@ -1321,7 +1466,12 @@ describe("QueryView", () => {
     const connections = (key: string) =>
       act(() =>
         dispatchIncomingMessage("connections", [
-          { ...connection, targetSessionKey: key },
+          {
+            ...connection,
+            name: key === oldKey ? connection.name : "Renamed profile",
+            database: key === oldKey ? "Original default" : "New default",
+            targetSessionKey: key,
+          },
         ]),
       );
     connections(oldKey);
@@ -1341,9 +1491,25 @@ describe("QueryView", () => {
     expect(
       screen.getByRole("alert", { name: "Query target review" }).textContent,
     ).toContain("confirm the target");
-    expect(
-      screen.getByRole("alert", { name: "Previous query outcome" }).textContent,
-    ).toContain("outcome is unknown");
+    const outcomeAlert = screen.getByRole("alert", {
+      name: "Previous query outcome",
+    }).textContent;
+    expect(outcomeAlert).toContain("outcome is unknown");
+    expect(outcomeAlert).toContain(`(${connection.name}`);
+    expect(outcomeAlert).toContain(
+      JSON.stringify(database ?? "Original default"),
+    );
+    expect(outcomeAlert).toContain(
+      "The connection's settings changed since that run.",
+    );
+    expect(outcomeAlert).not.toMatch(/Renamed profile|New default/);
+    if (type === "mssql")
+      expect(outcomeAlert?.match(/SQL Server/g)).toHaveLength(1);
+    if (duplicateName) {
+      expect(outcomeAlert).toContain(`${connection.name} [${connectionId}]`);
+    } else {
+      expect(outcomeAlert).not.toContain(connectionId);
+    }
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
     act(() =>
       dispatchIncomingMessage("queryResult", {
@@ -1398,12 +1564,12 @@ describe("QueryView", () => {
         targetBinding: { connectionId, sessionKey: nextKey },
       },
     });
-    if (postgresDatabase !== undefined) {
+    if (database !== undefined) {
       expect(
         screen.queryByRole("combobox", { name: "Active connection" }),
       ).toBeNull();
       expect(screen.getByText(/Pinned target:/).textContent).toContain(
-        postgresDatabase,
+        database,
       );
     }
     fireEvent.click(run);

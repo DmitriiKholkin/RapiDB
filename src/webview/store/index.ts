@@ -26,6 +26,17 @@ export interface QueryResult extends QueryResultCounts {
   executionTimeMs: number;
   warnings?: string[];
   error?: string;
+  cancelledRead?: true;
+  /** With `error`: the statement of the script that failed. */
+  failedStatement?: { number: number; of: number };
+  /** With `error`: all statements ran, but the closing COMMIT failed. */
+  closingCommitFailed?: true;
+  /** With `error`: all statements ran, but the closing savepoint release failed. */
+  closingReleaseFailed?: true;
+  /** With `error`: what the script's earlier statements did, in RapiDB's words. */
+  writeReport?: { status: "partial" | "failed" | "unknown"; summary: string };
+  /** With `error`: the database rolled back everything the script did. */
+  batchRolledBack?: boolean;
 
   truncated?: boolean;
   truncatedBySize?: boolean;
@@ -52,8 +63,59 @@ export interface QueryState {
   activeOperation: QueryOperationIdentity | null;
   setRunning: (operation: QueryOperationIdentity) => void;
   setResult: (result: QueryResult) => void;
-  setError: (error: string) => void;
+  setError: (error: string, outcome?: QueryErrorOutcome) => void;
   reset: () => void;
+}
+
+export type QueryErrorOutcome = Pick<
+  QueryResult,
+  | "cancelledRead"
+  | "failedStatement"
+  | "closingCommitFailed"
+  | "closingReleaseFailed"
+  | "writeReport"
+  | "batchRolledBack"
+>;
+
+/** The valid outcome fields of an untrusted query reply. */
+export function readQueryErrorOutcome(payload: unknown): QueryErrorOutcome {
+  if (typeof payload !== "object" || payload === null) return {};
+  const {
+    cancelledRead,
+    failedStatement,
+    closingCommitFailed,
+    closingReleaseFailed,
+    writeReport,
+    batchRolledBack,
+  } = payload as Record<string, unknown>;
+  const outcome: QueryErrorOutcome = {};
+  if (cancelledRead === true) outcome.cancelledRead = true;
+  if (batchRolledBack === true) outcome.batchRolledBack = true;
+  if (closingCommitFailed === true) {
+    outcome.closingCommitFailed = true;
+  } else if (closingReleaseFailed === true) {
+    outcome.closingReleaseFailed = true;
+  } else if (typeof failedStatement === "object" && failedStatement !== null) {
+    const { number, of } = failedStatement as Record<string, unknown>;
+    if (
+      Number.isSafeInteger(number) &&
+      Number.isSafeInteger(of) &&
+      (number as number) >= 1 &&
+      (number as number) <= (of as number)
+    ) {
+      outcome.failedStatement = { number: number as number, of: of as number };
+    }
+  }
+  if (typeof writeReport === "object" && writeReport !== null) {
+    const { status, summary } = writeReport as Record<string, unknown>;
+    if (
+      (status === "partial" || status === "failed" || status === "unknown") &&
+      typeof summary === "string"
+    ) {
+      outcome.writeReport = { status, summary };
+    }
+  }
+  return outcome;
 }
 
 const WEBVIEW_QUERY_RESULT_HARD_CAP = QUERY_LIMIT_POLICY.hardCap;
@@ -91,7 +153,12 @@ function normalizeQueryResult(result: QueryResult): QueryResult {
   if (
     !rowsExceedHardCap &&
     !resultSetsChanged &&
-    columnMeta === result.columnMeta
+    columnMeta === result.columnMeta &&
+    !("failedStatement" in result) &&
+    !("closingCommitFailed" in result) &&
+    !("closingReleaseFailed" in result) &&
+    !("writeReport" in result) &&
+    !("batchRolledBack" in result)
   ) {
     return result;
   }
@@ -100,8 +167,25 @@ function normalizeQueryResult(result: QueryResult): QueryResult {
     ? rows.slice(0, WEBVIEW_QUERY_RESULT_HARD_CAP)
     : rows;
   const normalizedTruncated = result.truncated || rowsExceedHardCap;
+  const {
+    cancelledRead,
+    failedStatement,
+    closingCommitFailed,
+    closingReleaseFailed,
+    writeReport,
+    batchRolledBack,
+    ...data
+  } = result;
   const normalized: QueryResult = {
-    ...result,
+    ...data,
+    ...readQueryErrorOutcome({
+      cancelledRead,
+      failedStatement,
+      closingCommitFailed,
+      closingReleaseFailed,
+      writeReport,
+      batchRolledBack,
+    }),
     columnMeta,
     ...(resultSets ? { resultSets } : {}),
     rows: cappedRows,
@@ -120,6 +204,8 @@ export interface ConnectionEntry {
   id: string;
   name: string;
   type: string;
+  database?: string;
+  duplicateName?: boolean;
   targetSessionKey?: string | null;
   editorPresentation?: QueryEditorPresentation;
 }
@@ -158,7 +244,7 @@ export const useQueryStore = create<QueryState>((set) => ({
     set({ status: "running", result: null, activeOperation: operation }),
   setResult: (result) =>
     set({ status: "success", result: normalizeQueryResult(result) }),
-  setError: (error) =>
+  setError: (error, outcome) =>
     set({
       status: "error",
       result: {
@@ -168,6 +254,7 @@ export const useQueryStore = create<QueryState>((set) => ({
         rowCount: 0,
         executionTimeMs: 0,
         error,
+        ...outcome,
       },
     }),
   reset: () => set({ status: "idle", result: null, activeOperation: null }),

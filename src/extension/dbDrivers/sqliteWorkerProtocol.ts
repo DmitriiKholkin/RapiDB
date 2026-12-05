@@ -67,6 +67,7 @@ export interface SQLiteWorkerResponse {
     executionState?: "not-executed" | "unknown";
     /** SQLite itself raised the error, possibly wrapped on the way out. */
     engineReported?: boolean;
+    engineCode?: string;
     /** See OpenTransactionRolledBackError. */
     openTransactionRollback?: OpenTransactionRollback;
     /** See markQueryNoEffect. */

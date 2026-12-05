@@ -596,7 +596,9 @@ describe("F02: MySQL AUTO_INCREMENT zero verification", () => {
       h.service.executePreparedInsertPlan(
         await h.prepare({ id: 0, amount: 7 }),
       ),
-    ).rejects.toThrow(/already existing primary key/);
+    ).rejects.toThrow(
+      /Duplicate primary key: a row with that key already exists/,
+    );
     expect(h.events).toEqual([
       "SERIALIZABLE",
       "BEGIN",

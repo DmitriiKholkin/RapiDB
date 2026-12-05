@@ -22,6 +22,8 @@ function createPool() {
   const connection = {
     callTimeout: 0,
     ping: vi.fn(async (): Promise<void> => undefined),
+    execute: vi.fn(),
+    rollback: vi.fn(async (): Promise<void> => undefined),
     close: vi.fn(async (): Promise<void> => undefined),
   };
   const pool = {
@@ -45,6 +47,29 @@ async function flushMicrotasks() {
 afterEach(() => {
   harness.createPool.mockReset();
   vi.useRealTimers();
+});
+
+it("preserves an Oracle trigger error after rollback so its write remains unknown", async () => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  const error = Object.assign(
+    new Error(
+      "ORA-20001: trigger refused insert\nORA-06512: at \"APP.AUDIT_TRIGGER\", line 7\nORA-04088: error during execution of trigger 'APP.AUDIT_TRIGGER'",
+    ),
+    { errorNum: 20_001, code: "ORA-20001" },
+  );
+  const insert = "INSERT INTO users (id) VALUES (1)";
+  connection.execute.mockImplementation(async (sql: string) => {
+    if (sql === insert) throw error;
+    return {};
+  });
+  await driver.connect();
+  try {
+    await expect(driver.runTransaction([{ sql: insert }])).rejects.toBe(error);
+    expect(connection.rollback).toHaveBeenCalledOnce();
+  } finally {
+    await driver.disconnect();
+  }
 });
 
 describe("Oracle pending connection lifecycle", () => {

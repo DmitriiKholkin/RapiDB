@@ -35,11 +35,17 @@ export async function pickConnectionWithPrompt(
     return undefined;
   }
 
+  const nameCounts = new Map<string, number>();
+  for (const { name } of connections) {
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
   const pickedConnection = await vscode.window.showQuickPick(
     connections.map((connection) => ({
       label: formatConnectionQuickPickLabel(
         connectionManager.isConnected(connection.id),
-        connection.name,
+        (nameCounts.get(connection.name) ?? 0) > 1
+          ? `${connection.name} [${connection.id}]`
+          : connection.name,
       ),
       description: connection.type,
       id: connection.id,

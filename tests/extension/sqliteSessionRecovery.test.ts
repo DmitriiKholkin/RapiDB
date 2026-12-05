@@ -59,10 +59,10 @@ async function setup(filePath = ":memory:", type: "sqlite" | "pg" = "sqlite") {
     syncTitle: vi.fn(),
   });
   controllers.push(controller);
-  const execute = (queryText: string) =>
+  const execute = (queryText: string, operationId?: string) =>
     controller.handleMessage({
       type: "executeQuery",
-      payload: { queryText, connectionId: connection.id },
+      payload: { queryText, connectionId: connection.id, operationId },
     });
   const lastResult = () => {
     const message = postMessage.mock.calls
@@ -110,6 +110,66 @@ async function setup(filePath = ":memory:", type: "sqlite" | "pg" = "sqlite") {
 }
 
 describe("SQLite lost session recovery through controller/manager/worker", () => {
+  it("blocks automatic reconnect when the query panel retires the lost driver before anyone reads the manager's reason", async () => {
+    const test = await setup("recovery.sqlite");
+    const { id } = test.connection;
+    const reason = "[RapiDB] SQLite session was lost. Use Connect.";
+    let connected = false;
+    let lost = false;
+    const driver = {
+      connect: async () => {
+        connected = true;
+      },
+      disconnect: async () => {
+        connected = false;
+        lost = false;
+      },
+      isConnected: () => connected,
+      getAutomaticReconnectBlockReason: () => (lost ? reason : undefined),
+      query: async () => {
+        connected = false;
+        lost = true;
+        throw new Error("SQLite worker stopped");
+      },
+    } as unknown as IDBDriver;
+    test.factory.mockReturnValue(driver);
+    await test.manager.connectTo(id, "explicit");
+    await test.execute("INSERT INTO kept VALUES (42)");
+    expect(test.lastResult().error).toContain("SQLite worker stopped");
+    expect(test.manager.getDriver(id)).toBeUndefined();
+
+    await expect(test.manager.connectTo(id)).rejects.toThrow(reason);
+    expect(test.factory).toHaveBeenCalledOnce();
+    await test.manager.disconnectFrom(id, "explicit");
+    await expect(test.manager.connectTo(id)).rejects.toThrow(
+      /after disconnecting the lost SQLite session.*Use Connect/,
+    );
+    await test.explicitConnect();
+    expect(test.manager.isConnected(id)).toBe(true);
+    expect(test.manager.getAutomaticReconnectBlockReason(id)).toBeUndefined();
+    expect(test.factory).toHaveBeenCalledTimes(2);
+
+    await test.execute("INSERT INTO kept VALUES (42)");
+    await expect(test.manager.connectTo(id)).rejects.toThrow(reason);
+    test.store.setConnections([]);
+    test.store.fireConfigurationChange("rapidb.connections");
+    expect(test.manager.getAutomaticReconnectBlockReason(id)).toBeUndefined();
+    test.store.setConnections([test.connection]);
+    test.store.fireConfigurationChange("rapidb.connections");
+    await test.manager.connectTo(id);
+    expect(test.manager.isConnected(id)).toBe(true);
+
+    // An automatic replacement can already be pending when the old driver
+    // reports session loss. It must still refuse to open a new session.
+    connected = false;
+    const replacing = test.manager.connectTo(id);
+    lost = true;
+    await expect(replacing).rejects.toThrow(reason);
+    expect(test.factory).toHaveBeenCalledTimes(3);
+    await expect(test.manager.removeConnection(id)).resolves.toBe(true);
+    expect(test.manager.getAutomaticReconnectBlockReason(id)).toBeUndefined();
+  });
+
   it.each([
     "timeout",
     "cancel",
@@ -163,7 +223,7 @@ describe("SQLite lost session recovery through controller/manager/worker", () =>
     subscription.dispose();
     expect(test.manager.isConnected(test.connection.id)).toBe(false);
 
-    await test.manager.disconnectFrom(test.connection.id);
+    await test.manager.disconnectFrom(test.connection.id, "explicit");
     expect(test.manager.getDriver(test.connection.id)).toBeUndefined();
     await test.execute(
       "CREATE TABLE kept(value INTEGER); INSERT INTO kept VALUES(99)",
@@ -246,7 +306,7 @@ describe("SQLite lost session recovery through controller/manager/worker", () =>
     ).toBeUndefined();
   });
 
-  it("requires explicit recovery for file ATTACH/session loss while retaining file data", async () => {
+  it("requires explicit recovery after Stop on a file write and retains file data", async () => {
     const directory = await createProjectTempDir("sqlite-controller-session");
     const test = await setup(join(directory, "db.sqlite"));
     await test.manager.connectTo(test.connection.id, "explicit");
@@ -256,27 +316,33 @@ describe("SQLite lost session recovery through controller/manager/worker", () =>
       "CREATE TABLE kept(value INTEGER); INSERT INTO kept VALUES(42); ATTACH ':memory:' AS attached; CREATE TABLE attached.session(value INTEGER); INSERT INTO attached.session VALUES(7)",
     );
     const query = vi.spyOn(driver, "query");
-    const running = test.execute(CPU_SUM);
+    const insert =
+      "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<50000000) INSERT INTO kept SELECT x FROM n";
+    const running = test.execute(insert, "stop-file-write");
     await vi.waitFor(() =>
-      expect(query).toHaveBeenCalledWith(
-        CPU_SUM,
-        undefined,
-        expect.any(Object),
-      ),
+      expect(query).toHaveBeenCalledWith(insert, undefined, expect.any(Object)),
     );
-    await test.execute("UPDATE kept SET value=99");
+    await test.controller.handleMessage({
+      type: "cancelQuery",
+      payload: {
+        connectionId: test.connection.id,
+        operationId: "stop-file-write",
+      },
+    });
     await running;
-    expect(test.lastResult().error).toMatch(
+    expect(test.lastResult().error).toMatch(/OUTCOME_UNKNOWN/);
+    expect(test.manager.getDriver(test.connection.id)).toBeUndefined();
+    await expect(test.manager.connectTo(test.connection.id)).rejects.toThrow(
       /Use Connect.*ATTACH.*session state must be recreated/,
     );
-    await test.manager.disconnectFrom(test.connection.id);
+    await test.manager.disconnectFrom(test.connection.id, "explicit");
     test.factory.mockClear();
     await test.execute("UPDATE kept SET value=99");
     expect(test.factory).not.toHaveBeenCalled();
     expect(test.manager.isConnected(test.connection.id)).toBe(false);
     await test.explicitConnect();
     await test.execute("SELECT value FROM kept");
-    expect(test.lastResult().rows[0].__col_0).toBe(42);
+    expect(test.lastResult().rows).toEqual([{ __col_0: 42 }]);
     const reopened = test.manager.getDriver(test.connection.id);
     expect(
       (await reopened?.listDatabases())?.map((database) => database.name),

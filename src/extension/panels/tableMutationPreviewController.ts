@@ -215,7 +215,7 @@ export class TableMutationPreviewController {
             operationId: preview.operationId,
             success: false,
             error: outcomeUnknown
-              ? `Insert outcome is unknown: ${errors.join("; ")}. Refresh and verify the data before creating a new insert; do not repeat these insert drafts.`
+              ? errors.join("; ")
               : `All inserts failed: ${errors.join("; ")}`,
             changesPossible,
             outcomeUnknown,

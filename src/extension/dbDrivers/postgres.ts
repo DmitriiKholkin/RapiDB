@@ -2559,6 +2559,9 @@ export class PostgresDriver extends BaseDBDriver {
               (operation.cancelled ||
                 !(
                   boundedQuery.hasRecoverableResult ||
+                  (operationContext?.retainScriptFailure === true &&
+                    (scriptStatements.statements?.length ?? 0) > 1 &&
+                    isServerReportedQueryError(error)) ||
                   (operationContext?.ownSession &&
                     (boundedQuery.committedWork ||
                       boundedQuery.committedWorkUnclear ||
@@ -2743,7 +2746,7 @@ export class PostgresDriver extends BaseDBDriver {
           : {}),
         ...(partialQueryError !== undefined
           ? {
-              error: `${normalizeUnknownError(partialQueryError, this.config).message}${batchRolledBack ? ` ${POSTGRES_ROLLBACK_NOTE}` : ""}`,
+              error: `${normalizeUnknownError(partialQueryError, this.config).message}${batchRolledBack ? ` ${operationContext?.retainScriptFailure ? "PostgreSQL rolled back the implicit batch. " : ""}${POSTGRES_ROLLBACK_NOTE}` : ""}`,
               ...(isServerReportedQueryError(partialQueryError)
                 ? { serverReportedError: true }
                 : {}),
@@ -2753,6 +2756,11 @@ export class PostgresDriver extends BaseDBDriver {
               ...(boundedQuery &&
               (interruptedAfterCommit ||
                 isServerReportedQueryError(partialQueryError)) &&
+              !(
+                boundedQuery.completedStatements === 0 &&
+                partialQueryError instanceof DatabaseError &&
+                partialQueryError.code === "42601"
+              ) &&
               scriptStatements.statements &&
               boundedQuery.completedStatements <
                 scriptStatements.statements.length
@@ -2780,7 +2788,8 @@ export class PostgresDriver extends BaseDBDriver {
                       ...(preparedNote ? { remark: preparedNote } : {}),
                     }),
                   )
-                : operationContext?.ownSession &&
+                : (operationContext?.ownSession ||
+                      operationContext?.retainScriptFailure) &&
                     !batchRolledBack &&
                     boundedQuery
                   ? boundedQuery.committedWork

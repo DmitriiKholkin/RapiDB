@@ -33,6 +33,7 @@ function normalizeEditInitialValue(
 export function EditInput({
   initial,
   initialMissing = false,
+  commitEmptyTextOnEnter = false,
   nullable,
   category,
   postgresEnum = false,
@@ -46,6 +47,7 @@ export function EditInput({
 }: {
   initial: string | null;
   initialMissing?: boolean;
+  commitEmptyTextOnEnter?: boolean;
   nullable: boolean;
   category?: TypeCategory;
   /** A PostgreSQL enum label may contain a line break. */
@@ -74,6 +76,7 @@ export function EditInput({
     (category === "enum" && postgresEnum);
   const ref = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const editedRef = useRef(false);
+  const backspacedNullRef = useRef(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const editorClosedRef = useRef(false);
   const pasteUnsubscribeRef = useRef<(() => void) | null>(null);
@@ -292,10 +295,25 @@ export function EditInput({
     },
     onKeyDown: (e: React.KeyboardEvent) => {
       if (isImeComposing(e)) return;
+      if (e.key === "Backspace" && isNull && !editedRef.current) {
+        backspacedNullRef.current = true;
+      }
       if (e.key === "Enter") {
         if (multiline && e.shiftKey) return;
         e.preventDefault();
-        commit();
+        if (
+          commitEmptyTextOnEnter &&
+          !readOnly &&
+          !editedRef.current &&
+          !backspacedNullRef.current &&
+          (isInitiallyNull || initialMissing) &&
+          (category === "text" || category === "lob")
+        ) {
+          finishEditing();
+          onCommit("");
+        } else {
+          commit();
+        }
       }
       if (e.key === "Escape") {
         e.preventDefault();

@@ -1,6 +1,24 @@
 // Marks on query errors and results that say what became of a write, kept
 // free of driver imports: the SQLite process bundles it.
 
+const NOT_SENT = Symbol("rapidb.queryNotSent");
+
+/** Marks a query error raised before the request was sent to the database. */
+export function markQueryNotSent(error: unknown): unknown {
+  if (error && typeof error === "object") {
+    Object.defineProperty(error, NOT_SENT, { value: true });
+  }
+  return error;
+}
+
+export function isQueryNotSent(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    (error as { [NOT_SENT]?: unknown })[NOT_SENT] === true
+  );
+}
+
 const NO_EFFECT = Symbol("rapidb.queryNoEffect");
 
 /**

@@ -260,7 +260,7 @@ describe("MONGO-3: partial multi-statement failures report applied statements", 
     );
     expect(insertOne).toHaveBeenCalledTimes(1);
     expect(result.error).toBe(
-      "MongoDB statement 2 of 3 failed: not authorized on test. Earlier statements completed; the outcome of statement 2 is unknown; later statements were not run.",
+      "MongoDB statement 2 of 3 failed: not authorized on test. Earlier statements completed. The outcome of statement 2 is unknown. Later statements were not run.",
     );
     expect(result.rowCount).toBe(1);
   });

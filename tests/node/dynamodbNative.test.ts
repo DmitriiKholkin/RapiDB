@@ -2,6 +2,7 @@ import {
   ConditionalCheckFailedException,
   DynamoDBServiceException,
   InternalServerError,
+  ProvisionedThroughputExceededException,
   ResourceNotFoundException,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
@@ -2166,6 +2167,23 @@ describe("DynamoDBDriver native API", () => {
     expect(commandInputs(clientSend, "UpdateItemCommand")).toHaveLength(0);
   });
 
+  it.each([
+    "number",
+    "number set",
+  ] as const)("names the precision limit for a %s cell", (type) => {
+    const digits = "1234567890123456789012345678901234567890";
+    const { driver, clientSend } = createDriver();
+    expect(() =>
+      driver.coerceInputValue(type === "number" ? digits : `<<1, ${digits}>>`, {
+        ...createColumns()[2],
+        name: "amount",
+        type,
+        nativeType: type,
+      }),
+    ).toThrow(/38 significant digits/);
+    expect(clientSend).not.toHaveBeenCalled();
+  });
+
   it("preserves string-encoded decimal tokens when editing a DynamoDB Number Set", async () => {
     const { driver, clientSend, queueResponses } = createDriver();
     const numberSetColumn: ColumnTypeMeta = {
@@ -4076,7 +4094,7 @@ describe("DynamoDB driver review regressions", () => {
     expect(putThenRejected.writeReport).toMatchObject({
       status: "unknown",
       statements: [
-        { statement: 1, status: "applied" },
+        { statement: 1, status: "processed" },
         { statement: 2, status: "failed" },
       ],
     });
@@ -4194,13 +4212,15 @@ describe("DynamoDB driver review regressions", () => {
     expect(clientSend).not.toHaveBeenCalled();
   });
 
-  it("reports applied requests when a later write request fails", async () => {
+  it.each([
+    new Error("ProvisionedThroughputExceededException"),
+    new ProvisionedThroughputExceededException({
+      message: "ProvisionedThroughputExceededException",
+      $metadata: { httpStatusCode: 400, attempts: 1 },
+    }),
+  ])("keeps a throttled write outcome unknown (%s)", async (error) => {
     const { driver, clientSend } = createDriver();
-    clientSend
-      .mockResolvedValueOnce({})
-      .mockRejectedValueOnce(
-        new Error("ProvisionedThroughputExceededException"),
-      );
+    clientSend.mockResolvedValueOnce({}).mockRejectedValueOnce(error);
     const put = (id: string) =>
       JSON.stringify({
         TableName: "users",
@@ -4219,36 +4239,69 @@ describe("DynamoDB driver review regressions", () => {
     expect(result.affectedRows).toBe(1);
     expect(result.affectedRowsUnknown).toBe(true);
     expect(result.error).toMatch(
-      /PutItem request 2 of 3 failed after 1 of 3 requests was applied\. Its outcome is unknown and the remaining requests were not sent\. ProvisionedThroughputExceededException/,
+      /PutItem request 2 of 3 failed after 1 of 3 requests succeeded\. Its outcome is unknown and the remaining requests were not sent\. ProvisionedThroughputExceededException/,
     );
     expect(result.serverReportedError).toBeUndefined();
   });
 
-  it("reports a rejected later write request as not applied", async () => {
+  it.each([
+    false,
+    true,
+  ])("reports a rejected later write request as not applied (Stop pending: %s)", async (stopped) => {
     const { driver, clientSend } = createDriver();
-    clientSend.mockResolvedValueOnce({}).mockRejectedValueOnce(
-      new ConditionalCheckFailedException({
+    const controller = new AbortController();
+    clientSend.mockResolvedValueOnce({}).mockImplementationOnce(async () => {
+      if (stopped) controller.abort();
+      throw new ConditionalCheckFailedException({
         message: "The conditional request failed",
         $metadata: { httpStatusCode: 400, attempts: 1 },
-      }),
-    );
+      });
+    });
     const put = (id: string) =>
       JSON.stringify({
         TableName: "users",
         Item: marshall({ tenant_id: "t", user_id: id }),
       });
 
-    const result = await driver.query([put("1"), put("2")].join("\n"));
+    const result = await driver.query(
+      [put("1"), put("2")].join("\n"),
+      undefined,
+      { signal: controller.signal },
+    );
 
     expect(result.affectedRows).toBe(1);
     expect(result.error).toMatch(
-      /request 2 of 2 failed after 1 of 2 requests was applied\. It was not applied/,
+      /request 2 of 2 failed after 1 of 2 requests succeeded\. It was not applied\. The conditional request failed/,
     );
     // The completed response is a known outcome for the query run.
     expect(result.serverReportedError).toBe(true);
     // The applied PutItem stays, but its empty reply does not say whether it
     // replaced an identical item.
     expect(result.writeReport).toMatchObject({ status: "unknown" });
+  });
+
+  it("names a rejected first request in an editor script without sending the second", async () => {
+    const { driver, clientSend } = createDriver();
+    clientSend.mockRejectedValueOnce(
+      new ConditionalCheckFailedException({
+        message: "The conditional request failed",
+        $metadata: { httpStatusCode: 400, attempts: 1 },
+      }),
+    );
+    const result = await driver.query(
+      '{"TableName":"users","Item":{"id":{"S":"a"}}}\n{"TableName":"users","Item":{"id":{"S":"b"}}}',
+      undefined,
+      { retainScriptFailure: true },
+    );
+    expect(result).toMatchObject({
+      error: expect.stringContaining("The conditional request failed"),
+      failedStatement: { number: 1, of: 2 },
+      serverReportedError: true,
+      writeReport: {
+        summary: expect.stringMatching(/remaining requests were not sent/i),
+      },
+    });
+    expect(clientSend).toHaveBeenCalledTimes(1);
   });
 
   describe("a later rejected request after requests with known or unknown effects", () => {
@@ -4297,8 +4350,51 @@ describe("DynamoDB driver review regressions", () => {
 
       expect(result.writeReport).toMatchObject({
         status: "partial",
-        counts: { appliedRequests: 1 },
+        counts: { succeededRequests: 1, appliedRequests: 1 },
       });
+    });
+
+    it.each([
+      "rejected",
+      "interrupted",
+    ] as const)("counts changes separately from successes when the next request is %s", async (ending) => {
+      const { driver, clientSend } = createDriver();
+      clientSend
+        .mockResolvedValueOnce({
+          Attributes: marshall({ tenant_id: "t", user_id: "1" }),
+        })
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(
+          ending === "rejected" ? rejected() : new Error("socket hang up"),
+        );
+      const result = await driver.query(
+        [
+          del("1", "ALL_OLD"),
+          del("absent", "ALL_OLD"),
+          del("unverified", "NONE"),
+          del("4", "ALL_OLD"),
+          del("5", "ALL_OLD"),
+        ].join("\n"),
+        [],
+        { nativeWriteIntent: true },
+      );
+      expect(result.error).toMatch(/3 of 5 requests succeeded/);
+      expect(result.writeReport).toMatchObject({
+        status: "partial",
+        counts: { succeededRequests: 3, appliedRequests: 1 },
+        statements: [
+          { statement: 1, status: "applied" },
+          { statement: 3, status: "unknown" },
+          {
+            statement: 4,
+            status: ending === "rejected" ? "failed" : "unknown",
+          },
+        ],
+      });
+      expect(result.writeReport?.summary).toMatch(
+        /3 of 5 requests succeeded\. 1 reply confirmed an item changed/,
+      );
     });
 
     it.each([
@@ -4333,7 +4429,7 @@ describe("DynamoDB driver review regressions", () => {
       expect(result.affectedRowsUnknown).toBe(true);
       expect(result.writeReport).toMatchObject({
         status: "partial",
-        counts: { appliedRequests: 1 },
+        counts: { succeededRequests: 1, appliedRequests: 1 },
         statements: [
           { statement: 1, status: "applied" },
           { statement: 2, status: "unknown" },
@@ -4358,7 +4454,7 @@ describe("DynamoDB driver review regressions", () => {
       expect(result.affectedRows).toBe(1);
       expect(result.writeReport).toMatchObject({
         status: "partial",
-        counts: { appliedRequests: 1 },
+        counts: { succeededRequests: 1, appliedRequests: 1 },
         statements: [{ statement: 1, status: "applied" }],
       });
     });
@@ -4475,7 +4571,7 @@ describe("DynamoDB driver review regressions", () => {
       );
       expect(result.writeReport).toMatchObject({
         status: "partial",
-        counts: { appliedRequests: 1 },
+        counts: { succeededRequests: 1, appliedRequests: 1 },
       });
     });
 
@@ -4519,7 +4615,7 @@ describe("DynamoDB driver review regressions", () => {
       const created = await outcomeAfter([put(item, "ALL_OLD"), second], {});
       expect(created.writeReport).toMatchObject({
         status: "partial",
-        counts: { appliedRequests: 1 },
+        counts: { succeededRequests: 1, appliedRequests: 1 },
       });
 
       // Without the old item the reply cannot say.
@@ -4613,7 +4709,7 @@ describe("DynamoDB driver review regressions", () => {
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(1);
     expect(result.affectedRows).toBe(1);
     expect(result.error).toBe(
-      "DynamoDB PutItem script was cancelled after 1 of 2 requests was applied. The remaining requests were not sent.",
+      "DynamoDB PutItem script was cancelled after 1 of 2 requests succeeded. The remaining requests were not sent.",
     );
   });
 

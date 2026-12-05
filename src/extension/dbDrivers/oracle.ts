@@ -760,6 +760,20 @@ function parseOracleRoutineIdentity(value: string | undefined): {
     kind: match[1].toLowerCase() as "procedure" | "package",
   };
 }
+// A JavaScript number binds as NUMBER, whose magnitudes run from 1e-130 to
+// below 1e126. One outside that range (a BINARY_DOUBLE value) binds as
+// BINARY_DOUBLE: Oracle converts it for the column, or reports an overflow
+// for a NUMBER one, instead of node-oracledb refusing it (NJS-115).
+function oracleNumberBind(value: unknown): unknown {
+  if (typeof value !== "number" || !Number.isFinite(value) || value === 0) {
+    return value;
+  }
+  const magnitude = Math.abs(value);
+  return magnitude >= 1e126 || magnitude < 1e-130
+    ? { type: oracledb.DB_TYPE_BINARY_DOUBLE, val: value }
+    : value;
+}
+
 function replacePositionalParams(
   sql: string,
   params: unknown[],
@@ -842,14 +856,14 @@ function replacePositionalParams(
     i++;
   }
   if (idx === 0) {
-    return { sql, binds: params };
+    return { sql, binds: params.map(oracleNumberBind) };
   }
   if (idx !== params.length) {
     throw new Error(
       `[RapiDB] Oracle parameter mismatch: SQL has ${idx} placeholder(s) but ${params.length} value(s) were supplied.`,
     );
   }
-  return { sql: resultSql, binds: params };
+  return { sql: resultSql, binds: params.map(oracleNumberBind) };
 }
 function parseOracleNumberScale(nativeType: string): number | null {
   const match = /^NUMBER\s*\(\s*(?:\d+|\*)\s*,\s*(-?\d+)\s*\)$/i.exec(
@@ -3385,6 +3399,18 @@ export class OracleDriver extends BaseDBDriver {
       sets: ORACLE_MAX_RETAINED_RESULT_SETS,
     };
     let resultSetsTruncated = false;
+    const retainedResults = (rowCountWithoutSets = 0): QueryResult => ({
+      columns: resultSets[0]?.columns ?? [],
+      columnMeta: resultSets[0]?.columnMeta ?? [],
+      rows: resultSets[0]?.rows ?? [],
+      rowCount: resultSets.length
+        ? resultSets.reduce((total, set) => total + set.rowCount, 0)
+        : rowCountWithoutSets,
+      executionTimeMs: Date.now() - start,
+      ...(resultSets.length ? { resultSets } : {}),
+      ...(resultSets.some((set) => set.truncated) ? { truncated: true } : {}),
+      ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+    });
     let totalAffected = 0;
     let dispatched = false;
     let statementCount = 0;
@@ -3431,6 +3457,10 @@ export class OracleDriver extends BaseDBDriver {
     // Whether the script controls a transaction of its own (SET TRANSACTION,
     // SAVEPOINT, COMMIT, ROLLBACK) and leaves it open: RapiDB commits it.
     let controlsTransactions = false;
+    // For the Query Editor's report: whether a statement can have committed
+    // work, or an explicit COMMIT is known to have kept counted changes.
+    let editorEarlierMayCommit = false;
+    let editorFailingMayCommit = false;
     try {
       conn = await this.getConnection(operation);
       checkOracleQueryOperation(operation);
@@ -3479,9 +3509,16 @@ export class OracleDriver extends BaseDBDriver {
             head ?? "",
           );
         failingHead = head;
+        editorFailingMayCommit =
+          ddl ||
+          !(
+            sessionControl ||
+            /^(SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|ROLLBACK|SAVEPOINT)$/.test(
+              head ?? "",
+            )
+          );
         failingDdl = operationContext?.ownSession === true && ddl;
         failingMayCommit =
-          operationContext?.ownSession === true &&
           !ddl &&
           !sessionControl &&
           !/^(SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|COMMIT|ROLLBACK|SAVEPOINT)$/.test(
@@ -3501,7 +3538,8 @@ export class OracleDriver extends BaseDBDriver {
           preparedRead?.displayNames,
         );
         completedStatements++;
-        if (operationContext?.ownSession) {
+        editorEarlierMayCommit ||= editorFailingMayCommit;
+        if (!read) {
           controlsTransactions ||=
             /^(SET|SAVEPOINT|COMMIT|ROLLBACK)$/.test(head ?? "") &&
             (head !== "SET" || /^\s*SET\s+TRANSACTION\b/i.test(stmt));
@@ -3597,6 +3635,7 @@ export class OracleDriver extends BaseDBDriver {
         failingHead = undefined;
         failingDdl = false;
         failingMayCommit = false;
+        editorFailingMayCommit = false;
         await conn.commit();
       }
       const committedOpenTransaction =
@@ -3611,22 +3650,7 @@ export class OracleDriver extends BaseDBDriver {
               ],
             }
           : {}),
-        columns: resultSets[0]?.columns ?? [],
-        columnMeta: resultSets[0]?.columnMeta ?? [],
-        rows: resultSets[0]?.rows ?? [],
-        rowCount:
-          resultSets.length > 0
-            ? resultSets.reduce(
-                (total, resultSet) => total + resultSet.rowCount,
-                0,
-              )
-            : totalAffected,
-        executionTimeMs: Date.now() - start,
-        ...(resultSets.length > 0 ? { resultSets } : {}),
-        ...(resultSets.some((resultSet) => resultSet.truncated)
-          ? { truncated: true }
-          : {}),
-        ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+        ...retainedResults(totalAffected),
         // A write reports the rows its DML counted, also beside result sets.
         ...((resultSets.length === 0 ||
           operationContext?.ownSession === true) &&
@@ -3765,7 +3789,7 @@ export class OracleDriver extends BaseDBDriver {
             serverReportedError: true,
             // RapiDB's closing commit is no statement of the script.
             ...(closingCommit
-              ? {}
+              ? { closingCommitFailed: true }
               : {
                   failedStatement: {
                     number: completedStatements + 1,
@@ -3805,22 +3829,10 @@ export class OracleDriver extends BaseDBDriver {
         // The session was lost or the call cancelled after a commit Oracle
         // confirmed: that work stays whatever became of the rest.
         const closing = completedStatements >= statementCount;
-        const firstResultSet = resultSets[0];
         return {
-          columns: firstResultSet?.columns ?? [],
-          columnMeta: firstResultSet?.columnMeta ?? [],
-          rows: firstResultSet?.rows ?? [],
-          rowCount: resultSets.reduce(
-            (total, resultSet) => total + resultSet.rowCount,
-            0,
-          ),
-          executionTimeMs: Date.now() - start,
-          ...(resultSets.length > 0 ? { resultSets } : {}),
-          ...(resultSets.some((resultSet) => resultSet.truncated)
-            ? { truncated: true }
-            : {}),
-          ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+          ...retainedResults(),
           error: normalizeUnknownError(error, this.config).message,
+          ...(closingCommit ? { closingCommitFailed: true } : {}),
           ...interruptedAfterCommitFields(
             interruptedAfterCommitReport({
               engine: "Oracle",
@@ -3866,6 +3878,83 @@ export class OracleDriver extends BaseDBDriver {
             : "Oracle rolled the statement back, and nothing ran before it.",
         );
       }
+      const editorAnswered =
+        !operation.cancelled &&
+        rollbackError === undefined &&
+        isServerReportedQueryError(error);
+      if (
+        operationContext?.ownSession !== true &&
+        editorAnswered &&
+        completedStatements === 0 &&
+        statementCount > 1
+      ) {
+        return withReportedQueryError(
+          {
+            ...retainedResults(),
+            error: normalizeUnknownError(error, this.config).message,
+            serverReportedError: true,
+            failedStatement: { number: 1, of: statementCount },
+            ...(operationContext?.retainScriptFailure
+              ? {
+                  writeReport: {
+                    status: editorFailingMayCommit ? "unknown" : "failed",
+                    summary: "Later statements were not sent.",
+                  },
+                }
+              : {}),
+          },
+          error,
+        );
+      }
+      if (
+        operationContext?.ownSession !== true &&
+        completedStatements > 0 &&
+        (closingCommit ||
+          (completedStatements < statementCount && editorAnswered))
+      ) {
+        const mayHaveCommitted =
+          editorEarlierMayCommit || editorFailingMayCommit;
+        const outcome = !editorAnswered
+          ? "The outcome of that COMMIT is unknown."
+          : closingCommit &&
+              (error as { errorNum?: unknown } | null)?.errorNum === 2091
+            ? "Oracle rolled back the transaction."
+            : "RapiDB rolled back the uncommitted work.";
+        const committed = lastCommit
+          ? ` A ${lastCommit.head === "COMMIT" ? "COMMIT" : "DDL statement"} in the script committed earlier changes; those changes stay.`
+          : mayHaveCommitted
+            ? " A COMMIT, DDL statement or PL/SQL code in the script may have committed earlier work."
+            : "";
+        return withReportedQueryError(
+          {
+            ...retainedResults(),
+            error: normalizeUnknownError(error, this.config).message,
+            ...(editorAnswered ? { serverReportedError: true } : {}),
+            ...(closingCommit
+              ? { closingCommitFailed: true }
+              : {
+                  failedStatement: {
+                    number: completedStatements + 1,
+                    of: statementCount,
+                  },
+                }),
+            writeReport: {
+              status: lastCommit
+                ? "partial"
+                : mayHaveCommitted || !editorAnswered
+                  ? "unknown"
+                  : "failed",
+              summary: `${
+                closingCommit
+                  ? ""
+                  : `Oracle stopped at statement ${completedStatements + 1} of ${statementCount}. `
+              }${outcome}${committed}${editorAnswered ? " A rollback does not undo autonomous transactions or sequence increments." : ""}${!closingCommit && completedStatements + 1 < statementCount ? " Later statements were not sent." : ""}`,
+              counts: { completedStatements },
+            },
+          },
+          editorAnswered ? error : undefined,
+        );
+      }
       if (resultSets.length > 0 && !operation.cancelled) {
         if (rollbackError !== undefined) {
           const queryErrorMessage = normalizeUnknownError(
@@ -3881,20 +3970,8 @@ export class OracleDriver extends BaseDBDriver {
             `Oracle query failed: ${queryErrorMessage}; rollback failed: ${rollbackErrorMessage}`,
           );
         }
-        const firstResultSet = resultSets[0];
         return {
-          columns: firstResultSet?.columns ?? [],
-          rows: firstResultSet?.rows ?? [],
-          rowCount: resultSets.reduce(
-            (total, resultSet) => total + resultSet.rowCount,
-            0,
-          ),
-          executionTimeMs: Date.now() - start,
-          resultSets,
-          ...(resultSets.some((resultSet) => resultSet.truncated)
-            ? { truncated: true }
-            : {}),
-          ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+          ...retainedResults(),
           error: normalizeUnknownError(error, this.config).message,
           ...(isServerReportedQueryError(error)
             ? { serverReportedError: true }
@@ -4377,6 +4454,7 @@ END;`,
     const cancel = () => {
       void conn.break().catch(() => undefined);
     };
+    let commitAttempted = false;
     context?.signal.addEventListener("abort", cancel, { once: true });
     try {
       if (operations.some((op) => op.oracleDeleteRowLock)) {
@@ -4477,6 +4555,7 @@ END;`,
         context,
       );
       throwIfTransactionCancelled(context);
+      commitAttempted = true;
       await conn.commit();
     } catch (e) {
       try {
@@ -4490,8 +4569,16 @@ END;`,
           `Oracle transaction and rollback failed; the outcome may be unknown. ${normalizeUnknownError(e).message}; rollback: ${normalizeUnknownError(rollbackError).message}`,
         );
       }
-      if (e instanceof GuardedDeleteConflictError) {
-        throw new MutationNotExecutedError(e.message, e);
+      if (
+        e instanceof GuardedDeleteConflictError ||
+        (!commitAttempted &&
+          !context?.signal.aborted &&
+          isServerReportedQueryError(e) &&
+          // An exception propagated by a trigger or PL/SQL routine can
+          // follow an autonomous commit that this rollback did not undo.
+          !/^ORA-(?:04088|06512):/m.test(oracleErrorMessage(e)))
+      ) {
+        throw new MutationNotExecutedError(oracleErrorMessage(e), e);
       }
       throw e;
     } finally {
@@ -4553,6 +4640,9 @@ END;`,
       };
     }
     const typeName = oracleTypeName(enriched.nativeType);
+    if (["CLOB", "NCLOB", "BLOB"].includes(typeName)) {
+      enriched.sortUnsupportedReason = `Oracle ${typeName} columns cannot be sorted.`;
+    }
     if (
       enriched.isPrimaryKey &&
       oracleTemporalIdentityKind(enriched.nativeType)

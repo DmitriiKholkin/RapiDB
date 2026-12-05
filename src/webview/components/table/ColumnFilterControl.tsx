@@ -1,4 +1,10 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   buildFilterExpressionFromDraft,
   type ColumnTypeMeta as ColumnMeta,
@@ -210,6 +216,8 @@ export function ColumnFilterControl({
 }: ColumnFilterControlProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const exactValueRef = useRef<HTMLTextAreaElement>(null);
+  const focusExactValueRef = useRef(false);
 
   const availableOperators = getAvailableOperators(column);
   const normalizedDraft =
@@ -225,6 +233,16 @@ export function ColumnFilterControl({
     selectedOperator && isScalarOperator(selectedOperator)
       ? selectedOperator
       : null;
+  const usesExactText =
+    column.category === "text" || column.category === "enum";
+
+  useLayoutEffect(() => {
+    if (!focusExactValueRef.current || scalarOperator === null) return;
+    focusExactValueRef.current = false;
+    // If selecting the operator starts a read, the loading overlay can then
+    // return focus to the new editor after the result arrives.
+    exactValueRef.current?.focus({ preventScroll: true });
+  }, [scalarOperator]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -270,6 +288,10 @@ export function ColumnFilterControl({
     }
 
     const nextDraft = nextDraftForOperator(operator, normalizedDraft);
+    focusExactValueRef.current =
+      usesExactText &&
+      (operator === "eq" || operator === "neq") &&
+      operator !== selectedOperator;
     onChange(nextDraft, {
       applyImmediately:
         buildFilterExpressionFromDraft(column, nextDraft) !== null,
@@ -407,10 +429,12 @@ export function ColumnFilterControl({
           />
         </div>
       ) : (scalarOperator === "eq" || scalarOperator === "neq") &&
-        (column.category === "text" || column.category === "enum") ? (
+        usesExactText ? (
         <textarea
+          ref={exactValueRef}
           aria-label={`${column.name} filter value`}
           rows={1}
+          wrap="off"
           value={scalarValue}
           onKeyDown={(event) => {
             // Preserve Enter-to-apply; Shift+Enter inserts a line break.
@@ -427,7 +451,7 @@ export function ColumnFilterControl({
             onChange({ operator: scalarOperator, value: event.target.value })
           }
           placeholder="filter"
-          style={{ ...inputStyle, resize: "none" }}
+          style={{ ...inputStyle, resize: "none", userSelect: "text" }}
         />
       ) : (
         <input

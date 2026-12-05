@@ -5,6 +5,7 @@ import type { QueryResult, QueryStatus, SchemaObject } from "../../store";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { MonacoEditor, type MonacoEditorHandle } from "../MonacoEditor";
 import { TableGrid } from "../table/TableGrid";
+import { DIVIDER_H, QUERY_EDITOR_RESERVED_HEIGHT } from "./queryViewHelpers";
 
 const hideCrashedResults = {
   label: "Hide results",
@@ -49,7 +50,14 @@ export function QueryEditorPanels({
 }: QueryEditorPanelsProps): React.ReactElement {
   return (
     <>
-      <div style={{ height: editorHeight, flexShrink: 0, overflow: "hidden" }}>
+      <div
+        style={{
+          height: editorHeight,
+          maxHeight: `max(0px, calc(100% - ${QUERY_EDITOR_RESERVED_HEIGHT}px))`,
+          flexShrink: 0,
+          overflow: "hidden",
+        }}
+      >
         <MonacoEditor
           ref={editorRef}
           initialValue={initialQueryText || ""}
@@ -73,7 +81,7 @@ export function QueryEditorPanels({
         style={{
           display: "block",
           width: "100%",
-          height: 5,
+          height: DIVIDER_H,
           flexShrink: 0,
           cursor: "row-resize",
           background: isResizing

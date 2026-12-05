@@ -766,28 +766,6 @@ export function ConnectionFormView({
   const secretStorageTarget = useSecretStorage
     ? "Will be stored securely in VS Code Secret Storage (OS keychain)."
     : "Will be stored in plaintext in settings.json.";
-  const elasticsearchApiKeyHint =
-    hasStoredApiKey && elasticsearchApiKey.length === 0
-      ? clearApiKey
-        ? "The saved API key will be removed unless you enter a replacement."
-        : "Leave blank to keep the stored API key unchanged."
-      : secretStorageTarget;
-  const sshPasswordHint =
-    hasStoredSshPassword && sshPassword.length === 0
-      ? "Leave blank to keep the stored SSH password unchanged."
-      : secretStorageTarget;
-  const sshPrivateKeyHint =
-    hasStoredSshPrivateKey && sshPrivateKey.length === 0
-      ? "Leave blank to keep the stored SSH private key unchanged."
-      : `Paste the OpenSSH or PEM private key. ${secretStorageTarget}`;
-  const sshPassphraseHint =
-    hasStoredSshPassphrase && sshPassphrase.length === 0
-      ? "Leave blank to keep the stored SSH passphrase unchanged."
-      : `Optional. ${secretStorageTarget}`;
-  const tlsKeyPassphraseHint =
-    hasStoredTlsKeyPassphrase && tlsKeyPassphrase.length === 0
-      ? "Leave blank to keep the stored TLS client key passphrase unchanged."
-      : `Optional. ${secretStorageTarget}`;
   const tlsServerNameOverrideHint =
     tlsMode === "requireVerifyFull"
       ? "Optional hostname used for TLS SNI and certificate hostname validation."
@@ -1272,7 +1250,75 @@ export function ConnectionFormView({
     isDynamo,
   ]);
 
-  const payloadKey = JSON.stringify(buildPayload(), (key, value) =>
+  const draftConfig = buildPayload();
+  const targetKey = JSON.stringify([
+    draftConfig.type,
+    draftConfig.host,
+    draftConfig.port,
+    draftConfig.database,
+    draftConfig.serviceName,
+    draftConfig.username,
+    draftConfig.connectionUri,
+    draftConfig.endpoint,
+    draftConfig.cloudId,
+    draftConfig.awsRegion,
+    draftConfig.awsCredentialMode,
+    draftConfig.awsProfile,
+    draftConfig.awsStsEndpoint,
+    draftConfig.mongoConnectionMode,
+    draftConfig.mongoScheme,
+    draftConfig.mongoAuthMethod,
+    draftConfig.authSource,
+    draftConfig.authMechanism,
+    draftConfig.replicaSet,
+    draftConfig.directConnection,
+    draftConfig.ssh && [
+      draftConfig.ssh.host,
+      draftConfig.ssh.port,
+      draftConfig.ssh.username,
+      draftConfig.ssh.authMethod,
+      draftConfig.ssh.hostVerificationMode,
+      draftConfig.ssh.hostFingerprintSha256,
+    ],
+    draftConfig.tls && [
+      draftConfig.tls.mode,
+      draftConfig.tls.caFilePath,
+      draftConfig.tls.certFilePath,
+      draftConfig.tls.keyFilePath,
+      draftConfig.tls.serverNameOverride,
+    ],
+  ]);
+  const initialTargetKey = useRef(targetKey);
+  const keepsSavedCredentialTarget =
+    !existing?.credentialBindingMismatch &&
+    targetKey === initialTargetKey.current;
+  const savedSecretHint = (label: string) =>
+    keepsSavedCredentialTarget
+      ? `Leave blank to keep the stored ${label} unchanged.`
+      : `The saved ${label} will not be reused for the new target. Enter it again.`;
+  const elasticsearchApiKeyHint =
+    hasStoredApiKey && elasticsearchApiKey.length === 0
+      ? clearApiKey
+        ? "The saved API key will be removed unless you enter a replacement."
+        : savedSecretHint("API key")
+      : secretStorageTarget;
+  const sshPasswordHint =
+    hasStoredSshPassword && sshPassword.length === 0
+      ? savedSecretHint("SSH password")
+      : secretStorageTarget;
+  const sshPrivateKeyHint =
+    hasStoredSshPrivateKey && sshPrivateKey.length === 0
+      ? savedSecretHint("SSH private key")
+      : `Paste the OpenSSH or PEM private key. ${secretStorageTarget}`;
+  const sshPassphraseHint =
+    hasStoredSshPassphrase && sshPassphrase.length === 0
+      ? savedSecretHint("SSH passphrase")
+      : `Optional. ${secretStorageTarget}`;
+  const tlsKeyPassphraseHint =
+    hasStoredTlsKeyPassphrase && tlsKeyPassphrase.length === 0
+      ? savedSecretHint("TLS client key passphrase")
+      : `Optional. ${secretStorageTarget}`;
+  const payloadKey = JSON.stringify(draftConfig, (key, value) =>
     key === "id" ? undefined : value,
   );
   const previousPayloadKey = useRef(payloadKey);
@@ -1552,6 +1598,16 @@ export function ConnectionFormView({
         </Field>
       </Card>
 
+      {existing?.credentialBindingMismatch && (
+        <Card>
+          <CardHeader icon="warning" label="Saved Credentials" />
+          <p role="status">
+            Saved credentials do not match this connection's target. Re-enter
+            them or explicitly remove them before testing or saving.
+          </p>
+        </Card>
+      )}
+
       {existing?.hasAmbiguousStoredUri && (
         <Card>
           <CardHeader icon="warning" label="Saved Connection URL" />
@@ -1670,7 +1726,9 @@ export function ConnectionFormView({
                   label="Access Key ID"
                   hint={
                     hasStoredAwsKeyPair
-                      ? "Leave both key fields blank to keep the saved pair, or enter both to replace it."
+                      ? keepsSavedCredentialTarget
+                        ? "Leave both key fields blank to keep the saved pair, or enter both to replace it."
+                        : "The saved AWS key pair will not be reused for the new target. Enter both keys again."
                       : undefined
                   }
                 >
@@ -2168,7 +2226,7 @@ export function ConnectionFormView({
                     hasStoredSecret && password.length === 0
                       ? clearPassword
                         ? "The saved password will be removed unless you enter a replacement."
-                        : "Leave blank to keep the stored password unchanged."
+                        : savedSecretHint("password")
                       : useSecretStorage
                         ? "Will be stored securely in VS Code Secret Storage (OS keychain)"
                         : "Will be stored in plaintext in settings.json"

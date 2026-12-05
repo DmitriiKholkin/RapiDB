@@ -5,6 +5,7 @@ import {
   parseEnvelope,
   parseEnvelopeTextPayload,
 } from "../../shared/webviewContracts/shared";
+import { webviewContentOptions } from "../panels/webviewContentOptions";
 import {
   createWebviewShell,
   FULLSCREEN_WEBVIEW_SHELL_LAYOUT,
@@ -181,7 +182,8 @@ export function createMcpWriteDialog(context: vscode.ExtensionContext): {
       "rapidb.mcpWriteReview",
       REVIEW_TITLE,
       vscode.ViewColumn.Active,
-      {},
+      // The options the webview shell sets: see webviewContentOptions.
+      webviewContentOptions({ extensionUri: context.extensionUri }),
     );
 
     return new Promise<boolean>((resolve, reject) => {

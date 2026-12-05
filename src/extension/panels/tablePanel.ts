@@ -1094,7 +1094,9 @@ export class TablePanel {
         objectKind,
       ),
       vscode.ViewColumn.One,
-      createPanelWebviewOptions(TABLE_PANEL_RETENTION_MODE),
+      createPanelWebviewOptions(TABLE_PANEL_RETENTION_MODE, {
+        extensionUri: context.extensionUri,
+      }),
     );
 
     TablePanel.trackPanel(
@@ -1463,7 +1465,7 @@ export class TablePanel {
         normalizedFilters,
         sort,
       );
-      await this.awaitSchemaRefresh();
+      const snapshot = await this.awaitSchemaRefresh();
       if (!isCurrentSession()) return;
       browsingSnapshot?.throwIfAborted();
       this.getSQLiteAttachmentScope();
@@ -1474,6 +1476,11 @@ export class TablePanel {
           "A delete is still in progress. Refresh again after it finishes.",
         );
       }
+      const sortUnsupportedReason =
+        sort &&
+        snapshot.columns.find((column) => column.name === sort.column)
+          ?.sortUnsupportedReason;
+      if (sortUnsupportedReason) throw new Error(sortUnsupportedReason);
       const normalizedSort: SortConfig | null = sort;
       const requestKey = this.buildPageRequestKey(
         page,

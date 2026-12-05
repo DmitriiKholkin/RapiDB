@@ -814,6 +814,16 @@ export function registerLiveDriverConformanceTests(
         ),
       ).toBe(true);
       expect(ddl.toLowerCase()).toContain(fixtureRows.toLowerCase());
+      // A table's DDL keeps its foreign keys (Show DDL is its definition).
+      const childDdl = await harness.driver.getCreateTableDDL(
+        harness.databaseName,
+        harness.schemaName,
+        childRecords,
+      );
+      expect(childDdl).toMatch(/FOREIGN\s+KEY/i);
+      expect(childDdl.toLowerCase()).toContain(
+        fixtureTableName(engineId, "parentRecords").toLowerCase(),
+      );
 
       const support = fixtureSupportSummary(engineId);
       if (support.routines) {

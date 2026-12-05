@@ -1055,7 +1055,7 @@ function compareRedisValueTypes(left: string, right: string): number {
 // TYPE answers from a fixed set of names (string, hash, list, set, zset,
 // stream, and module types such as ReJSON-RL), so equality on the type
 // column trims the value and ignores case.
-function redisTypeColumnEquality(
+function redisTypeColumnMatches(
   row: Record<string, unknown>,
   filter: FilterExpression,
 ): boolean | undefined {
@@ -1063,11 +1063,17 @@ function redisTypeColumnEquality(
     filter.column !== "type" ||
     (filter.operator !== "eq" &&
       filter.operator !== "neq" &&
-      filter.operator !== "in")
+      filter.operator !== "in" &&
+      filter.operator !== "like" &&
+      filter.operator !== "ilike")
   ) {
     return undefined;
   }
   if (typeof row.type !== "string") return false;
+  // Contains ignores case and surrounding spaces, as the other operators do.
+  if (filter.operator === "like" || filter.operator === "ilike") {
+    return row.type.toLowerCase().includes(filter.value.trim().toLowerCase());
+  }
   const wanted = (
     filter.operator === "in" ? filter.value.split(",") : [filter.value]
   ).map((entry) => entry.trim().toLowerCase());
@@ -1447,11 +1453,27 @@ const REDIS_ATOMIC_ON_ERROR = new Set([
   "GEOADD",
   "GEOSEARCHSTORE",
 ]);
-// Replies Redis gives before it runs a command at all: it does not know it,
-// the arguments are too few or many, the ACL, memory or a replica refuse it,
-// or the script it names is not loaded.
-const REDIS_REFUSED_BEFORE_RUNNING =
-  /^(?:ERR unknown command|ERR wrong number of arguments|NOPERM|OOM|READONLY|NOSCRIPT)\b/;
+function redisRefusedBeforeRunning(
+  name: string,
+  mayWrite: boolean,
+  message: string,
+): boolean {
+  if (/^ERR unknown command\b/.test(message)) return true;
+  if (
+    (name === "EVALSHA" || name === "EVALSHA_RO") &&
+    /^NOSCRIPT\b/.test(message)
+  )
+    return true;
+  // Opaque commands can return these errors after running some of their code.
+  // The _RO variants cannot write, but their code may still have run.
+  return (
+    name !== "EVAL_RO" &&
+    name !== "EVALSHA_RO" &&
+    name !== "FCALL_RO" &&
+    (!mayWrite || REDIS_ATOMIC_ON_ERROR.has(name)) &&
+    /^(?:ERR wrong number of arguments|NOPERM|OOM|READONLY)\b/.test(message)
+  );
+}
 
 // Unknown/module commands and opaque scripts remain conservative.
 export function redisCommandMayWrite([command, subcommand]: readonly (
@@ -1815,8 +1837,8 @@ function redisCompletedReplyEffect(
     // Redis's own write commands write nothing before an error.
     const name = String(parts[0] ?? "").toUpperCase();
     return REDIS_ATOMIC_ON_ERROR.has(name) ||
-      REDIS_REFUSED_BEFORE_RUNNING.test(reply.message) ||
-      !redisCommandMayWrite(parts)
+      !redisCommandMayWrite(parts) ||
+      redisRefusedBeforeRunning(name, true, reply.message)
       ? "none"
       : "possible";
   }
@@ -1872,6 +1894,7 @@ function describeRedisRejectedCommand(
   index: number,
   multiIndex: number | undefined,
   error: ErrorReply,
+  includeStatement = true,
 ): QueryWriteReport {
   const earlier = redisCompletedEffects(
     commands,
@@ -1883,12 +1906,17 @@ function describeRedisRejectedCommand(
   // A script/module can return an arbitrary error (including one that looks
   // like an arity or ACL error) after writing.
   const name = String(commands[index][0] ?? "").toUpperCase();
-  const refusedBeforeRunning = REDIS_REFUSED_BEFORE_RUNNING.test(error.message);
+  const mayWrite = redisCommandMayWrite(commands[index]);
+  const refusedBeforeRunning = redisRefusedBeforeRunning(
+    name,
+    mayWrite,
+    error.message,
+  );
   const failingMayWrite =
     multiIndex === undefined &&
     !REDIS_ATOMIC_ON_ERROR.has(name) &&
     !refusedBeforeRunning &&
-    redisCommandMayWrite(commands[index]);
+    mayWrite;
   const unfinished = multiIndex !== undefined;
   return {
     // A change the replies show stays; a write they cannot rule out, by an
@@ -1899,7 +1927,9 @@ function describeRedisRejectedCommand(
         ? "unknown"
         : "failed",
     summary: [
-      `Redis statement ${index + 1} of ${commands.length} failed.`,
+      ...(includeStatement
+        ? [`Redis statement ${index + 1} of ${commands.length} failed.`]
+        : []),
       ...(unfinished ? ["Nothing in the unfinished transaction ran."] : []),
       ...(earlier.changed
         ? ["Earlier statements changed data, as their replies show."]
@@ -1992,6 +2022,7 @@ function describeRedisScriptProgress(
   closedTransactions: readonly RedisClosedTransaction[],
   failure: "notRun" | "rejected" | "unknown",
   isExec: boolean,
+  earlierMayWrite: boolean,
 ): string {
   const completedCount = multiIndex ?? index;
   const notes = closedTransactions.flatMap(
@@ -1999,20 +2030,23 @@ function describeRedisScriptProgress(
   );
   const subject =
     completedCount === 1 ? "Statement 1" : `Statements 1 to ${completedCount}`;
-  const writes =
-    completedCount === 1 ? "any writes it made" : "any writes they made";
+  const writes = earlierMayWrite
+    ? completedCount === 1
+      ? "any writes it made"
+      : "any writes they made"
+    : "";
   const completed =
     completedCount === 0
       ? ""
       : notes.length === 0
-        ? `${subject} completed and ${writes} were applied`
-        : `${subject} completed. ${notes.map(capitalize).join(". ")}. ${capitalize(writes.replace("any", "any other"))} were applied`;
+        ? `${subject} completed${writes ? ` and ${writes} were applied` : ""}`
+        : `${subject} completed. ${notes.map(capitalize).join(". ")}${writes ? `. ${capitalize(writes.replace("any", "any other"))} were applied` : ""}`;
+  const later = index + 1 < total;
   if (multiIndex === undefined) {
-    if (!completed)
-      return index + 1 < total ? "Later statements were not run." : "";
+    if (!completed) return later ? "Later statements were not run." : "";
     return failure === "unknown"
-      ? `${completed}; the outcome of ${statement} is unknown and later statements were not run.`
-      : `${completed}; later statements were not run.`;
+      ? `${completed}; the outcome of ${statement} is unknown${later ? " and later statements were not run" : ""}.`
+      : `${completed}${later ? "; later statements were not run" : ""}.`;
   }
   const transaction = `the transaction started by MULTI at statement ${multiIndex + 1}`;
   const outcome =
@@ -2021,7 +2055,7 @@ function describeRedisScriptProgress(
       : isExec && failure === "rejected"
         ? `${transaction} was discarded and its queued commands were not applied`
         : `the commands queued after MULTI at statement ${multiIndex + 1} were not applied because EXEC did not run`;
-  const sentence = `${capitalize(outcome)}; later statements were not run.`;
+  const sentence = `${capitalize(outcome)}${later ? "; later statements were not run" : ""}.`;
   return completed ? `${completed}. ${sentence}` : sentence;
 }
 
@@ -2767,7 +2801,16 @@ export class RedisDriver implements IDBDriver {
     options?: QueryExecutionOptions,
     signal?: AbortSignal,
   ): Promise<QueryResult> {
-    const statements = splitRedisStatements(sql.trim());
+    // The script is split and tokenized before its first command is sent:
+    // an error here sent nothing, so the run's outcome is known.
+    let statements: ReturnType<typeof splitRedisStatements>;
+    let commands: ReturnType<typeof tokenizeRedisCommand>[];
+    try {
+      statements = splitRedisStatements(sql.trim());
+      commands = statements.map(tokenizeRedisCommand);
+    } catch (error) {
+      throw markQueryNotSent(error);
+    }
     if (statements.length === 0) {
       return {
         columns: [],
@@ -2778,7 +2821,6 @@ export class RedisDriver implements IDBDriver {
     }
 
     const startedAt = Date.now();
-    const commands = statements.map(tokenizeRedisCommand);
     const results: unknown[] = [];
     // The replies as received, for what a write report can tell from them.
     const rawReplies: unknown[] = [];
@@ -2828,6 +2870,7 @@ export class RedisDriver implements IDBDriver {
           : baseClient;
       let partialError: string | undefined;
       let partialErrorReportedByServer = false;
+      let cancelledRead = false;
       let failedStatement: number | undefined;
       let rejectedWriteReport: QueryWriteReport | undefined;
       let rejectedError: ErrorReply | undefined;
@@ -2840,8 +2883,14 @@ export class RedisDriver implements IDBDriver {
         const commandName = String(command ?? "").toUpperCase();
         const closesTransaction =
           commandName === "EXEC" || commandName === "DISCARD";
-        const progress = (failure: "notRun" | "rejected" | "unknown") =>
-          describeRedisScriptProgress(
+        const progress = (failure: "notRun" | "rejected" | "unknown") => {
+          const earlier = redisCompletedEffects(
+            commands,
+            rawReplies,
+            closedTransactions,
+            multiIndex ?? index,
+          );
+          return describeRedisScriptProgress(
             statement,
             index,
             commands.length,
@@ -2849,14 +2898,16 @@ export class RedisDriver implements IDBDriver {
             closedTransactions,
             failure,
             commandName === "EXEC",
+            earlier.changed || earlier.possible,
           );
+        };
         try {
           querySignal.throwIfAborted();
           if (epoch !== this.epoch)
             throw new Error("Redis query was cancelled by disconnect.");
         } catch (error) {
           if (results.length === 0) throw error;
-          partialError = `Redis script was cancelled before ${statement}. ${progress("notRun")}`;
+          cancelledRead = !commands.slice(0, index).some(redisCommandMayWrite);
           rejectedWriteReport = describeRedisInterruptedScript(
             commands,
             rawReplies,
@@ -2865,6 +2916,9 @@ export class RedisDriver implements IDBDriver {
             multiIndex,
             false,
           );
+          partialError = cancelledRead
+            ? `Redis script was cancelled before ${statement}. It only read data, so it changed nothing.${index + 1 < commands.length ? " This and later statements were not run." : ""}`
+            : `Redis script was cancelled before ${statement}.${options?.retainScriptFailure && rejectedWriteReport ? "" : ` ${progress("notRun")}`}`.trimEnd();
           break;
         }
         const userKeyedMap = REDIS_USER_KEYED_MAP_COMMANDS.has(commandName);
@@ -2895,7 +2949,11 @@ export class RedisDriver implements IDBDriver {
         } catch (error) {
           if (
             results.length === 0 &&
-            !(options?.ownSession && error instanceof ErrorReply)
+            !(
+              (options?.ownSession ||
+                (options?.retainScriptFailure && commands.length > 1)) &&
+              error instanceof ErrorReply
+            )
           ) {
             throw error;
           }
@@ -2908,8 +2966,9 @@ export class RedisDriver implements IDBDriver {
               index,
               multiIndex,
               error,
+              !options?.retainScriptFailure,
             );
-            partialError = `Redis ${statement} failed: ${stripTrailingPeriod(error.message)}. ${progress("rejected")}`;
+            partialError = `Redis ${statement} failed: ${stripTrailingPeriod(error.message)}.${options?.retainScriptFailure ? "" : ` ${progress("rejected")}`}`;
             partialError = partialError.trimEnd();
             partialErrorReportedByServer = true;
             failedStatement = index + 1;
@@ -2919,11 +2978,13 @@ export class RedisDriver implements IDBDriver {
             if (commandName === "EXEC" && error.message.startsWith("EXECABORT"))
               multiIndex = undefined;
           } else {
-            const failure =
-              querySignal.aborted || epoch !== this.epoch
-                ? "was cancelled"
-                : `failed: ${stripTrailingPeriod(error instanceof Error ? error.message : String(error))}`;
-            partialError = `Redis ${statement} ${failure}. ${progress("unknown")}`;
+            const cancelled = querySignal.aborted || epoch !== this.epoch;
+            const failure = cancelled
+              ? "was cancelled"
+              : `failed: ${stripTrailingPeriod(error instanceof Error ? error.message : String(error))}`;
+            cancelledRead =
+              cancelled &&
+              !commands.slice(0, index + 1).some(redisCommandMayWrite);
             rejectedWriteReport = describeRedisInterruptedScript(
               commands,
               rawReplies,
@@ -2932,6 +2993,9 @@ export class RedisDriver implements IDBDriver {
               multiIndex,
               true,
             );
+            partialError = cancelledRead
+              ? `Redis ${statement} was cancelled. It only read data, so it changed nothing.${index + 1 < commands.length ? " Later statements were not run." : ""}`
+              : `Redis ${statement} ${failure}.${options?.retainScriptFailure && rejectedWriteReport ? "" : ` ${progress("unknown")}`}`.trimEnd();
           }
           break;
         }
@@ -3020,6 +3084,7 @@ export class RedisDriver implements IDBDriver {
         rowCount: 1,
         executionTimeMs: Date.now() - startedAt,
         ...(partialError ? { error: partialError } : {}),
+        ...(cancelledRead ? { cancelledRead: true } : {}),
         ...(partialError && partialErrorReportedByServer
           ? {
               serverReportedError: true,
@@ -3332,7 +3397,7 @@ export class RedisDriver implements IDBDriver {
         this.inferRedisColumns(metadata),
         undefined,
         undefined,
-        redisTypeColumnEquality,
+        redisTypeColumnMatches,
       );
       const sorted = applySort(
         filtered,
@@ -3400,7 +3465,7 @@ export class RedisDriver implements IDBDriver {
       comparisonColumns,
       undefined,
       undefined,
-      redisTypeColumnEquality,
+      redisTypeColumnMatches,
     );
     const sorted = applySort(filtered, request.sort, comparisonColumns);
     const paged = pageRows(sorted, request.page, request.pageSize);
@@ -3436,7 +3501,7 @@ export class RedisDriver implements IDBDriver {
       columns,
       undefined,
       undefined,
-      redisTypeColumnEquality,
+      redisTypeColumnMatches,
     );
     if (
       !category ||
@@ -3475,7 +3540,7 @@ export class RedisDriver implements IDBDriver {
         this.inferRedisColumns(live),
         undefined,
         undefined,
-        redisTypeColumnEquality,
+        redisTypeColumnMatches,
       ),
     );
     return live.filter((entry) => matching.has(entry.row));
@@ -3745,6 +3810,12 @@ export class RedisDriver implements IDBDriver {
         throw new MutationNotExecutedError(error.message, error);
       }
       throw error;
+    }
+    // SET … NX answers nil for a key that exists, and writes nothing.
+    if (result === null) {
+      throw new MutationNotExecutedError(
+        "Redis did not insert the key: it already exists (SET … NX wrote nothing).",
+      );
     }
 
     return { affectedRows: result === "OK" ? 1 : 0 };
@@ -4334,7 +4405,7 @@ export class RedisDriver implements IDBDriver {
                 metadataColumns,
                 undefined,
                 undefined,
-                redisTypeColumnEquality,
+                redisTypeColumnMatches,
               ).length === 0)
           ) {
             return { redisType: type, row };

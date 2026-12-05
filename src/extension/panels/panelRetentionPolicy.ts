@@ -1,5 +1,9 @@
 import type * as vscode from "vscode";
 import type { PanelRetentionMode } from "../../shared/webviewContracts";
+import {
+  type WebviewContentResources,
+  webviewContentOptions,
+} from "./webviewContentOptions";
 
 export function shouldRetainContextWhenHidden(
   mode: PanelRetentionMode,
@@ -9,9 +13,10 @@ export function shouldRetainContextWhenHidden(
 
 export function createPanelWebviewOptions(
   mode: PanelRetentionMode,
+  resources: WebviewContentResources,
 ): vscode.WebviewOptions & vscode.WebviewPanelOptions {
   return {
-    enableScripts: true,
+    ...webviewContentOptions(resources),
     retainContextWhenHidden: shouldRetainContextWhenHidden(mode),
   };
 }

@@ -282,6 +282,7 @@ type ConnectionProviderManager = ScopeAwareConnectionManagerApi & {
   };
   isConnected(connectionId: string): boolean;
   isConnecting(connectionId: string): boolean;
+  getAutomaticReconnectBlockReason?(connectionId: string): string | undefined;
   onDidConnect(listener: () => void): vscode.Disposable;
   onDidDisconnect(listener: (connectionId: string) => void): vscode.Disposable;
   onDidChangeConnections(listener: () => void): vscode.Disposable;
@@ -817,10 +818,17 @@ export class ConnectionProvider
       error,
     );
     const action = await vscode.window.showErrorMessage(
-      `[RapiDB] Cannot connect to "${name}": ${normalized.message}`,
+      `[RapiDB] The last attempt to connect to "${name}" failed: ${normalized.message}`,
+      ...(this.connectionManager.getAutomaticReconnectBlockReason?.(
+        element.connectionId,
+      )
+        ? ["Connect"]
+        : []),
       "Edit Connection",
     );
-    if (action === "Edit Connection") {
+    if (action === "Connect") {
+      await vscode.commands.executeCommand(CMD.connect, element);
+    } else if (action === "Edit Connection") {
       await vscode.commands.executeCommand(CMD.editConnection, element);
     }
   }

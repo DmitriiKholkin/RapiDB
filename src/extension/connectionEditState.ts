@@ -1,16 +1,23 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type {
   ConnectionConfig,
   StoredConnectionConfig,
 } from "./connectionManagerModels";
 import {
+  assertConnectionSecretBinding,
+  ConnectionSecretBindingError,
+} from "./connectionSecretBinding";
+import {
   hasConnectionConfigSecrets,
   omitAmbiguousCredentialBearingUris,
   sanitizePersistedConnectionConfig,
   serializeConnectionSecretsForStoredConfig,
+  shouldKeepHandWrittenSecretsInSettings,
 } from "./connectionSecrets";
 import {
   parseStoredConnectionSecrets,
+  readConnectionCredentialRevision,
   type StoredConnectionSecrets,
 } from "./connectionSecretsData";
 
@@ -23,6 +30,48 @@ export interface ConnectionEditState {
   secrets: StoredConnectionSecrets;
   credentialRevision?: string;
   inlineMigration?: boolean;
+  mismatchedSecret?: string;
+}
+
+export function usesStoredCredentials(
+  config: ConnectionConfig | undefined,
+): boolean {
+  return (
+    config !== undefined &&
+    config.type !== "sqlite" &&
+    config.useSecretStorage !== false &&
+    !shouldKeepHandWrittenSecretsInSettings(config)
+  );
+}
+
+export function inspectConnectionEditState(
+  config: ConnectionConfig,
+  raw: string | undefined,
+) {
+  const storedSecrets = parseStoredConnectionSecrets(raw);
+  if (usesStoredCredentials(config)) {
+    try {
+      assertConnectionSecretBinding(config, raw);
+    } catch (error) {
+      if (!(error instanceof ConnectionSecretBindingError)) throw error;
+      const state = connectionEditState(config, {});
+      // Fence the exact entry we intend to replace. Its values are only used
+      // for presence hints, never hydrated into the edit state.
+      state.mismatchedSecret =
+        raw === undefined
+          ? "missing"
+          : createHash("sha256").update(raw).digest("hex");
+      return { state, storedSecrets };
+    }
+  }
+  return {
+    state: connectionEditState(
+      config,
+      storedSecrets,
+      readConnectionCredentialRevision(raw),
+    ),
+    storedSecrets,
+  };
 }
 
 export function connectionEditState(

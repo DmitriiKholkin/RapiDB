@@ -14,6 +14,7 @@ import { errors } from "@elastic/elasticsearch";
 import { Int32, MongoServerError } from "mongodb";
 import { describe, expect, it } from "vitest";
 import {
+  isQueryNotSent,
   isServerReportedQueryError,
   markQueryNotSent,
   mongoErrorCode,
@@ -322,6 +323,49 @@ describe("MongoDB query error outcomes", () => {
     expect(mongoErrorCode(serverError("50", "x"))).toBeUndefined();
     expect(mongoErrorCode(serverError({ value: 50 }, "x"))).toBeUndefined();
     expect(mongoErrorCode(serverError(undefined, "x"))).toBeUndefined();
+  });
+});
+
+describe("SQLite query error outcomes", () => {
+  const sqliteError = (name: string, message: string, flagged: boolean) =>
+    Object.assign(new Error(message), {
+      name,
+      ...(flagged ? { sqliteEngineReported: true } : {}),
+    });
+
+  it("takes an error the SQLite engine raised as reported, whatever its name", () => {
+    expect(
+      isServerReportedQueryError(
+        sqliteError("SqliteError", 'near "SELEC": syntax error', false),
+      ),
+    ).toBe(true);
+    expect(
+      isServerReportedQueryError(
+        sqliteError("MutationNotExecutedError", "incomplete input", true),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps a SQLite worker reply confirming rollback distinct from an unsent query", () => {
+    const error = Object.assign(
+      sqliteError("MutationNotExecutedError", "UNIQUE constraint failed", true),
+      { code: "NOT_EXECUTED", executionState: "not-executed" },
+    );
+    expect(isQueryNotSent(error)).toBe(false);
+    expect(isServerReportedQueryError(error)).toBe(true);
+  });
+
+  it("keeps an interrupted statement, or an unflagged error, unknown", () => {
+    expect(
+      isServerReportedQueryError(
+        sqliteError("SqliteError", "interrupted", true),
+      ),
+    ).toBe(false);
+    expect(
+      isServerReportedQueryError(
+        sqliteError("MutationNotExecutedError", "incomplete input", false),
+      ),
+    ).toBe(false);
   });
 });
 

@@ -19,6 +19,7 @@ import {
   type ConnectionEntry,
   hasQueryResultDetails,
   type QueryResult,
+  readQueryErrorOutcome,
   type SchemaObject,
   useConnectionStore,
   useQueryStore,
@@ -33,6 +34,8 @@ import {
   DEFAULT_EDITOR_RATIO,
   DIVIDER_H,
   MIN_EDITOR_H,
+  QUERY_EDITOR_RESERVED_HEIGHT,
+  queryConnectionName,
   resolveQueryEditorState,
   TOOLBAR_H,
 } from "./queryViewHelpers";
@@ -195,6 +198,7 @@ export function useQueryViewController({
   const bookmarkTextRef = useRef(editorInitialValue.trim());
   const bookmarkConnectionRef = useRef(connectionId);
   const bookmarkSequenceRef = useRef(0);
+  const bookmarkCheckRef = useRef<string | null>(null);
   const pendingBookmarkRef = useRef<{
     requestId: string;
     queryText: string;
@@ -215,6 +219,7 @@ export function useQueryViewController({
   const [schemaErrors, setSchemaErrors] = useState<Record<string, string>>({});
 
   const invalidateBookmark = useCallback(() => {
+    bookmarkCheckRef.current = null;
     pendingBookmarkRef.current = null;
     bookmarkedRef.current = false;
     setBookmarked(false);
@@ -248,7 +253,10 @@ export function useQueryViewController({
 
     const usableHeight = element.clientHeight - TOOLBAR_H - DIVIDER_H;
     if (usableHeight > MIN_EDITOR_H * 2) {
-      const nextHeight = Math.round(usableHeight * DEFAULT_EDITOR_RATIO);
+      const nextHeight = Math.min(
+        Math.round(usableHeight * DEFAULT_EDITOR_RATIO),
+        Math.max(0, element.clientHeight - QUERY_EDITOR_RESERVED_HEIGHT),
+      );
       setEditorHeight(nextHeight);
       dragStartH.current = nextHeight;
     }
@@ -539,7 +547,7 @@ export function useQueryViewController({
         try {
           if (!isQueryResult(payload)) throw new Error(INVALID_QUERY_RESULT);
           if (payload.error && !hasQueryResultDetails(payload))
-            setError(payload.error);
+            setError(payload.error, readQueryErrorOutcome(payload));
           else setResult(payload);
         } catch {
           // With status support, a separate probe can still recover the summary.
@@ -646,6 +654,44 @@ export function useQueryViewController({
         );
       }
     });
+    const checkBookmark = () => {
+      const binding = targetBindingRef.current;
+      const queryText = bookmarkTextRef.current;
+      const bookmarkConnectionId =
+        binding?.connectionId ??
+        useConnectionStore.getState().activeConnectionId;
+      if (!queryText || !bookmarkConnectionId || pendingBookmarkRef.current)
+        return;
+      const requestId = crypto.randomUUID();
+      bookmarkCheckRef.current = requestId;
+      postMessage("checkBookmark", {
+        requestId,
+        queryText,
+        connectionId: bookmarkConnectionId,
+        ...(binding?.sessionKey
+          ? { targetSessionKey: binding.sessionKey }
+          : {}),
+      } satisfies QueryBookmarkPayload);
+    };
+    const unsubscribeBookmarksChanged = onMessage("bookmarksChanged", () => {
+      if (bookmarkedRef.current) checkBookmark();
+    });
+    const unsubscribeBookmarkChecked = onMessage<unknown>(
+      "bookmarkChecked",
+      (input) => {
+        if (
+          !isRecord(input) ||
+          typeof input.requestId !== "string" ||
+          input.requestId !== bookmarkCheckRef.current ||
+          typeof input.bookmarked !== "boolean"
+        )
+          return;
+        bookmarkCheckRef.current = null;
+        bookmarkedRef.current = input.bookmarked;
+        setBookmarked(input.bookmarked);
+      },
+    );
+    checkBookmark();
 
     return () => {
       unsubscribeTarget();
@@ -654,6 +700,8 @@ export function useQueryViewController({
       unsubscribeConnections();
       unsubscribeSchema();
       unsubscribeBookmark();
+      unsubscribeBookmarksChanged();
+      unsubscribeBookmarkChecked();
     };
   }, [
     editorInitialValue,
@@ -775,7 +823,35 @@ export function useQueryViewController({
       ...(postgresDatabase === undefined ? {} : { postgresDatabase }),
       ...(mssqlDatabase === undefined ? {} : { mssqlDatabase }),
     };
-    if (!prepareRun(run)) return;
+    const connection = useConnectionStore
+      .getState()
+      .connections.find(({ id }) => id === queryConnectionId);
+    const database = postgresDatabase ?? mssqlDatabase ?? connection?.database;
+    const pinnedEngine =
+      postgresDatabase !== undefined
+        ? "PostgreSQL"
+        : mssqlDatabase !== undefined
+          ? "SQL Server"
+          : undefined;
+    const engineSuffix =
+      pinnedEngine && pinnedEngine !== connection?.name
+        ? ` (${pinnedEngine})`
+        : "";
+    const name = connection
+      ? queryConnectionName(connection)
+      : queryConnectionId;
+    const label =
+      database === undefined
+        ? name
+        : `${name} / ${JSON.stringify(database)}${engineSuffix}`;
+    if (
+      !prepareRun(run, {
+        name: connection?.name ?? queryConnectionId,
+        label,
+        database: connection?.database,
+      })
+    )
+      return;
     setRunning(operation);
     try {
       postMessage("executeQuery", {
@@ -876,6 +952,7 @@ export function useQueryViewController({
       ...(binding?.sessionKey ? { targetSessionKey: binding.sessionKey } : {}),
     };
     pendingBookmarkRef.current = pending;
+    bookmarkCheckRef.current = null;
     setBookmarkError(null);
     setBookmarking(true);
     postMessage("addBookmark", pending satisfies QueryBookmarkPayload);
@@ -917,7 +994,11 @@ export function useQueryViewController({
     (event: React.MouseEvent<HTMLButtonElement>) => {
       event.preventDefault();
       dragStartY.current = event.clientY;
-      dragStartH.current = editorHeight;
+      const height = containerRef.current?.clientHeight ?? 600;
+      dragStartH.current = Math.min(
+        editorHeight,
+        Math.max(0, height - QUERY_EDITOR_RESERVED_HEIGHT),
+      );
       setIsResizing(true);
     },
     [editorHeight],
@@ -931,11 +1012,11 @@ export function useQueryViewController({
     const handleMouseMove = (event: MouseEvent) => {
       const delta = event.clientY - dragStartY.current;
       const nextHeight = Math.max(MIN_EDITOR_H, dragStartH.current + delta);
-      const maxHeight =
+      const maxHeight = Math.max(
+        0,
         (containerRef.current?.clientHeight ?? 600) -
-        TOOLBAR_H -
-        DIVIDER_H -
-        40;
+          QUERY_EDITOR_RESERVED_HEIGHT,
+      );
 
       setEditorHeight(Math.min(nextHeight, maxHeight));
     };
@@ -985,7 +1066,11 @@ export function useQueryViewController({
       schemaByConnection[resolvedConnectionId] === undefined,
     startResizing,
     status: marker?.phase === "pending" ? ("running" as const) : status,
-    unknownRun: marker?.phase === "unknown" ? marker.run : null,
+    unknownRun:
+      marker?.phase === "unknown"
+        ? { run: marker.run, target: marker.target }
+        : null,
+    connectionsLoaded,
     runNotice,
     acknowledgeUnknown,
     clearQuery,

@@ -44,7 +44,10 @@ const vscodeMock = vi.hoisted(() => {
   };
 });
 
-vi.mock("vscode", () => vscodeMock.module);
+vi.mock("vscode", async () => ({
+  ...(await import("../support/mockVscode")).mockVscodeUriModule,
+  ...vscodeMock.module,
+}));
 vi.mock("../../src/extension/panels/webviewShell", () => ({
   createWebviewShell: vi.fn(() => "<html></html>"),
 }));

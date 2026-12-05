@@ -6,6 +6,7 @@ import {
   type QueryResult,
   type QueryStatus,
 } from "../../../store";
+import { QUERY_RESULTS_TOOLBAR_HEIGHT } from "../../../utils/layout";
 import { postMessage } from "../../../utils/messaging";
 import { queryRunShortcutLabel } from "../../../utils/platform";
 import { Icon } from "../../Icon";
@@ -16,8 +17,6 @@ import {
   QueryResultsGrid,
   QuerySpinner,
 } from "./QueryResultsGrid";
-
-const QUERY_TOOLBAR_H = 28;
 
 function formatRowCount(count: number): string {
   return `${count.toLocaleString()} row${count === 1 ? "" : "s"}`;
@@ -42,6 +41,24 @@ function formatAffectedRows(result: QueryResult): string | undefined {
     return `${count.toLocaleString()} write request${count === 1 ? "" : "s"} processed${inCompleted}`;
   }
   return `${formatRowCount(count)} affected${inCompleted}`;
+}
+
+// After an error: whether the script's earlier statements took effect, so
+// the user does not rerun work that was already committed.
+function scriptOutcomeNote(result: QueryResult | null): string | undefined {
+  if (!result?.error) return undefined;
+  const summary = result.writeReport?.summary;
+  if (typeof summary === "string" && summary.trim()) return summary;
+  const failed = result.failedStatement;
+  if (!failed || failed.of <= 1) return undefined;
+  const head = `Statement ${failed.number} of ${failed.of} failed.`;
+  const ran = failed.number - 1;
+  // The database undid the whole script: its error says so.
+  if (ran < 1 || result.batchRolledBack === true) return head;
+  // Whether a transaction held their work back is not known here.
+  return ran === 1
+    ? `${head} Statement 1 ran before it; changes it made may already be committed.`
+    : `${head} Statements 1–${ran} ran before it; changes they made may already be committed.`;
 }
 
 export function QueryModeTableGrid({
@@ -117,26 +134,62 @@ export function QueryModeTableGrid({
   }
 
   const hasPartialResult = result && hasQueryResultDetails(result);
+  const outcomeNote = scriptOutcomeNote(result);
+  const failure = result?.failedStatement;
+  const statementNumber =
+    failure && failure.of > 1 && result?.writeReport?.summary
+      ? `Statement ${failure.number} of ${failure.of}`
+      : undefined;
+  const statementNote =
+    statementNumber &&
+    !`${result?.error} ${outcomeNote}`
+      .toLowerCase()
+      .includes(statementNumber.toLowerCase())
+      ? `${statementNumber} failed.`
+      : undefined;
+  const cancelledRead = result?.cancelledRead === true;
+  const errorStyle = cancelledRead
+    ? {
+        background: "var(--vscode-editor-background)",
+        border: "1px solid var(--vscode-panel-border)",
+        color: "var(--vscode-editor-foreground)",
+      }
+    : {
+        background:
+          "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
+        border:
+          "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
+        color: "var(--vscode-errorForeground)",
+      };
+  const closingError = result?.closingCommitFailed
+    ? "Closing COMMIT failed"
+    : result?.closingReleaseFailed
+      ? "Closing SAVEPOINT release failed"
+      : undefined;
   if ((status === "error" || result?.error) && !hasPartialResult) {
     return (
       <div
+        role={cancelledRead ? "status" : undefined}
         style={{
           margin: 10,
           padding: "10px 14px",
           borderRadius: 3,
           fontSize: 13,
-          background:
-            "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
-          border:
-            "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
-          color: "var(--vscode-errorForeground)",
+          ...errorStyle,
           fontFamily: "var(--vscode-editor-font-family, monospace)",
           whiteSpace: "pre-wrap",
           wordBreak: "break-word",
         }}
       >
-        <div style={{ fontWeight: 600, marginBottom: 4 }}>Error</div>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>
+          {cancelledRead ? "Cancelled" : (closingError ?? "Error")}
+        </div>
+        {closingError && <div>All statements ran.</div>}
         <div style={{ opacity: 0.9 }}>{result?.error}</div>
+        {statementNote && <div>{statementNote}</div>}
+        {outcomeNote && (
+          <div style={{ marginTop: 6, opacity: 0.9 }}>{outcomeNote}</div>
+        )}
       </div>
     );
   }
@@ -184,82 +237,10 @@ export function QueryModeTableGrid({
         display: "flex",
         flexDirection: "column",
         height: "100%",
-        overflow: "hidden",
+        overflow: "auto",
         position: "relative",
       }}
     >
-      {result.error && (
-        <div
-          role="alert"
-          style={{
-            flexShrink: 0,
-            margin: "8px 10px",
-            padding: "8px 12px",
-            borderRadius: 3,
-            fontSize: 12,
-            background:
-              "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
-            border:
-              "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
-            color: "var(--vscode-errorForeground)",
-            fontFamily: "var(--vscode-editor-font-family, monospace)",
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>
-            Statement error
-          </div>
-          <div>{result.error}</div>
-          {resultSets.length > 0 && (
-            <div style={{ marginTop: 4, opacity: 0.8 }}>
-              Result sets received before the error are shown below. Remaining
-              statements may not have run.
-              {resultSets.some((resultSet) => resultSet.partial) && (
-                <>
-                  {" "}
-                  Result sets marked partial may contain only rows received
-                  before the error.
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      {!result.error && warnings.length > 0 && (
-        <div
-          role="status"
-          style={{
-            flexShrink: 0,
-            padding: "6px 12px",
-            fontSize: 12,
-            color: "var(--vscode-editorWarning-foreground, #CCA700)",
-          }}
-        >
-          {result.warnings?.length ? <strong>Query warning: </strong> : null}
-          {warnings.join(" ")}
-        </div>
-      )}
-      {result.resultSetsTruncated && (
-        <div
-          role="status"
-          style={{
-            flexShrink: 0,
-            margin: "8px 10px",
-            padding: "8px 12px",
-            borderRadius: 3,
-            fontSize: 12,
-            background:
-              "var(--vscode-editorInfo-background, rgba(50,100,180,0.12))",
-            border:
-              "1px solid var(--vscode-editorInfo-border, rgba(50,100,180,0.4))",
-            color: "var(--vscode-editor-foreground)",
-          }}
-        >
-          Some result sets were omitted because the query exceeded a result
-          display limit.
-        </div>
-      )}
       {resultSets.length > 1 && (
         <div
           role="tablist"
@@ -295,9 +276,175 @@ export function QueryModeTableGrid({
           ))}
         </div>
       )}
+      <section
+        tabIndex={
+          result.error ||
+          warnings.length ||
+          result.resultSetsTruncated ||
+          truncated ||
+          hasResponseMetadata
+            ? 0
+            : undefined
+        }
+        aria-label="Query result notices"
+        style={{
+          flexShrink: 1,
+          minHeight: result.error ? 24 : 0,
+          overflow: "auto",
+        }}
+      >
+        {result.error && (
+          <div
+            role={cancelledRead ? "status" : "alert"}
+            style={{
+              margin: "8px 10px",
+              padding: "8px 12px",
+              borderRadius: 3,
+              fontSize: 12,
+              ...errorStyle,
+              fontFamily: "var(--vscode-editor-font-family, monospace)",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              {cancelledRead
+                ? "Cancelled"
+                : (closingError ?? "Statement error")}
+            </div>
+            <div>{result.error}</div>
+            {statementNote && <div>{statementNote}</div>}
+            {outcomeNote && <div style={{ marginTop: 4 }}>{outcomeNote}</div>}
+            {(closingError || resultSets.length > 0) && (
+              <div style={{ marginTop: 4, opacity: 0.8 }}>
+                {closingError
+                  ? `All statements ran.${resultSets.length > 0 ? " The result sets are shown below." : ""}`
+                  : "Result sets are shown below."}
+                {resultSets.some((resultSet) => resultSet.partial) && (
+                  <>
+                    {" "}
+                    Result sets marked partial may contain only rows received
+                    before the error.
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {!result.error && warnings.length > 0 && (
+          <div
+            role="status"
+            style={{
+              padding: "6px 12px",
+              fontSize: 12,
+              color: "var(--vscode-editorWarning-foreground, #CCA700)",
+            }}
+          >
+            {result.warnings?.length ? <strong>Query warning: </strong> : null}
+            {warnings.join(" ")}
+          </div>
+        )}
+        {result.resultSetsTruncated && (
+          <div
+            role="status"
+            style={{
+              margin: "8px 10px",
+              padding: "8px 12px",
+              borderRadius: 3,
+              fontSize: 12,
+              background:
+                "var(--vscode-editorInfo-background, rgba(50,100,180,0.12))",
+              border:
+                "1px solid var(--vscode-editorInfo-border, rgba(50,100,180,0.4))",
+              color: "var(--vscode-editor-foreground)",
+            }}
+          >
+            Some result sets were omitted because the query exceeded a result
+            display limit.
+          </div>
+        )}
+        {truncated && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "6px 12px",
+              fontSize: 12,
+              background:
+                "var(--vscode-inputValidation-warningBackground, rgba(180,120,0,0.15))",
+              borderBottom:
+                "1px solid var(--vscode-inputValidation-warningBorder, rgba(180,120,0,0.4))",
+              color: "var(--vscode-editorWarning-foreground, #CCA700)",
+            }}
+          >
+            <Icon
+              name="warning"
+              size={12}
+              style={{ opacity: 0.8, flexShrink: 0 }}
+            />
+            {displayedResult.truncatedBySize ? (
+              <span>
+                Display stopped at{" "}
+                <strong>{formatRowCount(truncatedCount)}</strong> because a
+                value or the combined result exceeded RapiDB&apos;s result-size
+                budget. Select fewer columns or smaller values. Exporting this
+                result set only exports displayed rows.
+              </span>
+            ) : rowCountIsReturned ? (
+              <span>
+                Result limited to{" "}
+                <strong>{formatRowCount(truncatedCount)}</strong>. Increase{" "}
+                <em>RapiDB: Query Row Limit</em> in settings to show more.
+              </span>
+            ) : (
+              <span>
+                Result limited to{" "}
+                <strong>{truncatedCount.toLocaleString()}</strong> rows. The
+                query returned more data. Add a row limit to your query or
+                increase <em>RapiDB: Query Row Limit</em> in settings.
+              </span>
+            )}
+          </div>
+        )}
+
+        {hasResponseMetadata && (
+          <section
+            aria-label="Response metadata"
+            style={{
+              maxHeight: 180,
+              overflow: "auto",
+              padding: "6px 12px",
+              borderBottom: "1px solid var(--vscode-panel-border)",
+              background: "var(--vscode-editor-background)",
+            }}
+          >
+            <div style={{ fontSize: 11, fontWeight: 600, opacity: 0.8 }}>
+              Response metadata
+            </div>
+            <pre
+              style={{
+                margin: "4px 0 0",
+                fontFamily: "var(--vscode-editor-font-family, monospace)",
+                fontSize: 11,
+                whiteSpace: "pre-wrap",
+                userSelect: "text",
+              }}
+            >
+              {JSON.stringify(responseMetadata, null, 2)}
+            </pre>
+            {responseMetadata.some((entry) => entry.LastEvaluatedKey) && (
+              <div style={{ fontSize: 10, opacity: 0.65 }}>
+                Use LastEvaluatedKey as ExclusiveStartKey to continue a page.
+              </div>
+            )}
+          </section>
+        )}
+      </section>
+
       <div
         style={{
-          height: QUERY_TOOLBAR_H,
+          height: QUERY_RESULTS_TOOLBAR_HEIGHT,
           flexShrink: 0,
           display: "flex",
           alignItems: "center",
@@ -316,22 +463,18 @@ export function QueryModeTableGrid({
                 .filter(([, size]) => size <= 1)
                 .map(([id]) => id),
             );
-
-            const exportColumnOrder = columnOrder.filter(
-              (id) => !hiddenColIds.has(id),
-            );
-
             const payload: QueryResultExportPayload = {};
             if (resultSets.length > 0) {
               payload.resultSetIndex = selectedResultSetIndex;
             }
             if (columnOrder.length > 0) {
-              payload.columnOrder = exportColumnOrder;
+              payload.columnOrder = columnOrder.filter(
+                (id) => !hiddenColIds.has(id),
+              );
             }
             if (sorting.length > 0) {
               payload.sort = sorting;
             }
-
             postMessage(
               format === "csv" ? "exportResultsCSV" : "exportResultsJSON",
               payload,
@@ -360,86 +503,6 @@ export function QueryModeTableGrid({
           </span>
         </span>
       </div>
-
-      {truncated && (
-        <div
-          style={{
-            flexShrink: 0,
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "6px 12px",
-            fontSize: 12,
-            background:
-              "var(--vscode-inputValidation-warningBackground, rgba(180,120,0,0.15))",
-            borderBottom:
-              "1px solid var(--vscode-inputValidation-warningBorder, rgba(180,120,0,0.4))",
-            color: "var(--vscode-editorWarning-foreground, #CCA700)",
-          }}
-        >
-          <Icon
-            name="warning"
-            size={12}
-            style={{ opacity: 0.8, flexShrink: 0 }}
-          />
-          {displayedResult.truncatedBySize ? (
-            <span>
-              Display stopped at{" "}
-              <strong>{formatRowCount(truncatedCount)}</strong> because a value
-              or the combined result exceeded the PostgreSQL size limit. Select
-              fewer columns or smaller values. Exporting this result set only
-              exports displayed rows.
-            </span>
-          ) : rowCountIsReturned ? (
-            <span>
-              Result limited to{" "}
-              <strong>{formatRowCount(truncatedCount)}</strong>. Increase{" "}
-              <em>RapiDB: Query Row Limit</em> in settings to show more.
-            </span>
-          ) : (
-            <span>
-              Result limited to{" "}
-              <strong>{truncatedCount.toLocaleString()}</strong> rows. The query
-              returned more data. Use <code>LIMIT</code> in your query or
-              increase <em>RapiDB: Query Row Limit</em> in settings.
-            </span>
-          )}
-        </div>
-      )}
-
-      {hasResponseMetadata && (
-        <section
-          aria-label="DynamoDB response metadata"
-          style={{
-            flexShrink: 0,
-            maxHeight: 180,
-            overflow: "auto",
-            padding: "6px 12px",
-            borderBottom: "1px solid var(--vscode-panel-border)",
-            background: "var(--vscode-editor-background)",
-          }}
-        >
-          <div style={{ fontSize: 11, fontWeight: 600, opacity: 0.8 }}>
-            DynamoDB response metadata
-          </div>
-          <pre
-            style={{
-              margin: "4px 0 0",
-              fontFamily: "var(--vscode-editor-font-family, monospace)",
-              fontSize: 11,
-              whiteSpace: "pre-wrap",
-              userSelect: "text",
-            }}
-          >
-            {JSON.stringify(responseMetadata, null, 2)}
-          </pre>
-          {responseMetadata.some((entry) => entry.LastEvaluatedKey) && (
-            <div style={{ fontSize: 10, opacity: 0.65 }}>
-              Use LastEvaluatedKey as ExclusiveStartKey to continue a page.
-            </div>
-          )}
-        </section>
-      )}
 
       {displayedResult.columns.length === 0 ? (
         <QueryEmptyState

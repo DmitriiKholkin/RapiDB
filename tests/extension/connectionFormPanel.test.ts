@@ -64,7 +64,10 @@ const vscodeMock = vi.hoisted(() => {
   };
 });
 
-vi.mock("vscode", () => vscodeMock.module);
+vi.mock("vscode", async () => ({
+  ...(await import("../support/mockVscode")).mockVscodeUriModule,
+  ...vscodeMock.module,
+}));
 vi.mock("../../src/extension/panels/webviewShell", () => ({
   APP_WEBVIEW_SHELL_LAYOUT: {
     htmlStyles: "height: 100%; overflow: hidden;",
@@ -963,6 +966,44 @@ describe("ConnectionFormPanel", () => {
     if (!panel) {
       throw new Error("Expected a webview panel to be created.");
     }
+
+    const changed = {
+      id: "conn-1",
+      name: "Warehouse",
+      type: "pg",
+      host: "db.local",
+      database: "other",
+      username: "reader",
+      useSecretStorage: true,
+      hasStoredSecret: true,
+      password: "",
+    };
+    await panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: { ...changed, requestId: "changed-target" },
+    });
+    expect(connectionManager.testConnection).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "testResult",
+        payload: expect.objectContaining({
+          error: expect.stringMatching(/re-enter.*password/i),
+        }),
+      }),
+    );
+    await panel.webview.dispatchMessage({
+      type: "saveConnection",
+      payload: changed,
+    });
+    expect(connectionManager.saveConnection).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "saveResult",
+        payload: expect.objectContaining({
+          error: expect.stringMatching(/re-enter.*password/i),
+        }),
+      }),
+    );
 
     await panel.webview.dispatchMessage({
       type: "saveConnection",
@@ -2131,7 +2172,7 @@ describe("MongoDB form credential lifecycle", () => {
     {
       method: "uri",
       keep: true,
-      expected: "mongodb://localhost/edited?authSource=admin",
+      expected: undefined,
     },
     {
       method: "uri",
@@ -2139,7 +2180,7 @@ describe("MongoDB form credential lifecycle", () => {
       expected: "mongodb://localhost/edited?authSource=admin",
     },
     { method: "fields", keep: false, expected: undefined },
-  ])("uses the same resolved settings for Test and Save: $method / keep=$keep", async ({
+  ])("honors the same URI credential decision in Test and Save: $method / keep=$keep", async ({
     method,
     keep,
     expected,
@@ -2193,6 +2234,23 @@ describe("MongoDB form credential lifecycle", () => {
       mongoAuthMethod: "password",
       authSource: "admin",
     };
+    if (keep) {
+      for (const type of ["testConnection", "saveConnection"]) {
+        await panel.webview.dispatchMessage({ type, payload });
+        expect(panel.webview.postMessage).toHaveBeenCalledWith({
+          type: type === "testConnection" ? "testResult" : "saveResult",
+          payload: expect.objectContaining({
+            success: false,
+            error: expect.stringMatching(/saved credentials.*new target.*URI/i),
+          }),
+        });
+      }
+      expect(manager.testConnection).not.toHaveBeenCalled();
+      expect(manager.saveConnection).not.toHaveBeenCalled();
+      panel.dispose();
+      await pending;
+      return;
+    }
     await panel.webview.dispatchMessage({ type: "testConnection", payload });
     const tested = manager.testConnection.mock.calls[0]?.[0];
     expect(tested?.connectionUri).toBe(expected);
@@ -2709,6 +2767,25 @@ describe("Redis and Elasticsearch URI credential editing", () => {
         keepConnectionUriCredentials: keep,
       };
 
+      if (keep) {
+        for (const message of ["testConnection", "saveConnection"]) {
+          await panel.webview.dispatchMessage({ type: message, payload });
+          expect(panel.webview.postMessage).toHaveBeenCalledWith({
+            type: message === "testConnection" ? "testResult" : "saveResult",
+            payload: expect.objectContaining({
+              success: false,
+              error: expect.stringMatching(
+                /saved credentials.*new target.*(?:URI|endpoint)/i,
+              ),
+            }),
+          });
+        }
+        expect(manager.testConnection).not.toHaveBeenCalled();
+        expect(manager.saveConnection).not.toHaveBeenCalled();
+        panel.dispose();
+        await pending;
+        continue;
+      }
       await panel.webview.dispatchMessage({ type: "testConnection", payload });
       const tested = manager.testConnection.mock.calls[0]?.[0];
       expect(tested?.[expectedField]).toBe(safe);

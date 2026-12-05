@@ -17,12 +17,22 @@ async function fixture() {
     });
     response.setHeader("x-elastic-product", "Elasticsearch");
     response.setHeader("content-type", "application/json");
+    if (url.pathname.startsWith("/missing/")) {
+      response.statusCode = 404;
+      response.end(
+        JSON.stringify({
+          error: { type: "index_not_found_exception", reason: "no such index" },
+          status: 404,
+        }),
+      );
+      return;
+    }
     response.end(
       request.method === "HEAD"
         ? undefined
         : JSON.stringify({
             acknowledged: true,
-            result: "updated",
+            result: url.pathname.endsWith("/noop") ? "noop" : "updated",
             _index: "records",
             _id: "selected",
             hits: { hits: [], total: { value: 0, relation: "eq" } },
@@ -52,6 +62,106 @@ async function fixture() {
 }
 
 describe("Elasticsearch REST request boundaries (real SDK + HTTP)", () => {
+  it("keeps a rejected write's server reply if Stop is pending", async () => {
+    const f = await fixture();
+    try {
+      await f.driver.connect();
+      const controller = new AbortController();
+      const { client } = f.driver as unknown as { client: Client };
+      const update = client.update.bind(client);
+      vi.spyOn(client, "update").mockImplementation(async (...args) => {
+        try {
+          return await update(...args);
+        } catch (error) {
+          controller.abort();
+          throw error;
+        }
+      });
+      const result = await f.driver.query(
+        'POST /records/_update/selected\n{"doc":{"active":true}}\nPOST /missing/_update/selected\n{"doc":{"active":false}}\nGET /unsent/_search',
+        undefined,
+        { signal: controller.signal, retainScriptFailure: true },
+      );
+      expect(result).toMatchObject({
+        error: expect.stringMatching(
+          /It was not applied.*index_not_found_exception/i,
+        ),
+        serverReportedError: true,
+        failedStatement: { number: 2, of: 3 },
+        writeReport: { status: "partial" },
+      });
+      expect(
+        f.requests.some(({ url }) => url.pathname === "/unsent/_search"),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("names the failing request and says whether any further requests were sent", async () => {
+    const f = await fixture();
+    try {
+      await f.driver.connect();
+      const first = await f.driver.query(
+        "GET /missing/_search\nGET /records/_search",
+        undefined,
+        { retainScriptFailure: true },
+      );
+      expect(first).toMatchObject({
+        failedStatement: { number: 1, of: 2 },
+        serverReportedError: true,
+        writeReport: {
+          summary: expect.stringMatching(/remaining statements were not sent/i),
+        },
+      });
+      expect(
+        f.requests.filter(({ url }) => url.pathname.endsWith("/_search")),
+      ).toHaveLength(1);
+      const last = await f.driver.query(
+        "GET /records/_search\nGET /missing/_search",
+      );
+      expect(`${last.error} ${last.writeReport?.summary}`).not.toMatch(
+        /(?:later|remaining) statements/i,
+      );
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    "GET /records/_search",
+    'POST /records/_update/noop\n{"doc":{"active":true}}',
+  ])("retains editor results and reports the rejected write without claiming earlier writes after %s", async (first) => {
+    const f = await fixture();
+    try {
+      await f.driver.connect();
+      const result = await f.driver.query(
+        `${first}\nPOST /missing/_update/selected\n{"doc":{"active":false}}\nGET /unsent/_search`,
+        undefined,
+        { retainScriptFailure: true },
+      );
+      expect(result).toMatchObject({
+        failedStatement: { number: 2, of: 3 },
+        serverReportedError: true,
+        rows: [
+          expect.objectContaining({
+            __col_0: expect.stringContaining("records"),
+          }),
+        ],
+        writeReport: { status: "failed" },
+      });
+      expect(result.error).toContain("1 of 3 statements was completed");
+      expect(result.error).toMatch(
+        /not applied.*remaining statements were not sent/i,
+      );
+      expect(result.error).not.toMatch(/earlier writes were applied/i);
+      expect(
+        f.requests.some(({ url }) => url.pathname === "/unsent/_search"),
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
   it.each([
     "/records/_doc/..",
     "/records/_doc/%2e%2e",

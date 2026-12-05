@@ -471,7 +471,14 @@ describe("MongoDB query truncation through controller and file export", () => {
     );
     expect(command).toHaveBeenCalledWith(
       { ping: 1 },
-      { useBigInt64: false, promoteValues: false, bsonRegExp: true, raw: true },
+      {
+        useBigInt64: false,
+        promoteValues: false,
+        bsonRegExp: true,
+        raw: true,
+        // The Query Editor's Stop reaches the command through it.
+        signal: expect.any(AbortSignal),
+      },
     );
     const columnKey = (column: string) =>
       `__col_${raw.columns.indexOf(column)}`;

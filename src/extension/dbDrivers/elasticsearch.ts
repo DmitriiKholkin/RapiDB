@@ -50,6 +50,7 @@ import {
   unsupported,
 } from "./nosqlUtils";
 import {
+  firstScriptRequestFailure,
   isServerReportedQueryError,
   markQueryNoEffect,
   markQueryNotSent,
@@ -61,6 +62,7 @@ import {
   type DriverTimeoutSettingsProvider,
   getDefaultDriverTimeoutSettings,
   getQueryRemainingTimeoutMs,
+  isQueryAbort,
   throwIfQueryCancelled,
   throwIfTransactionCancelled,
 } from "./timeout";
@@ -1208,6 +1210,7 @@ export class ElasticsearchDriver implements IDBDriver {
   static describeQueryRequests(sql: string): {
     items: string[];
     mayChangeSchema: boolean;
+    changesSearchContext: boolean;
     /** Each request's parsed body, as the serializer is given it. */
     bodies: unknown[];
   } {
@@ -1222,6 +1225,10 @@ export class ElasticsearchDriver implements IDBDriver {
       mayChangeSchema: commands.some(
         (command) => !parser.isReadOnlyRestCommand(command),
       ),
+      changesSearchContext: commands.some((command) => {
+        const kind = parser.resolveRestCommandKind(command);
+        return kind === "openPit" || kind === "closePit";
+      }),
       bodies: commands.map((command) => command.body),
     };
   }
@@ -1294,65 +1301,78 @@ export class ElasticsearchDriver implements IDBDriver {
     let scriptError: unknown;
     const total = commands.length;
     const completedText = (count: number) =>
-      `${count} of ${total} statement${total === 1 ? "" : "s"} ${count === 1 ? "was" : "were"} completed and earlier writes were applied`;
+      `${count} of ${total} statements ${count === 1 ? "was" : "were"} completed${definiteWrite ? " and earlier writes were applied" : possibleWrite ? " and earlier requests may have changed data" : ""}`;
     for (const [index, command] of commands.entries()) {
       let result: QueryResult;
       try {
         result = await this.executeRestCommand(command, startedAt, options);
       } catch (error: unknown) {
+        const aborted = isQueryAbort(error, options?.signal);
+        if (
+          index === 0 &&
+          total > 1 &&
+          options?.retainScriptFailure &&
+          !aborted
+        ) {
+          return firstScriptRequestFailure(
+            error,
+            total,
+            startedAt,
+            isServerReportedQueryError(error),
+            "statements",
+          );
+        }
         if (
           !mutated &&
           (index === 0 ||
-            options?.signal?.aborted ||
-            !this.isReadOnlyRestCommand(command))
+            aborted ||
+            (!options?.retainScriptFailure &&
+              !this.isReadOnlyRestCommand(command)))
         ) {
           // Only reads ran before it.
           this.markRejectedAsWhole(command, error);
           throw error;
         }
         scriptError = error;
-        if (!mutated) {
+        if (!mutated && this.isReadOnlyRestCommand(command)) {
           // A read failed after reads: their results are kept.
           const message =
             error instanceof Error ? error.message : String(error);
           serverReportedError = isServerReportedQueryError(error);
           failedStatement = index + 1;
-          partialError = `Elasticsearch statement ${index + 1} of ${total} failed after ${index} of ${total} statement${total === 1 ? "" : "s"} returned results; the remaining statements were not sent. ${message}`;
+          partialError = `Elasticsearch statement ${index + 1} of ${total} failed after ${index} of ${total} statement${total === 1 ? "" : "s"} returned results${index + 1 < total ? "; the remaining statements were not sent" : ""}. ${message}`;
           // Only reads ran: nothing was written.
           reports.push({
             status: "failed",
-            summary: `Elasticsearch statement ${index + 1} of ${total} failed after read statements only; nothing was written and the remaining statements were not sent.`,
+            summary: "Earlier statements only read data; nothing was written.",
           });
           statements.push({ statement: index + 1, status: "failed" });
           break;
         }
         const message = error instanceof Error ? error.message : String(error);
         const statement = `statement ${index + 1} of ${total}`;
-        serverReportedError =
-          !options?.signal?.aborted && isServerReportedQueryError(error);
+        serverReportedError = !aborted && isServerReportedQueryError(error);
         failedStatement = index + 1;
         const status = serverReportedError ? "failed" : "unknown";
         reports.push({
           status,
-          summary: `Elasticsearch ${statement} ${serverReportedError ? "was rejected" : "has an unknown outcome"}. Later statements were not sent.`,
+          summary: `Elasticsearch ${statement} ${serverReportedError ? "was rejected" : "has an unknown outcome"}.`,
         });
         statements.push({ statement: index + 1, status });
-        partialError = options?.signal?.aborted
-          ? `Elasticsearch script was cancelled during ${statement} after ${completedText(index)}. The outcome of ${statement} is unknown and the remaining statements were not sent.`
+        const remaining =
+          index + 1 < total
+            ? " and the remaining statements were not sent"
+            : "";
+        partialError = aborted
+          ? `Elasticsearch script was cancelled during ${statement} after ${completedText(index)}. The outcome of ${statement} is unknown${remaining}.`
           : serverReportedError
-            ? `Elasticsearch ${statement} failed after ${completedText(index)}. It was not applied and the remaining statements were not sent. ${message}`
-            : `Elasticsearch ${statement} failed after ${completedText(index)}. Its outcome is unknown and the remaining statements were not sent. ${message}`;
+            ? `Elasticsearch ${statement} failed after ${completedText(index)}. It was not applied${remaining}. ${message}`
+            : `Elasticsearch ${statement} failed after ${completedText(index)}. Its outcome is unknown${remaining}. ${message}`;
         break;
       }
       mutated ||= !this.isReadOnlyRestCommand(command);
       for (const metadata of result.responseMetadata ?? []) {
         responseMetadata.push({ ...metadata, request: index + 1 });
-      }
-      try {
-        throwIfQueryCancelled(options);
-      } catch (error: unknown) {
-        if (!mutated) throw error;
-        partialError = `Elasticsearch script was cancelled after ${completedText(index + 1)}.${index + 1 < total ? " The remaining statements were not sent." : ""}`;
       }
       affectedRows += result.affectedRows ?? 0;
       counted ||= result.affectedRows !== undefined;
@@ -1415,7 +1435,13 @@ export class ElasticsearchDriver implements IDBDriver {
             }
           : { rows: this.toPlainRows(result) }),
       });
-      if (partialError !== undefined) break;
+      try {
+        throwIfQueryCancelled(options);
+      } catch (error: unknown) {
+        if (!mutated) throw error;
+        partialError = `Elasticsearch script was cancelled after ${completedText(index + 1)}.${index + 1 < total ? " The remaining statements were not sent." : ""}`;
+        break;
+      }
     }
     const scriptResult: QueryResult = {
       ...this.buildMultiStatementQueryResult(
@@ -3185,6 +3211,8 @@ export class ElasticsearchDriver implements IDBDriver {
         }
       } catch (error: unknown) {
         const versionConflict = this.isVersionConflict(error);
+        const serverRejected =
+          writeMayHaveApplied && isServerReportedQueryError(error);
         if (writeMayHaveApplied && versionConflict) {
           updateRowOutcomes.push({
             rowIndex,
@@ -3193,12 +3221,18 @@ export class ElasticsearchDriver implements IDBDriver {
           });
         }
         throw failedDriverUpdateRows(
-          error,
+          serverRejected
+            ? new MutationNotExecutedError(
+                `${request.updates.length === 1 ? "No document was written." : "The rejected document was not written."} ${error instanceof Error ? error.message : String(error)}`,
+                error,
+              )
+            : error,
           request.updates.length,
           updateRowOutcomes,
           rowIndex,
           affectedRows,
-          writeMayHaveApplied && !versionConflict,
+          // A 4xx on the first attempt rejected this document's write.
+          writeMayHaveApplied && !versionConflict && !serverRejected,
         );
       }
     }
@@ -3222,22 +3256,34 @@ export class ElasticsearchDriver implements IDBDriver {
     context?.signal.throwIfAborted();
     const id = request.values._id;
     const document = this.resolveDocumentForMutation(request.values);
-    await this.requireClient().index(
-      {
-        index: request.table,
-        id:
-          typeof id === "string" || typeof id === "number"
-            ? String(id)
-            : undefined,
-        document,
-        op_type:
-          typeof id === "string" || typeof id === "number"
-            ? "create"
-            : undefined,
-        refresh: "wait_for",
-      },
-      context ? { signal: context.signal } : undefined,
-    );
+    try {
+      await this.requireClient().index(
+        {
+          index: request.table,
+          id:
+            typeof id === "string" || typeof id === "number"
+              ? String(id)
+              : undefined,
+          document,
+          op_type:
+            typeof id === "string" || typeof id === "number"
+              ? "create"
+              : undefined,
+          refresh: "wait_for",
+        },
+        context ? { signal: context.signal } : undefined,
+      );
+    } catch (error) {
+      // One document is indexed all or nothing: a 4xx on the request's first
+      // attempt (isServerReportedQueryError) wrote nothing.
+      if (isServerReportedQueryError(error)) {
+        throw new MutationNotExecutedError(
+          error instanceof Error ? error.message : String(error),
+          error,
+        );
+      }
+      throw error;
+    }
     return { affectedRows: 1 };
   }
 

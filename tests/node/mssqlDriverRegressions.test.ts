@@ -298,7 +298,7 @@ describe("MSSQL driver regressions", () => {
     attachPool(driver, (sql) =>
       sql.includes("INFORMATION_SCHEMA.TABLES")
         ? [{ TABLE_TYPE: "BASE TABLE" }]
-        : sql.includes("AS idx_name")
+        : sql.includes("AS idx_name") || sql.includes("AS constraint_name")
           ? []
           : [
               {

@@ -897,7 +897,7 @@ function writeCountNotReported(engine: ConnectionConfig["type"]): string {
     case "mongodb":
       return "affectedRows is left out: MongoDB reported no document count for at least one operation (findAndModify and other raw commands that return none, or a collection or index change), so a total would leave out what it changed. It is not 0.";
     case "dynamodb":
-      return 'affectedRows is left out: DynamoDB does not say whether a DeleteItem found an item. Add "ReturnValues": "ALL_OLD" to get the deleted item back and a count of 1 or 0. It is not 0.';
+      return 'affectedRows is left out: at least one DynamoDB reply does not say whether it changed an item. "ReturnValues": "ALL_OLD" can confirm the effect of a PutItem or DeleteItem, or that an UpdateItem created an item.';
     default:
       return "affectedRows is left out: the database reported no row count for this write (none for DDL, procedure calls or blocks, or for a statement that returns rows). It is not 0.";
   }
@@ -3532,7 +3532,8 @@ export class McpToolService {
           ...(schemaNote !== undefined ? [schemaNote] : []),
         ],
       });
-      // DynamoDB counts the requests it processed, not the items changed.
+      // For DynamoDB batches and transactions, the count is processed
+      // requests. Single-item requests count confirmed changes only.
       const counted =
         count === undefined
           ? {}

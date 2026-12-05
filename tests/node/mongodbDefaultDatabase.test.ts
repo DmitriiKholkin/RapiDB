@@ -232,9 +232,12 @@ describe("MongoDB default scopes with real SDK database and collection objects",
       } as never;
     });
     vi.spyOn(Collection.prototype, "indexes").mockImplementation(
-      async function (this: Collection) {
+      async function (this: Collection): ReturnType<Collection["indexes"]> {
         indexes.push(this.namespace);
-        return [{ name: "_id_", key: { _id: 1 }, unique: true }];
+        return [
+          { name: "_id_", key: { _id: 1 }, unique: true },
+          { name: "value_idx", key: { value: 1 }, sparse: true },
+        ];
       },
     );
     vi.spyOn(Db.prototype, "command").mockImplementation(async function (
@@ -378,12 +381,15 @@ describe("MongoDB default scopes with real SDK database and collection objects",
     expect(await driver.getIndexDDL("", "", "items", "_id_")).toContain(
       'db.getSiblingDB("app")',
     );
-    expect(await driver.getCreateTableDDL("", "", "items")).toContain(
-      'db.getSiblingDB("app")',
-    );
+    const ddl = await driver.getCreateTableDDL("", "", "items");
+    expect(ddl).toContain('db.getSiblingDB("app")');
     await driver.describeColumns("scope", "scope", "items");
     expect(reads).toEqual(["app.items", "scope.items"]);
-    expect(indexes).toEqual(["app.items", "app.items"]);
+    expect(ddl).toMatch(
+      /\.createIndex\([\s\S]*"value_idx"[\s\S]*"sparse": true/,
+    );
+    expect(ddl).not.toContain('"_id_"');
+    expect(indexes).toEqual(["app.items", "app.items", "app.items"]);
     expect(
       catalogs.every((database) => database === "app" || database === "scope"),
     ).toBe(true);

@@ -1471,6 +1471,7 @@ function TableDataGrid({
                 <EditInput
                   initial={toEditValue(startValue)}
                   initialMissing={startValue === undefined}
+                  commitEmptyTextOnEnter
                   nullable={column.nullable}
                   category={editColumn.category}
                   postgresEnum={editColumn.postgresEnum}
@@ -1616,8 +1617,12 @@ function TableDataGrid({
                   const isSelectionColumn =
                     header.column.id === selectionColumnId;
                   const columnId = header.column.id;
+                  const columnMeta = header.column.columnDef.meta as
+                    | ColumnMeta
+                    | undefined;
                   const canSort =
                     !isSelectionColumn &&
+                    !columnMeta?.sortUnsupportedReason &&
                     !nonSortableColumnNames?.has(columnId);
                   const headerSize = header.getSize();
                   const isCollapsed = isCollapsedWidth(headerSize);
@@ -1626,9 +1631,6 @@ function TableDataGrid({
                   const sortDirection = isSorted
                     ? (sort?.direction ?? null)
                     : null;
-                  const columnMeta = header.column.columnDef.meta as
-                    | ColumnMeta
-                    | undefined;
 
                   return (
                     <th

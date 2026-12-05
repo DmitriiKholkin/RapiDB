@@ -2029,6 +2029,125 @@ function mysqlStatementChanges(
     ? "no"
     : "unknown";
 }
+
+// Before treating a cleanup rollback as the whole script's outcome, require
+// a transaction opened first and no statement that could have committed it.
+function mysqlEditorWorkOnlyInOpenTransaction(
+  statements: string[],
+  lastIndex: number,
+  backslashes: MysqlBackslashes,
+): boolean {
+  if (lastIndex < 1) return false;
+  const [first, second] = mysqlLeadingWords(statements[0], backslashes) ?? [];
+  const beginsTransaction =
+    (first === "BEGIN" && (second === undefined || second === "WORK")) ||
+    (first === "START" && second === "TRANSACTION");
+  if (!beginsTransaction) return false;
+  return statements.slice(1, lastIndex + 1).every((sql) => {
+    const verb = mysqlRowWriteVerb(sql, backslashes);
+    if (verb && /^(INSERT|UPDATE|DELETE|REPLACE)$/.test(verb)) return true;
+    const tokens = mysqlTokens(sql, backslashes);
+    return (
+      tokens?.[0]?.text.toUpperCase() === "SELECT" &&
+      !tokens.some(
+        (token) => token.kind === "word" && token.text.toUpperCase() === "INTO",
+      )
+    );
+  });
+}
+
+function mysqlConfirmedScriptRollback(
+  sql: string,
+  backslashes: MysqlBackslashes,
+  serverStatus: number | undefined,
+  warnings: number | undefined,
+): boolean {
+  return (
+    warnings === 0 &&
+    serverStatus !== undefined &&
+    (serverStatus & 1) === 0 &&
+    mysqlLeadingWords(sql, backslashes)?.[0] === "ROLLBACK" &&
+    mysqlSavepointOf(sql, backslashes) === null
+  );
+}
+
+function mysqlIsPlainRead(sql: string, backslashes: MysqlBackslashes): boolean {
+  const tokens = mysqlTokens(sql, backslashes);
+  return (
+    tokens?.[0]?.text.toUpperCase() === "SELECT" &&
+    !tokens.some(
+      (token) => token.text === "(" || token.text.toUpperCase() === "INTO",
+    )
+  );
+}
+
+function mysqlEditorScriptFailure(
+  result: QueryResult,
+  error: unknown,
+  operation: MysqlQueryOperation | undefined,
+  statements: string[],
+  failedIndex: number,
+  backslashes: MysqlBackslashes,
+  confirmedRollbackIndex: number | undefined,
+): QueryResult {
+  if (
+    failedIndex === 0 &&
+    statements.length > 1 &&
+    result.serverReportedError
+  ) {
+    result.writeReport = {
+      status: "unknown",
+      summary: "Later statements were not sent.",
+    };
+  } else if (
+    mysqlEditorWorkOnlyInOpenTransaction(statements, failedIndex, backslashes)
+  ) {
+    if (operation) operation.earlierWork = "none";
+  } else if (
+    confirmedRollbackIndex !== undefined &&
+    result.serverReportedError &&
+    mysqlEditorWorkOnlyInOpenTransaction(
+      statements,
+      confirmedRollbackIndex - 1,
+      backslashes,
+    ) &&
+    statements
+      .slice(confirmedRollbackIndex + 1, failedIndex)
+      .every((sql) => mysqlIsPlainRead(sql, backslashes))
+  ) {
+    const rollbackNote = "The script's ROLLBACK undid its earlier changes.";
+    result.error = `${result.error} ${rollbackNote}`;
+    result.affectedRows = undefined;
+    if (
+      confirmedRollbackIndex === failedIndex - 1 &&
+      MYSQL_REFUSED_BEFORE_RUNNING_ERRNOS.has(
+        Reflect.get(Object(error), "errno"),
+      ) &&
+      mysqlIsPlainRead(statements[failedIndex], backslashes)
+    ) {
+      result.batchRolledBack = true;
+    } else {
+      result.writeReport = {
+        status: "unknown",
+        summary:
+          confirmedRollbackIndex === failedIndex - 1
+            ? "The rollback does not cover the failed statement."
+            : "The rollback covers only the statements before it.",
+      };
+    }
+  } else if (
+    failedIndex > 0 &&
+    statements
+      .slice(0, failedIndex)
+      .every((sql) => mysqlIsPlainRead(sql, backslashes))
+  ) {
+    result.writeReport = {
+      status: "unknown",
+      summary: "Earlier SELECT statements completed.",
+    };
+  }
+  return withReportedQueryError(result, error);
+}
 /**
  * Whether a DML statement's OK packet shows it changed rows. mysql2 connects
  * with CLIENT_FOUND_ROWS, so affectedRows counts the rows an UPDATE matched,
@@ -3426,7 +3545,7 @@ export class MySQLDriver extends BaseDBDriver {
       );
     }
     return this.withReadOnlyTransaction(connection, operationContext, () =>
-      this._executeScript(connection, statements, start),
+      this._executeScript(connection, statements, start, backslashes),
     );
   }
 
@@ -3807,6 +3926,7 @@ export class MySQLDriver extends BaseDBDriver {
       savepointSeen = false;
     };
     let completedStatements = 0;
+    let confirmedRollbackIndex: number | undefined;
     // Statements that report rows changed: their count is reported even at 0.
     let countedDml = false;
     // Whether anything before the current statement can have committed, and
@@ -4065,6 +4185,7 @@ export class MySQLDriver extends BaseDBDriver {
       let finalStatus: number | undefined;
       let statementRows = 0;
       let statementWarnings = 0;
+      let finalWarningStatus: number | undefined;
       // Whether the statement's OK packets show changed rows.
       // (Set in a callback: the cast keeps TypeScript from narrowing it.)
       let statementChanged = "no" as "yes" | "possible" | "no";
@@ -4181,6 +4302,7 @@ export class MySQLDriver extends BaseDBDriver {
               affectedRows += row.affectedRows ?? 0;
               statementRows += row.affectedRows ?? 0;
               statementWarnings += Number(row.warningStatus) || 0;
+              finalWarningStatus = row.warningStatus;
               const changed = mysqlHeaderChanges(row, rowsKind);
               if (changed === "yes" || statementChanged === "no") {
                 statementChanged = changed;
@@ -4317,15 +4439,28 @@ export class MySQLDriver extends BaseDBDriver {
           // the statement that got no answer.
           return createResult(error);
         }
+        // The Query Editor names the failing statement of a script, even
+        // if it failed before any earlier work could run.
         if (
           isMysqlServerQueryError(error) &&
           (committedWork ||
             committedUnclear ||
             failedEffectUnknown !== undefined ||
             capturedResultSets.length > 0 ||
-            resultSetsTruncated)
+            resultSetsTruncated ||
+            (!reportWriteProgress && statements.length > 1))
         ) {
-          return withReportedQueryError(createResult(error), error);
+          return reportWriteProgress
+            ? withReportedQueryError(createResult(error), error)
+            : mysqlEditorScriptFailure(
+                createResult(error),
+                error,
+                operation,
+                statements,
+                completedStatements,
+                backslashes,
+                confirmedRollbackIndex,
+              );
         }
         if (failedNoEffect !== undefined) {
           markQueryNoEffect(error, failedNoEffect);
@@ -4333,6 +4468,17 @@ export class MySQLDriver extends BaseDBDriver {
         throw error;
       }
       completedStatements++;
+      if (
+        !reportWriteProgress &&
+        mysqlConfirmedScriptRollback(
+          sql,
+          backslashes,
+          finalStatus,
+          finalWarningStatus,
+        )
+      ) {
+        confirmedRollbackIndex = completedStatements - 1;
+      }
       const statementHead = headOf(sql);
       if (tracksDatabase && statementHead === "USE") {
         const target = mysqlReferencedNames(
@@ -4610,6 +4756,7 @@ export class MySQLDriver extends BaseDBDriver {
     let interrupted = false;
     // Whether RapiDB's rollback of an open transaction left changes.
     let rollbackLeftChanges = false;
+    let batchRolledBack = false;
     const signal = operationContext?.signal;
     const onAbort = () => this.cancelQueryOperation(queryOperation);
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -4669,7 +4816,7 @@ export class MySQLDriver extends BaseDBDriver {
         if ((status.serverStatus & 1) !== 0) {
           const rolledBack = await cleanupQuery("ROLLBACK");
           const message =
-            "Unfinished MySQL transaction was rolled back. Execute BEGIN and COMMIT/ROLLBACK in the same script. Earlier commits and nontransactional changes are not undone.";
+            "Unfinished MySQL transaction was rolled back. Execute BEGIN and COMMIT/ROLLBACK in the same script. Earlier commits and changes to nontransactional tables (such as MyISAM) are not undone.";
           const warnings = Number(
             (rolledBack as { warningStatus?: unknown } | undefined)
               ?.warningStatus ?? Number.NaN,
@@ -4687,6 +4834,12 @@ export class MySQLDriver extends BaseDBDriver {
             });
           }
           rollbackLeftChanges = warnings !== 0;
+          batchRolledBack =
+            warnings === 0 &&
+            queryOperation.earlierWork === "none" &&
+            isQueryResult(result) &&
+            result.writeReport === undefined &&
+            result.serverReportedError === true;
           throw new Error(message);
         }
       } catch (cleanupError) {
@@ -4701,6 +4854,7 @@ export class MySQLDriver extends BaseDBDriver {
         return withReportedQueryError(
           {
             ...result,
+            ...(batchRolledBack ? { batchRolledBack: true } : {}),
             error: `${result.error}; Query cleanup: ${
               normalizeUnknownError(cleanupError, this.config).message
             }`,
@@ -5200,12 +5354,14 @@ export class MySQLDriver extends BaseDBDriver {
     conn: PoolConnection,
     stmts: string[],
     start: number,
+    backslashes: MysqlBackslashes,
   ): Promise<QueryResult> {
     const resultSets: QueryResultSet[] = [];
     let retainedColumnCount = 0;
     let resultSetsTruncated = false;
     let totalAffected = 0;
     let completedStatements = 0;
+    let confirmedRollbackIndex: number | undefined;
     const createResult = (error?: unknown): QueryResult => {
       const firstResultSet = resultSets[0];
       return {
@@ -5249,6 +5405,17 @@ export class MySQLDriver extends BaseDBDriver {
         const [rawRows, fields] = await this.queryArrayRows(conn, {
           sql: stmt,
         });
+        if (
+          isMysqlResultSetHeader(rawRows) &&
+          mysqlConfirmedScriptRollback(
+            stmt,
+            backslashes,
+            rawRows.serverStatus,
+            rawRows.warningStatus,
+          )
+        ) {
+          confirmedRollbackIndex = completedStatements;
+        }
         for (const group of splitMysqlQueryResults(rawRows, fields)) {
           if (isMysqlResultSetHeader(group.rows)) {
             totalAffected += group.rows.affectedRows ?? 0;
@@ -5282,11 +5449,18 @@ export class MySQLDriver extends BaseDBDriver {
           }
         }
       } catch (error) {
-        if (
-          isMysqlServerQueryError(error) &&
-          (resultSets.length > 0 || resultSetsTruncated)
-        ) {
-          return withReportedQueryError(createResult(error), error);
+        // Each statement of this script was sent separately, so its
+        // position is known even when it is the first.
+        if (isMysqlServerQueryError(error)) {
+          return mysqlEditorScriptFailure(
+            createResult(error),
+            error,
+            operation,
+            stmts,
+            completedStatements,
+            backslashes,
+            confirmedRollbackIndex,
+          );
         }
         throw error;
       }
@@ -5794,7 +5968,7 @@ export class MySQLDriver extends BaseDBDriver {
             throw new Error(
               op.captureIdentity?.mysqlKeyGuard?.mutation === "update"
                 ? "UPDATE verification cannot identify the edited row at an already existing primary key; the transaction was not committed."
-                : "INSERT verification cannot identify a new row at an already existing primary key; the transaction was not committed.",
+                : "Duplicate primary key: a row with that key already exists. The insert was not sent; the transaction was not committed.",
             );
           }
         }

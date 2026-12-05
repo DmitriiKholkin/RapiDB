@@ -16,10 +16,12 @@ import {
   parseConnectionFormPanelMessage,
 } from "../../shared/webviewContracts";
 import {
+  type ConnectionEditState,
   type ConnectionSavePrecondition,
-  connectionEditState,
   connectionEditStatesMatch,
+  inspectConnectionEditState,
   preserveTrustedSshFingerprint,
+  usesStoredCredentials,
 } from "../connectionEditState";
 import type { ConnectionConfig, ConnectionManager } from "../connectionManager";
 import {
@@ -27,7 +29,6 @@ import {
   willCreateConnectionsInUserSettings,
 } from "../connectionManagerStore";
 import {
-  assertConnectionSecretBinding,
   connectionSecretTarget,
   sameConnectionTofuPin,
 } from "../connectionSecretBinding";
@@ -43,15 +44,10 @@ import {
   restoreMongoUriCredentials,
   sanitizeConnectionConfigForResponse,
   sanitizeCredentialBearingUri,
-  shouldKeepHandWrittenSecretsInSettings,
   trimOptionalSecretValue,
   trimOptionalUriValue,
 } from "../connectionSecrets";
-import {
-  parseStoredConnectionSecrets,
-  readConnectionCredentialRevision,
-  type StoredConnectionSecrets,
-} from "../connectionSecretsData";
+import type { StoredConnectionSecrets } from "../connectionSecretsData";
 import { ConnectionValidationService } from "../services/connectionValidationService";
 import {
   logErrorWithContext,
@@ -62,6 +58,7 @@ import { createPanelWebviewOptions } from "./panelRetentionPolicy";
 import { createWebviewShell } from "./webviewShell";
 
 const CONNECTION_FORM_RETENTION_MODE = "retain" as const;
+const CONNECTION_FORM_RESOURCES = { includeMediaRoot: true };
 const LAST_SQLITE_DIRECTORY_STATE_KEY = "rapidb.lastSqliteDirectory";
 
 function restoreSubmittedUriValue(
@@ -115,15 +112,6 @@ function hasUnresolvedAmbiguousStoredUri(
     (aliases.includes(field) ? aliases : [field]).every(
       (key) => trimOptionalUriValue(submitted[key]) === undefined,
     ),
-  );
-}
-
-function usesStoredSecrets(config: ConnectionConfig | undefined): boolean {
-  return (
-    config !== undefined &&
-    config.useSecretStorage !== false &&
-    config.type !== "sqlite" &&
-    !shouldKeepHandWrittenSecretsInSettings(config)
   );
 }
 
@@ -201,6 +189,7 @@ function getExistingElasticEndpoint(
 function sanitizeExistingForForm(
   existing: ConnectionConfig,
   storedSecrets: StoredConnectionSecrets,
+  bindingMismatch = false,
 ): ConnectionFormExistingState {
   const {
     password: _password,
@@ -214,13 +203,14 @@ function sanitizeExistingForForm(
     endpoint,
     awsEndpoint,
   } = existing;
+  const usableSecrets = bindingMismatch ? {} : storedSecrets;
   const existingRedisUri =
     existing.type === "redis"
-      ? getExistingRedisUri(existing, storedSecrets)
+      ? getExistingRedisUri(existing, usableSecrets)
       : undefined;
   const existingElasticEndpoint =
     existing.type === "elasticsearch"
-      ? getExistingElasticEndpoint(existing, storedSecrets)
+      ? getExistingElasticEndpoint(existing, usableSecrets)
       : endpoint;
   const hasStoredAwsKeyPair =
     trimOptionalSecretValue(storedSecrets.awsAccessKeyId ?? _awsAccessKeyId) !==
@@ -296,7 +286,7 @@ function sanitizeExistingForForm(
       existing.type === "mongodb"
         ? getMongoFormUri(
             existing,
-            getExistingMongoUri(existing, storedSecrets),
+            getExistingMongoUri(existing, usableSecrets),
           )
         : existing.type === "redis"
           ? existingRedisUri
@@ -304,15 +294,22 @@ function sanitizeExistingForForm(
     ),
     hasStoredConnectionUriCredentials:
       (existing.type === "redis" &&
-        extractCredentialBearingUriSecret(existingRedisUri) !== undefined) ||
+        (extractCredentialBearingUriSecret(existingRedisUri) !== undefined ||
+          (bindingMismatch && storedSecrets.connectionUri !== undefined))) ||
       (existing.type === "elasticsearch" &&
-        extractCredentialBearingUriSecret(existingElasticEndpoint) !==
-          undefined),
+        (extractCredentialBearingUriSecret(existingElasticEndpoint) !==
+          undefined ||
+          (bindingMismatch &&
+            (storedSecrets.connectionUri !== undefined ||
+              storedSecrets.endpoint !== undefined)))),
     hasStoredMongoUriCredentials:
       existing.type === "mongodb" &&
-      extractCredentialBearingUriSecret(
-        getExistingMongoUri(existing, storedSecrets),
-      ) !== undefined,
+      (extractCredentialBearingUriSecret(
+        getExistingMongoUri(existing, usableSecrets),
+      ) !== undefined ||
+        (bindingMismatch &&
+          (storedSecrets.connectionUri !== undefined ||
+            storedSecrets.uri !== undefined))),
     uri: sanitizeCredentialBearingUri(uri),
     endpoint: sanitizeCredentialBearingUri(
       existing.type === "elasticsearch" ? existingElasticEndpoint : endpoint,
@@ -505,31 +502,30 @@ export class ConnectionFormPanel {
     if (existing) {
       existing = structuredClone(existing);
       let storedSecrets: StoredConnectionSecrets = {};
-      let secretsRead = true;
-      let revision: string | undefined;
-      if (existing.id && usesStoredSecrets(existing)) {
-        try {
-          const raw = await readConnectionSecret(context.secrets, existing.id);
-          assertConnectionSecretBinding(existing, raw);
-          storedSecrets = parseStoredConnectionSecrets(raw);
-          revision = readConnectionCredentialRevision(raw);
-        } catch {
-          secretsRead = false;
-        }
+      let state: ConnectionEditState | undefined;
+      try {
+        const raw =
+          existing.id && usesStoredCredentials(existing)
+            ? await readConnectionSecret(context.secrets, existing.id)
+            : undefined;
+        ({ state, storedSecrets } = inspectConnectionEditState(existing, raw));
+      } catch {
+        // Save must reopen the form if the original credentials could not be read.
       }
 
       precondition = {
         kind: "edit",
         id: existing.id,
-        state: secretsRead
-          ? connectionEditState(existing, storedSecrets, revision)
-          : undefined,
+        state,
       };
       existingForForm = {
         ...sanitizeExistingForForm(
           omitAmbiguousCredentialBearingUris(existing),
           storedSecrets,
+          state?.mismatchedSecret !== undefined,
         ),
+        credentialBindingMismatch:
+          state?.mismatchedSecret !== undefined || undefined,
         useSecretStorage: existing.useSecretStorage ?? true,
         hasAmbiguousStoredUri:
           getAmbiguousCredentialBearingUriFields(existing).length > 0 ||
@@ -541,7 +537,10 @@ export class ConnectionFormPanel {
       ConnectionFormPanel.viewType,
       title,
       vscode.ViewColumn.One,
-      createPanelWebviewOptions(CONNECTION_FORM_RETENTION_MODE),
+      createPanelWebviewOptions(CONNECTION_FORM_RETENTION_MODE, {
+        extensionUri: context.extensionUri,
+        ...CONNECTION_FORM_RESOURCES,
+      }),
     );
 
     const instance = new ConnectionFormPanel(
@@ -610,6 +609,7 @@ export class ConnectionFormPanel {
     payload: ConnectionFormSubmission,
     storedExisting: ConnectionConfig | undefined,
     storedSecrets: StoredConnectionSecrets,
+    bindingMismatch = false,
   ): ConnectionConfig {
     if (
       storedExisting &&
@@ -626,7 +626,8 @@ export class ConnectionFormPanel {
     const safeExisting =
       storedExisting && omitAmbiguousCredentialBearingUris(storedExisting);
     const existingForForm =
-      safeExisting && sanitizeExistingForForm(safeExisting, storedSecrets);
+      safeExisting &&
+      sanitizeExistingForForm(safeExisting, storedSecrets, bindingMismatch);
     const draftTarget =
       existingForForm &&
       formCredentialTarget({
@@ -647,6 +648,7 @@ export class ConnectionFormPanel {
           : {}),
       });
     const mayInherit =
+      !bindingMismatch &&
       storedExisting !== undefined &&
       getAmbiguousCredentialBearingUriFields(storedExisting).length === 0 &&
       sameConnectionTofuPin(storedExisting, payload) &&
@@ -658,6 +660,85 @@ export class ConnectionFormPanel {
     const isRedisUriSubmission =
       payload.type === "redis" &&
       trimOptionalUriValue(payload.connectionUri) !== undefined;
+    if (
+      !mayInherit &&
+      existingForForm &&
+      existingForForm.type === payload.type
+    ) {
+      const missing = [
+        payload.type === "mongodb" &&
+          resolveMongoConnectionMode(payload) === "uri" &&
+          (payload.keepMongoUriCredentials === true ||
+            (bindingMismatch && payload.keepMongoUriCredentials !== false)) &&
+          existingForForm.hasStoredMongoUriCredentials &&
+          !extractCredentialBearingUriSecret(payload.connectionUri) &&
+          "credentials in the MongoDB URI",
+        isRedisUriSubmission &&
+          (payload.keepConnectionUriCredentials === true ||
+            (bindingMismatch &&
+              payload.keepConnectionUriCredentials !== false)) &&
+          existingForForm.hasStoredConnectionUriCredentials &&
+          !extractCredentialBearingUriSecret(payload.connectionUri) &&
+          "credentials in the Redis URI",
+        payload.type === "elasticsearch" &&
+          payload.endpoint &&
+          (payload.keepConnectionUriCredentials === true ||
+            (bindingMismatch &&
+              payload.keepConnectionUriCredentials !== false)) &&
+          existingForForm.hasStoredConnectionUriCredentials &&
+          !extractCredentialBearingUriSecret(payload.endpoint) &&
+          "credentials in the Elasticsearch endpoint",
+        !isRedisUriSubmission &&
+          connectionTypeUsesPassword(payload) &&
+          (payload.type !== "mongodb" ||
+            (resolveMongoConnectionMode(payload) === "fields" &&
+              resolveMongoConnectionMode(existingForForm) === "fields" &&
+              payload.mongoAuthMethod !== "none")) &&
+          existingForForm.hasStoredSecret &&
+          !payload.clearPassword &&
+          !trimOptionalSecretValue(payload.password) &&
+          "password",
+        payload.type === "elasticsearch" &&
+          !payload.username &&
+          !trimOptionalSecretValue(payload.password) &&
+          existingForForm.hasStoredApiKey &&
+          !payload.clearApiKey &&
+          !trimOptionalSecretValue(payload.apiKey) &&
+          "API key",
+        payload.ssh?.authMethod === "password" &&
+          existingForForm.hasStoredSshPassword &&
+          !trimOptionalSecretValue(payload.ssh.password) &&
+          "SSH password",
+        payload.ssh?.authMethod === "privateKey" &&
+          existingForForm.hasStoredSshPrivateKey &&
+          !trimOptionalSecretValue(payload.ssh.privateKey) &&
+          "SSH private key",
+        payload.ssh?.authMethod === "privateKey" &&
+          existingForForm.hasStoredSshPassphrase &&
+          !payload.clearSshPassphrase &&
+          !trimOptionalSecretValue(payload.ssh.passphrase) &&
+          "SSH passphrase",
+        payload.tls?.mode === "mutualTls" &&
+          existingForForm.hasStoredTlsKeyPassphrase &&
+          !payload.clearTlsKeyPassphrase &&
+          !trimOptionalSecretValue(payload.tls.keyPassphrase) &&
+          "TLS client key passphrase",
+        payload.type === "dynamodb" &&
+          payload.awsCredentialMode === "static" &&
+          existingForForm.hasStoredAwsCredentials &&
+          !payload.clearAwsCredentials &&
+          (!trimOptionalSecretValue(payload.awsAccessKeyId) ||
+            !trimOptionalSecretValue(payload.awsSecretAccessKey)) &&
+          "AWS access key and secret key",
+      ].filter(Boolean);
+      if (missing.length > 0) {
+        throw new Error(
+          bindingMismatch
+            ? `Saved credentials do not match this connection's target. Re-enter or explicitly remove: ${missing.join(", ")}.`
+            : `Saved credentials will not be reused for the new target. Re-enter: ${missing.join(", ")}.`,
+        );
+      }
+    }
     const password =
       isRedisUriSubmission || !connectionTypeUsesPassword(payload)
         ? undefined
@@ -952,16 +1033,16 @@ export class ConnectionFormPanel {
         try {
           const existing = this.getStoredConnection(payload.id);
           let storedSecrets: StoredConnectionSecrets = {};
-          let revision: string | undefined;
+          let state: ConnectionEditState | undefined;
           try {
-            if (existing && usesStoredSecrets(existing)) {
-              const raw = await readConnectionSecret(
-                this.context.secrets,
-                payload.id,
-              );
-              assertConnectionSecretBinding(existing, raw);
-              storedSecrets = parseStoredConnectionSecrets(raw);
-              revision = readConnectionCredentialRevision(raw);
+            if (existing) {
+              const raw = usesStoredCredentials(existing)
+                ? await readConnectionSecret(this.context.secrets, payload.id)
+                : undefined;
+              ({ state, storedSecrets } = inspectConnectionEditState(
+                existing,
+                raw,
+              ));
             }
           } catch (error) {
             if (this.disposed) return;
@@ -976,13 +1057,10 @@ export class ConnectionFormPanel {
           }
           if (this.disposed) return;
           if (
-            existing &&
+            state &&
             this.savePrecondition.kind === "edit" &&
             this.savePrecondition.state &&
-            !connectionEditStatesMatch(
-              this.savePrecondition.state,
-              connectionEditState(existing, storedSecrets, revision),
-            )
+            !connectionEditStatesMatch(this.savePrecondition.state, state)
           ) {
             this.panel.webview.postMessage({
               type: "saveResult",
@@ -998,6 +1076,7 @@ export class ConnectionFormPanel {
             payload,
             existing,
             storedSecrets,
+            state?.mismatchedSecret !== undefined,
           );
           if (
             hasUnresolvedAmbiguousStoredUri(
@@ -1168,12 +1247,11 @@ export class ConnectionFormPanel {
         try {
           const initial = this.getStoredConnection(payload.id);
           const serialized =
-            initial && usesStoredSecrets(initial)
+            initial && usesStoredCredentials(initial)
               ? await readConnectionSecret(this.context.secrets, payload.id)
               : undefined;
           if (signal.aborted) break;
           const current = this.getStoredConnection(payload.id);
-          const storedSecrets = parseStoredConnectionSecrets(serialized);
           let raw: ConnectionConfig;
           if (this.savePrecondition.kind === "edit") {
             const expected = this.savePrecondition.state;
@@ -1182,28 +1260,27 @@ export class ConnectionFormPanel {
                 "Could not verify the saved connection. Reopen Edit Connection before testing.",
               );
             }
-            if (usesStoredSecrets(initial)) {
-              assertConnectionSecretBinding(initial, serialized);
-            }
-            if (usesStoredSecrets(current)) {
-              assertConnectionSecretBinding(current, serialized);
-            }
-            const revision = readConnectionCredentialRevision(serialized);
+            const { state, storedSecrets } = inspectConnectionEditState(
+              current,
+              serialized,
+            );
             if (
               !connectionEditStatesMatch(
                 expected,
-                connectionEditState(initial, storedSecrets, revision),
+                inspectConnectionEditState(initial, serialized).state,
               ) ||
-              !connectionEditStatesMatch(
-                expected,
-                connectionEditState(current, storedSecrets, revision),
-              )
+              !connectionEditStatesMatch(expected, state)
             ) {
               throw new Error(
                 "This connection changed since the editor was opened. Reopen Edit Connection before testing.",
               );
             }
-            raw = this.resolveSubmittedConfig(payload, current, storedSecrets);
+            raw = this.resolveSubmittedConfig(
+              payload,
+              current,
+              storedSecrets,
+              state.mismatchedSecret !== undefined,
+            );
           } else {
             raw = this.resolveSubmittedConfig(payload, undefined, {});
           }
@@ -1353,7 +1430,7 @@ export class ConnectionFormPanel {
         ...(canOfferMcpAccess ? {} : { mcpAccessUnavailable: true }),
         panelRetentionMode: CONNECTION_FORM_RETENTION_MODE,
       },
-      includeMediaRoot: true,
+      ...CONNECTION_FORM_RESOURCES,
     });
   }
 }

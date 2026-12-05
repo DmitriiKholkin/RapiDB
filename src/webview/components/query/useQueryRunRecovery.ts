@@ -14,9 +14,16 @@ import { readWebviewState, updateWebviewState } from "../../utils/vscodeState";
 const STATUS_POLL_MS = 2_000;
 const STATUS_TIMEOUT_MS = 10_000;
 
+export interface RunTargetSnapshot {
+  name: string;
+  label: string;
+  database?: string;
+}
+
 interface RunMarker {
   run: QueryRunIdentity;
   phase: "pending" | "unknown";
+  target?: RunTargetSnapshot;
 }
 
 function readMarker(panelId: string): RunMarker | null {
@@ -24,7 +31,23 @@ function readMarker(panelId: string): RunMarker | null {
   if (!isRecord(saved)) return null;
   const run = parseQueryRunIdentity(saved.run);
   if (run?.panelId !== panelId) return null;
-  return { run, phase: saved.phase === "pending" ? "pending" : "unknown" };
+  const target = saved.target;
+  return {
+    run,
+    phase: saved.phase === "pending" ? "pending" : "unknown",
+    ...(isRecord(target) &&
+    typeof target.name === "string" &&
+    typeof target.label === "string" &&
+    (target.database === undefined || typeof target.database === "string")
+      ? {
+          target: {
+            name: target.name,
+            label: target.label,
+            database: target.database,
+          },
+        }
+      : {}),
+  };
 }
 
 function writeMarker(marker: RunMarker | null): void {
@@ -70,27 +93,30 @@ export function useQueryRunRecovery(panelId: string) {
     [applyMarker, markUnknown],
   );
 
-  const prepareRun = useCallback((run: QueryRunIdentity): boolean => {
-    if (markerRef.current) return false;
-    const next: RunMarker = { run, phase: "pending" };
-    try {
-      // Persist before executeQuery is posted. Never send if this fails.
-      if (!parseQueryRunIdentity(run))
-        throw new Error("Invalid query identity");
-      writeMarker(next);
-    } catch {
-      useQueryStore
-        .getState()
-        .setError(
-          "Could not save the query run state. The query was not sent.",
-        );
-      return false;
-    }
-    setNotice(null);
-    markerRef.current = next;
-    setMarker(next);
-    return true;
-  }, []);
+  const prepareRun = useCallback(
+    (run: QueryRunIdentity, target: RunTargetSnapshot): boolean => {
+      if (markerRef.current) return false;
+      const next: RunMarker = { run, phase: "pending", target };
+      try {
+        // Persist before executeQuery is posted. Never send if this fails.
+        if (!parseQueryRunIdentity(run))
+          throw new Error("Invalid query identity");
+        writeMarker(next);
+      } catch {
+        useQueryStore
+          .getState()
+          .setError(
+            "Could not save the query run state. The query was not sent.",
+          );
+        return false;
+      }
+      setNotice(null);
+      markerRef.current = next;
+      setMarker(next);
+      return true;
+    },
+    [],
+  );
 
   const acknowledgeUnknown = useCallback(() => {
     if (markerRef.current?.phase === "unknown") applyMarker(null);

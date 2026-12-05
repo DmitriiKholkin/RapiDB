@@ -615,7 +615,9 @@ export function useTableDataController({
       const nextSort =
         requestedSortRef.current &&
         nextColumns.some(
-          (column) => column.name === requestedSortRef.current?.column,
+          (column) =>
+            column.name === requestedSortRef.current?.column &&
+            !column.sortUnsupportedReason,
         )
           ? requestedSortRef.current
           : null;
@@ -706,6 +708,12 @@ export function useTableDataController({
       if (queuedMetadataRef.current || connectionInvalidatedRef.current) {
         if (options?.conflictRefresh) return;
         deferredReadRef.current = true;
+        if (
+          connectionInvalidatedRef.current &&
+          (options?.refreshMetadata || options?.refreshData)
+        ) {
+          postMessage("ready");
+        }
         return;
       }
 
@@ -812,7 +820,10 @@ export function useTableDataController({
 
         pendingReadOnlyTableRef.current = nextReadOnlyTable;
 
-        const connectionRefresh = intent === "connectionRefresh";
+        // Refresh may ask the host to initialize again after the host has
+        // already cleared its invalidation flag.
+        const connectionRefresh =
+          intent === "connectionRefresh" || connectionInvalidatedRef.current;
         if (connectionRefresh) connectionInvalidatedRef.current = false;
         if (
           (intent === "metadataRefresh" || connectionRefresh) &&
@@ -892,7 +903,9 @@ export function useTableDataController({
         const nextSort =
           restoredView?.sort &&
           nextColumns.some(
-            (column) => column.name === restoredView.sort?.column,
+            (column) =>
+              column.name === restoredView.sort?.column &&
+              !column.sortUnsupportedReason,
           )
             ? restoredView.sort
             : null;

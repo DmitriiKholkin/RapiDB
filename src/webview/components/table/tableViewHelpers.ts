@@ -475,6 +475,13 @@ export function getInitialPageSize(defaultPageSize?: number): number {
     : PAGE_SIZES[0];
 }
 
+export function tableMutationProgressLabel(
+  awaitingConfirmation: boolean,
+  runningLabel: string,
+): string {
+  return awaitingConfirmation ? "Waiting for confirmation…" : runningLabel;
+}
+
 export function tableButtonStyle(
   variant: "primary" | "ghost" | "danger" | "warning" = "ghost",
   disabled = false,
@@ -528,6 +535,7 @@ export function buildColumnHeaderTitle(column: ColumnMeta): string {
       ? (formatPrimaryKeyRoleLabel(column.primaryKeyRole) ?? "Primary key")
       : undefined,
     column.isForeignKey ? "Foreign key" : undefined,
+    column.sortUnsupportedReason,
   ]
     .filter((value): value is string => Boolean(value))
     .join("\n");

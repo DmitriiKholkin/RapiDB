@@ -697,8 +697,15 @@ describe("RedisDriver — oversized values", () => {
         { column: "value", operator: "like", value: "val" },
       ]),
     ).toEqual(["big:string"]);
+    // Contains ignores case and surrounding spaces as well.
     expect(
       await keys([{ column: "type", operator: "like", value: "LIST" }]),
+    ).toEqual(["big:list"]);
+    expect(
+      await keys([{ column: "type", operator: "like", value: " Ri " }]),
+    ).toEqual(["big:string"]);
+    expect(
+      await keys([{ column: "type", operator: "like", value: "zset" }]),
     ).toEqual([]);
   });
 

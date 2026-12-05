@@ -1,4 +1,4 @@
-import { Binary } from "mongodb";
+import { Binary, MongoServerError } from "mongodb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
@@ -130,12 +130,43 @@ describe("MONGO-1 follow-up: ISODate forms", () => {
 });
 
 describe("MONGO-3 follow-up: cancellation during a statement after a write", () => {
+  it("retains a rejected server reply that arrives after Stop", async () => {
+    const { driver, insertOne } = harness();
+    const controller = new AbortController();
+    insertOne.mockResolvedValueOnce({
+      acknowledged: true,
+      insertedId: "first",
+    });
+    insertOne.mockImplementationOnce(async () => {
+      controller.abort();
+      throw new MongoServerError({ code: 11000, errmsg: "duplicate key" });
+    });
+    const result = await driver.query(
+      "db.a.insertOne({_id: 'first'}); db.a.insertOne({_id: 'first'})",
+      undefined,
+      { signal: controller.signal },
+    );
+    expect(result).toMatchObject({
+      error: expect.stringContaining(
+        "failed: duplicate key. Earlier statements completed. Nothing of statement 2 took effect.",
+      ),
+      serverReportedError: true,
+      writeReport: {
+        status: "partial",
+        statements: [
+          { statement: 1, status: "applied" },
+          { statement: 2, status: "failed" },
+        ],
+      },
+    });
+  });
+
   it("reports the cancelled statement's outcome as unknown", async () => {
     const { driver, insertOne, deleteMany } = harness();
     const controller = new AbortController();
     deleteMany.mockImplementationOnce(async () => {
       controller.abort();
-      throw new Error("operation was interrupted");
+      throw controller.signal.reason;
     });
     const result = await driver.query(
       "db.a.insertOne({x: 1}); db.b.deleteMany({}); db.c.insertOne({y: 2})",
@@ -145,7 +176,7 @@ describe("MONGO-3 follow-up: cancellation during a statement after a write", () 
     expect(insertOne).toHaveBeenCalledTimes(1);
     expect(deleteMany).toHaveBeenCalledTimes(1);
     expect(result.error).toBe(
-      "MongoDB statement 2 of 3 was cancelled. Earlier statements completed; the outcome of statement 2 is unknown; later statements were not run.",
+      "MongoDB statement 2 of 3 was cancelled. Earlier statements completed. The outcome of statement 2 is unknown. Later statements were not run.",
     );
     expect(result.rowCount).toBe(1);
   });

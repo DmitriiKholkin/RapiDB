@@ -73,6 +73,30 @@ describe("Oracle write interrupted after a confirmed commit", () => {
     expect(result.writeReport?.summary).toMatch(/closing COMMIT/);
   });
 
+  it.each([
+    false,
+    true,
+  ])("reports a lost closing COMMIT reply in the editor (earlier commit: %s)", async (commit) => {
+    const { driver } = oracleInterruptedHarness({
+      commitError: oracleEndOfFile,
+    });
+    const result = await driver.query(
+      `INSERT INTO t VALUES (1);\n${commit ? "COMMIT;\n" : ""}INSERT INTO t VALUES (2)`,
+    );
+    expect(result).toMatchObject({
+      error: expect.stringContaining("ORA-03113"),
+      closingCommitFailed: true,
+      writeReport: { status: commit ? "partial" : "unknown" },
+    });
+    expect(result.failedStatement).toBeUndefined();
+    expect(result.serverReportedError).toBeUndefined();
+    expect(result.writeReport?.summary).toContain(
+      "The outcome of that COMMIT is unknown.",
+    );
+    if (commit)
+      expect(result.writeReport?.summary).toContain("those changes stay");
+  });
+
   it("reports partial when the interrupted statement is cancelled", async () => {
     const { driver, waitForHang } = oracleInterruptedHarness({
       hang: /^UPDATE/,

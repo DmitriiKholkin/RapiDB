@@ -167,7 +167,11 @@ const vscodeMock = vi.hoisted(() => {
 
 vi.mock("vscode", async () => {
   const { MockEventEmitter } = await import("../support/mockVscode");
-  return { ...vscodeMock.module, EventEmitter: MockEventEmitter };
+  return {
+    ...(await import("../support/mockVscode")).mockVscodeUriModule,
+    ...vscodeMock.module,
+    EventEmitter: MockEventEmitter,
+  };
 });
 
 vi.mock("../../src/extension/utils/exportService", () => ({

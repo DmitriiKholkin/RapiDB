@@ -45,6 +45,7 @@ export interface ConnectionFormExistingState extends SanitizedConnectionConfig {
   hasStoredSshPassphrase?: boolean;
   hasStoredTlsKeyPassphrase?: boolean;
   hasAmbiguousStoredUri?: boolean;
+  credentialBindingMismatch?: boolean;
 }
 
 export interface ConnectionFormSubmission extends SanitizedConnectionConfig {
@@ -358,6 +359,10 @@ export function parseConnectionFormExistingState(
     ...readStoredSecretFlags(input),
     hasStoredAwsKeyPair: readOptionalBoolean(input, "hasStoredAwsKeyPair"),
     hasAmbiguousStoredUri: readOptionalBoolean(input, "hasAmbiguousStoredUri"),
+    credentialBindingMismatch: readOptionalBoolean(
+      input,
+      "credentialBindingMismatch",
+    ),
   };
 }
 

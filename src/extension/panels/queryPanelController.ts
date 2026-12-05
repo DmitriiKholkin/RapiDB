@@ -5,6 +5,7 @@ import {
   type SortingFn,
 } from "@tanstack/react-table";
 import * as vscode from "vscode";
+import type { ConnectionType } from "../../shared/connectionTypes";
 import { compareExactNumericValues } from "../../shared/exactNumericComparison";
 import {
   type QueryDatabaseScope,
@@ -35,13 +36,19 @@ import {
 import type { ConnectionManager } from "../connectionManager";
 import type { SchemaObjectEntry } from "../connectionManagerModels";
 import { connectionSessionKey } from "../connectionManagerStore";
-import { isServerReportedQueryError } from "../dbDrivers/queryErrorOutcome";
+import { ElasticsearchDriver } from "../dbDrivers/elasticsearch";
+import {
+  isQueryNotSent,
+  isServerReportedQueryError,
+} from "../dbDrivers/queryErrorOutcome";
+import { isSqliteInterrupt } from "../dbDrivers/sqliteQueryError";
 import {
   colKey,
   type QueryColumnMeta,
   type QueryJsonExportOverrides,
   type QueryResult,
 } from "../dbDrivers/types";
+import { getConfiguredDefaultDatabaseName } from "../schema/schemaHelpers";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
@@ -68,6 +75,90 @@ import {
 const SUPERSEDED_QUERY_REJECTED_MESSAGE =
   "[RapiDB] Cannot execute query while a previous query is still running for this connection.";
 const SUPERSEDED_QUERY_CANCEL_TIMEOUT_MS = 1_500;
+const CANCELLED_READ_MESSAGE =
+  "[RapiDB] Query cancelled. It only read data, so it changed nothing.";
+const SQLITE_MEMORY_LOST_MESSAGE =
+  "The SQLite in-memory database was lost when the execution process stopped.";
+const STOPPED_OPERATION =
+  /^\[RapiDB\] (?:SQLite )?operation cancelled \([^)]*\)/i;
+const UNKNOWN_STOP_OUTCOME =
+  "The operation outcome may be unknown; cancellation does not confirm rollback.";
+
+function stoppedReadMessage(
+  message: string,
+  serverReported: boolean,
+  sqliteMemoryLost: boolean,
+  cancellationError = false,
+): Pick<QueryResult, "error" | "cancelledRead"> {
+  const cancelled =
+    !serverReported &&
+    (cancellationError ||
+      /^(?:\[RapiDB\] (?:SQLite )?operation cancelled \(|\[RapiDB\] Query cancelled\.?$|Disconnects client\.?$|Redis query was cancelled by disconnect\.$)/i.test(
+        message.trim(),
+      ));
+  if (!cancelled)
+    return {
+      error: sqliteMemoryLost
+        ? `${message} ${SQLITE_MEMORY_LOST_MESSAGE}`
+        : message,
+    };
+  return {
+    error: sqliteMemoryLost
+      ? `[RapiDB] Query cancelled. ${SQLITE_MEMORY_LOST_MESSAGE}`
+      : CANCELLED_READ_MESSAGE,
+    cancelledRead: true,
+  };
+}
+
+function stoppedQueryMessage(message: string): string {
+  if (STOPPED_OPERATION.test(message)) {
+    const description = message.replace(
+      /^(\[RapiDB\] (?:SQLite )?operation cancelled \([^)]*\)) /i,
+      "$1. ",
+    );
+    if (description.includes("(OUTCOME_UNKNOWN)")) return description;
+    return `${description} ${UNKNOWN_STOP_OUTCOME}`;
+  }
+  if (/^\[RapiDB\] Query cancelled\.?$/i.test(message))
+    return `[RapiDB] Query cancelled. ${UNKNOWN_STOP_OUTCOME}`;
+  const detail = /[.!?]$/.test(message) ? message : `${message}.`;
+  return `[RapiDB] Query failed after a cancellation request. ${detail} ${UNKNOWN_STOP_OUTCOME}`;
+}
+
+// Engines whose reads, as the read-only rules accept them, cannot change data:
+// SQLite has no SQL-defined functions, SQL Server functions cannot write,
+// and the NoSQL rules allow only read commands. A PostgreSQL, MySQL or
+// Oracle SELECT can call a user function that writes.
+const READS_CANNOT_WRITE: ReadonlySet<ConnectionType> = new Set([
+  "sqlite",
+  "mssql",
+  "mongodb",
+  "redis",
+  "elasticsearch",
+  "dynamodb",
+]);
+
+/** Whether a cancelled query only read data, so its outcome is known. */
+export function cancelledQueryOnlyReads(
+  connectionManager: ConnectionManager,
+  connectionId: string,
+  queryText: string,
+): boolean {
+  const type = connectionManager.getConnection(connectionId)?.type;
+  if (type === undefined || !READS_CANNOT_WRITE.has(type)) return false;
+  try {
+    return (
+      getQueryExecutionBlockReason(connectionManager, connectionId, queryText, {
+        forceReadOnly: true,
+      }) === undefined &&
+      (type !== "elasticsearch" ||
+        !ElasticsearchDriver.describeQueryRequests(queryText)
+          .changesSearchContext)
+    );
+  } catch {
+    return false;
+  }
+}
 const QUERY_TARGET_CHANGED_MESSAGE =
   "[RapiDB] The query target changed or could not be verified. Review and confirm the target before running again.";
 const QUERY_TARGET_CHANGE_PENDING_MESSAGE =
@@ -117,6 +208,14 @@ interface QueryPanelView {
   syncTitle(): void;
 }
 
+// Engines whose drivers stop a query when its signal aborts (they have no
+// cancelCurrentOperation).
+const SIGNAL_CANCELLED_QUERY_TYPES: ReadonlySet<string> = new Set([
+  "mongodb",
+  "elasticsearch",
+  "dynamodb",
+]);
+
 interface ActiveQueryExecution extends QueryExecutionCancellationHandle {
   secretContext?: unknown;
   targetSessionKey?: string;
@@ -127,6 +226,8 @@ interface ActiveQueryExecution extends QueryExecutionCancellationHandle {
   tracked?: TrackedQueryRun;
   completion?: Promise<void>;
   finish?: () => void;
+  /** Passed to the query; Stop aborts it where the driver has no cancel hook. */
+  signal?: AbortSignal;
 }
 
 interface QueryResultIdentity extends QueryOperationIdentity {
@@ -350,6 +451,9 @@ export class QueryPanelController {
           await this.handleAddBookmark(parsed.payload);
         }
         break;
+      case "checkBookmark":
+        if (parsed.payload) this.handleCheckBookmark(parsed.payload);
+        break;
     }
   }
 
@@ -357,6 +461,10 @@ export class QueryPanelController {
     this.pushConnections();
     this.view.syncTitle();
     void this.pushSchema();
+  }
+
+  handleBookmarksChanged(): void {
+    this.view.postMessage({ type: "bookmarksChanged", payload: {} });
   }
 
   async handleSchemaLoaded(connectionId: string): Promise<void> {
@@ -822,30 +930,50 @@ export class QueryPanelController {
       cappedQueryText,
     );
     let queryStarted = false;
+    const sqliteMemoryLost = () =>
+      executionConnection?.type === "sqlite" &&
+      (!executionConnection.filePath ||
+        executionConnection.filePath === ":memory:") &&
+      driver.isConnected?.() === false;
 
     try {
       queryStarted = true;
       if (tracked) tracked.status = "running";
       const result = await driver.query(cappedQueryText, undefined, {
         requestToken,
+        retainScriptFailure: true,
+        ...(execution.signal ? { signal: execution.signal } : {}),
         ...(this.pinnedTarget ? { database: this.pinnedTarget.database } : {}),
         ...(driverBounded ? { hardCap: hardCapProbeLimit } : {}),
+        ...(executionConnection?.type === "sqlite"
+          ? { retainRolledBackResults: true }
+          : {}),
         ...(executionConnection?.readOnly === true ? { readOnly: true } : {}),
       });
       const activeExecution = this.activeQueryExecutions.get(connectionId);
       if (activeExecution?.requestToken === requestToken) {
         await activeExecution.cancellationPending;
       }
+      const cancelledRead =
+        result.error !== undefined &&
+        execution.cancelRequested &&
+        (result.cancelledRead === true ||
+          cancelledQueryOnlyReads(
+            this.connectionManager,
+            connectionId,
+            queryText,
+          ));
       // Even if the view superseded this run, a driver response without an
       // error is enough to record completion, without retaining its rows. An
       // error the database itself reported on a live session (a typo, a
       // constraint violation after earlier statements) is also a known,
-      // finished outcome; transport, timeout and cancellation stay unknown.
+      // finished outcome, as is a cancelled read that could not write.
       if (tracked)
         tracked.status =
           result.error === undefined ||
+          cancelledRead ||
           (result.serverReportedError === true &&
-            !activeExecution?.cancelRequested &&
+            !execution.cancelRequested &&
             driver.isConnected?.() !== false)
             ? "completed"
             : "unknown";
@@ -882,7 +1010,6 @@ export class QueryPanelController {
       });
       const webviewResult = { ...formattedResult };
       delete webviewResult.serverReportedError;
-      delete webviewResult.batchRolledBack;
       delete webviewResult.exportRows;
       delete webviewResult.serializeJsonExportRow;
       delete webviewResult.jsonExportCellOverrides;
@@ -898,6 +1025,20 @@ export class QueryPanelController {
         webviewResult.columns = [];
         webviewResult.columnMeta = [];
         webviewResult.rows = [];
+      }
+      if (
+        cancelledRead &&
+        !result.cancelledRead &&
+        webviewResult.error !== undefined
+      ) {
+        Object.assign(
+          webviewResult,
+          stoppedReadMessage(
+            webviewResult.error,
+            result.serverReportedError === true,
+            sqliteMemoryLost(),
+          ),
+        );
       }
       this.postQueryResult(
         {
@@ -923,6 +1064,23 @@ export class QueryPanelController {
       if (!this.isCurrentQueryRequest(requestToken)) return;
       if (rejectIfTargetChanged()) return;
       const normalized = normalizeUnknownError(error, secretContext);
+      if (isQueryNotSent(error)) {
+        if (tracked) tracked.status = "not-run";
+        const cancelledInQueue =
+          connectionType === "sqlite" &&
+          (error as { reason?: unknown }).reason === "cancelled";
+        this.postQueryError(
+          cancelledInQueue
+            ? "[RapiDB] Query cancelled. It was not sent to the database."
+            : normalized.message,
+          requestToken,
+          resultIdentity,
+          connectionType === "pg",
+          false,
+          cancelledInQueue ? true : undefined,
+        );
+        return;
+      }
       if (
         activeExecution?.requestToken === requestToken &&
         activeExecution.cancelRequested
@@ -932,9 +1090,37 @@ export class QueryPanelController {
           /^disconnects client\.?$/i.test(
             normalizeUnknownError(error, connection).message.trim(),
           );
+        // Even if Stop raced a database error, a read's outcome is known.
+        if (
+          cancelledQueryOnlyReads(
+            this.connectionManager,
+            connectionId,
+            queryText,
+          )
+        ) {
+          const stopped = stoppedReadMessage(
+            normalized.message,
+            isServerReportedQueryError(error),
+            sqliteMemoryLost(),
+            error instanceof Error &&
+              (error.name === "AbortError" ||
+                error.name === "RequestAbortedError" ||
+                (error as { code?: unknown }).code === "ECANCEL" ||
+                (connectionType === "sqlite" && isSqliteInterrupt(error))),
+          );
+          this.postQueryError(
+            stopped.error ?? normalized.message,
+            requestToken,
+            resultIdentity,
+            connectionType === "pg",
+            true,
+            stopped.cancelledRead,
+          );
+          return;
+        }
         const cancellationMessage = isRedisClientDisconnect
-          ? "[RapiDB] Query cancellation was requested. The Redis query client was disconnected to stop the active request. The operation outcome may be unknown; cancellation does not confirm rollback."
-          : `[RapiDB] Query failed after a cancellation request. ${normalized.message} The operation outcome may be unknown; cancellation does not confirm rollback.`;
+          ? `[RapiDB] Query cancellation was requested. The Redis query client was disconnected to stop the active request. ${UNKNOWN_STOP_OUTCOME}`
+          : stoppedQueryMessage(normalized.message);
         this.postQueryError(
           cancellationMessage,
           requestToken,
@@ -997,8 +1183,16 @@ export class QueryPanelController {
     secretContext?: unknown,
     targetSessionKey?: string,
   ): ActiveQueryExecution {
-    const supportsCancellation =
-      typeof driver.cancelCurrentOperation === "function";
+    const cancelHook = typeof driver.cancelCurrentOperation === "function";
+    // These drivers have no cancel hook: their query stops when its signal
+    // aborts, and Stop aborts it.
+    const connectionType =
+      this.connectionManager.getConnection(connectionId)?.type;
+    const bySignal =
+      !cancelHook &&
+      connectionType !== undefined &&
+      SIGNAL_CANCELLED_QUERY_TYPES.has(connectionType);
+    const abort = new AbortController();
     let finish!: () => void;
     const completion = new Promise<void>((resolve) => {
       finish = resolve;
@@ -1014,11 +1208,14 @@ export class QueryPanelController {
       queryStarted: true,
       completion,
       finish,
-      supportsCancellation,
+      supportsCancellation: cancelHook || bySignal,
+      ...(bySignal ? { signal: abort.signal } : {}),
       cancel: async (context: OperationCancellationContext) => {
-        if (!supportsCancellation) {
+        if (bySignal) {
+          abort.abort(new Error("[RapiDB] Query cancelled."));
           return;
         }
+        if (!cancelHook) return;
 
         await driver.cancelCurrentOperation?.({
           ...context,
@@ -1239,8 +1436,14 @@ export class QueryPanelController {
   }
 
   private pushConnections(): void {
-    const connections = this.connectionManager
-      .getConnections()
+    const savedConnections = this.connectionManager.getConnections();
+    // A pinned editor sees only its own connection, but names can collide
+    // with connections outside that list.
+    const nameCounts = new Map<string, number>();
+    for (const { name } of savedConnections) {
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    const connections = savedConnections
       .filter(
         (connection) =>
           !this.pinnedTarget ||
@@ -1251,6 +1454,10 @@ export class QueryPanelController {
         id: connection.id,
         name: connection.name,
         type: connection.type,
+        database: getConfiguredDefaultDatabaseName(connection) || undefined,
+        ...((nameCounts.get(connection.name) ?? 0) > 1
+          ? { duplicateName: true }
+          : {}),
         ...(this.targetBinding
           ? {
               targetSessionKey: currentQueryTargetSessionKey(
@@ -1397,6 +1604,7 @@ export class QueryPanelController {
     identity?: QueryResultIdentity,
     limitPostgres = false,
     reportedByServer = false,
+    cancelledRead?: true,
   ): void {
     if (
       requestToken !== undefined &&
@@ -1413,6 +1621,7 @@ export class QueryPanelController {
         rowCount: 0,
         executionTimeMs: 0,
         error,
+        ...(cancelledRead ? { cancelledRead } : {}),
       },
       identity,
       status === "completed" || (status === "running" && reportedByServer)
@@ -1729,6 +1938,32 @@ export class QueryPanelController {
         });
       }
     }
+  }
+
+  private handleCheckBookmark({
+    queryText,
+    connectionId,
+    targetSessionKey,
+    requestId,
+  }: QueryBookmarkPayload): void {
+    if (!connectionId || !requestId || this.rejectsTarget(connectionId)) return;
+    const target = queryDatabaseTarget(this.databaseScope);
+    const bookmarked = this.connectionManager
+      .getBookmarks(connectionId)
+      .some(
+        (bookmark) =>
+          bookmark.sql === queryText.trim() &&
+          bookmark.postgresDatabase ===
+            (target?.type === "pg" ? target.database : undefined) &&
+          bookmark.mssqlDatabase ===
+            (target?.type === "mssql" ? target.database : undefined) &&
+          (bookmark.targetSessionKey === undefined ||
+            bookmark.targetSessionKey === targetSessionKey),
+      );
+    this.view.postMessage({
+      type: "bookmarkChecked",
+      payload: { requestId, bookmarked },
+    });
   }
 
   private async handleAddBookmark({

@@ -54,6 +54,7 @@ it.each([
   );
   fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
   expect(onChange).toHaveBeenCalledTimes(1);
+  expect(input.getAttribute("wrap")).toBe("off");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(onChange).toHaveBeenLastCalledWith(
     { operator: "eq", value },
@@ -665,6 +666,7 @@ async function initializeCommittedTableData(overrides?: {
   primaryKeyColumns?: string[];
   dataRows?: readonly Record<string, unknown>[];
   rowUpdateBlockReasons?: Array<string | null>;
+  noSqlDeleteBackend?: "dynamodb" | "redis" | "mongodb";
   mongoIdTypes?: Array<"objectId" | "string" | null | undefined> | null;
   mongoRowMutationBlockReason?: string;
   rowValueTypes?: Array<Record<string, MongoValueTypeHint>>;
@@ -686,6 +688,7 @@ async function initializeCommittedTableData(overrides?: {
   dispatchIncomingMessage("tableInit", {
     columns: columnDefs,
     primaryKeyColumns,
+    noSqlDeleteBackend: overrides?.noSqlDeleteBackend,
   });
 
   await waitFor(() => {
@@ -801,6 +804,90 @@ afterEach(() => {
 });
 
 describe("TableView", () => {
+  it("requests a new initialization when Refresh follows connection invalidation", async () => {
+    await initializeCommittedTableData();
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {}),
+    );
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(postedMessagesOfType("ready")).toHaveLength(1);
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "initialize",
+      }),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Add Row" })
+        .disabled,
+    ).toBe(false);
+    expect(screen.queryByText(/Waiting for metadata/)).toBeNull();
+  });
+
+  it("keeps unsortable columns from changing the active sort", async () => {
+    const blocked = {
+      ...columns[1],
+      sortUnsupportedReason: "This column cannot be sorted (Oracle CLOB).",
+    };
+    await initializeCommittedTableData({ columnDefs: [columns[0], blocked] });
+    const header = screen.getByRole("columnheader", { name: "name" });
+    clearPostedMessages();
+    fireEvent.click(header);
+    expect(header.title).toContain(blocked.sortUnsupportedReason);
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+  });
+
+  it("clears a row-access refusal after Refresh commits a new page", async () => {
+    const explanation = "This row cannot be edited.";
+    await initializeCommittedTableData({
+      dataRows: rows.map((row) => ({ ...row })),
+      rowUpdateBlockReasons: [explanation, null],
+    });
+    const cell = getBodyCell("name");
+    fireEvent.mouseDown(cell, { button: 0 });
+    fireEvent.mouseUp(cell);
+    fireEvent.paste(window);
+    await act(async () =>
+      dispatchIncomingMessage("clipboardText", {
+        ...(getLastPostedMessage()?.payload as object),
+        text: "Updated",
+      }),
+    );
+    expect(screen.getByText(`Row 1: ${explanation}`)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    expect(screen.queryByText(`Row 1: ${explanation}`)).toBeNull();
+  });
+
+  it.each([
+    null,
+    undefined,
+  ])("stages an empty text string with Enter on %s", async (name) => {
+    const user = userEvent.setup();
+    await initializeCommittedTableData({
+      dataRows: [name === undefined ? { id: 1 } : { id: 1, name }],
+    });
+    await user.dblClick(getBodyCell("name"));
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeTruthy();
+    expect(getBodyCell("name").textContent).not.toMatch(/NULL|MISSING/);
+  });
+
   it("stages explicit NULL for a missing persisted field through the cell editor", async () => {
     const user = userEvent.setup();
     const optionalColumn: ColumnTypeMeta = {
@@ -821,7 +908,13 @@ describe("TableView", () => {
     expect(screen.getByRole("button", { name: "Apply Changes" })).toBeTruthy();
     expect(postedMessagesOfType("applyChanges")).toEqual([]);
 
+    const row = screen.getByRole<HTMLInputElement>("checkbox", {
+      name: "Select row 1",
+    });
+    await user.click(row);
+    expect(row.checked).toBe(true);
     await user.click(screen.getByRole("button", { name: "Revert All" }));
+    expect(row.checked).toBe(false);
     expect(getBodyCell("optional").textContent).toBe("MISSING");
     expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
     expect(postedMessagesOfType("applyChanges")).toEqual([]);
@@ -2367,14 +2460,14 @@ describe("TableView", () => {
     ).toBe(true);
     expect(
       screen
-        .getByRole("button", { name: "Delete (1)" })
+        .getByRole("button", { name: "Delete (0)" })
         .hasAttribute("disabled"),
     ).toBe(true);
     expect(
       screen.getByText(/first refresh may precede a late write/),
     ).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Add Row" }));
-    await user.click(screen.getByRole("button", { name: "Delete (1)" }));
+    await user.click(screen.getByRole("button", { name: "Delete (0)" }));
     fireEvent.doubleClick(getBodyCell("name"));
     expect(screen.queryByLabelText("Cell data")).toBeNull();
     expect(screen.queryByText(/^DEFAULT$/)).toBeNull();
@@ -3946,6 +4039,13 @@ describe("TableView", () => {
     );
     expect(screen.queryByRole("button", { name: "Deleting…" })).toBeNull();
     expect(screen.getByText(/Reduced table mode/)).toBeTruthy();
+    // Add Row stays, but an insert whose values must be read back to check
+    // them is refused without a key: the banner says so up front.
+    expect(
+      screen.getByText(
+        /New rows are refused when a value must be read back to check what was stored\./,
+      ),
+    ).toBeTruthy();
     if (!success) expect(screen.getByText("Late delete error")).toBeTruthy();
   });
 
@@ -5057,6 +5157,35 @@ describe("TableView", () => {
     ).toHaveLength(1);
   });
 
+  it("clears a host-confirmed delete refusal after a successful refresh", async () => {
+    const user = userEvent.setup();
+    await initializeCommittedTableData();
+    await user.click(screen.getByLabelText("Select row 1"));
+    await user.click(screen.getByRole("button", { name: "Delete (1)" }));
+    const error = "The observed row changed; nothing was deleted.";
+    await act(async () =>
+      dispatchIncomingMessage("deleteResult", {
+        success: false,
+        affectedRows: 0,
+        changesPossible: false,
+        outcomeUnknown: false,
+        rowOutcomes: [],
+        error,
+      }),
+    );
+    expect(screen.getByText(error)).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    expect(screen.queryByText(error)).toBeNull();
+  });
+
   it.each([
     false,
     true,
@@ -5759,7 +5888,7 @@ describe("TableView", () => {
         totalCount: 1,
       });
     });
-    expect(screen.getByText("1 rows total")).toBeTruthy();
+    expect(screen.getByText("1 row total")).toBeTruthy();
     expect(screen.getByText("Page 1 of 1")).toBeTruthy();
     expect(
       (screen.getByRole("button", { name: "Next →" }) as HTMLButtonElement)
@@ -6088,6 +6217,49 @@ describe("TableView", () => {
     expect(lastFetchPayload().filters).toEqual([
       { column: "name", operator: "in", value: "100, 2100" },
     ]);
+  });
+
+  it("keeps a Redis key filter editable when switching a comma list to Equals", async () => {
+    const user = userEvent.setup();
+    const key = {
+      ...columns[1],
+      name: "key",
+      filterOperators: [
+        "like",
+        "in",
+        "eq",
+      ] satisfies ColumnTypeMeta["filterOperators"],
+    };
+    await initializeCommittedTableData({
+      columnDefs: [key],
+      primaryKeyColumns: ["key"],
+    });
+    const value = "hk:str:plain,hk:bin";
+    const pick = async (name: RegExp) => {
+      await user.click(
+        screen.getByRole("button", { name: "key filter operator" }),
+      );
+      await user.click(screen.getByRole("menuitemradio", { name }));
+    };
+    await pick(/In list/);
+    fireEvent.change(screen.getByLabelText("key filter value"), {
+      target: { value },
+    });
+    await pick(/Equals/);
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+      }),
+    );
+    const input =
+      screen.getByLabelText<HTMLTextAreaElement>("key filter value");
+    expect(input.value).toBe(value);
+    expect(document.activeElement).toBe(input);
+    await user.clear(input);
+    await user.type(input, "hk:bin");
+    expect(input.value).toBe("hk:bin");
   });
 
   it("keeps a restored Contains filter on a text column that now offers Equals", async () => {
@@ -7358,6 +7530,9 @@ describe("TableView", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog")).toBeTruthy();
     });
+    // Nothing is applied until the preview is confirmed.
+    expect(screen.getByText("Waiting for confirmation…")).toBeTruthy();
+    expect(screen.queryByText("Applying…")).toBeNull();
 
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
 
@@ -8846,6 +9021,9 @@ describe("TableView", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog")).toBeTruthy();
     });
+    // Nothing is deleted until the preview is confirmed.
+    expect(screen.getByText("Waiting for confirmation…")).toBeTruthy();
+    expect(screen.queryByText("Deleting…")).toBeNull();
 
     const dialog = screen.getByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -10036,6 +10214,46 @@ it.each([
 });
 
 it.each([
+  "number",
+  "number set",
+] as const)("names the 38-digit limit before staging an invalid DynamoDB %s", async (nativeType) => {
+  const user = userEvent.setup();
+  const isSet = nativeType === "number set";
+  const invalid = "123456789012345678901234567890123456789";
+  await initializeCommittedTableData({
+    columnDefs: [
+      columns[0],
+      {
+        ...columns[1],
+        name: "value",
+        type: nativeType,
+        nativeType,
+        category: isSet ? "array" : "decimal",
+      },
+    ],
+    noSqlDeleteBackend: "dynamodb",
+    dataRows: [{ id: 1, value: isSet ? "<<1, 2>>" : "2" }],
+  });
+  await user.dblClick(getBodyCell("value"));
+  const editor = screen.getByLabelText(isSet ? "Cell data" : "Cell value");
+  fireEvent.change(editor, {
+    target: { value: isSet ? `<<${invalid}, 2>>` : invalid },
+  });
+  if (isSet) {
+    expect(
+      within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>(
+        "button",
+        { name: "Apply" },
+      ).disabled,
+    ).toBe(true);
+  } else {
+    fireEvent.keyDown(editor, { key: "Enter" });
+  }
+  expect(screen.getByText(/38 significant digits/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+});
+
+it.each([
   [
     "map",
     "json",
@@ -10141,7 +10359,14 @@ it.each([
 ])("keeps an untouched MISSING field absent on %s, while explicit NULL remains editable", async (action) => {
   const user = userEvent.setup();
   await initializeCommittedTableData({
-    columnDefs: [columns[0], { ...columns[1], name: "optional" }],
+    columnDefs: [
+      columns[0],
+      {
+        ...columns[1],
+        name: "optional",
+        ...(action === "Enter" ? { category: "decimal" } : {}),
+      },
+    ],
     dataRows: [{ id: 1 }],
   });
   await user.dblClick(getBodyCell("optional"));

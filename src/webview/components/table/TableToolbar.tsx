@@ -5,12 +5,15 @@ import {
   MAX_DRAFT_ROWS,
   TOOLBAR_H,
   tableButtonStyle,
+  tableMutationProgressLabel,
 } from "./tableViewHelpers";
 
 interface TableToolbarProps {
   canSelectAndDeleteRows: boolean;
   committedFilters: FilterExpression[];
   deleting: boolean;
+  /** A change preview is open: nothing runs until the user confirms it. */
+  awaitingConfirmation?: boolean;
   executionTimeMs?: number;
   mutationBusy: boolean;
   schemaBlocked?: boolean;
@@ -29,6 +32,7 @@ export function TableToolbar({
   canSelectAndDeleteRows,
   committedFilters,
   deleting,
+  awaitingConfirmation = false,
   executionTimeMs,
   mutationBusy,
   schemaBlocked = false,
@@ -82,7 +86,9 @@ export function TableToolbar({
               onClick={onDeleteSelected}
             >
               <Icon name="trash" size={13} style={{ marginRight: 4 }} />
-              {deleting ? "Deleting…" : `Delete (${selectedCount})`}
+              {deleting
+                ? tableMutationProgressLabel(awaitingConfirmation, "Deleting…")
+                : `Delete (${selectedCount})`}
             </button>
           )}
         </>
@@ -112,9 +118,9 @@ export function TableToolbar({
         )}
         {totalCountIsLowerBound
           ? totalCount > 0
-            ? `At least ${totalCount.toLocaleString()} rows`
+            ? `At least ${totalCount.toLocaleString()} ${totalCount === 1 ? "row" : "rows"}`
             : "Total unavailable"
-          : `${totalCount.toLocaleString()} rows total`}
+          : `${totalCount.toLocaleString()} ${totalCount === 1 ? "row" : "rows"} total`}
       </span>
     </div>
   );

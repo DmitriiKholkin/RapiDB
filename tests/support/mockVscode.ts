@@ -127,6 +127,26 @@ export interface MockUri {
   toString(): string;
 }
 
+// vscode.Uri as the extension uses it: panels build their resource roots
+// with Uri.joinPath.
+export const mockVscodeUriModule = {
+  Uri: {
+    from: ({ scheme, path }: { scheme: string; path: string }): MockUri => ({
+      scheme,
+      path,
+      toString: () => `${scheme}:${path}`,
+    }),
+    joinPath: (
+      base: { scheme?: string; path?: string } | undefined,
+      ...segments: string[]
+    ): MockUri => {
+      const scheme = base?.scheme ?? "file";
+      const path = [base?.path ?? "", ...segments].join("/");
+      return { scheme, path, toString: () => `${scheme}:${path}` };
+    },
+  },
+};
+
 interface MockTextDocumentContentProvider {
   provideTextDocumentContent(uri: MockUri): string | Promise<string>;
 }
@@ -440,19 +460,7 @@ export function createMockVscodeModule(): {
           state.registerTextDocumentContentProvider,
         openTextDocument: state.openTextDocument,
       },
-      Uri: {
-        from: ({
-          scheme,
-          path,
-        }: {
-          scheme: string;
-          path: string;
-        }): MockUri => ({
-          scheme,
-          path,
-          toString: () => `${scheme}:${path}`,
-        }),
-      },
+      ...mockVscodeUriModule,
       lm: undefined,
       ThemeIcon: class ThemeIcon {
         constructor(

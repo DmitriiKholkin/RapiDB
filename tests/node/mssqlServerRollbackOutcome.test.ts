@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
+import mssql from "mssql";
 import { describe, expect, it, vi } from "vitest";
 import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
@@ -31,7 +32,7 @@ const { RequestTokenHandler } = createRequire(import.meta.url)(
       procName: string;
       serverName: string;
     }): void;
-    onDone(token: { more: boolean; sqlError: boolean }): void;
+    onDone(token: { curCmd?: number; more: boolean; sqlError: boolean }): void;
   };
 };
 
@@ -124,6 +125,80 @@ function harness() {
 
 describe("MSSQL server rollback outcome", () => {
   it.each([
+    [true, "SQL Server rolled back the open transaction at the error."],
+    [
+      false,
+      "The transaction the batch left open was rolled back when RapiDB reset the session.",
+    ],
+  ])("reports an autocommitted TRUNCATE when rollback at the error is %s", async (rolledBack, rollbackNote) => {
+    const driver = new MSSQLDriver({ id: "editor", name: "QA", type: "mssql" });
+    const connection = Object.assign(new EventEmitter(), {
+      config: { options: {} },
+      inTransaction: false,
+      transactionDescriptors: [Buffer.alloc(8)],
+      reset(callback: () => void) {
+        this.inTransaction = false;
+        callback();
+      },
+      createTokenStreamParser(
+        _message: unknown,
+        handler: InstanceType<typeof RequestTokenHandler>,
+      ) {
+        handler.onDone({ curCmd: 0xffff, more: true, sqlError: false });
+        this.inTransaction = true;
+        handler.onDone({ curCmd: 0xd4, more: true, sqlError: false });
+        if (rolledBack) handler.onRollbackTransaction({});
+        handler.onErrorMessage({
+          message: "PRIMARY KEY constraint violated",
+          number: 2627,
+          state: 1,
+          class: 14,
+          lineNumber: 1,
+          procName: "",
+          serverName: "test-server",
+        });
+        handler.onDone({ curCmd: 0xc3, more: false, sqlError: true });
+      },
+      execSqlBatch(request: NativeRequest): void {
+        try {
+          connection.createTokenStreamParser(
+            [],
+            new RequestTokenHandler(connection, request),
+          );
+          request.callback(request.error);
+        } catch (error) {
+          connection.emit("error", error);
+        }
+      },
+    });
+    const pool = {
+      config: { requestTimeout: 5000 },
+      connected: true,
+      acquire: (
+        _request: unknown,
+        callback: (error: null, physical: typeof connection) => void,
+      ) => callback(null, connection),
+      release: vi.fn(),
+      request: () => new mssql.Request(pool as never),
+    };
+    Object.assign(driver, { pool });
+    await expect(
+      driver.query(
+        "TRUNCATE TABLE t; BEGIN TRAN; INSERT INTO other_table VALUES (1);",
+        undefined,
+        { hardCap: 100 },
+      ),
+    ).resolves.toMatchObject({
+      error: expect.stringContaining("PRIMARY KEY constraint violated"),
+      writeReport: {
+        summary: expect.stringContaining(
+          `Changes outside a rolled-back transaction may already be committed. ${rollbackNote}`,
+        ),
+      },
+    });
+  });
+
+  it.each([
     "update",
     "insert",
     "apply-insert",
@@ -170,7 +245,7 @@ describe("MSSQL server rollback outcome", () => {
       success: false,
       changesPossible: true,
       outcomeUnknown: true,
-      error: expect.stringContaining("The transaction ended in the trigger"),
+      error: expect.stringContaining("A trigger ended the transaction."),
     });
     expect(result).not.toHaveProperty("insertApplied", true);
     expect((result as { error: string }).error).not.toContain(

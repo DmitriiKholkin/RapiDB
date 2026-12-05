@@ -248,9 +248,9 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
     );
     expectCounts(result, { rowCount: 0 });
     expect(screen.getByText(/^0 rows returned/)).toBeTruthy();
-    expect(
-      screen.getByLabelText("DynamoDB response metadata").textContent,
-    ).toContain('"Count": 4');
+    expect(screen.getByLabelText("Response metadata").textContent).toContain(
+      '"Count": 4',
+    );
     expect(screen.getByText(/Use LastEvaluatedKey/)).toBeTruthy();
     expect(screen.queryByText(/affected/i)).toBeNull();
   });
@@ -312,9 +312,9 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
     expect(screen.getByRole("status").textContent).toContain(
       `did not process ${unprocessed.length}`,
     );
-    expect(
-      screen.getByLabelText("DynamoDB response metadata").textContent,
-    ).toContain('"UnprocessedItems"');
+    expect(screen.getByLabelText("Response metadata").textContent).toContain(
+      '"UnprocessedItems"',
+    );
     expect(screen.queryByText(/rows? affected/)).toBeNull();
     expect(screen.queryByText("Query executed successfully")).toBeNull();
   });
@@ -342,9 +342,9 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
     const alert = screen.getByRole("alert").textContent;
     expect(alert).toContain("2 of 4 batch requests returned a response");
     expect(alert).toContain("did not process 1 write request");
-    expect(
-      screen.getByLabelText("DynamoDB response metadata").textContent,
-    ).toContain('"UnprocessedItems"');
+    expect(screen.getByLabelText("Response metadata").textContent).toContain(
+      '"UnprocessedItems"',
+    );
     expect(screen.queryByText("Query executed successfully")).toBeNull();
   });
 

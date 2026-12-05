@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createPanelWebviewOptions } from "../../src/extension/panels/panelRetentionPolicy";
 import { createWebviewShell } from "../../src/extension/panels/webviewShell";
 
 const vscodeMock = vi.hoisted(() => ({
@@ -59,5 +60,40 @@ describe("webview CSP", () => {
     expect(tableHtml).toContain(
       `<script nonce="${nonce}" src="vscode-webview-resource:/asset">`,
     );
+  });
+});
+
+// VS Code re-renders a webview's current HTML when its content options
+// change. A panel created with other options than the shell then sets had its
+// empty initial HTML rendered first, and VS Code logged "created a webview
+// without a content security policy" for each such panel.
+describe("webview content options", () => {
+  it.each([
+    false,
+    true,
+  ])("creates panels with the options the shell sets (media root: %s)", (includeMediaRoot) => {
+    const context = { extensionUri: { path: "/ext" } } as never;
+    const webview = {
+      cspSource: "vscode-webview-resource:",
+      asWebviewUri: vi.fn(() => "vscode-webview-resource:/asset"),
+      options: undefined as unknown,
+    };
+    const created = createPanelWebviewOptions("retain", {
+      extensionUri: { path: "/ext" } as never,
+      includeMediaRoot,
+    });
+    createWebviewShell({
+      context,
+      webview: webview as never,
+      title: "Options test",
+      initialState: { view: "table" } as never,
+      includeMediaRoot,
+    });
+    const { retainContextWhenHidden, ...contentOptions } = created;
+    expect(retainContextWhenHidden).toBe(true);
+    expect(contentOptions.localResourceRoots).toHaveLength(
+      includeMediaRoot ? 2 : 1,
+    );
+    expect(webview.options).toEqual(contentOptions);
   });
 });

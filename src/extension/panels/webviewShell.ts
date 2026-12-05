@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import type { WebviewInitialState } from "../../shared/webviewContracts";
+import { webviewContentOptions } from "./webviewContentOptions";
 
 interface WebviewShellOptions {
   context: vscode.ExtensionContext;
@@ -70,18 +71,11 @@ function configureWebviewResources({
   includeMediaRoot = false,
   extraLocalResourceRoots = [],
 }: WebviewResourceOptions): void {
-  const localResourceRoots = [
-    vscode.Uri.joinPath(context.extensionUri, "dist"),
-    ...(includeMediaRoot
-      ? [vscode.Uri.joinPath(context.extensionUri, "media")]
-      : []),
-    ...extraLocalResourceRoots,
-  ];
-
-  webview.options = {
-    enableScripts: true,
-    localResourceRoots,
-  };
+  webview.options = webviewContentOptions({
+    extensionUri: context.extensionUri,
+    includeMediaRoot,
+    extraLocalResourceRoots,
+  });
 }
 
 export function createWebviewShell({

@@ -11,6 +11,8 @@ import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   markQueryNoEffect,
   OpenTransactionRolledBackError,
+  reportedQueryErrorOf,
+  withReportedQueryError,
 } from "./queryOutcomeMarks";
 import { markRequestRefusal } from "./requestRefusal";
 import { splitSqlFilterList } from "./sqlFilterPrelude";
@@ -19,6 +21,7 @@ import {
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
+import { isSqliteInterrupt } from "./sqliteQueryError";
 import { openSQLiteDatabase, type SQLiteDatabase } from "./sqliteRuntime";
 import type { SQLiteWorkerConfig } from "./sqliteWorkerProtocol";
 import {
@@ -1663,19 +1666,69 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       );
     if (transactional) db.exec("SAVEPOINT rapidb_query_deadline");
     this.scriptEarlierWork = "none";
+    const reportSavepointRollback =
+      transactional && operationContext?.retainRolledBackResults === true;
+    let failedScript: QueryResult | undefined;
     try {
-      const result = await this.executeQuery(sql, params, operationContext);
+      const result = await this.executeQuery(
+        sql,
+        statements,
+        params,
+        operationContext,
+        reportSavepointRollback,
+      );
       if (result.writeReport) {
         // The reported commits cannot be undone; do not leave unfinished
         // work from a later explicit transaction in the worker.
         if (db.inTransaction) db.exec("ROLLBACK");
         return result;
       }
+      if (
+        !transactional &&
+        operationContext?.retainRolledBackResults === true &&
+        result.error !== undefined
+      ) {
+        if (db.inTransaction) {
+          db.exec("ROLLBACK");
+          result.error = `${result.error} SQLite rolled back the open transaction.`;
+          if (this.scriptEarlierWork === "none") result.batchRolledBack = true;
+        }
+        return result;
+      }
       if (transactional) {
         if (deadlineExceeded()) {
           throw new Error("SQLite query deadline exceeded before completion.");
         }
-        db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
+        if (reportSavepointRollback && result.error !== undefined) {
+          failedScript = result;
+          throw reportedQueryErrorOf(result) ?? new Error(result.error);
+        }
+        try {
+          db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
+        } catch (error) {
+          if (
+            reportSavepointRollback &&
+            error instanceof Error &&
+            error.name === "SqliteError" &&
+            !isSqliteInterrupt(error)
+          ) {
+            failedScript = withReportedQueryError<QueryResult>(
+              {
+                ...result,
+                error: error.message,
+                serverReportedError: true,
+                closingReleaseFailed: true,
+                affectedRows: undefined,
+                rowCount:
+                  result.resultSets?.length || result.columns.length
+                    ? result.rowCount
+                    : 0,
+              },
+              error,
+            );
+          }
+          throw error;
+        }
       }
       if (db.inTransaction) {
         // Rolled back below; what came before it is known to the script.
@@ -1697,26 +1750,31 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         } catch (rollbackError) {
           throw new SQLiteRollbackFailure(error, rollbackError);
         }
-        if (transactional) {
+        if (transactional && !failedScript) {
           if (error instanceof TransactionVerificationError) throw error;
-          throw new MutationNotExecutedError(
-            error instanceof Error ? error.message : String(error),
-            error,
-          );
+          const message =
+            error instanceof Error ? error.message : String(error);
+          throw new MutationNotExecutedError(message, error);
         }
         // The script's own transaction ended with the error, and was rolled
         // back with what it held; nothing before it committed.
         if (
+          !transactional &&
           this.scriptEarlierWork === "none" &&
           error instanceof Error &&
           error.name === "SqliteError" &&
-          !/interrupt/i.test(error.message)
+          !isSqliteInterrupt(error)
         ) {
           markQueryNoEffect(
             error,
             "SQLite rolled back the script's open transaction, and nothing before it in the script committed.",
           );
         }
+      }
+      if (failedScript) {
+        failedScript.batchRolledBack = true;
+        failedScript.error = `${failedScript.error} SQLite rolled back the whole script: none of its statements were kept.`;
+        return failedScript;
       }
       throw error;
     }
@@ -1726,15 +1784,16 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   private scriptEarlierWork: "none" | "some" | "possible" = "none";
   private async executeQuery(
     sql: string,
-    params?: unknown[],
-    operationContext?: QueryExecutionOptions,
+    stmts: string[],
+    params: unknown[] | undefined,
+    operationContext: QueryExecutionOptions | undefined,
+    reportSavepointRollback: boolean,
   ): Promise<QueryResult> {
     const hardCap = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
     if (params && params.length > 0) {
       return this._executeSingle(sql, params, start, hardCap);
     }
-    const stmts = splitSQLiteScript(sql);
     if (stmts.length === 0) {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
     }
@@ -1745,8 +1804,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       stmts,
       start,
       hardCap,
-      operationContext?.ownSession,
+      operationContext?.ownSession ||
+        (operationContext?.retainRolledBackResults === true &&
+          !reportSavepointRollback),
       operationContext?.readOnly === true,
+      operationContext?.retainRolledBackResults === true,
     );
   }
   private _executeSingle(
@@ -1832,6 +1894,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     reportWriteProgress?: boolean,
     // A read: a failing statement ends it with the result sets before it.
     readOnly?: boolean,
+    retainScriptFailure?: boolean,
   ): QueryResult {
     const resultSets: DriverQueryResultSet[] = [];
     let retainedRows = 0;
@@ -1986,10 +2049,16 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             ? sqliteFailedStatementKept(stmt, error, reachesOtherWork)
             : undefined;
         if (
-          !(committedWork || possibleWork || failureKeptChanges || readOnly) ||
+          !(
+            committedWork ||
+            possibleWork ||
+            failureKeptChanges ||
+            readOnly ||
+            retainScriptFailure
+          ) ||
           !(error instanceof Error) ||
           error.name !== "SqliteError" ||
-          /interrupt/i.test(error.message)
+          isSqliteInterrupt(error)
         )
           throw error;
         scriptFailure = error;
@@ -2117,67 +2186,71 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
 
     const firstResultSet = resultSets[0];
-    return {
-      columns: firstResultSet?.columns ?? [],
-      columnMeta: firstResultSet?.columnMeta ?? [],
-      rows: firstResultSet?.rows ?? [],
-      ...(firstResultSet?.jsonExportCellOverrides
-        ? { jsonExportCellOverrides: firstResultSet.jsonExportCellOverrides }
-        : {}),
-      rowCount:
-        resultSets.length > 0
-          ? resultSets.reduce(
-              (total, resultSet) => total + resultSet.rowCount,
-              0,
-            )
-          : totalAffected,
-      executionTimeMs: Date.now() - start,
-      ...(resultSets.length > 0 ? { resultSets } : {}),
-      ...(resultSets.some((resultSet) => resultSet.truncated)
-        ? { truncated: true }
-        : {}),
-      ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
-      // A write reports the rows its DML counted, also beside result sets,
-      // and 0 where every DML statement counted none.
-      ...((resultSets.length === 0 || reportWriteProgress) &&
-      (totalAffected > 0 || (dmlCounted && !dmlUncounted))
-        ? { affectedRows: totalAffected }
-        : {}),
-      ...(scriptFailure
-        ? {
-            error: scriptFailure.message,
-            serverReportedError: true,
-            affectedRows: undefined,
-            failedStatement: {
-              number: completedStatements + 1,
-              of: stmts.length,
-            },
-          }
-        : {}),
-      // A read that stopped part-way did no work to report.
-      ...(scriptFailure && (committedWork || possibleWork || failureKeptChanges)
-        ? {
-            writeReport: {
-              status:
-                committedWork || failureKeptChanges === "yes"
-                  ? ("partial" as const)
-                  : ("unknown" as const),
-              summary: `SQLite stopped after ${completedStatements} of ${stmts.length} statements completed.${committedWork ? " Earlier work was committed." : ""}${
-                possibleWork
-                  ? " An earlier statement may have changed the database in a way RapiDB cannot confirm: a PRAGMA that sets a persistent value (user_version, application_id, journal_mode and the like), DDL whose schema change could not be read, or a REINDEX or ANALYZE, which can rewrite indexes or statistics as they were."
-                  : ""
-              }${
-                failureKeptChanges === "yes"
-                  ? ` Statement ${completedStatements + 1} kept the changes it made before the error (as INSERT OR FAIL does), outside a transaction.`
-                  : failureKeptChanges === "unknown"
-                    ? ` Statement ${completedStatements + 1} made changes before its error, outside a transaction. SQLite keeps them where the conflict resolution is FAIL (an ON CONFLICT FAIL constraint, RAISE(FAIL)) and undoes them where it is ABORT (the default, and always for an UPSERT's DO UPDATE) or ROLLBACK; the error does not show which applied.`
+    return withReportedQueryError(
+      {
+        columns: firstResultSet?.columns ?? [],
+        columnMeta: firstResultSet?.columnMeta ?? [],
+        rows: firstResultSet?.rows ?? [],
+        ...(firstResultSet?.jsonExportCellOverrides
+          ? { jsonExportCellOverrides: firstResultSet.jsonExportCellOverrides }
+          : {}),
+        rowCount:
+          resultSets.length > 0
+            ? resultSets.reduce(
+                (total, resultSet) => total + resultSet.rowCount,
+                0,
+              )
+            : totalAffected,
+        executionTimeMs: Date.now() - start,
+        ...(resultSets.length > 0 ? { resultSets } : {}),
+        ...(resultSets.some((resultSet) => resultSet.truncated)
+          ? { truncated: true }
+          : {}),
+        ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+        // A write reports the rows its DML counted, also beside result sets,
+        // and 0 where every DML statement counted none.
+        ...((resultSets.length === 0 || reportWriteProgress) &&
+        (totalAffected > 0 || (dmlCounted && !dmlUncounted))
+          ? { affectedRows: totalAffected }
+          : {}),
+        ...(scriptFailure
+          ? {
+              error: scriptFailure.message,
+              serverReportedError: true,
+              affectedRows: undefined,
+              failedStatement: {
+                number: completedStatements + 1,
+                of: stmts.length,
+              },
+            }
+          : {}),
+        // A read that stopped part-way did no work to report.
+        ...(scriptFailure &&
+        (committedWork || possibleWork || failureKeptChanges)
+          ? {
+              writeReport: {
+                status:
+                  committedWork || failureKeptChanges === "yes"
+                    ? ("partial" as const)
+                    : ("unknown" as const),
+                summary: `SQLite stopped after ${completedStatements} of ${stmts.length} statements completed.${committedWork ? " Earlier work was committed." : ""}${
+                  possibleWork
+                    ? " An earlier statement may have changed the database in a way RapiDB cannot confirm: a PRAGMA that sets a persistent value (user_version, application_id, journal_mode and the like), DDL whose schema change could not be read, or a REINDEX or ANALYZE, which can rewrite indexes or statistics as they were."
                     : ""
-              }`,
-              counts: { completedStatements },
-            },
-          }
-        : {}),
-    };
+                }${
+                  failureKeptChanges === "yes"
+                    ? ` Statement ${completedStatements + 1} kept the changes it made before the error (as INSERT OR FAIL does), outside a transaction.`
+                    : failureKeptChanges === "unknown"
+                      ? ` Statement ${completedStatements + 1} made changes before its error, outside a transaction. SQLite keeps them where the conflict resolution is FAIL (an ON CONFLICT FAIL constraint, RAISE(FAIL)) and undoes them where it is ABORT (the default, and always for an UPSERT's DO UPDATE) or ROLLBACK; the error does not show which applied.`
+                      : ""
+                }`,
+                counts: { completedStatements },
+              },
+            }
+          : {}),
+      },
+      scriptFailure,
+    );
   }
   override getCapabilities() {
     return { ...super.getCapabilities(), boundedQueryResults: true };

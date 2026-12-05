@@ -415,6 +415,7 @@ export function TableView({
         canSelectAndDeleteRows={canSelectAndDeleteRows}
         committedFilters={data.committedFilters}
         deleting={mutation.deleting}
+        awaitingConfirmation={mutation.mutationPreview !== null}
         executionTimeMs={data.executionTimeMs}
         mutationBusy={mutationBusy}
         schemaBlocked={
@@ -472,6 +473,7 @@ export function TableView({
         }
         reconciliationPending={mutation.reconciliationRequired}
         applying={mutation.applying}
+        awaitingConfirmation={mutation.mutationPreview !== null}
         loading={data.loading}
         insertValueCount={insertValueCount}
         mutErr={mutation.mutErr}
@@ -494,7 +496,9 @@ export function TableView({
             ? mutation.acknowledgeDeleteRecovery
             : undefined
         }
-        onRevertChanges={mutation.revertChanges}
+        onRevertChanges={() => {
+          if (mutation.revertChanges()) setSelected(new Set());
+        }}
         onDiscardUnresolved={
           mutation.applyConflictRefreshRequired
             ? undefined

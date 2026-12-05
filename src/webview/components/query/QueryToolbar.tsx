@@ -5,6 +5,7 @@ import { Icon } from "../Icon";
 import {
   buildQueryGhostButtonStyle,
   buildQueryPrimaryButtonStyle,
+  queryConnectionName,
   querySelectStyle,
   queryToolbarStyle,
 } from "./queryViewHelpers";
@@ -66,10 +67,11 @@ export function QueryToolbar({
   const bookmarkDisabled = bookmarked || bookmarking || runDisabled;
   const clearDisabled = noConnection || queryRunning;
   const formatDisabled = noConnection || !canFormat || queryRunning;
+  const pinnedConnection = connections[0];
   const pinnedTarget =
     pinnedDatabase === undefined
       ? undefined
-      : `${connections[0]?.name ?? connectionId} / ${JSON.stringify(pinnedDatabase)}${pinnedTargetUnavailable ? " (connection unavailable)" : ""}`;
+      : `${pinnedConnection ? queryConnectionName(pinnedConnection) : connectionId} / ${JSON.stringify(pinnedDatabase)}${pinnedTargetUnavailable ? " (connection unavailable)" : ""}`;
   return (
     <div style={queryToolbarStyle}>
       {pinnedTarget !== undefined ? (
@@ -107,7 +109,7 @@ export function QueryToolbar({
               )}
               {connections.map((connection) => (
                 <option key={connection.id} value={connection.id}>
-                  {connection.name} ({connection.type})
+                  {queryConnectionName(connection)} ({connection.type})
                 </option>
               ))}
             </>

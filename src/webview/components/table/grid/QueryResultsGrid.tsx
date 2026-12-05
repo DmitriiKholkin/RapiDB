@@ -28,6 +28,7 @@ import {
   type Column as SizingColumn,
 } from "../../../utils/columnSizing";
 import { isEditableElement } from "../../../utils/editableElement";
+import { QUERY_RESULTS_MIN_HEIGHT } from "../../../utils/layout";
 import { postMessage } from "../../../utils/messaging";
 import { formatScalarValueForDisplay } from "../../../utils/valueFormatting";
 import { Icon } from "../../Icon";
@@ -376,7 +377,14 @@ export function QueryResultsGrid({
   return (
     <div
       ref={containerRef}
-      style={{ flex: 1, overflow: "hidden", position: "relative" }}
+      // Keep the header and a few rows visible: banners and response
+      // metadata above the grid shrink first in a short results panel.
+      style={{
+        flex: 1,
+        minHeight: QUERY_RESULTS_MIN_HEIGHT,
+        overflow: "hidden",
+        position: "relative",
+      }}
     >
       <div
         ref={scrollRef}

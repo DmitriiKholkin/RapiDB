@@ -42,6 +42,8 @@ function setup(attempt: Promise<void>, connects = true) {
     connectionManager,
     refresh,
     run: () => connect({ connectionId: "conn-1" }),
+    disconnect: () =>
+      commands.get(RAPIDB_COMMANDS.disconnect)?.({ connectionId: "conn-1" }),
   };
 }
 
@@ -83,8 +85,17 @@ describe("rapidb.connect while a connect attempt is in flight", () => {
     await test.run();
 
     expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
-      '[RapiDB] Cannot connect to "Primary": connection refused',
+      '[RapiDB] The last attempt to connect to "Primary" failed: connection refused',
       "Edit Connection",
+    );
+  });
+
+  it("passes explicit intent from the Disconnect command", async () => {
+    const test = setup(Promise.resolve());
+    await test.disconnect();
+    expect(test.connectionManager.disconnectFrom).toHaveBeenCalledWith(
+      "conn-1",
+      "explicit",
     );
   });
 

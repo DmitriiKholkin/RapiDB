@@ -17,6 +17,32 @@ const DUPLICATE = Object.assign(
   { code: "ER_DUP_ENTRY", errno: 1062, sqlState: "23000" },
 );
 
+it("remembers a MySQL editor rollback across a successful SELECT before a rejected write", async () => {
+  const insert = "INSERT INTO t (id) VALUES (2)";
+  const duplicate = "INSERT INTO t (id) VALUES (1)";
+  const driver = harness(
+    {
+      BEGIN: { inTransaction: true },
+      [insert]: { inTransaction: true, rows: 1 },
+    },
+    { failing: { [duplicate]: DUPLICATE } },
+  );
+  const result = await driver.query(
+    `BEGIN; ${insert}; ROLLBACK; SELECT 1; ${duplicate}`,
+    undefined,
+    { hardCap: 101, retainScriptFailure: true },
+  );
+  expect(result).toMatchObject({
+    failedStatement: { number: 5, of: 5 },
+    error: expect.stringContaining(
+      "The script's ROLLBACK undid its earlier changes.",
+    ),
+    writeReport: {
+      summary: "The rollback covers only the statements before it.",
+    },
+  });
+});
+
 function harness(
   replies: Record<string, Reply>,
   options: { sqlMode?: string; failing?: Record<string, Error> } = {},

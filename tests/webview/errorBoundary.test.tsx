@@ -112,6 +112,7 @@ describe("webview crash recovery", () => {
           panelId: "panel",
           targetSessionKey: null,
         },
+        target: { name: "conn", label: "conn" },
       },
     });
     expect(vscode.setState).toHaveBeenLastCalledWith(persisted);

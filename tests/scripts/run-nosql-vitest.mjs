@@ -20,6 +20,7 @@ const runs = [
       "tests/node/exactKeyLookupLive.test.ts",
       "tests/node/emptyExactFiltersLive.test.ts",
       "tests/node/redisQuicklistReadLive.test.ts",
+      "tests/node/mongodbInsertRejectedLive.test.ts",
     ],
   },
   {
@@ -30,6 +31,7 @@ const runs = [
       "tests/node/redisBinaryKeyIdentityAudit.test.ts",
       "tests/node/redisPrefixScopeLive.test.ts",
       "tests/node/elasticsearchIdentityLive.test.ts",
+      "tests/node/elasticsearchRejectedWriteLive.test.ts",
       "tests/node/elasticsearchFilteredPagingLive.test.ts",
       "tests/node/elasticsearchSourceComparisonLive.test.ts",
       "tests/node/mongodbScriptPreflight.test.ts",

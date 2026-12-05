@@ -13,15 +13,15 @@ import {
 import { TransactionVerificationError } from "./transactionVerification";
 
 // The engine's own error keeps this name; wrappers carry it as their cause.
-function raisedBySqlite(error: unknown): boolean {
+function sqliteCause(error: unknown): (Error & { code?: string }) | undefined {
   for (
     let current = error, depth = 0;
     current instanceof Error && depth < 8;
     current = current.cause, depth += 1
   ) {
-    if (current.name === "SqliteError") return true;
+    if (current.name === "SqliteError") return current;
   }
-  return false;
+  return undefined;
 }
 
 let driver: SQLiteCoreDriver | undefined;
@@ -71,6 +71,8 @@ process.on("message", (request: SQLiteWorkerRequest) => {
           );
         }
       } catch (error) {
+        const engineError =
+          request.method === "connect" ? undefined : sqliteCause(error);
         const executionState =
           error && typeof error === "object"
             ? (error as { executionState?: unknown }).executionState
@@ -89,8 +91,8 @@ process.on("message", (request: SQLiteWorkerRequest) => {
                 executionState,
               }
             : {}),
-          ...(request.method !== "connect" && raisedBySqlite(error)
-            ? { engineReported: true }
+          ...(engineError
+            ? { engineReported: true, engineCode: engineError.code }
             : {}),
           ...(openTransactionRollbackOf(error)
             ? { openTransactionRollback: openTransactionRollbackOf(error) }

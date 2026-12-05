@@ -101,6 +101,7 @@ import {
   findServerReportedQueryError,
   isServerReportedQueryError,
   markQueryNoEffect,
+  markQueryNotSent,
   mongoErrorCode,
   queryNoEffectReason,
   reportedQueryErrorOf,
@@ -111,6 +112,7 @@ import {
   type DriverTimeoutSettingsProvider,
   getDefaultDriverTimeoutSettings,
   getQueryRemainingTimeoutMs,
+  isQueryAbort,
   throwIfQueryCancelled,
 } from "./timeout";
 import type {
@@ -3957,11 +3959,33 @@ export class MongoDBDriver implements IDBDriver {
     if (!index) {
       throw new Error(`Index "${indexName}" not found`);
     }
+    return this.formatIndexDDL(database, table, index);
+  }
 
-    const key =
+  private formatIndexDDL(
+    database: string,
+    table: string,
+    index: Document,
+  ): string {
+    const rawKey =
       index.key && typeof index.key === "object" && !Array.isArray(index.key)
         ? index.key
         : {};
+    const weights: unknown = index.weights;
+    // listIndexes represents text fields with an internal key pair. Rebuild
+    // the public key spec at the same position in a compound index.
+    const key =
+      rawKey._fts === "text" && weights && typeof weights === "object"
+        ? Object.fromEntries(
+            Object.entries(rawKey).flatMap(([field, direction]) =>
+              field === "_fts"
+                ? Object.keys(weights).map((name) => [name, "text"])
+                : field === "_ftsx"
+                  ? []
+                  : [[field, direction]],
+            ),
+          )
+        : rawKey;
     const options = Object.fromEntries(
       Object.entries(index as Record<string, unknown>).filter(
         ([keyName, value]) => {
@@ -4018,11 +4042,25 @@ export class MongoDBDriver implements IDBDriver {
       return `${dbRef}.createView(\n  ${args.join(",\n  ")}\n);`;
     }
 
-    if (Object.keys(collection.options).length === 0) {
-      return `${dbRef}.createCollection(${JSON.stringify(table)});`;
+    const create =
+      Object.keys(collection.options).length === 0
+        ? `${dbRef}.createCollection(${JSON.stringify(table)});`
+        : `${dbRef}.createCollection(\n  ${JSON.stringify(table)},\n  ${this.serializeMongosh(collection.options)}\n);`;
+    try {
+      const indexes = await this.requireDb(database)
+        .collection(table)
+        .indexes(getMetadataSdkOptions());
+      return [
+        create,
+        ...indexes
+          .filter(({ name }) => name !== "_id_")
+          .map((index) => this.formatIndexDDL(database, table, index)),
+      ].join("\n\n");
+    } catch (error) {
+      if (!(error instanceof MongoServerError) || mongoErrorCode(error) !== 13)
+        throw error;
+      return `${create}\n\n// Index definitions unavailable: permission to list indexes is required.`;
     }
-
-    return `${dbRef}.createCollection(\n  ${JSON.stringify(table)},\n  ${this.serializeMongosh(collection.options)}\n);`;
   }
 
   getObjectDefinition = MONGODB_UNSUPPORTED_METADATA.getObjectDefinition;
@@ -4042,12 +4080,19 @@ export class MongoDBDriver implements IDBDriver {
     }
 
     const startedAt = Date.now();
-    const operations = parseMongoshOperations(trimmed);
-    for (const operation of operations) validateMongoshOperation(operation);
     const readOnlyQuery =
       options?.readOnly === true || this.config.readOnly === true;
-    if (readOnlyQuery && !operations.every(isReadOnlyMongoOperation)) {
-      throw new Error(MONGODB_READ_ONLY_QUERY_REASON);
+    // The script is parsed and checked before its first request: an error
+    // here sent nothing, so the run's outcome is known.
+    let operations: ReturnType<typeof parseMongoshOperations>;
+    try {
+      operations = parseMongoshOperations(trimmed);
+      for (const operation of operations) validateMongoshOperation(operation);
+      if (readOnlyQuery && !operations.every(isReadOnlyMongoOperation)) {
+        throw new Error(MONGODB_READ_ONLY_QUERY_REASON);
+      }
+    } catch (error) {
+      throw markQueryNotSent(error);
     }
 
     const executeOperation = async (
@@ -4694,25 +4739,29 @@ export class MongoDBDriver implements IDBDriver {
       try {
         result = await runOperation(operation, availableSlots);
       } catch (error: unknown) {
+        const aborted = isQueryAbort(error, options?.signal);
         // A read that fails without a server's report (a lost connection,
         // say) still keeps what earlier statements returned; a cancellation
         // by the caller ends a script that wrote nothing.
         if (
           !completedWrite &&
           !isServerReportedQueryError(error) &&
-          (index === 0 ||
-            options?.signal?.aborted ||
-            !isReadOnlyMongoOperation(operation))
+          (index === 0 || aborted || !isReadOnlyMongoOperation(operation))
         )
           throw error;
         scriptError = error;
         partialErrorReportedByServer =
-          !options?.signal?.aborted && isServerReportedQueryError(error);
+          !aborted && isServerReportedQueryError(error);
         failedStatement = index + 1;
-        const failure = options?.signal?.aborted
+        const failure = aborted
           ? "was cancelled"
           : `failed: ${error instanceof Error ? error.message : String(error)}`;
-        partialError = `MongoDB ${statement} ${failure}. Earlier statements completed${isReadOnlyMongoOperation(operation) ? "" : queryNoEffectReason(error) !== undefined && !options?.signal?.aborted ? `; nothing of statement ${index + 1} took effect` : `; the outcome of statement ${index + 1} is unknown`}; later statements were not run.`;
+        const effect = isReadOnlyMongoOperation(operation)
+          ? ""
+          : queryNoEffectReason(error) !== undefined && !aborted
+            ? ` Nothing of statement ${index + 1} took effect.`
+            : ` The outcome of statement ${index + 1} is unknown.`;
+        partialError = `MongoDB ${statement} ${failure}.${index > 0 ? " Earlier statements completed." : ""}${effect}${!options?.retainScriptFailure && index + 1 < total ? " Later statements were not run." : ""}`;
         // A server error thrown for a write proves that nothing of it took
         // effect (see runOperation).
         recordReport(index + 1, {
@@ -4812,7 +4861,7 @@ export class MongoDBDriver implements IDBDriver {
         sawAffectedRows = true;
       }
       if (result.error !== undefined) {
-        partialError = `MongoDB ${statement} failed: ${result.error}${index + 1 < total ? " Later statements were not run." : ""}`;
+        partialError = `MongoDB ${statement} failed: ${result.error}${!options?.retainScriptFailure && index + 1 < total ? " Later statements were not run." : ""}`;
         partialErrorReportedByServer = result.serverReportedError === true;
         failedStatement = index + 1;
         scriptError = reportedQueryErrorOf(result);
@@ -5940,9 +5989,23 @@ export class MongoDBDriver implements IDBDriver {
       request.table,
     );
     const options = this.getMutationTimeoutOptions(context);
-    const result = options
-      ? await collection.insertOne(request.values, options)
-      : await collection.insertOne(request.values);
+    let result: Awaited<ReturnType<typeof collection.insertOne>>;
+    try {
+      result = options
+        ? await collection.insertOne(request.values, options)
+        : await collection.insertOne(request.values);
+    } catch (error) {
+      // One document is inserted atomically: an error the server reported
+      // for it (a duplicate _id, a failed validation) wrote nothing. Write
+      // concern and transport errors stay unknown (isServerReportedQueryError).
+      if (isServerReportedQueryError(error)) {
+        throw new MutationNotExecutedError(
+          error instanceof Error ? error.message : String(error),
+          error,
+        );
+      }
+      throw error;
+    }
     return { affectedRows: result.acknowledged ? 1 : 0 };
   }
 

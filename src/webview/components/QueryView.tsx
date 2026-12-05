@@ -52,6 +52,25 @@ export function QueryView({
     initialIsBookmarked,
     initialQueryText,
   });
+  const unknownRun = view.unknownRun;
+  const originalConnection = unknownRun
+    ? view.connections.find(({ id }) => id === unknownRun.run.connectionId)
+    : undefined;
+  const originalDatabase =
+    unknownRun?.run.postgresDatabase ?? unknownRun?.run.mssqlDatabase;
+  const originalTarget =
+    unknownRun?.target?.label ??
+    `${unknownRun?.run.connectionId}${originalDatabase === undefined ? "" : ` / ${JSON.stringify(originalDatabase)}`}`;
+  const originalSettingsChanged =
+    view.connectionsLoaded &&
+    unknownRun !== null &&
+    (!originalConnection ||
+      (unknownRun.target !== undefined &&
+        (originalConnection.name !== unknownRun.target.name ||
+          originalConnection.database !== unknownRun.target.database)) ||
+      (unknownRun.run.targetSessionKey !== null &&
+        originalConnection.targetSessionKey !==
+          unknownRun.run.targetSessionKey));
 
   return (
     <div ref={view.containerRef} style={queryViewRootStyle}>
@@ -90,13 +109,9 @@ export function QueryView({
         >
           Previous query outcome is unknown. It may still be running or may
           already have changed the original database. Verify the original target
-          ({view.unknownRun.connectionId}
-          {view.unknownRun.postgresDatabase !== undefined
-            ? ` / ${JSON.stringify(view.unknownRun.postgresDatabase)} (PostgreSQL)`
-            : view.unknownRun.mssqlDatabase !== undefined
-              ? ` / ${JSON.stringify(view.unknownRun.mssqlDatabase)} (SQL Server)`
-              : ""}
-          ) before running again. No query was retried.
+          ({originalTarget}) before running again. No query was retried.
+          {originalSettingsChanged &&
+            " The connection's settings changed since that run."}
           <button
             type="button"
             style={{ marginLeft: 8 }}

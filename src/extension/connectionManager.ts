@@ -22,9 +22,10 @@ import { getConfiguredRedisDatabaseName } from "../shared/redisDatabase";
 import { resolveUrlRemoteTarget } from "../shared/urlRemoteTarget";
 import {
   type ConnectionSavePrecondition,
-  connectionEditState,
   connectionEditStatesMatch,
+  inspectConnectionEditState,
   preserveTrustedSshFingerprint,
+  usesStoredCredentials,
 } from "./connectionEditState";
 import type {
   BookmarkEntry,
@@ -209,15 +210,6 @@ function connectionSessionChanged(
   } catch {
     return true;
   }
-}
-
-function usesStoredCredentials(config: ConnectionConfig | undefined): boolean {
-  return (
-    config !== undefined &&
-    config.type !== "sqlite" &&
-    config.useSecretStorage !== false &&
-    !shouldKeepHandWrittenSecretsInSettings(config)
-  );
 }
 
 function samePersistedConnection(
@@ -972,6 +964,7 @@ export class ConnectionManager
         );
         for (const before of previous) {
           const next = current.get(before.id);
+          if (!next) this.automaticReconnectBlocks.delete(before.id);
           if (
             !usesStoredCredentials(next) ||
             before.secretStorageProfile !== next?.secretStorageProfile
@@ -1744,6 +1737,7 @@ export class ConnectionManager
           previous.type !== "sqlite" &&
           previous.useSecretStorage !== false;
         let editSecretSnapshot: string | undefined;
+        let repairingStorageBinding = false;
         if (precondition?.kind === "create" && previous) {
           throw new Error(
             "A connection with this ID already exists. Reopen the form to create a new connection.",
@@ -1762,22 +1756,17 @@ export class ConnectionManager
           }
           if (usesStoredCredentials(previous)) {
             editSecretSnapshot = await this.store.getSecret(previous.id);
-            assertConnectionSecretBinding(previous, editSecretSnapshot);
           }
-          if (
-            !connectionEditStatesMatch(
-              precondition.state,
-              connectionEditState(
-                previous,
-                parseStoredConnectionSecrets(editSecretSnapshot),
-                readConnectionCredentialRevision(editSecretSnapshot),
-              ),
-            )
-          ) {
+          const { state } = inspectConnectionEditState(
+            previous,
+            editSecretSnapshot,
+          );
+          if (!connectionEditStatesMatch(precondition.state, state)) {
             throw new Error(
               "This connection changed since the editor was opened. Reopen Edit Connection before saving.",
             );
           }
+          repairingStorageBinding = state.mismatchedSecret !== undefined;
           persistedConfig = preserveTrustedSshFingerprint(
             persistedConfig,
             precondition.state,
@@ -1787,7 +1776,11 @@ export class ConnectionManager
         let sessionChanged = false;
         let previousSecret: string | undefined;
         let previousEffectiveSecrets: string | undefined;
-        if (previous) {
+        if (repairingStorageBinding) {
+          // Keep the rejected document only for the credential write's
+          // comparison and rollback. Do not hydrate or inherit from it.
+          previousSecret = editSecretSnapshot;
+        } else if (previous) {
           const safePrevious = omitAmbiguousCredentialBearingUris(previous);
           const hydratedPrevious = await this._hydratePassword(
             safePrevious,
@@ -1812,7 +1805,10 @@ export class ConnectionManager
           sameConnectionTofuPin(previous, persistedConfig) &&
           connectionSecretTarget(previous) ===
             connectionSecretTarget(persistedConfig);
-        const inheritSecrets = sameTarget && usesStoredCredentials(previous);
+        const inheritSecrets =
+          !repairingStorageBinding &&
+          sameTarget &&
+          usesStoredCredentials(previous);
         const nextSecrets = storesSecrets
           ? serializeConnectionSecretsForStoredConfig(
               canonicalConfig,
@@ -1848,6 +1844,7 @@ export class ConnectionManager
             : nextSecrets;
         if (previous) {
           sessionChanged =
+            repairingStorageBinding ||
             connectionSessionChanged(
               sanitizeConnectionConfigForResponse(
                 omitAmbiguousCredentialBearingUris(previous),
@@ -3016,6 +3013,10 @@ export class ConnectionManager
   ): Promise<boolean> {
     const hadDriver = this.driverMap.has(id);
     const driver = this.driverMap.get(id);
+    // Closing a lost driver may clear its reason. Keep it before teardown;
+    // cleanup checks again in case an active SQLite query lost its session
+    // during the disconnect.
+    this.getAutomaticReconnectBlockReason(id);
     const owner = {
       epoch: this._connectionEpochMap.get(id),
       driver,
@@ -3145,6 +3146,12 @@ export class ConnectionManager
         if (this._isStaleConnectEpoch(id, connectEpoch)) {
           resolveAttempt();
           return;
+        }
+        // The session can be lost while replacing its driver, after the
+        // initial check. Only an explicit Connect may replace it then.
+        const replacementBlock = this.automaticReconnectBlocks.get(id);
+        if (intent === "automatic" && replacementBlock) {
+          throw new Error(replacementBlock);
         }
         const config = this.getConnection(id);
         if (!config) {
@@ -3337,9 +3344,29 @@ export class ConnectionManager
   ): Promise<void> {
     await this.beginConnect(id, intent).promise;
   }
-  disconnectFrom(id: string): Promise<void> {
+
+  private acknowledgeSessionLoss(id: string): void {
+    if (!this.automaticReconnectBlocks.has(id)) return;
+    // Disconnect acknowledges the old session loss. Only an explicit Connect
+    // may open its replacement; an existing tab may still target old state.
+    this.automaticReconnectBlocks.set(
+      id,
+      "[RapiDB] Automatic reconnect is disabled after disconnecting the lost SQLite session. Use Connect to start a new session.",
+    );
+  }
+
+  disconnectFrom(
+    id: string,
+    intent: ConnectionConnectIntent = "automatic",
+  ): Promise<void> {
     const pending = this._disconnectingMap.get(id);
-    if (pending) return pending;
+    if (pending) {
+      if (intent === "explicit")
+        return pending.then(() => {
+          this.acknowledgeSessionLoss(id);
+        });
+      return pending;
+    }
     let resolveDisconnect!: () => void;
     let rejectDisconnect!: (error: unknown) => void;
     const disconnect = new Promise<void>((resolve, reject) => {
@@ -3358,6 +3385,7 @@ export class ConnectionManager
         if (ac) ac.abort();
 
         const hadDriver = await this.disconnectRegisteredDriver(id);
+        if (intent === "explicit") this.acknowledgeSessionLoss(id);
         if (hadDriver || hadPendingConnect) {
           this._onDidDisconnect.fire(id);
         }
@@ -3417,7 +3445,9 @@ export class ConnectionManager
   }
   getAutomaticReconnectBlockReason(id: string): string | undefined {
     const reason = this.driverMap.get(id)?.getAutomaticReconnectBlockReason?.();
-    if (reason) this.automaticReconnectBlocks.set(id, reason);
+    if (reason && this.getConnection(id)) {
+      this.automaticReconnectBlocks.set(id, reason);
+    }
     return this.automaticReconnectBlocks.get(id);
   }
 

@@ -3,6 +3,35 @@ import { errors } from "@elastic/elasticsearch";
 import { Int32, MongoServerError, MongoWriteConcernError } from "mongodb";
 import { DatabaseError } from "pg";
 import { ErrorReply } from "redis";
+import { isQueryNotSent, withReportedQueryError } from "./queryOutcomeMarks";
+import { isSqliteInterrupt } from "./sqliteQueryError";
+import type { QueryResult } from "./types";
+
+/** The first request failed after dispatch in a sequential multi-request script. */
+export function firstScriptRequestFailure(
+  error: unknown,
+  total: number,
+  startedAt: number,
+  serverReportedError: boolean,
+  unit: "statements" | "requests",
+): QueryResult {
+  return withReportedQueryError(
+    {
+      columns: [],
+      rows: [],
+      rowCount: 0,
+      executionTimeMs: Date.now() - startedAt,
+      error: error instanceof Error ? error.message : String(error),
+      ...(serverReportedError ? { serverReportedError: true } : {}),
+      failedStatement: { number: 1, of: total },
+      writeReport: {
+        status: serverReportedError ? "failed" : "unknown",
+        summary: `The remaining ${unit} were not sent.`,
+      },
+    } satisfies QueryResult,
+    error,
+  );
+}
 
 // A query outcome is "known" when the database itself answered with an error
 // for the request on a live session: the request finished (statements before
@@ -33,6 +62,8 @@ interface MssqlLikeError {
   class?: unknown;
 }
 
+export const MSSQL_TRIGGER_ENDED_TRANSACTION = 3609;
+
 function mssqlOutcomeKnown(error: MssqlLikeError): boolean {
   return (
     error.name === "RequestError" &&
@@ -41,6 +72,8 @@ function mssqlOutcomeKnown(error: MssqlLikeError): boolean {
     error.number > 0 &&
     // 3980: batch aborted by a client attention (cancel).
     error.number !== 3980 &&
+    // A trigger can write outside the transaction after rolling it back.
+    error.number !== MSSQL_TRIGGER_ENDED_TRANSACTION &&
     // Severity 20+ terminates the connection.
     !(typeof error.class === "number" && error.class >= 20)
   );
@@ -210,7 +243,9 @@ function dynamoOutcomeKnown(error: DynamoDBServiceException): boolean {
 }
 
 export {
+  isQueryNotSent,
   markQueryNoEffect,
+  markQueryNotSent,
   type OpenTransactionRollback,
   OpenTransactionRolledBackError,
   openTransactionRollbackOf,
@@ -218,25 +253,6 @@ export {
   reportedQueryErrorOf,
   withReportedQueryError,
 } from "./queryOutcomeMarks";
-
-const NOT_SENT = Symbol("rapidb.queryNotSent");
-
-// Marks an error raised while validating a request before anything was sent
-// to the database: the run finished without effects.
-export function markQueryNotSent(error: unknown): unknown {
-  if (error && typeof error === "object") {
-    Object.defineProperty(error, NOT_SENT, { value: true });
-  }
-  return error;
-}
-
-export function isQueryNotSent(error: unknown): boolean {
-  return (
-    !!error &&
-    typeof error === "object" &&
-    (error as { [NOT_SENT]?: unknown })[NOT_SENT] === true
-  );
-}
 
 const BATCH_ROLLED_BACK = Symbol("rapidb.queryBatchRolledBack");
 
@@ -280,11 +296,15 @@ function knownOutcome(error: unknown): boolean | undefined {
     return mysqlOutcomeKnown(candidate);
   }
   if ("errorNum" in candidate) return oracleOutcomeKnown(candidate);
+  // The SQLite process marks an error the engine itself raised; it can reach
+  // this side under another name, such as MutationNotExecutedError for a
+  // statement SQLite refused to prepare ("incomplete input").
   if (
-    candidate.name === "SqliteError" &&
+    (candidate.name === "SqliteError" ||
+      (error instanceof Error && candidate.sqliteEngineReported === true)) &&
     typeof candidate.message === "string"
   ) {
-    return !/interrupt/i.test(candidate.message);
+    return !isSqliteInterrupt(error);
   }
   return undefined;
 }

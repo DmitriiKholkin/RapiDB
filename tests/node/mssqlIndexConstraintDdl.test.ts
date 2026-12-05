@@ -506,12 +506,16 @@ describe("MSSQL index and constraint DDL", () => {
     expect(lines).toContain(
       "-- Index [sp_shape] (SPATIAL) is not included: RapiDB could not generate its definition.",
     );
-    expect(lines.at(-1)).toBe(
+    // The secondary XML index is the last index; the table's foreign keys
+    // and CHECK constraints follow the indexes.
+    const indexLines = lines.filter((line) => !line.startsWith("ALTER TABLE "));
+    expect(indexLines.at(-1)).toBe(
       "CREATE XML INDEX [sx_doc] ON [dbo].[users] ([doc]) USING XML INDEX [px_doc] FOR PATH;",
     );
     expect(lines).toContain(
       "CREATE PRIMARY XML INDEX [px_doc] ON [dbo].[users] ([doc]);",
     );
+    expect(lines.at(-1)).toMatch(/^ALTER TABLE .* FOREIGN KEY /);
   });
 
   it("keeps the comment for an index it does not generate on one line, whatever its name", async () => {

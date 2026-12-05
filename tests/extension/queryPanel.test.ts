@@ -98,7 +98,10 @@ const vscodeMock = vi.hoisted(() => {
   };
 });
 
-vi.mock("vscode", () => vscodeMock.module);
+vi.mock("vscode", async () => ({
+  ...(await import("../support/mockVscode")).mockVscodeUriModule,
+  ...vscodeMock.module,
+}));
 vi.mock("../../src/extension/panels/webviewShell", () => ({
   APP_WEBVIEW_SHELL_LAYOUT: {
     htmlStyles: "height: 100%; overflow: hidden;",

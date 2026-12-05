@@ -329,6 +329,7 @@ describe("Elasticsearch read-to-mutation identity", () => {
     "script noop",
     "version conflict",
     "network error",
+    "document rejection",
   ])("reports %s through the viewer apply result", async (mode) => {
     const { driver, client } = fixture();
     const page = await driver.readTablePage(request);
@@ -341,7 +342,29 @@ describe("Elasticsearch read-to-mutation identity", () => {
           body: { error: { type: "version_conflict_engine_exception" } },
         },
       });
-    else client.update.mockRejectedValueOnce(new Error("Connection lost"));
+    else if (mode === "document rejection") {
+      const { errors } = await import("@elastic/elasticsearch");
+      client.update.mockRejectedValueOnce(
+        new errors.ResponseError({
+          body: { error: { type: "document_parsing_exception" } },
+          statusCode: 400,
+          headers: {},
+          warnings: null,
+          meta: {
+            context: null,
+            name: "test",
+            request: {
+              params: { method: "POST", path: "/records/_update/1" },
+              options: {},
+              id: 1,
+            },
+            connection: null,
+            attempts: 0,
+            aborted: false,
+          },
+        }),
+      );
+    } else client.update.mockRejectedValueOnce(new Error("Connection lost"));
     const manager = {
       getConnection: () => ({ type: "elasticsearch", readOnly: false }),
       getDriver: () => driver,
@@ -370,6 +393,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
         { rowIndex: 0, status: unknown ? "unknown" : "not_applied" },
       ],
     });
+    if (mode === "document rejection") {
+      expect(result.error).toContain("No document was written.");
+      expect(result.error).toContain("document_parsing_exception");
+    }
   });
 
   it("preflights conditional partial changes across the entire batch", async () => {

@@ -7,11 +7,13 @@ import type {
 import type { ConnectionEntry } from "../../store";
 import { buildButtonStyle } from "../../utils/buttonStyles";
 import { buildSelectControlStyle } from "../../utils/controlStyles";
-import { TOOLBAR_H } from "../../utils/layout";
+import { QUERY_RESULTS_MIN_PANE_HEIGHT, TOOLBAR_H } from "../../utils/layout";
 
 export { TOOLBAR_H };
 
 export const DIVIDER_H = 5;
+export const QUERY_EDITOR_RESERVED_HEIGHT =
+  TOOLBAR_H + DIVIDER_H + QUERY_RESULTS_MIN_PANE_HEIGHT;
 export const MIN_EDITOR_H = 80;
 
 export const DEFAULT_EDITOR_RATIO = 0.7;
@@ -56,6 +58,12 @@ export const querySelectStyle: CSSProperties = {
   ...buildSelectControlStyle("sm"),
   maxWidth: 220,
 };
+
+export function queryConnectionName(connection: ConnectionEntry): string {
+  return connection.duplicateName
+    ? `${connection.name} [${connection.id}]`
+    : connection.name;
+}
 
 function resolveActiveEditorPresentation(
   resolvedConnectionId: string,

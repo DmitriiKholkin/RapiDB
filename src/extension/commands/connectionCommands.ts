@@ -171,7 +171,7 @@ export function registerConnectionCommands(
         err,
       );
       const action = await vscode.window.showErrorMessage(
-        `[RapiDB] Cannot connect to "${conn?.name ?? id}": ${error.message}`,
+        `[RapiDB] The last attempt to connect to "${conn?.name ?? id}" failed: ${error.message}`,
         "Edit Connection",
       );
       if (action === "Edit Connection") {
@@ -190,7 +190,7 @@ export function registerConnectionCommands(
       return;
     }
 
-    await connectionManager.disconnectFrom(id);
+    await connectionManager.disconnectFrom(id, "explicit");
     refresh();
   });
 }

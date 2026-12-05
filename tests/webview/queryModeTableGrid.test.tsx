@@ -95,7 +95,7 @@ describe("QueryModeTableGrid result sets", () => {
       />,
     );
     expect(
-      screen.getByText(/combined result exceeded the PostgreSQL/),
+      screen.getByText(/combined result exceeded RapiDB's result-size budget/),
     ).toBeTruthy();
     expect(screen.queryByText(/RapiDB: Query Row Limit/)).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
@@ -111,7 +111,10 @@ describe("QueryModeTableGrid result sets", () => {
       "Divide by zero error encountered. (SQL Server line 2)",
     );
     expect(screen.getByRole("alert").textContent).toContain(
-      "received before the error are shown below",
+      "Result sets are shown below",
+    );
+    expect(screen.getByRole("alert").textContent).not.toContain(
+      "Remaining statements may not have run",
     );
     expect(screen.getByRole("alert").textContent).toContain(
       "marked partial may contain only rows received",

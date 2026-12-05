@@ -73,7 +73,7 @@ describe("MongoDB validates the whole script before destructive statements", () 
     );
     expect(partial.affectedRows).toBe(1);
     expect(partial.error).toBe(
-      "MongoDB statement 2 of 2 failed: Server unavailable. Earlier statements completed; later statements were not run.",
+      "MongoDB statement 2 of 2 failed: Server unavailable. Earlier statements completed.",
     );
     expect(deleteMany).toHaveBeenCalledTimes(2);
   });

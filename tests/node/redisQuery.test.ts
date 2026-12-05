@@ -178,7 +178,38 @@ describe("RedisDriver — query()", () => {
     );
   });
 
-  it("returns completed statements when the query is aborted mid-statement", async () => {
+  it.each([
+    ["SET a 1; LPUSH b 1", ["OK"]],
+    ["GET a; GET b", ["value"]],
+    ["MULTI; SET a 1; EXEC; GET b", ["OK", "QUEUED"]],
+  ] as const)("does not repeat or overstate editor failure progress for %s", async (sql, replies) => {
+    const { driver, sendCommand } = createDriver();
+    for (const reply of replies) sendCommand.mockResolvedValueOnce(reply);
+    sendCommand.mockRejectedValueOnce(
+      new ErrorReply(
+        sql.startsWith("MULTI")
+          ? "EXECABORT Transaction discarded"
+          : "WRONGTYPE command refused",
+      ),
+    );
+    const result = await driver.query(sql, undefined, {
+      retainScriptFailure: true,
+    });
+    const text = `${result.error} ${result.writeReport?.summary}`;
+    expect(text).not.toMatch(
+      /were applied.*may have written|GET.*were applied/i,
+    );
+    expect(text.match(/later statements were not run/gi)?.length ?? 0).toBe(
+      sql.startsWith("MULTI") ? 1 : 0,
+    );
+    expect(text.match(/statement \d of \d failed/gi)).toHaveLength(1);
+    if (sql.startsWith("GET")) expect(text).not.toContain("were applied");
+  });
+
+  it.each([
+    ["SET a 1; SET b 2; SET c 3", false],
+    ["GET a; GET b; SET c 3", true],
+  ] as const)("returns completed statements when the query is aborted mid-statement: %s", async (script, onlyReads) => {
     const { driver, sendCommand } = createDriver();
     const controller = new AbortController();
     const client = { sendCommand, withAbortSignal: () => client };
@@ -198,15 +229,18 @@ describe("RedisDriver — query()", () => {
       return new Promise(() => undefined);
     });
 
-    const result = await driver.query("SET a 1; SET b 2; SET c 3", undefined, {
+    const result = await driver.query(script, undefined, {
       signal: controller.signal,
     });
 
     expect(sendCommand).toHaveBeenCalledTimes(2);
     expect(JSON.parse(String(result.rows[0]?.__col_0))).toEqual(["OK"]);
     expect(result.error).toBe(
-      "Redis statement 2 of 3 was cancelled. Statement 1 completed and any writes it made were applied; the outcome of statement 2 of 3 is unknown and later statements were not run.",
+      onlyReads
+        ? "Redis statement 2 of 3 was cancelled. It only read data, so it changed nothing. Later statements were not run."
+        : "Redis statement 2 of 3 was cancelled. Statement 1 completed and any writes it made were applied; the outcome of statement 2 of 3 is unknown and later statements were not run.",
     );
+    expect(result.cancelledRead).toBe(onlyReads ? true : undefined);
     expect(cancelClientEntry).toHaveBeenCalled();
   });
 
@@ -222,7 +256,7 @@ describe("RedisDriver — query()", () => {
     expect(sendCommand).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(result.rows[0]?.__col_0))).toEqual(["OK"]);
     expect(result.error).toBe(
-      "Redis script was cancelled before statement 2 of 2. Statement 1 completed and any writes it made were applied; later statements were not run.",
+      "Redis script was cancelled before statement 2 of 2. Statement 1 completed and any writes it made were applied.",
     );
   });
 
@@ -256,7 +290,7 @@ describe("RedisDriver — query()", () => {
       "QUEUED",
     ]);
     expect(result.error).toBe(
-      "Redis statement 3 of 3 failed: Socket closed unexpectedly. The outcome of the transaction started by MULTI at statement 1 is unknown; later statements were not run.",
+      "Redis statement 3 of 3 failed: Socket closed unexpectedly. The outcome of the transaction started by MULTI at statement 1 is unknown.",
     );
   });
 
@@ -340,7 +374,7 @@ describe("RedisDriver — query()", () => {
     expect(sendCommand).toHaveBeenCalledTimes(4);
     expect(sendCommand).toHaveBeenLastCalledWith(["DISCARD"]);
     expect(result.error).toBe(
-      "Redis statement 3 of 3 failed: ERR wrong number of arguments for 'exec' command. The transaction started by MULTI at statement 1 was discarded and its queued commands were not applied; later statements were not run.",
+      "Redis statement 3 of 3 failed: ERR wrong number of arguments for 'exec' command. The transaction started by MULTI at statement 1 was discarded and its queued commands were not applied.",
     );
   });
 
@@ -357,7 +391,7 @@ describe("RedisDriver — query()", () => {
 
     expect(sendCommand).toHaveBeenCalledTimes(5);
     expect(result.error).toBe(
-      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. The commands queued after MULTI at statement 2 were not applied because EXEC at statement 4 returned nil (a WATCHed key changed). Any other writes they made were applied; later statements were not run.",
+      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. The commands queued after MULTI at statement 2 were not applied because EXEC at statement 4 returned nil (a WATCHed key changed).",
     );
   });
 
@@ -373,7 +407,7 @@ describe("RedisDriver — query()", () => {
 
     expect(sendCommand).toHaveBeenCalledTimes(4);
     expect(result.error).toBe(
-      "Redis statement 4 of 4 failed: ERR unknown command 'BADCMD'. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. Any other writes they made were applied; later statements were not run.",
+      "Redis statement 4 of 4 failed: ERR unknown command 'BADCMD'. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them.",
     );
 
     sendCommand
@@ -389,7 +423,7 @@ describe("RedisDriver — query()", () => {
 
     expect(sendCommand).toHaveBeenLastCalledWith(["DISCARD"]);
     expect(reopened.error).toBe(
-      "Redis statement 5 of 6 failed: ERR wrong number of arguments. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. Any other writes they made were applied. The commands queued after MULTI at statement 4 were not applied because EXEC did not run; later statements were not run.",
+      "Redis statement 5 of 6 failed: ERR wrong number of arguments. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. The commands queued after MULTI at statement 4 were not applied because EXEC did not run; later statements were not run.",
     );
   });
 
@@ -422,7 +456,7 @@ describe("RedisDriver — query()", () => {
     expect(sendCommand).not.toHaveBeenCalledWith(["DISCARD"]);
     expect(cancelClientEntry).toHaveBeenCalled();
     expect(result.error).toBe(
-      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. The commands queued after MULTI at statement 1 were not applied because RESET at statement 3 discarded them. Any other writes they made were applied; later statements were not run.",
+      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. The commands queued after MULTI at statement 1 were not applied because RESET at statement 3 discarded them. Any other writes they made were applied.",
     );
 
     sendCommand
@@ -434,7 +468,7 @@ describe("RedisDriver — query()", () => {
     const quit = await driver.query("MULTI; SET a 1; QUIT; SET b 2");
 
     expect(quit.error).toBe(
-      "Redis statement 4 of 4 failed: Socket closed unexpectedly. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because QUIT at statement 3 closed the connection. Any other writes they made were applied; the outcome of statement 4 of 4 is unknown and later statements were not run.",
+      "Redis statement 4 of 4 failed: Socket closed unexpectedly. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because QUIT at statement 3 closed the connection; the outcome of statement 4 of 4 is unknown.",
     );
   });
 
@@ -454,7 +488,7 @@ describe("RedisDriver — query()", () => {
 
     expect(sendCommand).toHaveBeenCalledTimes(5);
     expect(result.error).toBe(
-      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. Some of the commands queued after MULTI at statement 1 returned errors in the EXEC result at statement 4. Any other writes they made were applied; later statements were not run.",
+      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. Some of the commands queued after MULTI at statement 1 returned errors in the EXEC result at statement 4. Any other writes they made were applied.",
     );
   });
 
@@ -710,6 +744,47 @@ describe("RedisDriver — query()", () => {
       }
     });
 
+    it.each([
+      ['EVAL "return 1" 0', "OOM write denied", "unknown"],
+      ['EVAL_RO "return 1" 0', "NOPERM denied", "failed"],
+      ["EVALSHA hash 0", "READONLY replica", "unknown"],
+      ["EVALSHA hash 0", "NOSCRIPT No matching script", "failed"],
+      ["EVALSHA_RO hash 0", "NOSCRIPT No matching script", "failed"],
+      ["FCALL run 0", "ERR wrong number of arguments", "unknown"],
+      ["MODULE.RUN", "NOPERM denied", "unknown"],
+      ["MISSING", "ERR unknown command 'MISSING'", "failed"],
+      ["SET key value", "OOM write denied", "failed"],
+    ] as const)("classifies %s after %s as %s", async (command, message, status) => {
+      const { driver, sendCommand } = createDriver();
+      sendCommand
+        .mockResolvedValueOnce("0")
+        .mockRejectedValueOnce(new ErrorReply(message));
+      const result = await driver.query(`DEL missing; ${command}`);
+      expect(result.writeReport).toMatchObject({
+        status,
+        summary: expect.stringContaining(
+          status === "unknown"
+            ? "The failing statement itself may have written"
+            : command.startsWith("EVAL_RO ")
+              ? "the command wrote nothing before its error"
+              : "Redis refused the command before running it",
+        ),
+      });
+    });
+
+    it("reports possible writes from an opaque command's error inside EXEC", async () => {
+      const { driver, sendCommand } = createDriver();
+      sendCommand
+        .mockResolvedValueOnce(ok)
+        .mockResolvedValueOnce(Buffer.from("QUEUED"))
+        .mockResolvedValueOnce([new ErrorReply("NOPERM denied")]);
+      const result = await driver.query("MULTI; FCALL run 0; EXEC");
+      expect(result.writeReport).toMatchObject({
+        status: "unknown",
+        summary: expect.stringContaining("Commands that ran may have written"),
+      });
+    });
+
     it("reads the replies of a transaction's commands from its EXEC", async () => {
       for (const [execReply, status] of [
         [["0", null], "failed"],
@@ -803,7 +878,7 @@ describe("RedisDriver — query()", () => {
 
     expect(sendCommand).toHaveBeenCalledTimes(2);
     expect(result.error).toBe(
-      "Redis script was cancelled before statement 3 of 3. The commands queued after MULTI at statement 1 were not applied because EXEC did not run; later statements were not run.",
+      "Redis script was cancelled before statement 3 of 3. The commands queued after MULTI at statement 1 were not applied because EXEC did not run.",
     );
   });
 

@@ -1248,6 +1248,12 @@ describe("schema object definitions", () => {
         key: { email: 1 },
         unique: true,
       },
+      {
+        name: "users_search",
+        key: { active: 1, _fts: "text", _ftsx: 1 },
+        weights: { name: 3, description: 1 },
+        default_language: "english",
+      },
     ]);
 
     (
@@ -1268,10 +1274,14 @@ describe("schema object definitions", () => {
     };
     (driver as unknown as { connected: boolean }).connected = true;
 
+    const usersIndexDDL =
+      'db.getSiblingDB("rapidb").getCollection("users").createIndex(\n  { "email": 1 },\n  { "name": "users_by_email", "unique": true }\n);';
+    const textIndexDDL =
+      'db.getSiblingDB("rapidb").getCollection("users").createIndex(\n  { "active": 1, "name": "text", "description": "text" },\n  { "name": "users_search", "weights": { "name": 3, "description": 1 }, "default_language": "english" }\n);';
     await expect(
       driver.getCreateTableDDL("rapidb", "ignored", "users"),
     ).resolves.toBe(
-      'db.getSiblingDB("rapidb").createCollection(\n  "users",\n  { "validator": { "$jsonSchema": { "bsonType": "object" } } }\n);',
+      `db.getSiblingDB("rapidb").createCollection(\n  "users",\n  { "validator": { "$jsonSchema": { "bsonType": "object" } } }\n);\n\n${usersIndexDDL}\n\n${textIndexDDL}`,
     );
     await expect(
       driver.getCreateTableDDL("rapidb", "ignored", "active_users"),
@@ -1284,9 +1294,7 @@ describe("schema object definitions", () => {
     );
     await expect(
       driver.getIndexDDL("rapidb", "ignored", "users", "users_by_email"),
-    ).resolves.toBe(
-      'db.getSiblingDB("rapidb").getCollection("users").createIndex(\n  { "email": 1 },\n  { "name": "users_by_email", "unique": true }\n);',
-    );
+    ).resolves.toBe(usersIndexDDL);
   });
 
   it("renders Elasticsearch index DDL with filtered settings, mappings, and aliases", async () => {

@@ -283,6 +283,7 @@ export interface ColumnMeta {
   defaultValue?: string;
   identityGeneration?: IdentityGenerationKind;
   isReadOnly?: boolean;
+  sortUnsupportedReason?: string;
   onUpdateExpression?: string;
   isComputed?: boolean;
   computedExpression?: string;

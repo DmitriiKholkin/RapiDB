@@ -1,9 +1,11 @@
 import { fileURLToPath } from "node:url";
+import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
 import { MongoServerError } from "mongodb";
 import { DatabaseError } from "pg";
 import { ErrorReply } from "redis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionConfig } from "../../src/extension/connectionManagerModels";
+import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -17,6 +19,7 @@ import {
   DEFAULT_DRIVER_ENTITY_MANIFEST,
   type DriverCapabilities,
   type IDBDriver,
+  type QueryExecutionOptions,
   type QueryResult,
 } from "../../src/extension/dbDrivers/types";
 import { MCP_LIMITS, type McpLimits } from "../../src/extension/mcp/mcpLimits";
@@ -2326,8 +2329,6 @@ describe("execute_write", () => {
               queue.push([command, ...args]);
               return "QUEUED";
             }
-            if (command === "FAIL")
-              throw new ErrorReply("ERR wrong number of arguments");
             return run(command, args);
           }),
         };
@@ -2487,7 +2488,7 @@ describe("execute_write", () => {
       const { harness } = redisHarness();
 
       const data = parse(
-        await write(harness, { statement: "SET a 1; FAIL; SET b 2" }),
+        await write(harness, { statement: "SET a 1; GET; SET b 2" }),
       );
 
       expect(data).toMatchObject({
@@ -2700,6 +2701,60 @@ describe("execute_write", () => {
         ],
       });
       expect(collection.insertOne).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      [{}, "applied", undefined],
+      [{ Attributes: { pk: { S: "p1" } } }, "failed", 0],
+      [{}, "partial", 1],
+      [undefined, "partial", undefined],
+    ] as const)("encodes only a known DynamoDB item total (%j, %s, %s)", async (firstReply, outcome, count) => {
+      const config = connection("dynamodb", { awsRegion: "us-east-1" });
+      const harness = createHarness([config]);
+      const driver = new DynamoDBDriver(config);
+      const send = vi.fn().mockResolvedValueOnce(firstReply ?? {});
+      const put = (id: string, returnOld: boolean) =>
+        JSON.stringify({
+          TableName: "items",
+          Item: { pk: { S: id } },
+          ...(returnOld ? { ReturnValues: "ALL_OLD" } : {}),
+        });
+      const statements = [put("p1", outcome !== "applied")];
+      if (firstReply === undefined) {
+        send.mockResolvedValueOnce({});
+        statements.push(put("p2", false));
+      }
+      if (outcome !== "applied") {
+        send.mockRejectedValueOnce(
+          new DynamoDBServiceException({
+            name: "ValidationException",
+            message: "Invalid request",
+            $fault: "client",
+            $metadata: { attempts: 1, httpStatusCode: 400 },
+          }),
+        );
+        statements.push(put("rejected", true));
+      }
+      Object.assign(driver, { connected: true, client: { send } });
+      harness.driver.query.mockImplementation((sql, params, options) =>
+        driver.query(
+          sql,
+          params as unknown[],
+          options as QueryExecutionOptions,
+        ),
+      );
+      const data = parse(
+        await write(harness, { statement: statements.join("\n") }),
+      );
+      expect(data.outcome).toBe(outcome);
+      if (count === undefined) expect(data).not.toHaveProperty("affectedRows");
+      else expect(data.affectedRows).toBe(count);
+      if (outcome === "partial") {
+        expect(data.counts).toEqual({
+          succeededRequests: statements.length - 1,
+          appliedRequests: 1,
+        });
+      }
     });
 
     it("review: surfaces DynamoDB writes reported as unprocessed", async () => {

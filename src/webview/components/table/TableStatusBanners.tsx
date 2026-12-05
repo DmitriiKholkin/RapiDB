@@ -4,6 +4,7 @@ import {
   type PendingRestoreEntry,
   type TableApplyStatus,
   tableButtonStyle,
+  tableMutationProgressLabel,
 } from "./tableViewHelpers";
 
 const bannerLayoutStyle: React.CSSProperties = {
@@ -123,7 +124,7 @@ export function TableStatusBanners({
           <Icon name="warning" size={13} style={{ flexShrink: 0 }} />
           <span>
             {rowMutationBlockReason ??
-              "Reduced table mode: no unique key was detected for row binding, so editing fields and deleting rows are disabled."}
+              "Reduced table mode: no unique key was detected for row binding, so editing fields and deleting rows are disabled. New rows are refused when a value must be read back to check what was stored."}
           </span>
         </div>
       )}
@@ -143,6 +144,8 @@ interface TableMutationStatusBarProps {
   reconciliationPending?: boolean;
   applyStatus: TableApplyStatus | null;
   applying: boolean;
+  /** A change preview is open: nothing runs until the user confirms it. */
+  awaitingConfirmation?: boolean;
   loading: boolean;
   insertValueCount: number;
   mutErr: string | null;
@@ -170,6 +173,7 @@ export function TableMutationStatusBar({
   reconciliationPending = false,
   applyStatus,
   applying,
+  awaitingConfirmation = false,
   loading,
   insertValueCount,
   mutErr,
@@ -412,7 +416,9 @@ export function TableMutationStatusBar({
               }
               onClick={onApplyChanges}
             >
-              {applying ? "Applying…" : "Apply Changes"}
+              {applying
+                ? tableMutationProgressLabel(awaitingConfirmation, "Applying…")
+                : "Apply Changes"}
             </button>
           )}
           {(unsavedRowCount > 0 || hasHistory) && (

@@ -71,6 +71,14 @@ export function throwIfQueryCancelled(context?: QueryExecutionOptions): void {
   }
 }
 
+export function isQueryAbort(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    (signal?.aborted === true && error === signal.reason) ||
+    (error instanceof Error &&
+      (error.name === "AbortError" || error.name === "RequestAbortedError"))
+  );
+}
+
 export function getQueryRemainingTimeoutMs(
   context?: QueryExecutionOptions,
 ): number | undefined {

@@ -98,6 +98,184 @@ describe("edit precondition ignores extension-managed background writes", () => 
   beforeEach(() => vi.clearAllMocks());
 
   it.each([
+    false,
+    true,
+  ])("repairs a mismatched password after explicit replacement or removal (remove: %s)", async (clearPassword) => {
+    const previous = {
+      ...pg,
+      useSecretStorage: true,
+      secretStorageProfile: "old-link",
+    };
+    const changed = { ...previous, host: "new-db.local" };
+    const f = fixture([changed]);
+    const oldSecret = bindConnectionSecret(
+      previous,
+      '{"password":"old-password"}',
+    );
+    await f.context.secrets.store(pg.id, oldSecret);
+    await expect(f.manager._hydratePassword(changed)).rejects.toThrow(
+      /do not match/,
+    );
+    const test = vi
+      .spyOn(f.manager, "testConnection")
+      .mockResolvedValue({ success: true });
+    const edit = await f.open(changed);
+    const initial = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0]
+      .initialState as { existing: ConnectionFormExistingState };
+    expect(initial.existing).toMatchObject({
+      hasStoredSecret: true,
+      credentialBindingMismatch: true,
+    });
+    expect(JSON.stringify(initial)).not.toContain("old-password");
+    const payload = { ...changed, password: "" };
+
+    await edit.panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: { ...payload, requestId: "blank" },
+    });
+    expect(test).not.toHaveBeenCalled();
+    await edit.panel.webview.dispatchMessage({
+      type: "saveConnection",
+      payload,
+    });
+    expect(saveResults(edit.panel).at(-1)?.payload).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/^Saved credentials do not match.*Re-enter/),
+    });
+    expect(await f.context.secrets.get(pg.id)).toBe(oldSecret);
+
+    const password = clearPassword ? "" : "new-password";
+    const repair = { ...payload, clearPassword, password };
+    await edit.panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: { ...repair, requestId: "repair" },
+    });
+    expect(test).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ host: changed.host, password }),
+      expect.any(AbortSignal),
+    );
+    await edit.panel.webview.dispatchMessage({
+      type: "saveConnection",
+      payload: repair,
+    });
+    expect(saveResults(edit.panel)).toHaveLength(1);
+    await edit.result;
+    const saved = f.connections()[0];
+    expect(saved.secretStorageProfile).not.toBe(previous.secretStorageProfile);
+    expect((await f.manager._hydratePassword(saved)).password).toBe(password);
+    await expect(f.manager._hydratePassword(previous)).rejects.toThrow(
+      /do not match/,
+    );
+    await f.manager.dispose();
+  });
+
+  it("rejects a stale repair when the mismatched credential entry changes", async () => {
+    const previous = {
+      ...pg,
+      useSecretStorage: true,
+      secretStorageProfile: "old-link",
+    };
+    const changed = { ...previous, host: "new-db.local" };
+    const f = fixture([changed]);
+    await f.context.secrets.store(
+      pg.id,
+      bindConnectionSecret(previous, '{"password":"old-password"}'),
+    );
+    const edit = await f.open(changed);
+    const newer = bindConnectionSecret(
+      previous,
+      '{"password":"updated-password"}',
+    );
+    await f.context.secrets.store(pg.id, newer);
+    await edit.panel.webview.dispatchMessage({
+      type: "saveConnection",
+      payload: { ...changed, password: "replacement" },
+    });
+    expect(saveResults(edit.panel).at(-1)?.payload).toMatchObject({
+      success: false,
+      error: expect.stringContaining("changed since the editor was opened"),
+    });
+    expect(await f.context.secrets.get(pg.id)).toBe(newer);
+    edit.panel.dispose();
+    await edit.result;
+    await f.manager.dispose();
+  });
+
+  it.each([
+    {
+      keep: true,
+      uri: "redis://default:replacement@new-cache.local:6379/0",
+    },
+    { keep: false, uri: "redis://new-cache.local:6379/0" },
+  ])("repairs mismatched Redis URI credentials (keep enabled: $keep)", async ({
+    keep,
+    uri,
+  }) => {
+    const previous: ConnectionConfig = {
+      id: "redis",
+      name: "Cache",
+      type: "redis",
+      connectionUri: "redis://old-cache.local:6379/0",
+      useSecretStorage: true,
+      secretStorageProfile: "old-link",
+    };
+    const changed = {
+      ...previous,
+      connectionUri: "redis://new-cache.local:6379/0",
+    };
+    const f = fixture([changed]);
+    await f.context.secrets.store(
+      changed.id,
+      bindConnectionSecret(
+        previous,
+        '{"connectionUri":"redis://default:old-password@old-cache.local:6379/0"}',
+      ),
+    );
+    const test = vi
+      .spyOn(f.manager, "testConnection")
+      .mockResolvedValue({ success: true });
+    const edit = await f.open(changed);
+    const initial = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0]
+      .initialState as { existing: ConnectionFormExistingState };
+    expect(initial.existing).toMatchObject({
+      credentialBindingMismatch: true,
+      hasStoredConnectionUriCredentials: true,
+      connectionUri: changed.connectionUri,
+    });
+    expect(JSON.stringify(initial)).not.toContain("old-password");
+
+    const payload = { ...changed, keepConnectionUriCredentials: true };
+    await edit.panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: { ...payload, requestId: "without-new-credentials" },
+    });
+    expect(test).not.toHaveBeenCalled();
+    const repair = {
+      ...payload,
+      keepConnectionUriCredentials: keep,
+      connectionUri: uri,
+    };
+    await edit.panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: { ...repair, requestId: "repair" },
+    });
+    expect(test).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ connectionUri: uri }),
+      expect.any(AbortSignal),
+    );
+    await edit.panel.webview.dispatchMessage({
+      type: "saveConnection",
+      payload: repair,
+    });
+    expect(saveResults(edit.panel)).toEqual([]);
+    await edit.result;
+    expect(
+      (await f.manager._hydratePassword(f.connections()[0])).connectionUri,
+    ).toBe(uri);
+    await f.manager.dispose();
+  });
+
+  it.each([
     "legacy",
     "bound",
   ])("repairs a duplicate without inheriting %s credentials and lets the new profile save its own", async (kind) => {
@@ -286,7 +464,7 @@ describe("edit precondition ignores extension-managed background writes", () => 
       payload: expect.objectContaining({
         requestId: "changed-ssh",
         success: false,
-        error: expect.stringContaining("ssh.password"),
+        error: expect.stringContaining("Re-enter: password, SSH password."),
       }),
     });
     await edit.panel.webview.dispatchMessage({
@@ -435,7 +613,7 @@ describe("legacy DynamoDB awsEndpoint", () => {
 describe("signed Elasticsearch endpoint", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("keeps the original signed URL in Secret Storage through a rename-only edit", async () => {
+  it("keeps a signed Elasticsearch URL on rename and omits it when testing a Cloud target", async () => {
     const base = "https://es.example.test/api";
     const endpoint = `${base}?x-aMz-%53ignature=fake%2bsignature&tag=a%20b&X-Amz-Security-Token=fake%2Ftoken&tag=%7e&X-Amz-Credential=fake%2Fcredential`;
     const safeEndpoint = `${base}?tag=a%20b&tag=%7e`;
@@ -474,6 +652,21 @@ describe("signed Elasticsearch endpoint", () => {
       payload: { ...payload, requestId: "r1" },
     });
     expect(testConnection.mock.calls[0]?.[0].endpoint).toBe(endpoint);
+    // The form hides the keep-endpoint-credentials toggle in Cloud mode.
+    const cloudId = "deployment:ZXhhbXBsZS50ZXN0JGVz";
+    await edit.panel.webview.dispatchMessage({
+      type: "testConnection",
+      payload: {
+        ...payload,
+        endpoint: undefined,
+        cloudId,
+        requestId: "cloud",
+      },
+    });
+    expect(testConnection.mock.calls[1]?.[0]).toMatchObject({
+      cloudId,
+      endpoint: undefined,
+    });
     await edit.panel.webview.dispatchMessage({
       type: "saveConnection",
       payload,

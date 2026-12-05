@@ -1618,7 +1618,7 @@ describe("ConnectionProvider", () => {
     expect(beginConnect).toHaveBeenCalledTimes(1);
     expect(vscode.window.showErrorMessage).toHaveBeenCalledTimes(1);
     expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
-      '[RapiDB] Cannot connect to "Primary": password authentication failed',
+      '[RapiDB] The last attempt to connect to "Primary" failed: password authentication failed',
       "Edit Connection",
     );
     expect(claimConnectFailureReport(failure)).toBe(false);
@@ -1628,6 +1628,37 @@ describe("ConnectionProvider", () => {
     expect(rebuilt?.collapsibleState).toBe(1);
 
     vi.useRealTimers();
+  });
+
+  it("offers explicit Connect from an automatic reconnect block", async () => {
+    const vscode = await import("vscode");
+    const { connectionManager } = createConnectionStateManager({
+      isConnected: () => false,
+      beginConnect: () => ({
+        isNew: true,
+        promise: Promise.reject(
+          new Error("SQLite session was lost. Use Connect."),
+        ),
+      }),
+    });
+    Object.assign(connectionManager, {
+      getAutomaticReconnectBlockReason: () => "SQLite session was lost.",
+    });
+    vi.mocked(vscode.window.showErrorMessage).mockResolvedValueOnce(
+      "Connect" as never,
+    );
+    const { ConnectionProvider } = await import(
+      "../../src/extension/providers/connectionProvider"
+    );
+    const provider = new ConnectionProvider(connectionManager as never);
+    const [node] = await provider.getChildren();
+    await provider.getChildren(node);
+    await vi.waitFor(() =>
+      expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
+        "rapidb.connect",
+        node,
+      ),
+    );
   });
 
   it("leaves reporting of a joined connect attempt to its initiator", async () => {

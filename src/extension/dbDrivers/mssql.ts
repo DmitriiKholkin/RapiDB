@@ -60,6 +60,7 @@ import {
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   isServerReportedQueryError,
+  MSSQL_TRIGGER_ENDED_TRANSACTION,
   markQueryNotSent,
   OpenTransactionRolledBackError,
   reportedQueryErrorOf,
@@ -75,13 +76,12 @@ import { markRequestRefusal } from "./requestRefusal";
  * rolled back (or that RapiDB's session reset rolls back) is not kept.
  */
 // CurCmd values SQL Server sends for statements that change no data, as
-// observed: a SET of a session option (0xB9), an IF condition (0xC0), USE
-// (0xE2), PRINT (0xF7) and SAVE TRANSACTION (0xD6). Only for telling what a
-// write kept.
+// observed: SET of a session option ON (0xB9) or OFF (0xBA), an IF condition
+// (0xC0), USE (0xE2), PRINT (0xF7) and SAVE TRANSACTION (0xD6).
 const MSSQL_SAVE_TRANSACTION_COMMAND = 0xd6;
-const MSSQL_SET_OPTION_COMMAND = 0xb9;
+const MSSQL_SET_OPTION_COMMANDS = new Set([0xb9, 0xba]);
 const MSSQL_NON_WRITING_COMMANDS = new Set([
-  MSSQL_SET_OPTION_COMMAND,
+  ...MSSQL_SET_OPTION_COMMANDS,
   0xc0,
   0xe2,
   0xf7,
@@ -120,7 +120,10 @@ class MssqlWriteWork {
   /** Whether a procedure ran, whose changes SQL Server may not have shown. */
   ranProcedure = false;
 
-  constructor(private readonly inTransaction: () => boolean) {}
+  constructor(
+    private readonly inTransaction: () => boolean,
+    private readonly editorExecution: boolean,
+  ) {}
 
   /** Whether SQL Server, not the script's ROLLBACK, rolled one back. */
   get rolledBackTransaction(): boolean {
@@ -179,13 +182,14 @@ class MssqlWriteWork {
     }
     // Only a positive count shows DML changed rows. With SET NOCOUNT ON it
     // completes without one: it may have changed rows (possible work).
+    const rowCount = metadata?.rowCount;
+    const isDml = isMssqlDmlCompletion(metadata);
     const dml =
-      isMssqlDmlCompletion(metadata) &&
-      typeof metadata?.rowCount === "number" &&
-      metadata.rowCount > 0;
-    const changed = isMssqlDmlCompletion(metadata)
-      ? metadata?.rowCount !== 0
-      : !isMssqlNonDmlCompletion(metadata) &&
+      isDml && (rowCount === undefined ? this.editorExecution : rowCount > 0);
+    const changed = isDml
+      ? rowCount !== 0
+      : (metadata !== undefined || !this.editorExecution) &&
+        !isMssqlNonDmlCompletion(metadata) &&
         !MSSQL_NON_WRITING_COMMANDS.has(metadata?.curCmd ?? -1);
     if (changed) {
       if (nowInTransaction) {
@@ -690,8 +694,16 @@ interface IndexDdlRow {
   secondary_type_desc?: string | null;
   using_xml_index?: string | null;
 }
-interface ForeignKeyRow {
+interface ConstraintStateRow {
   constraint_name: string;
+  is_disabled: boolean | number;
+  is_not_trusted: boolean | number;
+  is_not_for_replication: boolean | number;
+}
+interface CheckConstraintRow extends ConstraintStateRow {
+  definition: string | null;
+}
+interface ForeignKeyRow extends ConstraintStateRow {
   column_name: string;
   ref_schema: string;
   ref_table: string;
@@ -2831,18 +2843,33 @@ export class MSSQLDriver extends BaseDBDriver {
   ): Promise<QueryResult> {
     throwIfQueryCancelled(operationContext);
     const database = operationContext?.database;
-    if (database !== undefined && !isMssqlQueryDatabase(database)) {
-      throw new Error("[RapiDB] Invalid SQL Server query database.");
-    }
-    const hardCap = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
-    const read = operationContext?.readOnly
-      ? singleReadOnlySelect(sql, "mssql")
-      : undefined;
-    if (read && "reason" in read) throw new Error(read.reason);
-    const batches = read
-      ? [{ sql: read.sql, repeatCount: 1 }]
-      : parseMssqlBatches(sql);
+    // The script is checked before a session opens: an error here sent
+    // nothing, so the run's outcome is known.
+    let hardCap: ReturnType<typeof queryCollectionLimit>;
+    let read: ReturnType<typeof singleReadOnlySelect> | undefined;
+    let batches: ReturnType<typeof parseMssqlBatches>;
+    try {
+      if (database !== undefined && !isMssqlQueryDatabase(database)) {
+        throw new Error("[RapiDB] Invalid SQL Server query database.");
+      }
+      hardCap = queryCollectionLimit(operationContext?.hardCap);
+      read = operationContext?.readOnly
+        ? singleReadOnlySelect(sql, "mssql")
+        : undefined;
+      if (read && "reason" in read) throw new Error(read.reason);
+      batches = read
+        ? [{ sql: read.sql, repeatCount: 1 }]
+        : parseMssqlBatches(sql);
+      if (batches.length > 1 && params && params.length > 0) {
+        throw new Error(
+          "[RapiDB] MSSQL:parameters are not supported in multi-batch scripts (GO). " +
+            "Use parameters only in single queries without the GO separator.",
+        );
+      }
+    } catch (error) {
+      throw markQueryNotSent(error);
+    }
     if (batches.length === 0) {
       return {
         columns: [],
@@ -2850,12 +2877,6 @@ export class MSSQLDriver extends BaseDBDriver {
         rowCount: 0,
         executionTimeMs: Date.now() - start,
       };
-    }
-    if (batches.length > 1 && params && params.length > 0) {
-      throw new Error(
-        "[RapiDB] MSSQL:parameters are not supported in multi-batch scripts (GO). " +
-          "Use parameters only in single queries without the GO separator.",
-      );
     }
     const epoch = this.connectionEpoch;
     const session = new MssqlQuerySession(
@@ -2929,12 +2950,14 @@ export class MSSQLDriver extends BaseDBDriver {
         let countedAny = false;
         // What a write did, by the statements SQL Server completed and the
         // transactions it rolled back (writes run with XACT_ABORT ON).
-        const work = operationContext?.ownSession
-          ? new MssqlWriteWork(() => session.hasOpenTransaction())
-          : undefined;
-        const stopWatchingRollback = work
-          ? session.onTransactionRollback(() => work.rolledBack())
-          : () => {};
+        const observedWork = new MssqlWriteWork(
+          () => session.hasOpenTransaction(),
+          !operationContext?.ownSession,
+        );
+        const work = operationContext?.ownSession ? observedWork : undefined;
+        const stopWatchingRollback = session.onTransactionRollback(() =>
+          observedWork.rolledBack(),
+        );
         try {
           for (const [batchIndex, { sql: batch, repeatCount }] of [
             ...batches.entries(),
@@ -2970,17 +2993,17 @@ export class MSSQLDriver extends BaseDBDriver {
                       batchDmlCompleted = true;
                     },
                     onStatementComplete: (metadata) => {
-                      work?.completed(metadata);
+                      observedWork.completed(metadata);
                       batchStatementCompleted = true;
                       if (!afterError.error) return;
                       afterError.completed = true;
                       // A SET of some option (which one is not reported).
                       afterError.set ||=
                         metadata?.curCmd === undefined ||
-                        metadata.curCmd === MSSQL_SET_OPTION_COMMAND;
+                        MSSQL_SET_OPTION_COMMANDS.has(metadata.curCmd);
                     },
                     onStatementError: () => {
-                      work?.failed();
+                      observedWork.failed();
                       afterError.error = true;
                     },
                   },
@@ -3000,6 +3023,11 @@ export class MSSQLDriver extends BaseDBDriver {
                   };
                 } else if (
                   (!earlierWork &&
+                    !(
+                      !work &&
+                      (batchDmlCompleted || observedWork.kept() !== "none") &&
+                      isServerReportedQueryError(error)
+                    ) &&
                     resultSets.length === 0 &&
                     !resultSetsTruncated) ||
                   session.hasStopped()
@@ -3019,6 +3047,41 @@ export class MSSQLDriver extends BaseDBDriver {
                     },
                     error,
                   );
+              }
+              if (
+                !work &&
+                batchResult.error !== undefined &&
+                batchResult.serverReportedError === true &&
+                !session.hasStopped()
+              ) {
+                const open = session.hasOpenTransaction();
+                const kept = observedWork.kept();
+                const rolledBack = observedWork.rolledBackTransaction;
+                const mayHaveCommitted =
+                  kept !== "none" || observedWork.ranProcedure;
+                // MS-TDS DONE leaves CurCmd values to the server. A completed
+                // unclassified statement (e.g. TRUNCATE) may have changed data.
+                // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/3c06f110-98bd-4d5b-b836-b1ba66452cb7
+                const onlyUnclassified = !batchDmlCompleted && !earlierWork;
+                const summary = [
+                  mayHaveCommitted
+                    ? open || rolledBack
+                      ? "Changes outside a rolled-back transaction may already be committed."
+                      : kept !== "some"
+                        ? "Statements completed; any changes they made may already be committed."
+                        : "Data-changing statements completed; any changes they made may already be committed."
+                    : "",
+                  rolledBack && (!onlyUnclassified || mayHaveCommitted)
+                    ? "SQL Server rolled back the open transaction at the error."
+                    : "",
+                  open && (!onlyUnclassified || mayHaveCommitted)
+                    ? "The transaction the batch left open was rolled back when RapiDB reset the session."
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                if (summary)
+                  batchResult.writeReport = { status: "unknown", summary };
               }
               if (
                 batchResult.error !== undefined &&
@@ -3432,8 +3495,15 @@ export class MSSQLDriver extends BaseDBDriver {
             : undefined,
         );
       };
+      let triggerRollbackError: Error | undefined;
       const onError = (error: Error) => {
         streamError ??= error;
+        if (
+          (error as { number?: unknown }).number ===
+          MSSQL_TRIGGER_ENDED_TRANSACTION
+        ) {
+          triggerRollbackError = error;
+        }
         if (activeResultSet && !activeResultSet.completed) {
           activeResultSet.output.partial = true;
         }
@@ -3514,9 +3584,9 @@ export class MSSQLDriver extends BaseDBDriver {
             unclassifiedCountSeen ||=
               response.rowsAffected?.some((count) => count > 0) ?? false;
           }
-          if (streamError) executionError = streamError;
+          executionError = triggerRollbackError ?? streamError;
         } catch (error) {
-          executionError = error;
+          executionError = triggerRollbackError ?? error;
         }
 
         if (!receivedRecordset && response) {
@@ -3747,6 +3817,9 @@ export class MSSQLDriver extends BaseDBDriver {
                 rs.name AS ref_schema,
                 ro.name AS ref_table,
                 rc.name AS ref_column,
+                fk.is_disabled,
+                fk.is_not_trusted,
+                fk.is_not_for_replication,
                 fk.delete_referential_action_desc AS delete_action,
                 fk.update_referential_action_desc AS update_action
          FROM [${escapeMssqlId(database)}].sys.foreign_keys fk
@@ -3801,24 +3874,24 @@ export class MSSQLDriver extends BaseDBDriver {
             constraintName,
           )
         : [];
-    const [foreignKey] = foreignKeyRows;
-    if (foreignKey) {
-      const referentialAction = (action: string | null | undefined) =>
-        action && action !== "NO_ACTION" ? action.replace("_", " ") : null;
-      const onDelete = referentialAction(foreignKey.delete_action);
-      const onUpdate = referentialAction(foreignKey.update_action);
-      const columns = foreignKeyRows.map((row) =>
-        this.quoteIdentifier(row.column_name),
-      );
-      const referencedColumns = foreignKeyRows.map((row) =>
-        this.quoteIdentifier(row.ref_column),
-      );
-      const referencedTable = this.qualifiedReferencedTableName(
+    const qualifiedName = this.qualifiedTableName(database, schema, table);
+    if (foreignKeyRows.length > 0) {
+      return this.renderForeignKey(qualifiedName, foreignKeyRows, database);
+    }
+    if (kind === "check") {
+      const [check] = await this.queryCheckConstraintRows(
         database,
-        foreignKey.ref_schema,
-        foreignKey.ref_table,
+        schema,
+        table,
+        constraintName,
       );
-      return `ALTER TABLE ${this.qualifiedTableName(database, schema, table)} ADD CONSTRAINT ${this.quoteIdentifier(foreignKey.constraint_name)} FOREIGN KEY (${columns.join(", ")}) REFERENCES ${referencedTable} (${referencedColumns.join(", ")})${onDelete ? ` ON DELETE ${onDelete}` : ""}${onUpdate ? ` ON UPDATE ${onUpdate}` : ""};`;
+      if (check?.definition) {
+        return this.renderCheckConstraint(
+          qualifiedName,
+          check,
+          check.definition,
+        );
+      }
     }
     return super.getConstraintDDL(
       database,
@@ -3828,28 +3901,97 @@ export class MSSQLDriver extends BaseDBDriver {
       constraintKind,
     );
   }
+  private renderConstraint(
+    qualifiedName: string,
+    row: ConstraintStateRow,
+    definition: string,
+  ): string {
+    const name = this.quoteIdentifier(row.constraint_name);
+    const disabled = isSetFlag(row.is_disabled);
+    const trust =
+      disabled || isSetFlag(row.is_not_trusted) ? " WITH NOCHECK" : "";
+    const add = `ALTER TABLE ${qualifiedName}${trust} ADD CONSTRAINT ${name} ${definition};`;
+    return disabled
+      ? `${add}\nALTER TABLE ${qualifiedName} NOCHECK CONSTRAINT ${name};`
+      : add;
+  }
+
+  private renderForeignKey(
+    qualifiedName: string,
+    rows: ForeignKeyRow[],
+    database = "",
+  ): string {
+    const [foreignKey] = rows;
+    const action = (clause: string, value: string | null | undefined) =>
+      value && value !== "NO_ACTION"
+        ? ` ON ${clause} ${value.replace("_", " ")}`
+        : "";
+    const columns = rows.map((row) => this.quoteIdentifier(row.column_name));
+    const referencedColumns = rows.map((row) =>
+      this.quoteIdentifier(row.ref_column),
+    );
+    const reference = this.qualifiedReferencedTableName(
+      database,
+      foreignKey.ref_schema,
+      foreignKey.ref_table,
+    );
+    return this.renderConstraint(
+      qualifiedName,
+      foreignKey,
+      `FOREIGN KEY (${columns.join(", ")}) REFERENCES ${reference} (${referencedColumns.join(", ")})${action("DELETE", foreignKey.delete_action)}${action("UPDATE", foreignKey.update_action)}${isSetFlag(foreignKey.is_not_for_replication) ? " NOT FOR REPLICATION" : ""}`,
+    );
+  }
+
+  private renderCheckConstraint(
+    qualifiedName: string,
+    check: CheckConstraintRow,
+    definition: string,
+  ): string {
+    const replication = isSetFlag(check.is_not_for_replication)
+      ? " NOT FOR REPLICATION"
+      : "";
+    return this.renderConstraint(
+      qualifiedName,
+      check,
+      `CHECK${replication} ${definition}`,
+    );
+  }
+
+  private async queryCheckConstraintRows(
+    database: string,
+    schema: string,
+    table: string,
+    constraintName?: string,
+  ): Promise<CheckConstraintRow[]> {
+    const request = this.requirePool()
+      .request()
+      .input("schema", mssql.NVarChar, schema)
+      .input("table", mssql.NVarChar, table);
+    if (constraintName !== undefined)
+      request.input("constraint", mssql.NVarChar, constraintName);
+    const res =
+      await request.query<CheckConstraintRow>(`SELECT cc.name AS constraint_name,
+               cc.definition,
+               cc.is_disabled,
+               cc.is_not_trusted,
+               cc.is_not_for_replication
+        FROM [${escapeMssqlId(database)}].sys.check_constraints cc
+        JOIN [${escapeMssqlId(database)}].sys.objects o ON o.object_id = cc.parent_object_id
+        JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = o.schema_id
+         WHERE s.name = @schema AND o.name = @table${constraintName !== undefined ? " AND cc.name = @constraint" : ""}
+         ORDER BY cc.name`);
+    return res.recordset;
+  }
+
   async getConstraints(
     database: string,
     schema: string,
     table: string,
   ): Promise<import("./types").TableConstraintMeta[]> {
     const constraints = await super.getConstraints(database, schema, table);
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
-      .query<{
-        constraint_name: string;
-        definition: string | null;
-      }>(`SELECT cc.name AS constraint_name,
-               cc.definition AS definition
-        FROM [${escapeMssqlId(database)}].sys.check_constraints cc
-        JOIN [${escapeMssqlId(database)}].sys.objects o ON o.object_id = cc.parent_object_id
-        JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = o.schema_id
-        WHERE s.name = @schema AND o.name = @table
-        ORDER BY cc.name`);
+    const checks = await this.queryCheckConstraintRows(database, schema, table);
     constraints.push(
-      ...res.recordset.map((row) => ({
+      ...checks.map((row) => ({
         name: row.constraint_name,
         kind: "check" as const,
         columns: [],
@@ -4071,6 +4213,14 @@ export class MSSQLDriver extends BaseDBDriver {
     } else if (pkCols.length > 1) {
       colDefs.push(`  PRIMARY KEY (${pkCols.join(", ")})`);
     }
+    // An object left out is named, not dropped without a word. A line break
+    // in its name would end the comment: it is written as an escape.
+    const commentName = (name: string) =>
+      this.quoteIdentifier(name).replace(
+        /[\n\r\u0085\u2028\u2029]/g,
+        (character) =>
+          `\\u${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+      );
     const indexDdl: string[] = [];
     const usingOthers: string[] = [];
     for (const index of indexes) {
@@ -4082,16 +4232,9 @@ export class MSSQLDriver extends BaseDBDriver {
         index.name,
         qualifiedName,
       ).catch(() => undefined);
-      // An index left out is named, not dropped without a word. A line
-      // break in its name would end the comment: it is written as an escape.
       if (ddl === undefined) {
-        const name = this.quoteIdentifier(index.name).replace(
-          /[\n\r\u0085\u2028\u2029]/g,
-          (character) =>
-            `\\u${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
-        );
         indexDdl.push(
-          `-- Index ${name}${index.kind ? ` (${index.kind})` : ""} is not included: RapiDB could not generate its definition.`,
+          `-- Index ${commentName(index.name)}${index.kind ? ` (${index.kind})` : ""} is not included: RapiDB could not generate its definition.`,
         );
       } else if (ddl.startsWith("CREATE XML INDEX ")) {
         // A secondary XML index needs the primary one it uses.
@@ -4100,10 +4243,40 @@ export class MSSQLDriver extends BaseDBDriver {
         indexDdl.push(ddl);
       }
     }
+    // Foreign keys and CHECK constraints, as ALTER TABLE statements.
+    // Like CREATE TABLE, both targets are relative to the current database.
+    const constraintDdl: string[] = [];
+    try {
+      const [foreignKeys, checks] = await Promise.all([
+        this.queryForeignKeyRows(database, schema, table),
+        this.queryCheckConstraintRows(database, schema, table),
+      ]);
+      const keysByName = new Map<string, ForeignKeyRow[]>();
+      for (const row of foreignKeys) {
+        const rows = keysByName.get(row.constraint_name);
+        if (rows) rows.push(row);
+        else keysByName.set(row.constraint_name, [row]);
+      }
+      for (const rows of keysByName.values()) {
+        constraintDdl.push(this.renderForeignKey(qualifiedName, rows));
+      }
+      for (const check of checks) {
+        constraintDdl.push(
+          check.definition
+            ? this.renderCheckConstraint(qualifiedName, check, check.definition)
+            : `-- Constraint ${commentName(check.constraint_name)} is not included: RapiDB could not generate its definition.`,
+        );
+      }
+    } catch {
+      constraintDdl.push(
+        "-- Foreign keys and CHECK constraints are not included: RapiDB could not read them.",
+      );
+    }
     return [
       `CREATE TABLE ${qualifiedName} (\n${colDefs.join(",\n")}\n);`,
       ...indexDdl,
       ...usingOthers,
+      ...constraintDdl,
     ].join("\n");
   }
   async getObjectDefinition(
@@ -4590,6 +4763,49 @@ export class MSSQLDriver extends BaseDBDriver {
     let commitAttempted = false;
     let commitFence: MssqlRollbackFence | undefined;
     let serverRollbackError: MutationNotExecutedError | undefined;
+    // When SQL Server rolled the transaction back, in the order of its
+    // tokens: at or after the first error (XACT_ABORT undoing the failing
+    // statement's transaction), or before any error, as a trigger's ROLLBACK
+    // does; statements after that one run outside the transaction.
+    // (Set in callbacks: the cast keeps TypeScript from narrowing it.)
+    let serverRollback = "none" as "none" | "after-error" | "before-error";
+    let errorSeen = false;
+    let triggerEndedTransaction = false;
+    // Without the connection's events the order is not known: the outcome
+    // of a server rollback then stays unknown.
+    const acquired = (tx as unknown as { _acquiredConnection?: unknown })
+      ._acquiredConnection as
+      | {
+          on?: unknown;
+          removeListener?: unknown;
+        }
+      | null
+      | undefined;
+    const physical =
+      typeof acquired?.on === "function" &&
+      typeof acquired.removeListener === "function"
+        ? (acquired as {
+            on(
+              event: string,
+              listener: (token?: { number: number }) => void,
+            ): unknown;
+            removeListener(
+              event: string,
+              listener: (token?: { number: number }) => void,
+            ): unknown;
+          })
+        : undefined;
+    const onErrorMessage = (token?: { number: number }) => {
+      errorSeen = true;
+      triggerEndedTransaction ||=
+        token?.number === MSSQL_TRIGGER_ENDED_TRANSACTION;
+    };
+    const onRollbackTransaction = () => {
+      if (!errorSeen) serverRollback = "before-error";
+      else if (serverRollback === "none") serverRollback = "after-error";
+    };
+    physical?.on("errorMessage", onErrorMessage);
+    physical?.on("rollbackTransaction", onRollbackTransaction);
     const cancel = () => {
       try {
         activeRequest?.cancel();
@@ -4783,24 +4999,46 @@ export class MSSQLDriver extends BaseDBDriver {
       try {
         await tx.rollback();
       } catch (rollbackError) {
-        const closeError = rollbackFence?.closeError();
-        const errors: unknown[] = [error, rollbackError];
-        if (closeError !== undefined) errors.push(closeError);
-        const diagnostics = [
-          `original transaction error: ${normalizeUnknownError(error).message}`,
-          `rollback error: ${normalizeUnknownError(rollbackError).message}`,
-          ...(closeError === undefined
-            ? []
-            : [
-                `session close error: ${normalizeUnknownError(closeError).message}`,
-              ]),
-        ].join("; ");
-        throw new AggregateError(
-          errors,
-          `MSSQL transaction and rollback failed (${diagnostics}).`,
-        );
+        if (triggerEndedTransaction) {
+          throw new AggregateError(
+            [error, rollbackError],
+            "A trigger ended the transaction.",
+          );
+        }
+        // SQL Server already rolled the transaction back at the statement's
+        // error (writes run with XACT_ABORT ON): mssql then refuses the
+        // ROLLBACK with EABORT. A trigger can raise an error before rolling
+        // back and then write outside the transaction; error 3609 marks
+        // that the trigger ended the transaction, regardless of token order.
+        const serverRolledBack =
+          !commitAttempted &&
+          serverRollback === "after-error" &&
+          !triggerEndedTransaction &&
+          (tx as unknown as { _aborted?: boolean })._aborted === true &&
+          (rollbackError as { code?: unknown } | null)?.code === "EABORT";
+        if (!serverRolledBack) {
+          const closeError = rollbackFence?.closeError();
+          const errors: unknown[] = [error, rollbackError];
+          if (closeError !== undefined) errors.push(closeError);
+          const diagnostics = [
+            `original transaction error: ${normalizeUnknownError(error).message}`,
+            `rollback error: ${normalizeUnknownError(rollbackError).message}`,
+            ...(closeError === undefined
+              ? []
+              : [
+                  `session close error: ${normalizeUnknownError(closeError).message}`,
+                ]),
+          ].join("; ");
+          throw new AggregateError(
+            errors,
+            `MSSQL transaction and rollback failed (${diagnostics}).`,
+          );
+        }
       } finally {
         rollbackFence?.restore();
+      }
+      if (triggerEndedTransaction) {
+        throw new Error("A trigger ended the transaction.", { cause: error });
       }
       if (!commitAttempted) {
         if (error instanceof TransactionVerificationError) {
@@ -4815,6 +5053,8 @@ export class MSSQLDriver extends BaseDBDriver {
       throw error;
     } finally {
       context?.signal.removeEventListener("abort", cancel);
+      physical?.removeListener("errorMessage", onErrorMessage);
+      physical?.removeListener("rollbackTransaction", onRollbackTransaction);
     }
   }
   mapTypeCategory(nativeType: string): TypeCategory {

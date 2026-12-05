@@ -108,6 +108,7 @@ describe("MSSQL DDL generation", () => {
         return { recordset: [{ TABLE_TYPE: "BASE TABLE" }] };
       }
       if (sql.includes("AS idx_name")) return { recordset: [] };
+      if (sql.includes("AS constraint_name")) return { recordset: [] };
       if (sql.includes("sys.columns")) {
         return {
           recordset: [

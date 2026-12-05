@@ -5,10 +5,14 @@ const mocks = vi.hoisted(() => ({
   queryCreateOrShow: vi.fn(),
   erdCreateOrShow: vi.fn(),
   showErrorMessage: vi.fn(),
+  showQuickPick: vi.fn(),
 }));
 
 vi.mock("vscode", () => ({
-  window: { showErrorMessage: mocks.showErrorMessage },
+  window: {
+    showErrorMessage: mocks.showErrorMessage,
+    showQuickPick: mocks.showQuickPick,
+  },
 }));
 vi.mock("../../src/extension/utils/connectOrchestration", () => ({
   connectWithProgress: mocks.connectWithProgress,
@@ -52,6 +56,27 @@ async function registerCommands(overrides: Record<string, unknown> = {}) {
 describe("explorer commands when connect does not complete", () => {
   beforeEach(() => {
     mocks.connectWithProgress.mockResolvedValue(false);
+  });
+
+  it("distinguishes duplicate names in the New Query picker", async () => {
+    const commands = await registerCommands({
+      getConnections: () => [
+        { id: "first", name: "Reports", type: "pg" },
+        { id: "second", name: "Reports", type: "pg" },
+        { id: "third", name: "Local", type: "sqlite" },
+      ],
+    });
+    await commands.get("rapidb.newQuery")?.();
+    expect(mocks.showQuickPick).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ label: "$(circle-outline) Reports [first]" }),
+        expect.objectContaining({
+          label: "$(circle-outline) Reports [second]",
+        }),
+        expect.objectContaining({ label: "$(circle-outline) Local" }),
+      ],
+      { placeHolder: "Select a connection" },
+    );
   });
 
   it("does not open a query editor for a cancelled connect", async () => {

@@ -26,6 +26,7 @@ vi.mock("vscode", async () => {
     "../workflow/bridge/fakeWebviewPanel"
   );
   return {
+    ...(await import("../support/mockVscode")).mockVscodeUriModule,
     ViewColumn: { One: 1 },
     window: {
       createWebviewPanel: () => {

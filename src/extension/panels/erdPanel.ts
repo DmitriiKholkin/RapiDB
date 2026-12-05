@@ -162,7 +162,9 @@ export class ErdPanel {
       ErdPanel.viewType,
       ErdPanel.buildPanelTitle(connectionManager, scope),
       vscode.ViewColumn.One,
-      createPanelWebviewOptions(ERD_PANEL_RETENTION_MODE),
+      createPanelWebviewOptions(ERD_PANEL_RETENTION_MODE, {
+        extensionUri: context.extensionUri,
+      }),
     );
 
     ErdPanel.trackPanel(panel, context, connectionManager, scope);

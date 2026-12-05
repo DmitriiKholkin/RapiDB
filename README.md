@@ -58,13 +58,15 @@ PostgreSQL, SQL Server, MySQL, MariaDB, SQLite, Oracle, Redis, MongoDB, Elastics
   </tr>
 </table>
 
-> **Read-only mode** blocks table edits and restricts query execution. For SQL Server and Oracle, it allows browsing only; query execution is disabled. Use database-enforced read-only permissions for reliable protection.
+> **Read-only mode** blocks table edits and restricts query execution. On SQL Server and Oracle, the Query Editor allows one supported `SELECT` per run. Use database-enforced read-only permissions for reliable protection.
 
 <br/>
 
 ## 🔐 Credentials, TLS & SSH
 
 Store credentials with **VS Code Secret Storage**, configure encryption, or connect through an **SSH bastion** - all from the same form.
+
+When a connection's target changes, including through `settings.json`, open **Edit Connection** and re-enter its credentials before **Test Connection** or **Save**, or explicitly remove them where the form offers that choice. Saved credentials for the old target are never reused.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/connection-security.png" alt="Secret Storage, password management, encryption, and SSH tunnel settings" width="620" />
@@ -105,13 +107,15 @@ The query editor runs on **Monaco** - the same engine as VS Code itself. You get
 - 📊 View query results and execution time directly below your SQL
 - 📤 Export the displayed results to CSV or JSON
 
+The editor reports where a script failed when it can identify the statement, and keeps earlier results when available. In a short results pane, scroll the notices separately from the result-set tabs. A confirmed read-only Stop is shown as **Cancelled**, as is a SQLite query stopped before it was sent. A database error that arrives after Stop stays visible, including during Elasticsearch, DynamoDB and MongoDB scripts. Stopping SQLite's execution process loses an in-memory database. See [Query execution](docs/usage-notes.md#query-execution) for how the editor reports these outcomes and earlier changes.
+
 <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/sql-editor.png" alt="SQL editor running a warehouse inventory query with joins and displaying low-stock results" width="100%" />
 
 <br/>
 
 ## 🗂️ Query History & Bookmarks
 
-Keep useful queries close at hand. **Query History** lets you reopen previous queries with their connection; the editor's **Bookmark** button saves queries you want to reuse.
+Keep useful queries close at hand. **Query History** lets you reopen previous queries with their connection; the editor's **Bookmark** button saves queries you want to reuse. Deleting a bookmark in the sidebar makes the button available again in a matching open tab.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/query-history-and-bookmarks.png" alt="Query History and Bookmarks in the RapiDB sidebar, with saved queries linked to Core Platform" width="400" />
@@ -124,6 +128,8 @@ Keep useful queries close at hand. **Query History** lets you reopen previous qu
 ## ✍️ Browse and edit table data
 
 Open a table to work with your data in a **virtualized grid**. Sort and resize columns, filter individual fields, and distinguish keys, numbers, dates, and NULL values at a glance.
+
+In MongoDB and DynamoDB, the **Is NULL** filter also matches missing fields or attributes. See the [Table Viewer notes](docs/usage-notes.md) for engine-specific editing and filtering behavior.
 
 | Feature | Detail |
 |---|---|
@@ -151,6 +157,8 @@ RapiDB's local **MCP server** lets AI agents browse schemas, read table data, an
 4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
 
 With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
+
+For DynamoDB item writes, `execute_write` reports an `affectedRows` total only when every request's effect is known. Batch and transaction writes report processed requests separately.
 
 See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for database support, limits, and security guidance.
 

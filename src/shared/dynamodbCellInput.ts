@@ -11,10 +11,21 @@ const MAX_NUMBER_PRECISION = 38;
 const MIN_NUMBER_ORDER = -130;
 const MAX_NUMBER_ORDER = 125;
 const MAX_NUMBER_DIGITS = "9".repeat(MAX_NUMBER_PRECISION);
+const NUMBER_PRECISION_ERROR =
+  "DynamoDB numbers may have at most 38 significant digits.";
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 class DynamoDbSetInputError extends Error {}
+
+export function validateDynamoDbNumberPrecision(text: string): void {
+  const digits = text
+    .split(/[eE]/, 1)[0]
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+|0+$/g, "");
+  if (digits.length > MAX_NUMBER_PRECISION)
+    throw new DynamoDbSetInputError(NUMBER_PRECISION_ERROR);
+}
 
 export function hasDuplicateDynamoDbNumbers(
   entries: readonly string[],
@@ -106,9 +117,7 @@ export function parseDynamoDbNumberSetEntries(values: unknown): string[] {
         "DynamoDB number set value overflows the maximum magnitude.",
       );
     if (precision > MAX_NUMBER_PRECISION)
-      throw new DynamoDbSetInputError(
-        "DynamoDB number set values may have at most 38 significant digits.",
-      );
+      throw new DynamoDbSetInputError(NUMBER_PRECISION_ERROR);
 
     // Compare bounded, exact tokens; keep the original spelling for writes.
     return `${sign}${digits.slice(firstNonzero, lastNonzero + 1)}e${order - precision + 1}`;

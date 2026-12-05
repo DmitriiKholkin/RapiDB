@@ -68,6 +68,49 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     }
   });
 
+  it.each([
+    ["INSERT INTO <t> VALUES (1); SELECT 2", 1, 2, [], "implicit batch"],
+    [
+      "INSERT INTO <t> VALUES (2); INSERT INTO <t> VALUES (1)",
+      2,
+      2,
+      [],
+      "implicit batch",
+    ],
+    [
+      "BEGIN; INSERT INTO <t> VALUES (2); INSERT INTO <t> VALUES (1); COMMIT",
+      3,
+      4,
+      [],
+      "open transaction",
+    ],
+    [
+      "BEGIN; INSERT INTO <t> VALUES (2); COMMIT; SELECT 1; INSERT INTO <t> VALUES (1)",
+      5,
+      5,
+      [2],
+      "committed earlier work",
+    ],
+  ] as const)("reports editor failure in %s", async (text, number, of, kept, note) => {
+    await reset();
+    const result = await driver.query(
+      text.replaceAll("<t>", table),
+      undefined,
+      {
+        hardCap: 101,
+        retainScriptFailure: true,
+      },
+    );
+    expect(result).toMatchObject({
+      failedStatement: { number, of },
+      serverReportedError: true,
+    });
+    expect(`${result.error} ${result.writeReport?.summary ?? ""}`).toContain(
+      note,
+    );
+    expect(await ids()).toEqual(kept);
+  });
+
   it("keeps work done before a savepoint that a ROLLBACK TO left and COMMIT committed", async () => {
     await reset();
     const { result } = await outcome(

@@ -440,6 +440,40 @@ describe("SQLite file writes through MCP", () => {
     }
   }
 
+  it("returns the raw database error and one rollback note for a failed SQLite script", async () => {
+    const fixture = await privateDatabase("delete");
+    const config = {
+      ...fixture.connection,
+      id: "sqlite-script-rollback",
+      mcpAccess: "readWrite" as const,
+    };
+    const seed = new SqliteDatabase(fixture.filePath);
+    try {
+      seed.exec(
+        "CREATE TABLE hk_rollback (id INTEGER PRIMARY KEY); INSERT INTO hk_rollback VALUES (1)",
+      );
+      stack = await startMcpStack([config]);
+      setMcpWriteConfirmation(async () => true);
+      const reply = await stack.call("execute_write", {
+        connectionId: config.id,
+        statement:
+          "INSERT INTO hk_rollback VALUES (2); INSERT INTO hk_rollback VALUES (1);",
+      });
+      expect(reply.isError).toBe(true);
+      expect(reply.data).toEqual({
+        outcome: "failed",
+        error: "UNIQUE constraint failed: hk_rollback.id",
+        note: "The database reported this error. Nothing took effect: SQLite rolled the statement back, with the statements before it in the same script.",
+      });
+      expect(seed.prepare("SELECT id FROM hk_rollback").all()).toEqual([
+        { id: 1 },
+      ]);
+    } finally {
+      seed.exec("DROP TABLE IF EXISTS hk_rollback");
+      seed.close();
+    }
+  });
+
   it("writes only to the file even when an editor TEMP table shadows the target", async () => {
     const fixture = await privateDatabase("delete");
     const config = {

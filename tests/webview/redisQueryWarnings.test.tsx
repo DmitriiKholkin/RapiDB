@@ -110,7 +110,7 @@ describe("Redis transaction warnings in the Query Editor", () => {
     expect(banner.textContent).toMatch(warning);
     expect(screen.getByText(json)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByLabelText("DynamoDB response metadata")).toBeNull();
+    expect(screen.queryByLabelText("Response metadata")).toBeNull();
     expect(setLastQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ __col_0: json }] }),
     );

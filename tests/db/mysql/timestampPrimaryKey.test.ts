@@ -186,7 +186,9 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
         await service.insertRow(...scope, { id: wallClock, amount: 1 });
         await expect(
           service.insertRow(...scope, { id: wallClock, amount: 9 }),
-        ).rejects.toThrow(/already existing primary key/);
+        ).rejects.toThrow(
+          /Duplicate primary key: a row with that key already exists/,
+        );
         await expect(
           service.insertRow(...scope, {
             id: "2024-11-03 06:45:00.123456+00:00",

@@ -1413,9 +1413,14 @@ describe("B06 Redis insert preview/execution parity", () => {
     const store = harness.databases.get(1);
     if (!store) throw new Error("Missing db1 fixture");
     store.set(values.key, { ...existing });
+    // SET NX wrote nothing: a known outcome, reported as not executed.
     await expect(
       driver.insertRow({ database: "db1", schema: "", table: "typed", values }),
-    ).resolves.toEqual({ affectedRows: 0 });
+    ).rejects.toMatchObject({
+      executionState: "not-executed",
+      message:
+        "Redis did not insert the key: it already exists (SET … NX wrote nothing).",
+    });
     expect(stored(1, values.key)).toEqual(existing);
     expect(harness.clients[1].set).toHaveBeenCalledExactlyOnceWith(
       values.key,

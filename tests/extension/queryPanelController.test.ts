@@ -80,15 +80,23 @@ describe("QueryPanelController", () => {
       executionTimeMs: 1,
     };
 
-    async function createController() {
+    async function createController(
+      duplicateName = false,
+      type: "pg" | "redis" | "mssql" | "sqlite" = "pg",
+    ) {
       let sessionKey = targetSessionKey;
       const driver = {
         query: vi.fn(async () => result),
         cancelCurrentOperation: vi.fn(async () => undefined),
       };
       const manager = {
-        getConnection: () => ({ id: connectionId, type: "pg" }),
-        getConnections: () => [{ id: connectionId, type: "pg" }],
+        getConnection: () => ({ id: connectionId, type }),
+        getConnections: () => [
+          { id: connectionId, name: "Primary", type },
+          ...(duplicateName
+            ? [{ id: "other", name: "Primary", type: "pg" }]
+            : []),
+        ],
         getQueryTargetSessionKey: () => sessionKey,
         getQueryEditorPresentation: () => undefined,
         getDriver: () => driver,
@@ -114,7 +122,7 @@ describe("QueryPanelController", () => {
           manager as never,
           view,
           undefined,
-          pinned,
+          type === "pg" ? pinned : undefined,
           { connectionId, sessionKey: targetSessionKey },
           panelId,
         );
@@ -124,16 +132,16 @@ describe("QueryPanelController", () => {
         connectionId,
         operationId,
         targetSessionKey,
-        postgresDatabase: pinned,
+        ...(type === "pg" ? { postgresDatabase: pinned } : {}),
       });
-      const submit = (run: QueryRunIdentity) =>
+      const submit = (run: QueryRunIdentity, queryText = "SELECT 1") =>
         controller.handleMessage({
           type: "executeQuery",
           payload: {
             connectionId: run.connectionId,
             operationId: run.operationId,
             targetSessionKey: run.targetSessionKey,
-            queryText: "SELECT 1",
+            queryText,
             run,
           },
         });
@@ -176,6 +184,21 @@ describe("QueryPanelController", () => {
         },
       };
     }
+
+    it("flags a duplicate name even when the pinned panel receives only one connection", async () => {
+      const { controller, view } = await createController(true);
+      await controller.handleMessage({ type: "getConnections" });
+      expect(view.postMessage).toHaveBeenCalledWith({
+        type: "connections",
+        payload: [
+          expect.objectContaining({
+            id: connectionId,
+            name: "Primary",
+            duplicateName: true,
+          }),
+        ],
+      });
+    });
 
     it("reconciles accepted, running and completed without replaying text, rows, or execution", async () => {
       const {
@@ -541,6 +564,142 @@ describe("QueryPanelController", () => {
       await expectStatus(inDriver, "unknown");
     });
 
+    it.each([
+      "SELECT * FROM items",
+      "UPDATE items SET id = id + 1",
+    ])("reports a queued SQLite query stopped before dispatch as not run: %s", async (queryText) => {
+      const { driver, expectStatus, identity, stop, submit, view } =
+        await createController(false, "sqlite");
+      const { SQLiteWorkerNotExecutedError } = await import(
+        "../../src/extension/dbDrivers/sqliteWorkerClient"
+      );
+      let rejectQuery!: (error: Error) => void;
+      driver.query.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectQuery = reject;
+          }),
+      );
+      const run = identity("sqlite-queued");
+      const running = submit(run, queryText);
+      await vi.waitFor(() => expect(driver.query).toHaveBeenCalledOnce());
+      await stop(run);
+      rejectQuery(new SQLiteWorkerNotExecutedError("query", "cancelled"));
+      await running;
+      expect(view.postMessage).toHaveBeenLastCalledWith({
+        type: "queryResult",
+        payload: expect.objectContaining({
+          runOutcome: "not-run",
+          cancelledRead: true,
+          error: "[RapiDB] Query cancelled. It was not sent to the database.",
+        }),
+      });
+      await expectStatus(run, "not-run");
+    });
+
+    it.each([
+      ["GET hk_one\nGET hk_two", "completed"],
+      ["GET hk_one\nSET hk_two value", "unknown"],
+    ] as const)("tracks a cancelled Redis script with retained rows as %s: %s", async (queryText, outcome) => {
+      const { driver, expectStatus, identity, manager, stop, submit, view } =
+        await createController(false, "redis");
+      const { RedisDriver } = await import(
+        "../../src/extension/dbDrivers/redis"
+      );
+      const redis = new RedisDriver({
+        id: connectionId,
+        type: "redis",
+      } as never);
+      Object.assign(manager, {
+        getDriverCapabilities: () => redis.getCapabilities(),
+      });
+      const actual = await vi.importActual<
+        typeof import("../../src/extension/utils/queryResultFormatting")
+      >("../../src/extension/utils/queryResultFormatting");
+      formatQueryResult.mockImplementation(actual.formatQueryResult);
+      let finish!: () => void;
+      driver.query.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ ...result, error: "Disconnects client." });
+          }),
+      );
+      const run = identity("redis-partial");
+      const running = submit(run, queryText);
+      await vi.waitFor(() => expect(driver.query).toHaveBeenCalledOnce());
+      await stop(run);
+      finish();
+      await running;
+      expect(view.postMessage).toHaveBeenLastCalledWith({
+        type: "queryResult",
+        payload: expect.objectContaining({
+          runOutcome: outcome,
+          rows: [expect.objectContaining({})],
+          error:
+            outcome === "completed"
+              ? "[RapiDB] Query cancelled. It only read data, so it changed nothing."
+              : expect.stringContaining("Disconnects client."),
+        }),
+      });
+      await expectStatus(run, outcome);
+    });
+
+    it.each([
+      "result",
+      "exception",
+    ])("keeps the SQL Server error received after Stop (%s)", async (path) => {
+      const { driver, expectStatus, identity, manager, stop, submit, view } =
+        await createController(false, "mssql");
+      Object.assign(manager, {
+        getDriverCapabilities: () => ({
+          readOnlyQueryGuard: createSqlReadOnlyQueryGuard("transactsql"),
+        }),
+      });
+      const actual = await vi.importActual<
+        typeof import("../../src/extension/utils/queryResultFormatting")
+      >("../../src/extension/utils/queryResultFormatting");
+      formatQueryResult.mockImplementation(actual.formatQueryResult);
+      const message = "Invalid object name 'hk_missing'.";
+      let finish!: () => void;
+      driver.query.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () => {
+              if (path === "result") {
+                resolve({
+                  ...result,
+                  error: message,
+                  serverReportedError: true,
+                });
+              } else {
+                reject(
+                  Object.assign(new Error(message), {
+                    name: "RequestError",
+                    code: "EREQUEST",
+                    number: 208,
+                    class: 16,
+                  }),
+                );
+              }
+            };
+          }),
+      );
+      const run = identity("read-db-error-after-stop");
+      const running = submit(run, "SELECT * FROM hk_missing");
+      await vi.waitFor(() => expect(driver.query).toHaveBeenCalledOnce());
+      await stop(run);
+      finish();
+      await running;
+      expect(view.postMessage).toHaveBeenLastCalledWith({
+        type: "queryResult",
+        payload: expect.objectContaining({
+          runOutcome: "completed",
+          error: expect.stringContaining(message),
+        }),
+      });
+      await expectStatus(run, "completed");
+    });
+
     it("does not expose a retired live target's status or recreate its run after dispose", async () => {
       const {
         controller,
@@ -748,6 +907,7 @@ describe("QueryPanelController", () => {
     );
     expect(query).toHaveBeenNthCalledWith(1, "select 1", undefined, {
       requestToken: 1,
+      retainScriptFailure: true,
     });
 
     await controller.handleMessage({
@@ -1609,7 +1769,7 @@ describe("QueryPanelController", () => {
             ? {
                 error:
                   cancellation === "succeeds"
-                    ? "[RapiDB] Query failed after a cancellation request. Driver query error The operation outcome may be unknown; cancellation does not confirm rollback."
+                    ? "[RapiDB] Query failed after a cancellation request. Driver query error. The operation outcome may be unknown; cancellation does not confirm rollback."
                     : "Driver query error",
               }
             : result),
@@ -1797,12 +1957,187 @@ describe("QueryPanelController", () => {
       payload: expect.objectContaining({
         connectionId: "sqlite",
         operationId: "sqlite:write",
-        error: `[RapiDB] Query failed after a cancellation request. ${originalMessage} The operation outcome may be unknown; cancellation does not confirm rollback.`,
+        error: originalMessage.replace(
+          "(manual) The active",
+          "(manual). The active",
+        ),
       }),
     });
     expect(view.setLastQueryResult).not.toHaveBeenCalled();
     expect(driverError.message).toBe(originalMessage);
     expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  // A cancelled read that cannot have written gets a known outcome; a write,
+  // or a SELECT that can call a function that writes,
+  // keeps the unknown one.
+  it.each([
+    ["sqlite", "SELECT * FROM items", "read", "/test/hk.db"],
+    ["sqlite", "SELECT * FROM items", "lost", ":memory:"],
+    ["sqlite", "SELECT * FROM items", "lost", undefined],
+    ["mssql", "SELECT * FROM items", "read", undefined],
+    ["sqlite", "UPDATE items SET id = id + 1", "unknown", "/test/hk.db"],
+    ["pg", "SELECT * FROM items", "unknown", undefined],
+    ["oracle", "SELECT * FROM items_view", "unknown", undefined],
+    ["elasticsearch", "GET /hk_items/_search", "read", undefined],
+    [
+      "elasticsearch",
+      "POST /hk_items/_pit?keep_alive=1m",
+      "unknown",
+      undefined,
+    ],
+    ["elasticsearch", 'DELETE /_pit {"id":"hk_id"}', "unknown", undefined],
+  ] as const)("on %s, reports the outcome of Stop on %j as %s (%s)", async (type, queryText, outcome, filePath) => {
+    const driverError = Object.assign(
+      new Error(
+        "[RapiDB] operation cancelled (manual) The active request outcome is unknown (OUTCOME_UNKNOWN).",
+      ),
+      { code: "OUTCOME_UNKNOWN", executionState: "unknown" },
+    );
+    let rejectQuery!: (error: Error) => void;
+    const { ElasticsearchDriver } = await import(
+      "../../src/extension/dbDrivers/elasticsearch"
+    );
+    const elasticsearch = new ElasticsearchDriver({
+      type: "elasticsearch",
+    } as never);
+    const driver = {
+      query: vi.fn(
+        () =>
+          new Promise<never>((_resolve, reject) => {
+            rejectQuery = reject;
+          }),
+      ),
+      cancelCurrentOperation: vi.fn(async () => {
+        rejectQuery(driverError);
+      }),
+      isConnected: () => outcome !== "lost",
+    };
+    const connectionManager = {
+      getConnection: () => ({ id: "db", name: "DB", type, filePath }),
+      getDriverCapabilities: () =>
+        type === "elasticsearch"
+          ? elasticsearch.getCapabilities()
+          : { boundedQueryResults: true },
+      isConnected: () => true,
+      addToHistory: vi.fn(async () => undefined),
+      getDriver: () => driver,
+      getQueryRowLimit: () => 100,
+    };
+    const view = {
+      getActiveConnectionId: () => "db",
+      getInitialConnectionId: () => "db",
+      getLastQueryResult: () => null,
+      postMessage: vi.fn(),
+      setActiveConnectionId: vi.fn(),
+      setLastQueryResult: vi.fn(),
+      syncTitle: vi.fn(),
+    };
+    const { QueryPanelController } = await import(
+      "../../src/extension/panels/queryPanelController"
+    );
+    const controller = new QueryPanelController(
+      connectionManager as never,
+      view,
+    );
+    const running = controller.handleMessage({
+      type: "executeQuery",
+      payload: { queryText, operationId: "db:cancel" },
+    });
+    await vi.waitFor(() => expect(driver.query).toHaveBeenCalledOnce());
+    await controller.handleMessage({
+      type: "cancelQuery",
+      payload: { connectionId: "db", operationId: "db:cancel" },
+    });
+    await running;
+    const posted = view.postMessage.mock.calls
+      .map(
+        ([message]) =>
+          message as {
+            type: string;
+            payload: { error?: string; cancelledRead?: true };
+          },
+      )
+      .find(({ type: kind }) => kind === "queryResult");
+    expect(posted?.payload.error).toBe(
+      outcome === "read"
+        ? "[RapiDB] Query cancelled. It only read data, so it changed nothing."
+        : outcome === "lost"
+          ? "[RapiDB] Query cancelled. The SQLite in-memory database was lost when the execution process stopped."
+          : "[RapiDB] operation cancelled (manual). The active request outcome is unknown (OUTCOME_UNKNOWN).",
+    );
+    expect(posted?.payload.cancelledRead).toBe(
+      outcome === "unknown" ? undefined : true,
+    );
+  });
+
+  // MongoDB, Elasticsearch and DynamoDB cancel through the query's signal;
+  // they have no cancelCurrentOperation. Stop aborts that signal.
+  it("stops a query through its signal when the driver has no cancel hook", async () => {
+    let received: AbortSignal | undefined;
+    const driver = {
+      query: vi.fn(
+        (_text: string, _params: unknown, options?: { signal?: AbortSignal }) =>
+          new Promise<never>((_resolve, reject) => {
+            received = options?.signal;
+            options?.signal?.addEventListener("abort", () =>
+              reject(
+                Object.assign(new Error("This operation was aborted"), {
+                  name: "AbortError",
+                }),
+              ),
+            );
+          }),
+      ),
+    };
+    const connectionManager = {
+      getConnection: () => ({ id: "db", name: "DB", type: "mongodb" }),
+      getDriverCapabilities: () => ({}),
+      isConnected: () => true,
+      addToHistory: vi.fn(async () => undefined),
+      getDriver: () => driver,
+      getQueryRowLimit: () => 100,
+    };
+    const view = {
+      getActiveConnectionId: () => "db",
+      getInitialConnectionId: () => "db",
+      getLastQueryResult: () => null,
+      postMessage: vi.fn(),
+      setActiveConnectionId: vi.fn(),
+      setLastQueryResult: vi.fn(),
+      syncTitle: vi.fn(),
+    };
+    const { QueryPanelController } = await import(
+      "../../src/extension/panels/queryPanelController"
+    );
+    const controller = new QueryPanelController(
+      connectionManager as never,
+      view,
+    );
+    const running = controller.handleMessage({
+      type: "executeQuery",
+      payload: {
+        queryText: 'db.items.find({$where: "sleep(1000) || true"})',
+        operationId: "db:stop",
+      },
+    });
+    await vi.waitFor(() => expect(driver.query).toHaveBeenCalledOnce());
+    expect(received?.aborted).toBe(false);
+    await controller.handleMessage({
+      type: "cancelQuery",
+      payload: { connectionId: "db", operationId: "db:stop" },
+    });
+    await running;
+    expect(received?.aborted).toBe(true);
+    expect(showWarningMessage).not.toHaveBeenCalledWith(
+      expect.stringContaining("does not support cancelling"),
+    );
+    const posted = view.postMessage.mock.calls
+      .map(
+        ([message]) => message as { type: string; payload: { error?: string } },
+      )
+      .find(({ type: kind }) => kind === "queryResult");
+    expect(posted?.payload.error).toMatch(/cancel/i);
   });
 
   it("keeps a superseding operation live when the old query and manual cancellation settle late", async () => {
@@ -2259,7 +2594,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(
       "SELECT * FROM (select * from users) AS rapidb_query_cap LIMIT 10001",
       undefined,
-      { requestToken: 1 },
+      { requestToken: 1, retainScriptFailure: true },
     );
     expect(formatQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ id: 1 }] }),
@@ -2320,7 +2655,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(
       "SELECT TOP (10001) s.name AS sequence_name FROM sys.sequences s ORDER BY s.name",
       undefined,
-      { requestToken: 1 },
+      { requestToken: 1, retainScriptFailure: true },
     );
   });
 
@@ -2388,6 +2723,8 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(original, undefined, {
       requestToken: 1,
       hardCap: 11,
+      retainScriptFailure: true,
+      ...(dialect === "sqlite" ? { retainRolledBackResults: true } : {}),
     });
     expect(connectionManager.addToHistory).toHaveBeenCalledWith(
       "active",
@@ -2430,6 +2767,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(original, undefined, {
       requestToken: 1,
       hardCap: 11,
+      retainScriptFailure: true,
     });
     expect(view.setLastQueryResult).toHaveBeenCalled();
   });
@@ -2453,6 +2791,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(original, undefined, {
       requestToken: 1,
       hardCap: 11,
+      retainScriptFailure: true,
     });
     expect(connectionManager.addToHistory).toHaveBeenCalledWith(
       "active",
@@ -2485,9 +2824,11 @@ describe("QueryPanelController", () => {
           : dialect === "pg"
             ? "SELECT * FROM (SELECT id FROM src ORDER BY id) AS rapidb_query_cap LIMIT 11"
             : "SELECT id FROM src ORDER BY id LIMIT 11");
-    expect(query).toHaveBeenCalledWith(expected, undefined, {
-      requestToken: 1,
-    });
+    expect(query).toHaveBeenCalledWith(
+      expected,
+      undefined,
+      expect.objectContaining({ requestToken: 1 }),
+    );
     expect(connectionManager.addToHistory).toHaveBeenCalledWith(
       "active",
       original,
@@ -2544,9 +2885,11 @@ describe("QueryPanelController", () => {
     ],
   ])("executes the supported %s path: %s", async (dialect, original, expected) => {
     const { query } = await executeSqlCapCase(dialect, original);
-    expect(query).toHaveBeenCalledWith(expected, undefined, {
-      requestToken: 1,
-    });
+    expect(query).toHaveBeenCalledWith(
+      expected,
+      undefined,
+      expect.objectContaining({ requestToken: 1 }),
+    );
   });
 
   it.each([
@@ -2699,7 +3042,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(
       "SELECT * FROM (/* leading block */ -- line comment\n select * from users) AS rapidb_query_cap LIMIT 10001",
       undefined,
-      { requestToken: 1 },
+      { requestToken: 1, retainScriptFailure: true },
     );
     expect(formatQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ id: 1 }] }),
@@ -2760,7 +3103,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(
       "SELECT * FROM (SELECT datname AS database_name FROM pg_catalog.pg_database WHERE datistemplate = false) AS rapidb_query_cap LIMIT 10001",
       undefined,
-      { requestToken: 1 },
+      { requestToken: 1, retainScriptFailure: true },
     );
     expect(formatQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ database_name: "postgres" }] }),
@@ -3116,6 +3459,7 @@ describe("QueryPanelController", () => {
           id: "conn-1",
           name: "Primary",
           type: "pg",
+          database: undefined,
           editorPresentation: {
             formatOnOpen: true,
             editorLanguage: "sql",
@@ -3126,6 +3470,7 @@ describe("QueryPanelController", () => {
           id: "conn-2",
           name: "Mongo",
           type: "mongodb",
+          database: "admin",
           editorPresentation: {
             formatOnOpen: false,
             editorLanguage: "javascript",
@@ -3135,6 +3480,7 @@ describe("QueryPanelController", () => {
           id: "conn-3",
           name: "Redis",
           type: "redis",
+          database: "db0",
           editorPresentation: {
             formatOnOpen: false,
             editorLanguage: "plaintext",
@@ -3208,6 +3554,7 @@ describe("QueryPanelController", () => {
         requestToken: 1,
         hardCap: 101,
         readOnly: true,
+        retainScriptFailure: true,
       });
     }
   });
@@ -3779,7 +4126,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(
       "SELECT * FROM (select fresh) AS rapidb_query_cap LIMIT 101",
       undefined,
-      { requestToken: 2 },
+      { requestToken: 2, retainScriptFailure: true },
     );
     expect(addToHistory).toHaveBeenCalledTimes(1);
     expect(addToHistory).toHaveBeenCalledWith(

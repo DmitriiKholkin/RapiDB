@@ -56,6 +56,7 @@ import {
   parseDynamoDbNumberSetEntries,
   parseDynamoDbNumberSetInput,
   parseDynamoDbStringSetInput,
+  validateDynamoDbNumberPrecision,
 } from "../../shared/dynamodbCellInput";
 import {
   type DynamoDbNativeOperationName,
@@ -99,13 +100,14 @@ import {
   splitInFilterValues,
 } from "./nosqlUtils";
 import {
+  firstScriptRequestFailure,
   isServerReportedQueryError,
   markQueryNoEffect,
   markQueryNotSent,
   withReportedQueryError,
 } from "./queryErrorOutcome";
 import { markRequestRefusal } from "./requestRefusal";
-import { throwIfQueryCancelled } from "./timeout";
+import { isQueryAbort, throwIfQueryCancelled } from "./timeout";
 import type {
   ColumnMeta,
   ColumnTypeMeta,
@@ -1442,8 +1444,11 @@ export class DynamoDBDriver implements IDBDriver {
     let completedCountUnknown = false;
     // What the requests that returned are known to have done: at least one
     // changed an item, or some may have (their responses do not say).
-    let confirmedWrite = false;
+    let appliedRequests = 0;
     let effectUnknown = false;
+    const requestReports: NonNullable<
+      NonNullable<QueryResult["writeReport"]>["statements"]
+    > = [];
     let partialError: string | undefined;
     let serverReportedError = false;
     let batchRequested = 0;
@@ -1456,12 +1461,19 @@ export class DynamoDBDriver implements IDBDriver {
     > = [];
 
     const isMutation = !READ_ONLY_DYNAMODB_OPERATIONS.has(operation);
+    const countItemChanges =
+      options?.ownSession &&
+      (operation === "PutItem" ||
+        operation === "UpdateItem" ||
+        operation === "DeleteItem");
     const total = preparedInputs.length;
     const completedText = (count: number) =>
       operation === "BatchWriteItem"
         ? `${count} of ${total} batch request${total === 1 ? "" : "s"} returned a response`
         : isMutation
-          ? `${count} of ${total} request${total === 1 ? "" : "s"} ${count === 1 ? "was" : "were"} applied`
+          ? // "succeeded", not "applied": a write can succeed without
+            // changing an item, which the write report then tells.
+            `${count} of ${total} request${total === 1 ? "" : "s"} succeeded`
           : `${count} of ${total} request${total === 1 ? "" : "s"} returned a response`;
     for (const [index, input] of preparedInputs.entries()) {
       try {
@@ -1475,10 +1487,25 @@ export class DynamoDBDriver implements IDBDriver {
       try {
         result = await this.dispatchNativeCommand(operation, input, options);
       } catch (error: unknown) {
-        if (index === 0 || (!isMutation && options?.signal?.aborted)) {
+        const aborted = isQueryAbort(error, options?.signal);
+        if (
+          index === 0 &&
+          total > 1 &&
+          options?.retainScriptFailure &&
+          !aborted
+        ) {
+          return firstScriptRequestFailure(
+            error,
+            total,
+            startedAt,
+            isServerReportedQueryError(error),
+            "requests",
+          );
+        }
+        if (index === 0 || (!isMutation && aborted)) {
           // DynamoDB applies each request whole or rejects it, and nothing
           // before it wrote.
-          if (!options?.signal?.aborted && isServerReportedQueryError(error)) {
+          if (!aborted && isServerReportedQueryError(error)) {
             markQueryNoEffect(
               error,
               "DynamoDB rejected the request as a whole.",
@@ -1489,22 +1516,19 @@ export class DynamoDBDriver implements IDBDriver {
         scriptError = error;
         const message = error instanceof Error ? error.message : String(error);
         const request = `request ${index + 1} of ${total}`;
-        serverReportedError =
-          !options?.signal?.aborted && isServerReportedQueryError(error);
+        serverReportedError = !aborted && isServerReportedQueryError(error);
         failedRequest = index + 1;
         // A write whose outcome is unknown may have changed an item.
         if (isMutation && !serverReportedError) affectedRowsUnknown = true;
         // A read script keeps the results of the requests before it.
+        const remaining = index + 1 < total;
         partialError = !isMutation
-          ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}; the remaining requests were not sent. ${message}`
-          : options?.signal?.aborted
-            ? `DynamoDB ${operation} script was cancelled during ${request} after ${completedText(index)}. The outcome of ${request} is unknown and the remaining requests were not sent.`
-            : this.isConditionalCheckFailure(error) ||
-                this.isValidationException(error) ||
-                this.isTransactionCanceled(error) ||
-                this.isWriteThrottled(error)
-              ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}. It was not applied and the remaining requests were not sent. ${message}`
-              : `DynamoDB ${operation} ${request} failed after ${completedText(index)}. Its outcome is unknown and the remaining requests were not sent. ${message}`;
+          ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}${remaining ? "; the remaining requests were not sent" : ""}. ${message}`
+          : aborted
+            ? `DynamoDB ${operation} script was cancelled during ${request} after ${completedText(index)}. The outcome of ${request} is unknown${remaining ? " and the remaining requests were not sent" : ""}.`
+            : serverReportedError
+              ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}. It was not applied${remaining ? " and the remaining requests were not sent" : ""}. ${message}`
+              : `DynamoDB ${operation} ${request} failed after ${completedText(index)}. Its outcome is unknown${remaining ? " and the remaining requests were not sent" : ""}. ${message}`;
         break;
       }
       completedRequests = index + 1;
@@ -1525,7 +1549,7 @@ export class DynamoDBDriver implements IDBDriver {
           // find none, a PutRequest an identical item).
           status:
             pending.length === 0
-              ? "applied"
+              ? "processed"
               : pending.length === requested
                 ? "failed"
                 : "unknown",
@@ -1542,17 +1566,33 @@ export class DynamoDBDriver implements IDBDriver {
           ...(!isMutation && total > 1 ? { request: index + 1 } : {}),
         });
       }
-      if (result.affectedRows !== undefined) {
+      // MCP's total is of confirmed item changes. Batch and transaction
+      // requests keep their separate processed-write count.
+      const count = countItemChanges
+        ? result.writeEffect === "changed"
+          ? 1
+          : result.writeEffect === "unchanged"
+            ? 0
+            : undefined
+        : result.affectedRows;
+      if (count !== undefined) {
         sawMutation = true;
-        affectedRows += result.affectedRows;
+        affectedRows += count;
       } else if (isMutation) {
         affectedRowsUnknown = true;
         completedCountUnknown = true;
       }
       if (isMutation) {
         // A successful request is not proof of a change; see writeEffect.
-        if (result.writeEffect === "changed") confirmedWrite = true;
-        else if (result.writeEffect !== "unchanged") effectUnknown = true;
+        if (result.writeEffect === "changed") {
+          appliedRequests++;
+          requestReports.push({ statement: index + 1, status: "applied" });
+        } else if (result.writeEffect !== "unchanged") {
+          effectUnknown = true;
+          if (!result.batchWrites) {
+            requestReports.push({ statement: index + 1, status: "unknown" });
+          }
+        }
       }
       try {
         throwIfQueryCancelled(options);
@@ -1570,6 +1610,10 @@ export class DynamoDBDriver implements IDBDriver {
     }
 
     const processed = batchRequested - unprocessed.length;
+    const requestsNotSent =
+      (failedRequest ?? completedRequests) < total
+        ? " The remaining requests were not sent."
+        : "";
     const writeReport: QueryResult["writeReport"] =
       batchReports.length > 0 &&
       (partialError !== undefined || unprocessed.length > 0)
@@ -1579,12 +1623,12 @@ export class DynamoDBDriver implements IDBDriver {
             status:
               failedRequest !== undefined && !serverReportedError
                 ? "unknown"
-                : confirmedWrite
+                : appliedRequests > 0
                   ? "partial"
                   : effectUnknown
                     ? "unknown"
                     : "failed",
-            summary: `${failedRequest === undefined ? (partialError !== undefined ? "The remaining requests were not sent. " : "") : serverReportedError ? `DynamoDB rejected request ${failedRequest} of ${total} without applying it; later requests were not sent. ` : `DynamoDB request ${failedRequest} of ${total} failed; the overall outcome is unknown. Later requests were not sent. `}DynamoDB did not process ${unprocessed.length} of the ${batchRequested} write request(s) in the replies it returned: they were not applied. It processed the other ${processed}; a processed request does not say whether it changed an item (a DeleteRequest may find none, a PutRequest an identical item).`,
+            summary: `${failedRequest === undefined ? "" : serverReportedError ? `DynamoDB rejected request ${failedRequest} of ${total} without applying it. ` : `DynamoDB request ${failedRequest} of ${total} failed; the overall outcome is unknown. `}DynamoDB did not process ${unprocessed.length} of the ${batchRequested} write request(s) in the replies it returned: they were not applied. It processed the other ${processed}; a processed request does not say whether it changed an item (a DeleteRequest may find none, a PutRequest an identical item).${options?.retainScriptFailure ? "" : requestsNotSent}`,
             counts: {
               writeRequests: batchRequested,
               processedWriteRequests: processed,
@@ -1605,54 +1649,59 @@ export class DynamoDBDriver implements IDBDriver {
               DYNAMODB_REPORTED_UNPROCESSED_KEYS,
             ),
           }
-        : failedRequest !== undefined && serverReportedError
-          ? // DynamoDB applies each request whole and reported that the one
-            // that failed was not applied. Those before it succeeded, which
-            // for a write says it changed an item only when the response
-            // shows it (a DeleteItem of an absent key, or an UpdateItem
-            // that sets the values an item has, changes nothing).
-            isMutation
-            ? confirmedWrite
-              ? {
-                  status: "partial",
-                  summary: `DynamoDB applied ${failedRequest - 1} of ${total} ${operation} request(s) before request ${failedRequest} failed (the error says whether that one was applied); the remaining requests were not sent.`,
-                  counts: { appliedRequests: failedRequest - 1 },
-                }
-              : effectUnknown
-                ? {
-                    status: "unknown",
-                    summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied; the remaining requests were not sent. The ${failedRequest - 1} request(s) before it succeeded, but their responses do not say whether they changed an item: a request can succeed without a change (an UpdateItem or PutItem that writes the values the item already has, a DeleteItem of a missing key). Only a DeleteItem or PutItem with ReturnValues ALL_OLD, or an UpdateItem with ALL_OLD that created the item, shows it.`,
-                  }
-                : {
-                    status: "failed",
-                    summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied; the remaining requests were not sent. The ${failedRequest - 1} request(s) before it succeeded without changing an item.`,
-                  }
-            : {
-                status: "failed",
-                summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed after read requests; nothing was written.`,
-              }
-          : isMutation && confirmedWrite && partialError !== undefined
-            ? // The script stopped on a cancellation or a request whose
-              // outcome is unknown, but an earlier response showed a change:
-              // that change stays whatever became of the later request.
-              {
-                status: "partial",
-                summary:
-                  failedRequest !== undefined
-                    ? `DynamoDB applied ${completedRequests} of ${total} ${operation} request(s), and a response showed a changed item, before request ${failedRequest} ${options?.signal?.aborted ? "was cancelled" : "failed"}. The outcome of request ${failedRequest} is unknown and the remaining requests were not sent.`
-                    : `DynamoDB applied ${completedRequests} of ${total} ${operation} request(s), and a response showed a changed item, before the script was cancelled.${completedRequests < total ? " The remaining requests were not sent." : ""}`,
-                counts: { appliedRequests: completedRequests },
+        : appliedRequests > 0 && partialError !== undefined
+          ? {
+              status: "partial",
+              summary: `DynamoDB ${operation}: ${completedText(completedRequests)}. ${appliedRequests === 1 ? "1 reply confirmed an item changed" : `${appliedRequests} replies confirmed an item changed`}.${failedRequest === undefined ? " The script was cancelled." : serverReportedError ? ` Request ${failedRequest} was rejected without being applied.` : ` The outcome of request ${failedRequest} is unknown.`}${options?.retainScriptFailure ? "" : requestsNotSent}`,
+              counts: { succeededRequests: completedRequests, appliedRequests },
+              statements: [
+                ...requestReports,
+                ...(failedRequest === undefined
+                  ? []
+                  : [
+                      {
+                        statement: failedRequest,
+                        status: serverReportedError
+                          ? ("failed" as const)
+                          : ("unknown" as const),
+                      },
+                    ]),
+              ],
+            }
+          : isMutation &&
+              failedRequest !== undefined &&
+              !serverReportedError &&
+              this.isWriteThrottled(scriptError)
+            ? {
+                status: "unknown",
+                summary: `DynamoDB ${operation}: ${completedText(completedRequests)}.${effectUnknown ? " The successful replies do not say whether they changed items." : ""} Request ${failedRequest} of ${total} may have applied; its outcome is unknown.${options?.retainScriptFailure ? "" : requestsNotSent}`,
+                counts: { succeededRequests: completedRequests },
                 statements: [
-                  ...Array.from({ length: completedRequests }, (_, index) => ({
-                    statement: index + 1,
-                    status: "applied" as const,
-                  })),
-                  ...(failedRequest !== undefined
-                    ? [{ statement: failedRequest, status: "unknown" as const }]
-                    : []),
+                  ...requestReports,
+                  { statement: failedRequest, status: "unknown" },
                 ],
               }
-            : undefined;
+            : failedRequest !== undefined && serverReportedError
+              ? // DynamoDB applies each request whole and reported that the one
+                // that failed was not applied. Those before it succeeded, which
+                // for a write says it changed an item only when the response
+                // shows it (a DeleteItem of an absent key, or an UpdateItem
+                // that sets the values an item has, changes nothing).
+                isMutation
+                ? effectUnknown
+                  ? {
+                      status: "unknown",
+                      summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied. The ${failedRequest - 1} request(s) before it succeeded, but their responses do not say whether they changed an item: a request can succeed without a change (an UpdateItem or PutItem that writes the values the item already has, a DeleteItem of a missing key). Only a DeleteItem or PutItem with ReturnValues ALL_OLD, or an UpdateItem with ALL_OLD that created the item, shows it.${options?.retainScriptFailure ? "" : requestsNotSent}`,
+                    }
+                  : {
+                      status: "failed",
+                      summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed and was not applied. The ${failedRequest - 1} request(s) before it succeeded without changing an item.${options?.retainScriptFailure ? "" : requestsNotSent}`,
+                    }
+                : {
+                    status: "failed",
+                    summary: `DynamoDB ${operation} request ${failedRequest} of ${total} failed after read requests; nothing was written.`,
+                  }
+              : undefined;
 
     const columns = inferColumnsFromRows(rawRows, "id").map(
       (column) => column.name,
@@ -2251,6 +2300,7 @@ export class DynamoDBDriver implements IDBDriver {
             `DynamoDB Number value for "${column.name}" must be a valid number.`,
           );
         }
+        validateDynamoDbNumberPrecision(trimmed);
         return NumberValueImpl.from(trimmed);
       }
       case "binary": {

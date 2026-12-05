@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { validateDynamoDbNumberPrecision } from "../../../shared/dynamodbCellInput";
 import { mssqlSqlVariantKeyChangeMessage } from "../../../shared/mssqlSqlVariantRowIdentity";
 import {
   noSqlDeleteObservationError,
@@ -344,9 +345,12 @@ export function useTableMutationController({
   const [newRows, setNewRowsState] = useState<InsertDraftRow[]>(
     initialDraft?.newRows ?? [],
   );
-  const [mutErr, setMutErr] = useState<string | null>(
+  const [mutationError, setMutationError] = useState<{
+    message: string;
+    untilRowsCommit?: boolean;
+  } | null>(
     initialDraft?.mutation?.kind === "delete"
-      ? RESTORED_MUTATION_WARNING
+      ? { message: RESTORED_MUTATION_WARNING }
       : null,
   );
   const [deleting, setDeleting] = useState(false);
@@ -456,16 +460,21 @@ export function useTableMutationController({
       return;
     setApplyStatus(null);
   }, []);
-  const setLocalMutationError = useCallback((message: string | null) => {
-    const recovery = reconciliationRef.current;
-    if (recovery?.kind === "delete" && recovery.unknown) {
-      if (message !== null) {
-        setMutErr((current) => `${current ?? ""} ${message}`.trim());
+  const setLocalMutationError = useCallback(
+    (message: string | null, untilRowsCommit = false) => {
+      const recovery = reconciliationRef.current;
+      if (recovery?.kind === "delete" && recovery.unknown) {
+        if (message !== null) {
+          setMutationError((current) => ({
+            message: `${current?.message ?? ""} ${message}`.trim(),
+          }));
+        }
+        return;
       }
-      return;
-    }
-    setMutErr(message);
-  }, []);
+      setMutationError(message === null ? null : { message, untilRowsCommit });
+    },
+    [],
+  );
   const getPasteBlockReason = useCallback(() => {
     if (loadingRef.current) return PASTE_LOADING_MESSAGE;
     if (activeOperationRef.current !== null) {
@@ -666,7 +675,7 @@ export function useTableMutationController({
             ? getRowUpdateBlockReason(rowIdx)
             : getRowMutationBlockReason(rowIdx);
         if (reason) {
-          setLocalMutationError(`Row ${rowIdx + 1}: ${reason}`);
+          setLocalMutationError(`Row ${rowIdx + 1}: ${reason}`, true);
           return true;
         }
       }
@@ -741,6 +750,9 @@ export function useTableMutationController({
       nextRowValueTypes?: readonly Record<string, MongoValueTypeHint>[],
       conflictRefresh = false,
     ) => {
+      setMutationError((current) =>
+        current?.untilRowsCommit ? null : current,
+      );
       const recovery = reconciliationRef.current;
       const restoreSource =
         pendingRestoreRef.current ??
@@ -865,7 +877,7 @@ export function useTableMutationController({
       setNewRows([]);
     }
     if (!preserveInitialDraft) {
-      setMutErr(null);
+      setMutationError(null);
       setApplyStatus(null);
     }
     activeOperationRef.current = null;
@@ -906,7 +918,7 @@ export function useTableMutationController({
       } else {
         setDeleting(false);
         deleteRequestSignaturesRef.current = [];
-        setMutErr(INVALID_MUTATION_RESULT);
+        setMutationError({ message: INVALID_MUTATION_RESULT });
       }
     };
 
@@ -1189,13 +1201,16 @@ export function useTableMutationController({
             editCell: null,
           }));
         }
-        setMutErr(
+        setMutationError(
           success
             ? null
-            : outcomeUnknown
-              ? unknownDeleteWarning(affectedRows, error)
-              : (error ??
-                `Delete may have partially changed the data (${affectedRows} row(s) confirmed deleted). Refresh and verify before retrying.`),
+            : {
+                untilRowsCommit: changesPossible === false,
+                message: outcomeUnknown
+                  ? unknownDeleteWarning(affectedRows, error)
+                  : (error ??
+                    `Delete may have partially changed the data (${affectedRows} row(s) confirmed deleted). Refresh and verify before retrying.`),
+              },
         );
         if (changesPossible !== false) {
           setReconciliation({
@@ -1378,7 +1393,7 @@ export function useTableMutationController({
     setApplying(true);
     resolveReconciliation();
     setApplyStatus(null);
-    setMutErr(null);
+    setMutationError(null);
     const operationId = `table-mutation:${operationEpochRef.current}:${++operationSequenceRef.current}`;
     activeOperationRef.current = { id: operationId, kind: "apply" };
 
@@ -1407,7 +1422,7 @@ export function useTableMutationController({
   ]);
 
   const revertChanges = useCallback(() => {
-    if (loadingRef.current || activeOperationRef.current !== null) return;
+    if (loadingRef.current || activeOperationRef.current !== null) return false;
     history.clear();
     pendingRestoreRef.current = null;
     setAwaitingDraftRestore(false);
@@ -1425,6 +1440,7 @@ export function useTableMutationController({
       resolveReconciliation();
     setLocalMutationError(null);
     dismissApplyStatus();
+    return true;
   }, [
     dismissApplyStatus,
     history,
@@ -1603,6 +1619,27 @@ export function useTableMutationController({
     ],
   );
 
+  const rejectInvalidDynamoDbNumber = useCallback(
+    (column: ColumnMeta, value: string | null): boolean => {
+      if (
+        noSqlDeleteBackendRef.current !== "dynamodb" ||
+        column.nativeType !== "number" ||
+        value === null
+      )
+        return false;
+      try {
+        validateDynamoDbNumberPrecision(value);
+        return false;
+      } catch (error) {
+        setLocalMutationError(
+          error instanceof Error ? error.message : String(error),
+        );
+        return true;
+      }
+    },
+    [setLocalMutationError],
+  );
+
   const commitCellEdit = useCallback(
     (
       rowIdx: number,
@@ -1626,6 +1663,7 @@ export function useTableMutationController({
         return;
       }
       if (blockUnsafeRows([rowIdx], "update")) return;
+      if (rejectInvalidDynamoDbNumber(column, newVal)) return;
       if (column.mssqlSqlVariantPrimaryKey) {
         setLocalMutationError(mssqlSqlVariantKeyChangeMessage(column.name));
         return;
@@ -1688,6 +1726,7 @@ export function useTableMutationController({
       isBusy,
       committedColumnNamesRef,
       blockUnsafeRows,
+      rejectInvalidDynamoDbNumber,
       setLocalMutationError,
       setPending,
     ],
@@ -1697,6 +1736,7 @@ export function useTableMutationController({
     (rowIdx: number, column: ColumnMeta, newVal: string | null) => {
       if (isBusy() || !canEditColumn(column)) return;
       setEditCell(null);
+      if (rejectInvalidDynamoDbNumber(column, newVal)) return;
 
       const currentRows = newRowsRef.current;
       if (
@@ -1737,7 +1777,7 @@ export function useTableMutationController({
         ),
       );
     },
-    [history, isBusy, setNewRows],
+    [history, isBusy, rejectInvalidDynamoDbNumber, setNewRows],
   );
 
   const commitBatchDraftCellEdits = useCallback(
@@ -2197,7 +2237,7 @@ export function useTableMutationController({
       (noSqlBackend === "dynamodb" ||
         noSqlDeleteObservationIds?.some((id) => id === null))
     ) {
-      setLocalMutationError(noSqlDeleteObservationError[noSqlBackend]);
+      setLocalMutationError(noSqlDeleteObservationError[noSqlBackend], true);
       return;
     }
     const sqlDeleteObservations = selectedIndexes.map((index) =>
@@ -2207,7 +2247,7 @@ export function useTableMutationController({
       requiresSqlDeleteObservationRef.current &&
       sqlDeleteObservations.some((observation) => observation === null)
     ) {
-      setLocalMutationError(MISSING_DELETE_OBSERVATION);
+      setLocalMutationError(MISSING_DELETE_OBSERVATION, true);
       return;
     }
     deleteRequestSignaturesRef.current = selectedIndexes.map((index) =>
@@ -2482,9 +2522,10 @@ export function useTableMutationController({
         recovery.kind === "delete"
           ? "The delete refresh failed."
           : "The verification refresh failed.";
-      setMutErr((current) =>
-        `${current ?? ""} ${failedReadMessage} Refresh and verify the data before making further changes.`.trim(),
-      );
+      setMutationError((current) => ({
+        message:
+          `${current?.message ?? ""} ${failedReadMessage} Refresh and verify the data before making further changes.`.trim(),
+      }));
     },
     canAcknowledgeDeleteRecovery:
       reconciliation?.kind === "delete" &&
@@ -2499,11 +2540,11 @@ export function useTableMutationController({
       )
         return;
       resolveReconciliation();
-      setMutErr(null);
+      setMutationError(null);
     },
     handleStartDraftEdit,
     handleStartEdit,
-    mutErr,
+    mutErr: mutationError?.message ?? null,
     mutationPreview,
     newRows,
     pendingEdits,
