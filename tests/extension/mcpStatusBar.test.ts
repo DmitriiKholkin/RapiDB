@@ -134,6 +134,17 @@ describe("MCP status bar item", () => {
       "starting",
     ],
     [
+      {
+        state: "servedElsewhere",
+        port: 3000,
+        url: "http://127.0.0.1:3000/mcp",
+      },
+      "$(radio-tower) RapiDB MCP",
+      "statusBarItem.warningBackground",
+      "Another VS Code window serves RapiDB MCP on port 3000",
+      "served by another window",
+    ],
+    [
       { state: "portInUse", port: 3000 },
       "$(error) RapiDB MCP",
       "statusBarItem.errorBackground",
@@ -201,8 +212,15 @@ describe("MCP actions", () => {
     return { labels: items.map((item) => item.label), options };
   }
 
-  it("offers the config, the token and the settings while running", async () => {
-    const { labels } = await showActions(RUNNING);
+  it.each([
+    RUNNING,
+    {
+      state: "servedElsewhere",
+      port: 3000,
+      url: "http://127.0.0.1:3000/mcp",
+    },
+  ] as const)("offers the config, the token and the settings while %o", async (status) => {
+    const { labels } = await showActions(status);
 
     expect(labels).toEqual([
       "$(copy) Copy MCP Config",

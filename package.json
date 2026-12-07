@@ -846,7 +846,7 @@
           "default": 0,
           "minimum": 0,
           "maximum": 65535,
-          "description": "TCP port on 127.0.0.1 for the RapiDB MCP server. 0 picks a free port on each start. If a fixed port is already in use, for example by another window, the server does not start in this window and shows an error. The same happens for a port the system does not allow: macOS and Linux refuse ports below 1024 without administrator rights, and Windows reserves some port ranges. It does not fall back to another port.",
+          "description": "TCP port on 127.0.0.1 for the RapiDB MCP server. 0 picks a free port on each start. If another VS Code window already serves a fixed port, this window runs no server of its own, says so in the status bar and takes the port over once that window lets it go. If anything else holds it, the server does not start in this window, shows an error and starts once the port is free. A port the system does not allow shows an error too: macOS and Linux refuse ports below 1024 without administrator rights, and Windows reserves some port ranges. It does not fall back to another port.",
           "scope": "application"
         },
         "rapidb.skipTableMutationPreview": {

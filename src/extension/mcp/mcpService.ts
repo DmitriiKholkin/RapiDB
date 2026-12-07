@@ -3,12 +3,14 @@ import * as vscode from "vscode";
 import type { ConnectionManager } from "../connectionManager";
 import { writeClipboardText } from "../utils/clipboard";
 import { logger } from "../utils/logger";
+import { mcpEndpointUrl } from "./mcpEndpoint";
 import {
   MCP_PORT_PROBLEM_REASONS,
   McpHttpServer,
   McpPortError,
   type McpPortProblem,
 } from "./mcpHttpServer";
+import { isRapiDbMcpServerOn } from "./mcpIdentity";
 import { MCP_LIMITS } from "./mcpLimits";
 import { createRapiDbMcpServer, MCP_SERVER_NAME } from "./mcpServer";
 import { McpToolService } from "./mcpTools";
@@ -23,10 +25,31 @@ function createToken(): string {
   return randomBytes(MCP_TOKEN_BYTES).toString("base64url");
 }
 
+/**
+ * The fixed port is held by the RapiDB MCP server of another window of this
+ * editor: its clients reach the same connections through that window.
+ */
+type McpServedElsewhere = {
+  state: "servedElsewhere";
+  port: number;
+  url: string;
+};
+
 export type McpServiceStatus =
   | { state: "running"; url: string; port: number }
+  | McpServedElsewhere
   | McpPortProblem
   | { state: "disabled" | "starting" | "untrusted" | "stopped" };
+
+/** Whether a server answers on the status's URL, this window's or another's. */
+export function isMcpServed(
+  status: McpServiceStatus,
+): status is Extract<McpServiceStatus, { url: string }> {
+  return status.state === "running" || status.state === "servedElsewhere";
+}
+
+/** How often a window whose fixed port is taken tries to take it. */
+const PORT_RETRY_MS = 5_000;
 
 function readSettings(): { enabled: boolean; port: number } {
   const configuration = vscode.workspace.getConfiguration("rapidb");
@@ -46,7 +69,7 @@ function readSettings(): { enabled: boolean; port: number } {
 function portProblemMessage({ state, port }: McpPortProblem): string {
   switch (state) {
     case "portInUse":
-      return `The RapiDB MCP server is not running in this window: port ${port}, set in rapidb.mcp.port, is already in use, for example by another VS Code window. RapiDB does not listen on another port instead, so that clients set up for ${port} do not send their token somewhere unexpected. Close what uses the port, choose another port, or set rapidb.mcp.port to 0 for a free port on every start.`;
+      return `The RapiDB MCP server is not running in this window: port ${port}, set in rapidb.mcp.port, is already in use, for example by another VS Code window. RapiDB does not listen on another port instead, so that clients set up for ${port} do not send their token somewhere unexpected. It starts by itself once the port is free. Close what uses the port, choose another port, or set rapidb.mcp.port to 0 for a free port on every start.`;
     case "portDenied":
       return `The RapiDB MCP server is not running in this window: port ${port}, set in rapidb.mcp.port, is not allowed by the system (permission denied). On macOS and Linux, ports below 1024 need administrator rights, and Windows reserves some port ranges. Choose another port, for example one from 1024 to 65535, or set rapidb.mcp.port to 0 for a free port on every start.`;
   }
@@ -57,6 +80,8 @@ export function mcpStatusMessage(status: McpServiceStatus): string {
   switch (status.state) {
     case "running":
       return `The RapiDB MCP server is running at ${status.url}.`;
+    case "servedElsewhere":
+      return `Another VS Code window serves RapiDB MCP on port ${status.port} (rapidb.mcp.port), so this window runs no server of its own and takes the port over once that window lets it go. MCP clients reach the connections through that window, and requests to confirm writes appear there. Set rapidb.mcp.port to 0 to run a server in every window.`;
     case "starting":
       return "The RapiDB MCP server is starting.";
     case "disabled":
@@ -79,7 +104,8 @@ export class McpService {
   private readonly statusChanged = new vscode.EventEmitter<void>();
   /**
    * Fires when applying settings or trust begins, when a running server is
-   * taken down, and when applying ends; read getStatus() then. Fired from
+   * taken down, and when applying ends; read getStatus() then. A quiet
+   * retry for a taken port fires only when the status changed. Fired from
    * within refresh(), so a listener must not call refresh() itself.
    */
   readonly onDidChangeStatus = this.statusChanged.event;
@@ -97,15 +123,20 @@ export class McpService {
   // A superseded read follows its replacement rather than applying an
   // older snapshot of Secret Storage.
   private tokenRead?: Promise<"valid" | "missing" | "unavailable">;
-  // The fixed port that could not be listened on at the last start, if any.
-  private portProblem: McpPortProblem | undefined;
+  // What the last start found when it could not listen on the fixed port:
+  // a problem, or a RapiDB server of another window serving it.
+  private portOutcome: McpPortProblem | McpServedElsewhere | undefined;
   // Each port problem is said once per port and reason in each window.
   private readonly warnedPortProblems = new Set<string>();
+  private readonly portRetryMs: number;
+  private portRetry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     connectionManager: ConnectionManager,
+    options: { portRetryMs?: number } = {},
   ) {
+    this.portRetryMs = options.portRetryMs ?? PORT_RETRY_MS;
     this.tools = new McpToolService({ connectionManager });
     this.version = String(
       (context.extension?.packageJSON as { version?: unknown } | undefined)
@@ -135,22 +166,39 @@ export class McpService {
     if (!settings.enabled) return { state: "disabled" };
     if (!vscode.workspace.isTrusted) return { state: "untrusted" };
     if (this.pendingRefreshes > 0) return { state: "starting" };
-    // Cleared whenever the settings are applied again, so never stale here.
-    return this.portProblem ? { ...this.portProblem } : { state: "stopped" };
+    // Replaced whenever the settings are applied again, so never stale here.
+    return this.portOutcome ? { ...this.portOutcome } : { state: "stopped" };
   }
 
   /** Applies the current settings and trust state; calls run one at a time. */
   refresh(): Promise<void> {
-    this.pendingRefreshes += 1;
-    this.statusChanged.fire();
+    return this.queueApply({ quiet: false });
+  }
+
+  // A quiet run is a retry for a taken port: nothing changed that the user
+  // did, so the status shows no spinner meanwhile.
+  private queueApply({ quiet }: { quiet: boolean }): Promise<void> {
+    if (!quiet) {
+      this.pendingRefreshes += 1;
+      this.statusChanged.fire();
+    }
+    let before = "";
     this.transition = this.transition
-      .then(() => this.applySettings())
+      .then(() => {
+        before = JSON.stringify(this.getStatus());
+        return this.applySettings();
+      })
       .catch((error: unknown) => {
+        // Whatever the last start said about the port no longer holds, and
+        // no retry is armed: the status says it could not start.
+        this.portOutcome = undefined;
         logger.error("RapiDB MCP server could not be updated", error);
       })
       .then(() => {
-        this.pendingRefreshes -= 1;
-        this.statusChanged.fire();
+        if (!quiet) this.pendingRefreshes -= 1;
+        if (!quiet || JSON.stringify(this.getStatus()) !== before) {
+          this.statusChanged.fire();
+        }
       });
     return this.transition;
   }
@@ -158,7 +206,7 @@ export class McpService {
   async copyClientConfig(): Promise<void> {
     await this.refresh();
     const status = this.getStatus();
-    if (status.state !== "running") {
+    if (!isMcpServed(status)) {
       // Settings cannot change the trust of a workspace.
       if (status.state === "untrusted") {
         void vscode.window.showWarningMessage(mcpStatusMessage(status));
@@ -200,9 +248,11 @@ export class McpService {
     );
     void vscode.window.showInformationMessage(
       `RapiDB MCP config copied. It contains a secret token that grants access to every connection enabled for MCP: do not commit or share it.${
-        this.configuredPort === 0
-          ? " The port changes on every start; set rapidb.mcp.port to keep the URL stable."
-          : ""
+        status.state === "servedElsewhere"
+          ? " It reaches the server of another VS Code window, where requests to confirm writes appear."
+          : this.configuredPort === 0
+            ? " The port changes on every start; set rapidb.mcp.port to keep the URL stable."
+            : ""
       }`,
     );
   }
@@ -278,6 +328,10 @@ export class McpService {
   }
 
   private async applySettings(): Promise<void> {
+    // Cleared here, not when the run was queued: a run already under way
+    // may still arm a retry, and only the run applied last decides.
+    clearTimeout(this.portRetry);
+    this.portRetry = undefined;
     const settings = readSettings();
     const shouldRun =
       !this.disposed && settings.enabled && vscode.workspace.isTrusted === true;
@@ -297,7 +351,7 @@ export class McpService {
     }
     if (this.disposed) await this.tools.dispose();
     if (!shouldRun) {
-      this.portProblem = undefined;
+      this.portOutcome = undefined;
       return;
     }
     if (this.server) {
@@ -308,7 +362,6 @@ export class McpService {
     // or creates its own is not missed.
     this.watchToken();
     await this.loadToken();
-    this.portProblem = undefined;
     let server: McpHttpServer;
     try {
       server = await McpHttpServer.start({
@@ -332,13 +385,19 @@ export class McpService {
     } catch (error) {
       if (!(error instanceof McpPortError)) throw error;
       const { problem } = error;
-      this.portProblem = problem;
-      logger.warn(
-        `RapiDB MCP server not started: port ${problem.port} (rapidb.mcp.port) ${MCP_PORT_PROBLEM_REASONS[problem.state]}.`,
+      this.holdOff(
+        problem.state === "portInUse" &&
+          (await isRapiDbMcpServerOn(problem.port, this.token))
+          ? {
+              state: "servedElsewhere",
+              port: problem.port,
+              url: mcpEndpointUrl(problem.port),
+            }
+          : problem,
       );
-      this.warnAboutPortProblem(problem);
       return;
     }
+    this.portOutcome = undefined;
     if (this.disposed) {
       await server.close();
       return;
@@ -347,6 +406,41 @@ export class McpService {
     this.configuredPort = settings.port;
     logger.info(`RapiDB MCP server listening on ${server.url}`);
     this.definitionsChanged.fire();
+  }
+
+  // The fixed port could not be listened on. Logged once while the reason
+  // stays the same. A RapiDB server of another window is not worth an error:
+  // its clients are served. A taken port is tried again quietly, so that
+  // this window serves it once it is free; a port the system refuses stays
+  // refused.
+  private holdOff(outcome: McpPortProblem | McpServedElsewhere): void {
+    const changed =
+      this.portOutcome?.state !== outcome.state ||
+      this.portOutcome.port !== outcome.port;
+    this.portOutcome = outcome;
+    const retry =
+      outcome.state === "portDenied"
+        ? ""
+        : `; trying again every ${this.portRetryMs} ms`;
+    if (outcome.state === "servedElsewhere") {
+      if (changed) {
+        logger.info(
+          `RapiDB MCP server not started: port ${outcome.port} (rapidb.mcp.port) is served by another VS Code window${retry}.`,
+        );
+      }
+    } else {
+      if (changed) {
+        logger.warn(
+          `RapiDB MCP server not started: port ${outcome.port} (rapidb.mcp.port) ${MCP_PORT_PROBLEM_REASONS[outcome.state]}${retry}.`,
+        );
+      }
+      this.warnAboutPortProblem(outcome);
+    }
+    if (!retry) return;
+    this.portRetry = setTimeout(() => {
+      this.portRetry = undefined;
+      if (!this.disposed) void this.queueApply({ quiet: true });
+    }, this.portRetryMs);
   }
 
   // Never on another port: a client given the configured port would keep

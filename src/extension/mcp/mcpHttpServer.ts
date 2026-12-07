@@ -17,10 +17,17 @@ import {
   type McpServer,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/server";
+import {
+  MCP_ENDPOINT_PATH,
+  MCP_LOOPBACK_ADDRESS,
+  mcpEndpointUrl,
+} from "./mcpEndpoint";
+import {
+  answerMcpIdentityQuestion,
+  MCP_IDENTIFY_MAX_QUESTION_BYTES,
+  MCP_IDENTIFY_PATH,
+} from "./mcpIdentity";
 import { MCP_LIMITS } from "./mcpLimits";
-
-export const MCP_LOOPBACK_ADDRESS = "127.0.0.1";
-export const MCP_ENDPOINT_PATH = "/mcp";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const MAX_HTTP_CONNECTIONS = 64;
@@ -193,6 +200,34 @@ function declaredProtocolVersions(
       [DEFAULT_NEGOTIATED_PROTOCOL_VERSION];
 }
 
+/**
+ * The whole request body, or `undefined` once it is declared or found to be
+ * over `limit` bytes. `refuse` answers then, before reading stops: leaving
+ * the read ends the connection.
+ */
+async function readBodyWithin(
+  request: IncomingMessage,
+  limit: number,
+  refuse: () => void,
+): Promise<Buffer | undefined> {
+  if (Number(request.headers["content-length"]) > limit) {
+    refuse();
+    return undefined;
+  }
+  const chunks: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of request) {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    received += bytes.byteLength;
+    if (received > limit) {
+      refuse();
+      return undefined;
+    }
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
 /** The request body was answered already; nothing is left to serve. */
 const ANSWERED = Symbol("answered");
 
@@ -213,28 +248,19 @@ async function readMcpBody(
     return undefined;
   }
   const limit = MCP_LIMITS.requestBodyBytes;
-  const tooLarge = () => {
+  const bytes = await readBodyWithin(request, limit, () =>
     rejectJsonRpc(
       response,
       413,
       -32000,
       `Payload Too Large: Request body must not exceed ${limit} bytes`,
       { connection: "close" },
-    );
-    return ANSWERED;
-  };
-  if (Number(request.headers["content-length"]) > limit) return tooLarge();
-  const chunks: Buffer[] = [];
-  let received = 0;
-  for await (const chunk of request) {
-    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    received += bytes.byteLength;
-    if (received > limit) return tooLarge();
-    chunks.push(bytes);
-  }
+    ),
+  );
+  if (bytes === undefined) return ANSWERED;
   let body: unknown;
   try {
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    body = JSON.parse(bytes.toString("utf8"));
   } catch {
     rejectJsonRpc(response, 400, -32700, "Parse error: Invalid JSON");
     return ANSWERED;
@@ -255,6 +281,40 @@ async function readMcpBody(
     }
   }
   return body;
+}
+
+async function answerIdentify(
+  request: IncomingMessage,
+  response: ServerResponse,
+  port: number,
+  token: string,
+): Promise<void> {
+  if (request.method?.toUpperCase() !== "POST") {
+    reject(response, 405, "Method not allowed.", { allow: "POST" });
+    return;
+  }
+  const bytes = await readBodyWithin(
+    request,
+    MCP_IDENTIFY_MAX_QUESTION_BYTES,
+    () => reject(response, 413, "The question is too large."),
+  );
+  if (bytes === undefined) return;
+  let question: unknown;
+  try {
+    question = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    question = undefined;
+  }
+  const answer = answerMcpIdentityQuestion(question, port, token);
+  if (answer.status !== 200) {
+    reject(response, answer.status, answer.error);
+    return;
+  }
+  response.writeHead(200, {
+    "content-type": "application/json",
+    connection: "close",
+  });
+  response.end(JSON.stringify({ proof: answer.proof }));
 }
 
 function listen(server: Server, port: number): Promise<void> {
@@ -283,7 +343,7 @@ export class McpHttpServer {
   ) {}
 
   get url(): string {
-    return `http://${MCP_LOOPBACK_ADDRESS}:${this.port}${MCP_ENDPOINT_PATH}`;
+    return mcpEndpointUrl(this.port);
   }
 
   static async start(options: McpHttpServerOptions): Promise<McpHttpServer> {
@@ -453,16 +513,20 @@ export class McpHttpServer {
       reject(response, 403, "Origin is not allowed.");
       return;
     }
+    const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+    // Asked without the token: proving that this server holds it is the
+    // point, and the answer reveals nothing about it.
+    if (pathname === MCP_IDENTIFY_PATH) {
+      await answerIdentify(request, response, port, token);
+      return;
+    }
     if (!isAuthorizedMcpRequest(request.headers.authorization, token)) {
       reject(response, 401, "A valid bearer token is required.", {
         "www-authenticate": "Bearer",
       });
       return;
     }
-    if (
-      new URL(request.url ?? "/", "http://localhost").pathname !==
-      MCP_ENDPOINT_PATH
-    ) {
+    if (pathname !== MCP_ENDPOINT_PATH) {
       reject(response, 404, "Not found.");
       return;
     }

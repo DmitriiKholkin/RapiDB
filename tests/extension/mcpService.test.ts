@@ -1,4 +1,4 @@
-import { createServer, Server } from "node:net";
+import { createServer, Server, type Socket } from "node:net";
 import {
   afterEach,
   beforeEach,
@@ -190,6 +190,14 @@ function post(url: string, token: string | undefined): Promise<Response> {
   });
 }
 
+// How often a test service tries a taken port again.
+const RETRY_MS = 20;
+
+// That nothing happened can only be waited for: long enough for ten retries.
+function afterRetries(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, RETRY_MS * 10));
+}
+
 function fireConfigurationChange(section = "rapidb.mcp"): void {
   for (const listener of host.state.configurationListeners) {
     listener({
@@ -207,6 +215,7 @@ describe("McpService", () => {
 
   async function createService({
     awaitStart = true,
+    portRetryMs = 60_000,
   } = {}): Promise<McpService> {
     const { McpService: Service } = await import(
       "../../src/extension/mcp/mcpService"
@@ -214,6 +223,7 @@ describe("McpService", () => {
     const service = new Service(
       createContext() as never,
       { getConnections: () => [] } as never,
+      { portRetryMs },
     );
     services.push(service);
     if (awaitStart) await service.refresh();
@@ -372,7 +382,7 @@ describe("McpService", () => {
   });
 
   it("tells status listeners about every state it moves to", async () => {
-    const blocker = createServer();
+    const blocker = createServer((socket) => socket.resume());
     blockers.push(blocker);
     await new Promise<void>((resolve) =>
       blocker.listen(0, "127.0.0.1", () => resolve()),
@@ -385,8 +395,10 @@ describe("McpService", () => {
       const { state } = service.getStatus();
       if (seen.at(-1) !== state) seen.push(state);
     });
+    // A taken port is asked who holds it, which a silent holder answers
+    // only by the question's time limit.
     const settle = (state: string) =>
-      vi.waitFor(() => expect(seen.at(-1)).toBe(state));
+      vi.waitFor(() => expect(seen.at(-1)).toBe(state), { timeout: 5_000 });
 
     // Only the editor's own events; nothing here calls refresh().
     host.state.settings.enabled = true;
@@ -469,7 +481,7 @@ describe("McpService", () => {
   });
 
   it("does not report an old port problem again while it retries", async () => {
-    const blocker = createServer();
+    const blocker = createServer((socket) => socket.resume());
     blockers.push(blocker);
     await new Promise<void>((resolve) =>
       blocker.listen(0, "127.0.0.1", () => resolve()),
@@ -545,7 +557,7 @@ describe("McpService", () => {
   });
 
   it("does not start on another port when the configured one is taken, and says so", async () => {
-    const blocker = createServer();
+    const blocker = createServer((socket) => socket.resume());
     blockers.push(blocker);
     await new Promise<void>((resolve) =>
       blocker.listen(0, "127.0.0.1", () => resolve()),
@@ -605,6 +617,216 @@ describe("McpService", () => {
     expect(runningUrl(service)).toBe(`http://127.0.0.1:${taken}/mcp`);
   });
 
+  describe("a fixed port held by something else", () => {
+    // Takes the port; `answer` decides what each connection gets.
+    async function holdPort(
+      answer: (socket: Socket, nth: number) => void,
+    ): Promise<{ port: number; connections: () => number }> {
+      let connections = 0;
+      const blocker = createServer((socket) => {
+        connections += 1;
+        answer(socket, connections);
+      });
+      blockers.push(blocker);
+      await new Promise<void>((resolve) =>
+        blocker.listen(0, "127.0.0.1", () => resolve()),
+      );
+      return {
+        port: (blocker.address() as { port: number }).port,
+        connections: () => connections,
+      };
+    }
+
+    async function release(port: number): Promise<void> {
+      const index = blockers.findIndex(
+        (blocker) => (blocker.address() as { port: number }).port === port,
+      );
+      const [blocker] = blockers.splice(index, 1);
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    it("starts by itself once the port is free, saying the problem once", async () => {
+      const { port, connections } = await holdPort((socket) =>
+        socket.destroy(),
+      );
+      host.state.settings = { enabled: true, port };
+      const service = await createService({ portRetryMs: RETRY_MS });
+      const seen: string[] = [];
+      service.onDidChangeStatus(() => seen.push(service.getStatus().state));
+      expect(service.getStatus().state).toBe("portInUse");
+
+      await vi.waitFor(() => expect(connections()).toBeGreaterThan(3));
+      await release(port);
+
+      await vi.waitFor(() => expect(service.getStatus().state).toBe("running"));
+      expect(runningUrl(service)).toBe(`http://127.0.0.1:${port}/mcp`);
+      expect(seen).not.toContain("starting");
+      expect(host.state.errors).toHaveLength(1);
+      expect(
+        logs.filter((record) => record.message.includes("already in use")),
+      ).toHaveLength(1);
+    });
+
+    it("tells status listeners nothing while its retries change nothing", async () => {
+      const { port, connections } = await holdPort((socket) =>
+        socket.destroy(),
+      );
+      host.state.settings = { enabled: true, port };
+      const service = await createService({ portRetryMs: RETRY_MS });
+      let changes = 0;
+      service.onDidChangeStatus(() => {
+        changes += 1;
+      });
+      const before = connections();
+
+      await vi.waitFor(() => expect(connections()).toBeGreaterThan(before + 3));
+
+      expect(service.getStatus().state).toBe("portInUse");
+      expect(changes).toBe(0);
+    });
+
+    it("does not try again after being turned off while asking who holds the port", async () => {
+      let asked!: () => void;
+      const asking = new Promise<void>((resolve) => {
+        asked = resolve;
+      });
+      // Answers the first question at once; the retry's question then
+      // waits for its time limit, long enough to turn MCP off meanwhile.
+      const { port } = await holdPort((socket, nth) => {
+        if (nth === 1) return socket.destroy();
+        socket.resume();
+        asked();
+      });
+      host.state.settings = { enabled: true, port };
+      const service = await createService({
+        awaitStart: false,
+        portRetryMs: RETRY_MS,
+      });
+      await asking;
+
+      host.state.settings.enabled = false;
+      fireConfigurationChange("rapidb.mcp.enabled");
+      await service.refresh();
+      await release(port);
+      // Turned on again behind its back: only a stray retry would see it.
+      host.state.settings.enabled = true;
+      await afterRetries();
+
+      await expect(
+        post(`http://127.0.0.1:${port}/mcp`, undefined),
+      ).rejects.toThrow();
+    });
+  });
+
+  describe("a fixed port served by another window", () => {
+    async function freePort(): Promise<number> {
+      const probe = createServer();
+      await new Promise<void>((resolve) =>
+        probe.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const { port } = probe.address() as { port: number };
+      await new Promise<void>((resolve) => probe.close(() => resolve()));
+      return port;
+    }
+
+    it("leaves the port to that window and says so softly", async () => {
+      const port = await freePort();
+      host.state.settings = { enabled: true, port };
+      const first = await createService();
+
+      const second = await createService();
+
+      expect(second.getStatus()).toEqual({
+        state: "servedElsewhere",
+        port,
+        url: `http://127.0.0.1:${port}/mcp`,
+      });
+      expect(host.state.errors).toEqual([]);
+      // This window announces no server of its own to the editor.
+      expect(
+        host.state.providers[1].provider.provideMcpServerDefinitions(),
+      ).toEqual([]);
+      expect(runningUrl(first)).toBe(`http://127.0.0.1:${port}/mcp`);
+    });
+
+    it("copies a config that reaches the other window's server", async () => {
+      const port = await freePort();
+      host.state.settings = { enabled: true, port };
+      await createService();
+      const second = await createService();
+
+      await second.copyClientConfig();
+
+      const config = JSON.parse(host.state.clipboard[0]);
+      const { url, headers } = config.mcpServers.rapidb;
+      expect(url).toBe(`http://127.0.0.1:${port}/mcp`);
+      expect((await post(url, headers.Authorization.slice(7))).status).toBe(
+        200,
+      );
+      expect(host.state.information[0]).toContain("another VS Code window");
+    });
+
+    it("takes the port over, without a spinner, once that window lets it go", async () => {
+      const port = await freePort();
+      host.state.settings = { enabled: true, port };
+      const first = await createService();
+      const second = await createService({ portRetryMs: RETRY_MS });
+      const seen: string[] = [];
+      second.onDidChangeStatus(() => seen.push(second.getStatus().state));
+
+      await first.stop();
+
+      await vi.waitFor(() => expect(second.getStatus().state).toBe("running"));
+      expect(runningUrl(second)).toBe(`http://127.0.0.1:${port}/mcp`);
+      expect(seen).not.toContain("starting");
+      expect(seen.at(-1)).toBe("running");
+      expect(
+        host.state.providers[1].provider.provideMcpServerDefinitions(),
+      ).toHaveLength(1);
+    });
+
+    it("recognizes that window once both hold the same token", async () => {
+      const port = await freePort();
+      host.state.settings = { enabled: true, port };
+      const first = await createService();
+      // Stored by a third window; the first has not heard of it yet.
+      host.state.secrets.set(
+        "rapidb.mcp.token",
+        Buffer.alloc(32, 7).toString("base64url"),
+      );
+      const second = await createService({ portRetryMs: RETRY_MS });
+      expect(second.getStatus().state).toBe("portInUse");
+
+      for (const listener of host.state.secretListeners) {
+        listener({ key: "rapidb.mcp.token" });
+      }
+
+      await vi.waitFor(() =>
+        expect(second.getStatus().state).toBe("servedElsewhere"),
+      );
+      expect(runningUrl(first)).toBe(`http://127.0.0.1:${port}/mcp`);
+    });
+
+    it("stops trying once it is turned off", async () => {
+      const port = await freePort();
+      host.state.settings = { enabled: true, port };
+      const first = await createService();
+      const second = await createService({ portRetryMs: RETRY_MS });
+      host.state.settings.enabled = false;
+      fireConfigurationChange("rapidb.mcp.enabled");
+      await second.refresh();
+
+      await first.stop();
+      host.state.settings.enabled = true;
+      await afterRetries();
+
+      // Nothing applied the settings again, so nothing listened.
+      await expect(
+        post(`http://127.0.0.1:${port}/mcp`, undefined),
+      ).rejects.toThrow();
+    });
+  });
+
   it("says the configured port is not allowed when the system refuses it", async () => {
     // As macOS answers for a port below 1024 without administrator rights.
     const listen = vi.spyOn(Server.prototype, "listen");
@@ -645,7 +867,7 @@ describe("McpService", () => {
   });
 
   it("says it again when the same port fails for another reason", async () => {
-    const blocker = createServer();
+    const blocker = createServer((socket) => socket.resume());
     blockers.push(blocker);
     await new Promise<void>((resolve) =>
       blocker.listen(0, "127.0.0.1", () => resolve()),

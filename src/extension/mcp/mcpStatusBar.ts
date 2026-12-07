@@ -1,7 +1,11 @@
 import * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
 import type { ConnectionConfig } from "../../shared/connectionConfig";
-import { type McpServiceStatus, mcpStatusMessage } from "./mcpService";
+import {
+  isMcpServed,
+  type McpServiceStatus,
+  mcpStatusMessage,
+} from "./mcpService";
 
 export interface McpStatusSource {
   getStatus(): McpServiceStatus;
@@ -23,6 +27,11 @@ const LOOKS: Record<
   disabled: { icon: "circle-slash", summary: "turned off" },
   starting: { icon: "loading~spin", summary: "starting" },
   running: { icon: "radio-tower", summary: "running" },
+  servedElsewhere: {
+    icon: "radio-tower",
+    summary: "served by another window",
+    background: "statusBarItem.warningBackground",
+  },
   portInUse: {
     icon: "error",
     summary: "port in use",
@@ -62,13 +71,13 @@ export async function showMcpActions(service: McpStatusSource): Promise<void> {
   type Action = vscode.QuickPickItem & {
     run: [command: string, ...args: unknown[]];
   };
-  // A config is only worth copying while the server answers on its URL.
+  // A config is only worth copying while a server answers on its URL.
   const copy: Action = {
     label: "$(copy) Copy MCP Config",
     run: [CMD.copyMcpConfig],
   };
   const actions: Action[] = [
-    ...(status.state === "running" ? [copy] : []),
+    ...(isMcpServed(status) ? [copy] : []),
     { label: "$(key) Reset MCP Token", run: [CMD.resetMcpToken] },
     {
       label: "$(gear) Open MCP Settings",
