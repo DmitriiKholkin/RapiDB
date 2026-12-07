@@ -66,7 +66,7 @@ PostgreSQL, SQL Server, MySQL, MariaDB, SQLite, Oracle, Redis, MongoDB, Elastics
 
 Store credentials with **VS Code Secret Storage**, configure encryption, or connect through an **SSH bastion** - all from the same form.
 
-When a connection's target changes, including through `settings.json`, open **Edit Connection** and re-enter its credentials before **Test Connection** or **Save**, or explicitly remove them where the form offers that choice. Saved credentials for the old target are never reused.
+When a connection's target changes, including through `settings.json`, open **Edit Connection** and re-enter its credentials before **Test Connection** or **Save**, or explicitly remove them where the form offers that choice. Saved credentials are not sent to a changed target. Credentials saved by older versions are bound to their target the first time they are used; see the [usage notes](docs/usage-notes.md#editing-shared-connection-settings).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/connection-security.png" alt="Secret Storage, password management, encryption, and SSH tunnel settings" width="620" />
@@ -78,7 +78,7 @@ When a connection's target changes, including through `settings.json`, open **Ed
 
 ## 🌲 Browse your schema without a single query
 
-Explore databases, schemas, tables, views, materialized views, functions, procedures, sequences, and types. Expand a table to inspect columns, primary and foreign keys, constraints, indexes, and triggers. Open data or view DDL from the context menu.
+Explore databases, schemas, tables, views, materialized views, functions, procedures, sequences, and types. Expand a table to inspect columns, primary and foreign keys, constraints, indexes, and triggers. Click a table to open its data, or view its DDL from the context menu.
 
 Redis keys are grouped by prefix, with separate **All keys** and **Unprefixed keys** views.
 
@@ -129,14 +129,14 @@ Keep useful queries close at hand. **Query History** lets you reopen previous qu
 
 Open a table to work with your data in a **virtualized grid**. Sort and resize columns, filter individual fields, and distinguish keys, numbers, dates, and NULL values at a glance.
 
-In MongoDB and DynamoDB, the **Is NULL** filter also matches missing fields or attributes. See the [Table Viewer notes](docs/usage-notes.md) for engine-specific editing and filtering behavior.
+In MongoDB and DynamoDB, the **Is NULL** filter also matches missing fields or attributes. See the [Table Viewer notes](docs/usage-notes.md#table-viewer-filters) for engine-specific editing and filtering behavior.
 
 | Feature | Detail |
 |---|---|
 | Pagination | 25 / 100 / 500 / 1000 rows per page |
 | Filtering | Draft-aware per-column filters |
-| Inline editing | Click a cell → type → Enter |
-| New rows | Insert bar at the top |
+| Inline editing | Double-click a cell (or press F2) → type → Enter |
+| New rows | **Add Row** in the toolbar; new rows appear at the top |
 | Deletion | Select rows and delete |
 | Export | CSV or JSON from the toolbar |
 | Safety | Preview changes before applying; transactional where supported |
@@ -153,7 +153,7 @@ RapiDB's local **MCP server** lets AI agents browse schemas, read table data, an
 
 1. Turn on `rapidb.mcp.enabled`.
 2. In **Edit Connection**, set **MCP access** to **Read-only** or **Read and write**. Only connections from your user settings can opt in.
-3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code.
+3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code. With a fixed port, one VS Code window serves it for all windows.
 4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
 
 With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
@@ -178,7 +178,7 @@ See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/doc
 | `rapidb.export.csvUtf8Bom` | `false` | Add a UTF-8 BOM to CSV exports for Excel |
 | `rapidb.skipTableMutationPreview` | `false` | Skip table mutation command previews; deleting multiple Redis keys still requires confirmation |
 | `rapidb.mcp.enabled` | `false` | Start the local MCP server in trusted workspaces; only opted-in connections are exposed |
-| `rapidb.mcp.port` | `0` | Listen on `127.0.0.1`. `0` picks a free port at startup; if a fixed port is busy, the server does not start |
+| `rapidb.mcp.port` | `0` | Listen on `127.0.0.1`. `0` picks a free port at startup. A fixed port is never swapped for another: if another VS Code window serves it, this window uses that server; if anything else holds it, RapiDB shows an error and starts once the port is free |
 
 For database-specific behavior and safety details, see the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md).
 

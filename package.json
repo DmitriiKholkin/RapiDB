@@ -623,7 +623,7 @@
               "readOnly": {
                 "type": "boolean",
                 "default": false,
-                "description": "Open the connection in read-only mode. Table edits are blocked and query execution is limited to reads; MSSQL and Oracle query editor execution is blocked entirely, while table data and schema browsing remain available. Use database-enforced read-only permissions, including restrictions on executable routines, with a regular connection to run queries. This application safeguard does not replace database permissions."
+                "description": "Open the connection in read-only mode. Table edits are blocked and query execution is limited to reads; on MSSQL and Oracle the query editor runs one supported SELECT at a time, while table data and schema browsing remain available. Use database-enforced read-only permissions, including restrictions on executable routines, with a regular connection to run queries. This application safeguard does not replace database permissions."
               },
               "mcpAccess": {
                 "type": "string",
@@ -633,7 +633,7 @@
                   "readWrite"
                 ],
                 "default": "none",
-                "description": "Exposure of this connection to MCP clients such as AI agents while rapidb.mcp.enabled is on. \"readOnly\" allows schema browsing, table page reads and, on supported engines, free-form read queries. RapiDB blocks known direct operations; PostgreSQL and MySQL/MariaDB read-only transactions block ordinary writes in that transaction. SQL Server and Oracle allow table reads without enforced read-only mode. Database-defined views, routines or separate sessions can still have effects. Use a least-privilege database role. \"readWrite\" also lets an MCP client ask to run a statement that can change data: you review each one in two steps, a dialog that describes it and then its exact text in an editor, and it runs only after you choose Run. A connection with \"readOnly\": true never accepts MCP writes. Omitted or \"none\" keeps the connection invisible to MCP. Honoured only for connections identified as coming from user settings."
+                "description": "Exposure of this connection to MCP clients such as AI agents while rapidb.mcp.enabled is on. \"readOnly\" allows schema browsing, table page reads and, on supported engines, free-form read queries. RapiDB blocks known direct operations; PostgreSQL and MySQL/MariaDB read-only transactions block ordinary writes in that transaction. SQL Server and Oracle allow table reads without enforced read-only mode. Database-defined views, routines or separate sessions can still have effects. Use a least-privilege database role. \"readWrite\" also lets an MCP client ask to run a statement that can change data: you review each one in two steps, choosing Review Request in a dialog that describes it and then reading its exact text in a review tab, and it runs only after you choose Run Once. A connection with \"readOnly\": true never accepts MCP writes. Omitted or \"none\" keeps the connection invisible to MCP. Honoured only for connections identified as coming from user settings."
               },
               "serviceName": {
                 "type": "string",
