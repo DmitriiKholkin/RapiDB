@@ -43,8 +43,6 @@ function validateSqlPageBindCount(
   bindCount: number,
 ): void {
   if (type === "mssql") {
-    // The parameterized request uses sp_executesql, with two RPC arguments
-    // for the statement and parameter declarations.
     assertSqlFilterBindLimit(
       "SQL Server (2,100 total, including RPC arguments)",
       2098,
@@ -55,14 +53,10 @@ function validateSqlPageBindCount(
   } else if (type === "sqlite") {
     assertSqlFilterBindLimit("SQLite", 32766, bindCount);
   }
-  // Oracle has a separate per-IN limit; mysql2's query() expands parameters
-  // client-side, so MySQL has no prepared-statement bind limit on this path.
 }
 
-/** A primary key whose stored values are non-null, so no two rows share one. */
 function hasEnforcedPrimaryKey(columns: readonly ColumnTypeMeta[]): boolean {
   const keys = columns.filter((column) => column.isPrimaryKey);
-  // SQLite accepts NULL in a nullable primary key of a rowid table.
   return (
     keys.length > 0 &&
     keys.every((column) => !column.nullable || column.sqliteRowidAlias)
@@ -81,9 +75,6 @@ export class TableReadService {
 
   constructor(
     private readonly connectionManager: ConnectionManager,
-    // Pages and counts read inside a transaction the engine keeps
-    // read-only, where the driver has one (PostgreSQL, MySQL): MCP's
-    // reads. The Table Viewer reads without it.
     private readonly options: {
       readOnly?: boolean;
       countFailureLog?: "code";
@@ -94,7 +85,6 @@ export class TableReadService {
     return this.options.readOnly ? { readOnly: true } : {};
   }
 
-  /** Set before the first metadata read on a Table Viewer-scoped service. */
   bindSQLiteAttachmentTarget(target: SQLiteAttachmentTarget): void {
     this.sqliteAttachmentTarget ??= target;
   }
@@ -123,11 +113,6 @@ export class TableReadService {
     }
   }
 
-  /**
-   * With `forColumns` (the columns a caller filters or sorts on), values are
-   * sampled only when one of them takes its metadata from sampled values:
-   * the Redis value column. The other columns are the same either way.
-   */
   async getColumns(
     connectionId: string,
     database: string,
@@ -515,7 +500,6 @@ export class TableReadService {
               ? "oracle_temporal"
               : undefined;
         if (!prefix) return `, ${expression}`;
-        // Do not shadow any real column in the result or ORDER BY.
         let alias: string;
         do {
           alias = `__rapidb_${prefix}_key_${identityAliasIndex++}`;
@@ -562,9 +546,6 @@ export class TableReadService {
         assertExportSession,
         signal,
       );
-    // E.g. a foreign relation cannot expose PostgreSQL heap system columns,
-    // or an older server does not implement the snapshot function. Keep reads
-    // and edits available, but never turn the fallback into key-only delete.
     let hasDeleteProjection = Boolean(deleteProjection);
     const dataResult = await read(deleteProjection).catch((error: unknown) => {
       if (!deleteProjection) throw error;
@@ -583,8 +564,6 @@ export class TableReadService {
       )
         ? deleteProjectionColumns.length
         : 0;
-    // Identity expressions are positional, not aliases that a table column
-    // might shadow. Never include these values in displayed/exported rows.
     const displayColumnCount =
       dataResult.columns.length - identityColumns.length - deleteColumnCount;
     const fetchedRows = this.formatQueryRows(driver, columns, {
@@ -685,7 +664,6 @@ export class TableReadService {
             ),
           }
         : {}),
-      // Without a count, only rows read prove how many there are at least.
       totalCount: count.countFailed
         ? rows.length > 0
           ? offset + rows.length + (hasMoreRows ? 1 : 0)
@@ -913,7 +891,6 @@ export class TableReadService {
         .map((expression) => `${expression} ASC`)
         .join(", ");
       if (!defaultOrderBy) return `ORDER BY ${tieBreakers}`;
-      // A primary key that accepts NULL (SQLite) needs the row id after it.
       return columns.some((column) => column.isPrimaryKey)
         ? `${defaultOrderBy}, ${tieBreakers}`
         : defaultOrderBy;

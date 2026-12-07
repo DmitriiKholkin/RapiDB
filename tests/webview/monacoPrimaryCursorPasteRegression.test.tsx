@@ -12,11 +12,7 @@ const runtime = vi.hoisted(() => ({
   inverseIdentifiers: [] as Array<{ major: number; minor: number } | null>,
 }));
 
-// Bundle the installed runtime in memory, bypassing the suite's Monaco alias.
-// Only CSS/font loading and browser layout are stubbed: edits, selections and
-// undo/redo run through the real 0.53 editor, cursor controller and text model.
 vi.mock("monaco-editor", () => {
-  // esbuild must run in Node's realm (jsdom's Uint8Array/TextEncoder differ).
   const bundle = execFileSync(
     process.execPath,
     [
@@ -140,7 +136,6 @@ describe("Monaco primary cursor paste (installed runtime)", () => {
   });
 
   afterEach(() => {
-    // MonacoEditor disposes the editor; its separately owned model needs this.
     for (const model of runtime.models) model.dispose();
   });
 
@@ -152,8 +147,6 @@ describe("Monaco primary cursor paste (installed runtime)", () => {
     answerPaste("Z");
 
     expect(editor().getValue()).toBe("ZZ");
-    // Runtime proof: touching ranges' inverse edits are in document order,
-    // opposite to the primary-first input above. Never hand-feed these ranges.
     expect(runtime.inverseRanges.map((range) => range.endColumn)).toEqual([
       2, 3,
     ]);
@@ -267,8 +260,6 @@ describe("Monaco primary cursor paste (installed runtime)", () => {
 
   it("handles an empty EOF edit touching a replacement without swapping identities", async () => {
     render(<MonacoEditor initialValue="aaaa" />);
-    // Default Monaco merges an empty cursor touching a selection before paste.
-    // Disable that option to exercise the model's supported touching-empty API.
     editor().updateOptions({ multiCursorMergeOverlapping: false });
     editor().setSelections([
       new Selection(1, 5, 1, 5),

@@ -134,8 +134,6 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     await expectPreserved(original);
   });
 
-  // The script checks its commands and compares the stored value before its
-  // first write. A list is compared with LINDEX when only LRANGE is denied.
   it.each([
     ["list", "lrange", '["next"]', '["original"]', ["-lindex"]],
     ["hash", "hget", '{"field":"next"}', '{"field":"original"}', []],
@@ -234,9 +232,6 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     expect(await admin.keys(`${prefix}*`)).toEqual([]);
   });
 
-  // An empty collection deletes the key: emptying it and renaming it in one
-  // edit is refused before the script runs, whatever the TTL change, an
-  // occupied target or an ACL that denies RENAME.
   it.each([
     ["hash", "{}", '{"field":"original"}'],
     ["list", "[]", '["original"]'],
@@ -296,8 +291,6 @@ describe.runIf(live)("Redis edit failure data safety (live Lua)", () => {
     expect(await admin.keys(`${prefix}*`)).toHaveLength(2);
   });
 
-  // The script compares a list in LRANGE batches of 16: changes at the
-  // edges of a batch, in the last partial batch, and in the length.
   const listMembers = Array.from(
     { length: 40 },
     (_, n) => `member ${String(n).padStart(2, "0")} ${"l".repeat(300)}`,

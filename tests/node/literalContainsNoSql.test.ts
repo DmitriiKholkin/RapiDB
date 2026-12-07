@@ -92,7 +92,6 @@ describe("H1 NoSQL active Contains routes", () => {
       readRows: vi.fn().mockResolvedValue(rows),
       ...(mode === "fallback"
         ? {
-            // No server criteria: the page filters in the extension.
             planMongoTableRead: (localFilters: unknown) => ({
               criteria: {},
               localFilters,

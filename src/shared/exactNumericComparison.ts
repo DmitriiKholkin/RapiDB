@@ -9,7 +9,6 @@ const EXACT_NUMERIC_RE =
   /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 const FORMATTED_NUMERIC_RE =
   /^([+-]?)\s*(\p{Sc}?)\s*([+-]?)\s*([\d.,][\d.,'\s]*)\s*(\p{Sc}?)\s*([+-]?)$/u;
-// Accept thousands grouping and South Asian grouping, each with one separator.
 const GROUPED_INTEGER_RE =
   /^(?:\d{1,3}([.,'])\d{3}(?:\1\d{3})*|\d{1,2}([.,'])(?:\d{2}\2)+\d{3})$/;
 
@@ -81,7 +80,6 @@ function normalizeFormattedNumericValue(value: string): string | null {
   const numberBody = match[4].replace(/\s/g, "");
   if (!/\d$/.test(numberBody)) return null;
 
-  // Keep the existing decimal inference; validate apostrophe grouping below.
   const digitsAndSeparators = numberBody.replace(/'/g, "");
   const lastDot = digitsAndSeparators.lastIndexOf(".");
   const lastComma = digitsAndSeparators.lastIndexOf(",");

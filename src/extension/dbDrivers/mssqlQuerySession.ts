@@ -85,10 +85,6 @@ export class MssqlQuerySession {
     return this.connection?.inTransaction === true;
   }
 
-  /**
-   * Calls `listener` when SQL Server reports that it rolled back the
-   * session's outermost transaction. Returns the unsubscribe function.
-   */
   onTransactionRollback(listener: () => void): () => void {
     const connection = this.connection as
       | (SessionConnection & Partial<Pick<EventEmitter, "on" | "off">>)

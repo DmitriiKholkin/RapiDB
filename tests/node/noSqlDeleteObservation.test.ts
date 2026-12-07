@@ -90,8 +90,6 @@ function harness(
   };
 }
 
-// Small evaluator for the generated Mongo expression, used only by the mock
-// deleteOne. The fake backend evaluates the predicate against the current row.
 function mongoMatch(doc: Document, filter: Document): boolean {
   if (
     !Buffer.from(BSON.serialize({ id: doc._id })).equals(
@@ -121,8 +119,6 @@ function mongoMatch(doc: Document, filter: Document): boolean {
                       : Array.isArray(value)
                         ? "array"
                         : typeof value;
-  // Server-like $eq: numbers compare by numeric value (+0 equals -0, and
-  // Decimal128 1.0 equals 1.00); everything else compares exactly.
   const numeric = (value: unknown): string | undefined => {
     if (value instanceof Double || value instanceof Int32)
       return value.value === 0 ? "0" : String(value.value);
@@ -434,7 +430,6 @@ describe("MongoDB observed grid delete", () => {
 
     const state = observeMongoDeleteState(wide, wideWire);
     if (!state) throw new Error("Expected an observation");
-    // The generated filter stays far below the 16 MiB command limit.
     expect(
       BSON.calculateObjectSize(buildMongoObservedDeleteFilter(state)),
     ).toBeLessThan(2 * 1024 * 1024);
@@ -575,7 +570,7 @@ describe("Redis observed grid delete", () => {
         /^EVAL .* "1" "c" "string" "-1" "\\x6c\\x61\\x73\\x74"$/,
       ),
     ]);
-    expect(h.sendCommand).toHaveBeenCalledTimes(3); // Only the grid reads.
+    expect(h.sendCommand).toHaveBeenCalledTimes(3);
     h.state.delete("a");
     await expect(
       h.service.executePreparedDeletePlan(plan),

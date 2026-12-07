@@ -57,7 +57,6 @@ import {
 
 vi.mock("vscode", () => ({}));
 
-// Appears in every statement, so that a log line holding one is found.
 const MARKER = "statement_text_marker_7f3a";
 const STOPPED_PART_WAY =
   "The script stopped part-way: one of its statements failed. The database's text for that error is not shown here. Statements before it may have taken effect; which did depends on the engine and on the script's own transactions. Check what took effect (with read_table or run_query) before any retry, and do not send the script again as it is.";
@@ -274,7 +273,6 @@ describe("execute_write", () => {
   afterEach(() => {
     setMcpWriteConfirmation(undefined);
     restoreLogger();
-    // Nothing that ran, was refused or was declined left its text behind.
     for (const record of logs) {
       expect(record.message).not.toContain(MARKER);
       expect(record.context ?? "").not.toContain(MARKER);
@@ -396,7 +394,6 @@ describe("execute_write", () => {
       expect(parse(await write(pg, { reason: "x".repeat(501) })).error).toBe(
         '"reason" is longer than 500 UTF-16 code units (an emoji is two).',
       );
-      // 250 emoji are 500 units; one more is refused.
       expect(
         parse(await write(pg, { reason: "😀".repeat(251) })).error,
       ).toMatch(/longer than 500 UTF-16 code units/);
@@ -415,7 +412,6 @@ describe("execute_write", () => {
       ["NUL", "INSERT INTO a VALUES (1);\u0000DELETE FROM a", "0000"],
       ["U+2028", "-- note\u2028DELETE FROM a", "2028"],
       ["a form feed", "DELETE FROM a\fWHERE id = 1", "000C"],
-      // Sent as UTF-8, a lone surrogate arrives as U+FFFD.
       [
         "a lone high surrogate",
         "UPDATE a SET n = 'x\uD800' WHERE id = 1",
@@ -525,8 +521,6 @@ describe("execute_write", () => {
 
       expect(confirm.mock.calls[0][0]).toMatchObject({
         mayChangeSchema: false,
-        // Each statement runs on a connection of its own: no USE of an
-        // earlier one is in effect.
         target:
           'database "app" (the connection\'s default; only a USE in this statement changes it)',
       });
@@ -669,7 +663,6 @@ describe("execute_write", () => {
         text: "a⟨U+202E⟩b⟨U+200B⟩c\r\nd⟨U+000D⟩e\tf",
         hidden: 3,
       });
-      // CRLF and LF look alike in the editor: when both occur, the CR is shown.
       expect(revealHiddenCharacters("'one\r\ntwo'\n-- x")).toEqual({
         text: "'one⟨U+000D⟩\ntwo'\n-- x",
         hidden: 1,
@@ -678,7 +671,6 @@ describe("execute_write", () => {
         text: "a\r\nb\r\n",
         hidden: 0,
       });
-      // Only CRLF: no markers, but the review says so once.
       const reviewOf = (statement: string) =>
         buildMcpWriteReview({
           connectionName: "c",
@@ -710,8 +702,6 @@ describe("execute_write", () => {
         ["\u2028", "⟨U+2028⟩"],
         ["\u00AD", "⟨U+00AD⟩"],
         ["\uD800", "⟨U+D800⟩"],
-        // Blank-looking, private-use and unassigned code points, and spaces
-        // other than U+0020.
         ["\u2800", "⟨U+2800⟩"],
         ["\uE000", "⟨U+E000⟩"],
         ["\u0378", "⟨U+0378⟩"],
@@ -753,7 +743,6 @@ describe("execute_write", () => {
           mayChangeSchema: false,
           reason: "r ⟨U+0009⟩",
         });
-      // Swap which value holds a real CR and which holds the marker as text.
       const realFirst = reviewOf(
         "INSERT INTO t VALUES ('a\r\nb', 'c⟨U+000D⟩\nd');\nSELECT 1",
       );
@@ -839,8 +828,6 @@ describe("execute_write", () => {
           "db.users.insertOne({ a: NumberLong(1), b: NumberInt(2), c: Double(3), d: 4, e: [NumberLong(5)], f: 3000000000 })",
       });
 
-      // A bare whole number is an Int32, as NumberInt(2) and 4 are stored;
-      // 3000000000 is stored as a Double.
       expect(confirm.mock.calls[0][0].operations?.items).toEqual([
         'db.users.insertOne({"a":{"$numberLong":"1"},"b":2,"c":{"$numberDouble":"3.0"},"d":4,"e":[{"$numberLong":"5"}],"f":{"$numberDouble":"3000000000.0"}})',
       ]);
@@ -893,7 +880,6 @@ describe("execute_write", () => {
         'db.runCommand({ aggregate: "users", pipeline: [{ $merge: "copy" }], cursor: {} })',
         true,
       ],
-      // A read-only aggregate command is run_query's (final QA finding 8).
       ['db.users.deleteMany({ name: "a" })', false],
     ])("shows a MongoDB schema change only for %s when it changes collections", async (statement, changes) => {
       const harness = createHarness([connection("mongodb")]);
@@ -929,7 +915,6 @@ describe("execute_write", () => {
       expect(harness.driver.query.mock.calls[0][2]).not.toHaveProperty(
         "readOnly",
       );
-      // A session no earlier statement changed, discarded afterwards.
       expect(harness.driver.query.mock.calls[0][2]).toMatchObject({
         ownSession: true,
       });
@@ -987,7 +972,6 @@ describe("execute_write", () => {
       const start = Date.now();
       const clock = vi.spyOn(Date, "now");
       confirm.mockImplementationOnce(async () => {
-        // Dropped while the question was open, after the list was cached.
         harness.driver.listDatabases.mockResolvedValue([
           { name: "app", schemas: [] },
         ]);
@@ -1057,7 +1041,6 @@ describe("execute_write", () => {
 
     it("queues a SQLite read during the write instead of rejecting it", async () => {
       const harness = createHarness([connection("sqlite")]);
-      // A read opens MCP's own read-only process on the file.
       await harness.tools.runQuery({
         connectionId: "sqlite-1",
         query: "SELECT 1",
@@ -1079,7 +1062,6 @@ describe("execute_write", () => {
       try {
         await vi.waitFor(() => expect(readDuringWrite).toBeDefined());
         expect(harness.order).toEqual(["MCP process closed", "user query"]);
-        // The read does not reopen the file while the writer holds it.
         expect(harness.tools.sqliteSessionCount).toBe(0);
       } finally {
         canFinish.resolve(true);
@@ -1329,7 +1311,6 @@ describe("execute_write", () => {
       const harness = createHarness([connection("pg")]);
       const client = new AbortController();
       let opened = false;
-      // The connect finishes; the client is gone by the time it has.
       harness.manager.getQueryTargetSessionKey = (id: string) => {
         if (!opened) return null;
         client.abort();
@@ -1352,8 +1333,6 @@ describe("execute_write", () => {
     });
   });
 
-  // Each stage a client can cancel or disconnect at; see "Cancelled calls"
-  // in docs/usage-notes.md.
   describe("a client that cancels or disconnects", () => {
     it("closes the review and runs nothing when it goes while the review is open", async () => {
       const harness = createHarness([connection("pg")]);
@@ -1378,8 +1357,6 @@ describe("execute_write", () => {
       expect(review?.reason).toBe("the MCP client cancelled the request");
       expect(harness.driver.query).not.toHaveBeenCalled();
       expect(harness.manager.addToHistory).not.toHaveBeenCalled();
-      // No second notice: the review itself tells the user as it closes
-      // (tests/extension/mcpWriteDialog.test.ts).
       expect(notRun).not.toHaveBeenCalled();
     });
 
@@ -1421,7 +1398,6 @@ describe("execute_write", () => {
       await vi.waitFor(() =>
         expect(harness.driver.query).toHaveBeenCalledOnce(),
       );
-      // The driver is given nothing that the client's going could stop.
       const options = harness.driver.query.mock.calls[0][2] as Record<
         string,
         unknown
@@ -1429,7 +1405,6 @@ describe("execute_write", () => {
       expect(options).not.toHaveProperty("signal");
       client.abort();
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // Still running: neither abandoned nor its session closed under it.
       expect(harness.driver.disconnect).not.toHaveBeenCalled();
       let settled = false;
       void pending.then(() => {
@@ -1441,7 +1416,6 @@ describe("execute_write", () => {
       sent.resolve(written(3));
       const outcome = await pending;
 
-      // What the client would have been told, had it stayed.
       expect(parse(outcome)).toMatchObject({
         outcome: "applied",
         affectedRows: 3,
@@ -1521,7 +1495,6 @@ describe("execute_write", () => {
       expect(parse(await first)).toEqual({
         error: expect.stringMatching(/not confirmed within/),
       });
-      // Its dialog is still on screen.
       expect(parse(await writeToOtherConnection())).toEqual(busy);
       expect(confirm).toHaveBeenCalledOnce();
       expect(harness.manager.connectTo).not.toHaveBeenCalled();
@@ -1596,8 +1569,6 @@ describe("execute_write", () => {
         /cannot tell whether it took effect: the driver's own time limit ran out before the database answered\./,
       );
 
-      // Class 53 (insufficient resources) is answered for the statement,
-      // but its text can name the server's disks.
       harness.driver.query.mockRejectedValueOnce(
         pgError("could not extend file", "53100"),
       );
@@ -1630,7 +1601,6 @@ describe("execute_write", () => {
           earlierWork: "possible",
         }),
       );
-      // Work that only may have been committed is not evidence: unknown.
       expect(parse(await write(harness))).toEqual({
         outcome: "unknown",
         error: expect.stringMatching(
@@ -1650,8 +1620,6 @@ describe("execute_write", () => {
       });
     });
 
-    // Without the driver's report nothing says that work committed: the
-    // outcome is not known, never "partial".
     it("reports a script that stopped part-way without a driver report as unknown, and asks to check before any retry", async () => {
       const harness = createHarness([connection("mysql")]);
       harness.driver.query.mockResolvedValueOnce(
@@ -1798,7 +1766,6 @@ describe("execute_write", () => {
     it("keeps the rows that fit beside a long multibyte database error", async () => {
       const harness = createHarness([connection("sqlite")]);
       const cell = "r".repeat(MCP_LIMITS.cellChars);
-      // Quoting a binary key: each control character is 6 bytes of JSON.
       const longError = `约束失败：${"\u0001".repeat(42000)}`;
       expect(Buffer.byteLength(longError)).toBeGreaterThan(40 * 1024);
       harness.driver.query.mockResolvedValueOnce(
@@ -1971,7 +1938,6 @@ describe("execute_write", () => {
 
       expect(data.outcome).toBe("unknown");
       expect(kept).toBeLessThan(20);
-      // A statement that returns no rows has no result set.
       expect(data.error).toBe(STOPPED_PART_WAY);
     });
 
@@ -2247,14 +2213,11 @@ describe("execute_write", () => {
 
       expect(outcome.isError).toBe(false);
       expect(harness.order).toEqual(["MCP process closed", "user query"]);
-      // Only the other file's process is still open.
       expect(harness.tools.sqliteSessionCount).toBe(1);
     });
   });
 
   describe("what the engine reports about a write", () => {
-    // A RedisDriver whose clients are simulated: each client keeps its own
-    // selected database and transaction, as a Redis connection does.
     function simulatedRedis(config: ConnectionConfig) {
       const actual = new RedisDriver(config);
       const stored = new Map<string, string>();
@@ -2372,7 +2335,6 @@ describe("execute_write", () => {
       ]);
       expect(redis.stored.get(`0:${MARKER}`)).toBe("hello");
       expect(redis.stored.has(`1:${MARKER}`)).toBe(false);
-      // A client of its own for each, closed afterwards; never the shared one.
       expect(redis.clients).toEqual([
         { database: 1, closed: true },
         { database: 0, closed: true },
@@ -2392,7 +2354,6 @@ describe("execute_write", () => {
       const second = write(harness, { statement: "SET second hello" });
       await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2));
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // The second write waits for the first one to end.
       expect(redis.sent).not.toContain("0:SET second hello");
 
       proceed.resolve();
@@ -2416,7 +2377,6 @@ describe("execute_write", () => {
       expect(parse(outcome)).toMatchObject({
         outcome: "failed",
         error:
-          // Nothing took effect: no advice to check what did.
           "The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. No command that ran changed anything.",
       });
     });
@@ -2475,7 +2435,6 @@ describe("execute_write", () => {
       });
 
       expect(outcome.isError).toBe(true);
-      // The SET ran (OK) but may have stored the value a already held.
       expect(parse(outcome)).toMatchObject({
         outcome: "unknown",
         error: expect.stringMatching(
@@ -2498,7 +2457,6 @@ describe("execute_write", () => {
           /^Redis statement 2 of 3 failed\. Earlier statements may have written: their replies do not show whether they changed data\. Later statements were not run\./,
         ),
       });
-      // Redis refuses a wrong number of arguments before running anything.
       expect(String(data.error)).not.toMatch(/failing statement itself/);
     });
 
@@ -2538,7 +2496,6 @@ describe("execute_write", () => {
       const data = parse(
         await write(harness, { statement: "EVAL script 1 k" }),
       );
-      // A script's error does not say what it wrote before it.
       expect(data).toMatchObject({
         outcome: "unknown",
         failedStatement: { number: 1, of: 1 },
@@ -2813,7 +2770,6 @@ describe("execute_write", () => {
           },
         ],
       });
-      // Requests processed are not rows changed.
       expect(data).not.toHaveProperty("affectedRows");
     });
 
@@ -2904,8 +2860,6 @@ describe("execute_write", () => {
     });
   });
 
-  // The drivers' replies are mocked: work the engine confirmed committed,
-  // then a lost connection (sqlWriteInterruptedAfterCommit.test.ts).
   describe("a script that loses its session after a confirmed commit", () => {
     it.each([
       [
@@ -2966,8 +2920,6 @@ describe("execute_write", () => {
     });
   });
 
-  // A COMMIT the database refused (a deferred constraint violated) rolled
-  // back only what it was to commit (sqlDeferredCommitFailure.test.ts).
   describe("a COMMIT that fails after an earlier COMMIT of the script", () => {
     const oracleDeferred = () =>
       Object.assign(
@@ -3033,8 +2985,6 @@ describe("execute_write", () => {
           "Statement 2 (COMMIT) was the last to commit: the work committed up to it stays. The failed COMMIT committed nothing: the work after statement 2 was rolled back.",
         );
       }
-      // ORA-02091 is a constraint error the policy shows, like ORA-02291,
-      // whose text it wraps.
       expect(data.databaseError).toEqual(
         expect.stringMatching(
           /^ORA-02091: transaction rolled back\nORA-02291: integrity constraint/,

@@ -140,7 +140,6 @@ describe("MCP server identity", () => {
   it.each([
     [
       "a raw TCP listener that never answers",
-      // Reads, so that it notices when the question is given up.
       () => createServer((socket) => socket.resume()),
     ],
     [

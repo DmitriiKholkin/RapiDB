@@ -12,7 +12,6 @@ import { materializeSqliteFixture } from "../../runtime/liveDbOrchestration";
 import { createProjectTempDir } from "../../runtime/tempDirectories";
 import { type McpStack, startMcpStack } from "../shared/mcpStack";
 
-// better-sqlite3 has no type declarations in this repo.
 const SqliteDatabase = createRequire(import.meta.url)("better-sqlite3") as new (
   filePath: string,
   options?: { readonly?: boolean; timeout?: number },
@@ -130,7 +129,6 @@ describe("SQLite file database through MCP", () => {
       shm: await fileSize(shmPath),
     };
 
-    // The owner's own handle, opened by the user the way the explorer does.
     await stack.manager.connectTo(id, "explicit");
     const owner = stack.manager.getDriver(id);
     if (!owner) throw new Error("expected the owner's SQLite session");
@@ -143,14 +141,12 @@ describe("SQLite file database through MCP", () => {
       shm: await fileSize(shmPath),
     };
 
-    // MCP reads through its own process and sees what the owner committed.
     const mcpAfter = await stack.call("run_query", {
       connectionId: id,
       query: "SELECT COUNT(*) AS n FROM pagination_rows",
     });
     expect(mcpAfter.data.rows).toEqual([[before + 1]]);
 
-    // The owner's handle stays open; MCP's session is closed now.
     await stack.tools.closeSessions();
     expect(stack.tools.sqliteSessionCount).toBe(0);
     const sizesWithOwnerOpen = {
@@ -158,7 +154,6 @@ describe("SQLite file database through MCP", () => {
       shm: await fileSize(shmPath),
     };
 
-    // Once the last handle closes, SQLite checkpoints the WAL into the file.
     for (const connectionId of [id, sibling]) {
       const reply = await stack.call("run_query", {
         connectionId,
@@ -177,7 +172,6 @@ describe("SQLite file database through MCP", () => {
       true,
     );
 
-    // The main file on its own, copied away from its -wal, holds every row.
     copied = join(filePath, "..", "main-only.db");
     await copyFile(filePath, copied);
     const alone = new SqliteDatabase(copied, { readonly: true });
@@ -216,7 +210,6 @@ describe("SQLite file database through MCP", () => {
     const owner = stack.manager.getDriver(id);
     if (!owner) throw new Error("expected the owner's SQLite session");
 
-    // A read still running when the owner writes: started first, then the write.
     let readDone = false;
     const slowRead = stack
       .call("run_query", {
@@ -276,7 +269,6 @@ describe("SQLite file database through MCP", () => {
     });
     expect(schemas.data.schemas).toEqual(["main"]);
 
-    // The owner creates a table and two rows in the in-memory database.
     await stack.manager.connectTo(id, "explicit");
     const owner = stack.manager.getDriver(id);
     if (!owner) throw new Error("expected the owner's SQLite session");
@@ -415,8 +407,6 @@ describe("SQLite file writes through MCP", () => {
     stack = undefined;
   });
 
-  // A file of the test's own, with a table of its own: the shared seed file
-  // is never written to.
   async function privateDatabase(journal: "wal" | "delete") {
     const directory = await createProjectTempDir("db-sqlite", "mcp-write-");
     const fixture = await materializeSqliteFixture(join(directory, "w.db"));
@@ -543,7 +533,6 @@ describe("SQLite file writes through MCP", () => {
       } as never,
     ]);
     setMcpWriteConfirmation(async () => true);
-    // A read of MCP's own process is still running on the file.
     const slowRead = stack.call("run_query", {
       connectionId: sibling,
       query:
@@ -593,7 +582,6 @@ describe("SQLite file writes through MCP", () => {
       statement: "INSERT INTO mcp_write_probe (id, note) VALUES (1, 'wal')",
     });
     expect(reply.data).toMatchObject({ outcome: "applied", affectedRows: 1 });
-    // MCP reads again next to the user's session.
     const after = await stack.call("run_query", {
       connectionId: id,
       query: "SELECT COUNT(*) FROM mcp_write_probe",

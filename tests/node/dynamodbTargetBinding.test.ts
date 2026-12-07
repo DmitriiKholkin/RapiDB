@@ -173,7 +173,6 @@ describe("DynamoDB target binding", () => {
     expect(store.getConnections()[0]).toMatchObject({
       awsCredentialMode: expected,
     });
-    // The recorded source does not count as a session change.
     expect(manager.isConnected(config.id)).toBe(true);
     expect(manager.getQueryTargetSessionKey(config.id)).toBeTruthy();
     expect(send.mock.calls[0][0].headers.authorization).toContain(
@@ -374,7 +373,6 @@ describe("DynamoDB target binding", () => {
       expect(request.hostname).toBe("127.0.0.1");
       expect(request.port).toBe(4567);
       expect(request.protocol).toBe("https:");
-      // The signed Host header still names the STS endpoint.
       expect(request.headers.host).toBe("sts.us-east-1.amazonaws.com");
       expect(request.headers.authorization).toContain(
         "/us-east-1/sts/aws4_request",
@@ -395,7 +393,6 @@ describe("DynamoDB target binding", () => {
         }
       ).configProvider;
       const agent = resolved?.httpsAgent;
-      // TLS SNI and certificate verification use the STS hostname.
       expect(agent?.options).toMatchObject({
         servername: "sts.us-east-1.amazonaws.com",
         rejectUnauthorized: true,
@@ -521,7 +518,6 @@ describe("DynamoDB target binding", () => {
       expect(resolved?.httpsAgent?.options).toMatchObject({
         rejectUnauthorized: true,
       });
-      // Same account, different verifying endpoint: a different target.
       expect(explicit.fingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(explicit.fingerprint).not.toBe(regional.fingerprint);
     } finally {
@@ -656,8 +652,6 @@ describe("DynamoDB target binding", () => {
       });
       send.mockImplementation(async function (this: NodeHttpHandler, request) {
         handlers.push(this);
-        // Only the socket address changes; Host and signature name the
-        // configured endpoint.
         expect(request.headers.host).toBe(vpceSts);
         expect(request.headers.authorization).toContain(
           "/us-east-1/sts/aws4_request",

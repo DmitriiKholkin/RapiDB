@@ -80,12 +80,9 @@ if (realpathSync(process.cwd()) !== workspaceRoot) {
 }
 
 const stagingRoot = path.join(workspaceRoot, ".rapidb-vscode");
-// Former packaged better-sqlite3 scaffold. The SQLite runtime is now
-// downloaded on demand from the npm registry, so no part of it is packaged.
 const runtimeRoot = path.join(workspaceRoot, ".rapidb-runtime");
 const sourceNodeModules = path.join(workspaceRoot, "node_modules");
 const oracledbRoot = path.join(sourceNodeModules, "oracledb");
-// Check parent paths first so pruning cannot traverse a linked dependency tree.
 for (const directory of [
   stagingRoot,
   runtimeRoot,

@@ -4,10 +4,6 @@ import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import type { QueryResult } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// A write script whose session is terminated (pg_terminate_backend, by the
-// same role) while a later statement runs, after a COMMIT PostgreSQL
-// confirmed: the committed work stays, so the write is "partial"; the
-// terminated statement is unknown.
 describe("PostgreSQL write that loses its session after a commit (live)", () => {
   let driver: PostgresDriver;
   let external: PostgresDriver;
@@ -44,7 +40,6 @@ describe("PostgreSQL write that loses its session after a commit (live)", () => 
         (result) => ({ result }),
         (error: unknown) => ({ error }),
       );
-    // Only once the session sleeps: the COMMIT before it has completed.
     let terminated = false;
     for (let attempt = 0; attempt < 200 && !terminated; attempt++) {
       const found = await external.query(

@@ -12,9 +12,6 @@ afterEach(async () => {
   await Promise.all(drivers.splice(0).map((driver) => driver.disconnect()));
 });
 
-// DATE, DATETIME and TIME columns are never STRICT, so they keep text that is
-// not a date as it was stored; eq, neq and in compare such an operand with
-// the stored text instead of refusing it or reading it as a date.
 describe.each([
   "native",
   "worker",
@@ -75,8 +72,6 @@ describe.each([
       expect(await ids(column, "eq", temporal), column).toEqual([2]);
       expect(await ids(column, "in", temporal), column).toEqual([2]);
     }
-    // A malformed date, datetime or time in a list is still refused rather
-    // than compared as text.
     await expect(ids("d", "in", "word, 2024-13-45")).rejects.toThrow(
       /Column d cannot compare "2024-13-45" with in/,
     );

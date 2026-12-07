@@ -1,4 +1,3 @@
-/** Former NULL marker, retained for old insert drafts. Not a database null value. */
 export const NULL_SENTINEL = "\x00__NULL__\x00";
 
 export type TypeCategory =
@@ -55,7 +54,6 @@ const INTEGER_VALUE_RE = /^[+-]?\d+$/;
 const DECIMAL_VALUE_RE =
   /^[+-]?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)$/;
 const DATE_VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-// ISO end-of-day 24:00 is allowed only with zero minutes, seconds and fraction.
 const TIME_VALUE_RE =
   /^(?:(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?|24:00(?::00(?:\.0+)?)?)$/;
 const DATETIME_VALUE_RE =
@@ -292,23 +290,14 @@ export interface ColumnMeta {
   isPrimaryKey: boolean;
   primaryKeyOrdinal?: number;
   primaryKeyRole?: PrimaryKeyRole;
-  /** PostgreSQL array key whose native text must travel outside display cells. */
   postgresArrayPrimaryKey?: boolean;
-  /** PostgreSQL interval key whose stored identity must travel outside display cells. */
   postgresIntervalPrimaryKey?: "scalar" | "array";
-  /** PostgreSQL enum type, which only the catalog can tell from other named types. */
   postgresEnum?: boolean;
-  /** PostgreSQL array element delimiter (pg_type.typdelim) where it is not ",": ";" for box. */
   postgresArrayDelimiter?: string;
-  /** Schema of the citext extension whose type (or a domain over it) the column has. */
   postgresCitextSchema?: string;
-  /** Schema-qualified enum under the column's domain, compared as that enum. */
   postgresDomainEnumBase?: string;
-  /** MySQL TIMESTAMP key whose stored instant must travel outside display cells. */
   mysqlTimestampPrimaryKey?: boolean;
-  /** SQL Server sql_variant key whose typed identity must travel outside display cells. */
   mssqlSqlVariantPrimaryKey?: boolean;
-  /** Oracle temporal key whose era and precision must travel outside display cells. */
   oracleTemporalPrimaryKey?: boolean;
   isForeignKey: boolean;
 }
@@ -317,17 +306,11 @@ export interface ColumnTypeMeta extends ColumnMeta {
   category: TypeCategory;
   nativeType: string;
   bsonSubtype?: number;
-  /** SQLite rowid alias: stored values are non-null and unique, even if INSERT accepts NULL. */
   sqliteRowidAlias?: true;
-  /** SQLite column without a declared type: no affinity, so numbers stay numbers. */
   sqliteUntyped?: true;
-  /** Redis value column: category describes comparisons, not stored or editable values. */
   redisValue?: true;
-  /** Equality uses the text as entered regardless of the sampled category. */
   exactText?: true;
-  /** MongoDB field sampled with strings and numbers: an unquoted number matches numbers, a quoted value strings. */
   mongoMixedNumericText?: true;
-  /** MongoDB field sampled with text of several BSON types (string, objectId, symbol): the types seen. */
   mongoTextNativeTypes?: string[];
   filterable: boolean;
   filterOperators: FilterOperator[];
@@ -338,7 +321,6 @@ export interface MongoValueTypeHint {
   category: TypeCategory;
   nativeType: string;
   bsonSubtype?: number;
-  /** Distinguishes lossless DBRef baseline text from older display-only text. */
   dbRefTextVersion?: 1;
 }
 
@@ -367,25 +349,10 @@ export interface IndexMeta {
   unique: boolean;
   primary: boolean;
   partial?: boolean;
-  /** At least one key is an expression; its `columns` entry is SQL text, not a column name. */
   expression?: boolean;
-  /** The WHERE condition of a partial (filtered) index, where it is known. */
   predicate?: string;
-  /**
-   * The index's kind, as the engine names it, where it is not an ordinary
-   * one (SQL Server: XML, SPATIAL, CLUSTERED COLUMNSTORE and the like).
-   */
   kind?: string;
-  /**
-   * False for a unique index that no UNIQUE or PRIMARY KEY constraint owns,
-   * where the engine tells the two apart (SQL Server).
-   */
   uniqueConstraint?: boolean;
-  /**
-   * Further options the engine stores for the index, as JSON values
-   * (MongoDB: expireAfterSeconds, sparse, collation and the like, as typed
-   * Extended JSON).
-   */
   options?: Record<string, unknown>;
   ddlSupport?: IndexDdlSupport;
 }
@@ -396,7 +363,6 @@ export interface ForeignKeyMeta {
   referencedTable: string;
   referencedColumn: string;
   constraintName: string;
-  /** The database stores no name: constraintName is RapiDB's own label. */
   generatedName?: boolean;
 }
 
@@ -409,7 +375,6 @@ export interface TableConstraintMeta {
   referencedColumns?: string[];
   checkExpression?: string;
   source: "catalog" | "derived";
-  /** The database stores no name: `name` is RapiDB's own label. */
   generatedName?: boolean;
 }
 
@@ -595,7 +560,6 @@ function hasFilterOperator(
   return column.filterOperators.includes(operator);
 }
 
-/** Exact text and enum comparisons use the value as entered, spaces included. */
 export function keepsFilterValueAsEntered(
   category: TypeCategory | undefined,
   operator: FilterOperator,
@@ -758,8 +722,6 @@ export function coerceFilterExpressions(
         SCALAR_FILTER_OPERATORS.has(operator as ScalarFilterOperator) &&
         typeof filter.value === "string"
       ) {
-        // The column is not known here: the driver trims eq/neq where its
-        // column type does not keep the value as entered.
         const value = normalizeFilterValue(
           filter.value,
           operator === "eq" || operator === "neq",

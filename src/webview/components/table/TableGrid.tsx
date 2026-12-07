@@ -351,7 +351,6 @@ interface TableGridProps {
   getRowMutationBlockReason?: (rowIdx: number) => string | null;
   getRowUpdateBlockReason?: (rowIdx: number) => string | null;
   canEditRows: boolean;
-  // Base permission for paste intent, before temporary busy-state restrictions.
   canPasteIntoPersistedRows?: boolean;
   getPasteBlockReason?: () => string | null;
   canSelectAndDeleteRows: boolean;
@@ -519,7 +518,6 @@ function TableDataGrid({
     while (columnsMap.has(id)) id += "_";
     return id;
   }, [columnsMap]);
-  // Restores the layout of the same table after a reload remounted the grid; the column sync effect reconciles it.
   const [restoredLayout] = useState(() =>
     layoutRef?.current?.key === layoutKey ? layoutRef.current : null,
   );
@@ -696,7 +694,6 @@ function TableDataGrid({
     const request = pendingPasteRef.current;
     if (request && "range" in request) {
       const blockedReason = getBusyPasteMessage();
-      // Retain only the ID for feedback; a canceled request has no paste target.
       pendingPasteRef.current = blockedReason
         ? { requestId: request.requestId, blockedReason }
         : null;
@@ -823,7 +820,6 @@ function TableDataGrid({
       const column = schemaColumn?.redisValue
         ? resolveRedisValueEditColumn(
             schemaColumn,
-            // New Redis rows are always written with SET.
             isDraft ? "string" : rows[rowIdx]?.type,
           )
         : schemaColumn && !isDraft
@@ -1265,13 +1261,11 @@ function TableDataGrid({
     syncedColumnNamesRef.current = columnNames;
     const previous = columnOrderRef.current;
     const previousNameSet = new Set(previousNames);
-    // Drops the previous selection column id, which may now collide with a real field.
     const previousDataOrder = previous.filter((id) => previousNameSet.has(id));
     const reordered = previousDataOrder.some(
       (id, index) => id !== previousNames[index],
     );
     const available = new Set(columnNames);
-    // A reload clears columns transiently; keep user widths until real columns arrive.
     setColumnSizing((current) => {
       const stale = Object.keys(current).filter((id) => !available.has(id));
       if (stale.length === 0 || available.size === 0) return current;

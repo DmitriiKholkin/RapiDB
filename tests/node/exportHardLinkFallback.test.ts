@@ -179,7 +179,6 @@ describe("export publishing without hard links", () => {
         copyFileSync: vi.fn((_source: unknown, destination: unknown) => {
           const filePath = String(destination);
           actual.writeFileSync(filePath, "id\n", { flag: "wx" });
-          // Simulate runtime cleanup of a partial copy, then another save.
           actual.unlinkSync(filePath);
           actual.writeFileSync(filePath, "another export", { flag: "wx" });
           throw Object.assign(new Error("ENOSPC: no space left on device"), {

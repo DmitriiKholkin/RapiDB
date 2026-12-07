@@ -1,4 +1,3 @@
-/** Hidden evidence from the same SQL statement that supplied a Viewer row. */
 export interface SqlDeleteObservation {
   readonly shape: string;
   readonly values: readonly string[];

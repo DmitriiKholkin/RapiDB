@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 
-// better-sqlite3 has no type declarations in this repo; it is loaded the way the
-// extension loads it, and typed here for what the checks use.
 interface SqliteStatement {
   all(): unknown[];
 }
@@ -20,19 +18,12 @@ import * as mysql from "mysql2/promise";
 import oracledb from "oracledb";
 import { Client as PgClient } from "pg";
 
-/**
- * Direct access to the databases through each engine's own client, with no
- * RapiDB code in between. The MCP answers are compared against these.
- */
 export type SqlEngineId = "postgres" | "mysql" | "mssql" | "oracle" | "sqlite";
 
 export interface NativeSql {
   engine: SqlEngineId;
-  /** Rows as plain objects, keys lower-cased. */
   rows(sql: string): Promise<Array<Record<string, unknown>>>;
-  /** Runs one statement; resolves to the error message, or null on success. */
   tryExec(sql: string): Promise<string | null>;
-  /** Runs one statement and commits it; throws on failure. */
   exec(sql: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -246,7 +237,6 @@ export function openNativeSqlite(filePath: string): NativeSql {
   };
 }
 
-/** Canonical text of one cell, the same for every engine's value types. */
 export function canonicalCell(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean") return value ? "1" : "0";
@@ -257,7 +247,6 @@ export function canonicalCell(value: unknown): string | null {
   return String(value);
 }
 
-/** Hash of every row of a table, independent of row order and of MCP. */
 export function fingerprintRows(rows: Array<Record<string, unknown>>): string {
   const lines = rows
     .map((row) =>
@@ -284,7 +273,6 @@ export function sqlQuote(engine: SqlEngineId, identifier: string): string {
   }
 }
 
-/** The fixture table as the native client names it. */
 export function nativeTableName(engine: SqlEngineId, logical: string): string {
   switch (engine) {
     case "postgres":

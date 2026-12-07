@@ -68,7 +68,6 @@ const rows: Row[] = [
 
 function forceClientSideFiltering(driver: MongoDBDriver): void {
   Object.assign(driver, {
-    // No server criteria: the page filters in the extension.
     planMongoTableRead: (filters: FilterExpression[]) => ({
       criteria: {},
       localFilters: filters,

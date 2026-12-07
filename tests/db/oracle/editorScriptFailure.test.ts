@@ -3,10 +3,6 @@ import { MutationNotExecutedError } from "../../../src/extension/dbDrivers/mutat
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// The Query Editor's runs (no own session, so none of MCP's write tracking):
-// a script that fails after earlier statements must say which one failed and
-// what became of the earlier ones, which RapiDB rolls back unless something
-// in the script committed them.
 describe("oracle editor script that fails after earlier statements", () => {
   it("classifies refused Oracle table transactions as not executed", async () => {
     const driver = createDriver(
@@ -109,7 +105,6 @@ describe("oracle editor script that fails after earlier statements", () => {
           : /rolled back the uncommitted work.*does not undo autonomous transactions or sequence increments/,
       );
 
-      // A failing first statement is still the plain error.
       await expect(
         driver.query(
           `SELECT * FROM hk_editor_missing_${process.pid}`,

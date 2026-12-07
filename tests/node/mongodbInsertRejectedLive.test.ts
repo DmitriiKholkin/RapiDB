@@ -5,12 +5,6 @@ import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
-/**
- * A grid insert MongoDB rejects (a duplicate _id: E11000) wrote nothing: a
- * single-document insert is atomic. Its outcome is known, so the draft stays
- * re-appliable instead of "outcome unknown". Live server of the compose
- * stack (RAPIDB_LIVE_NOSQL=1), in a database of this run's own.
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });

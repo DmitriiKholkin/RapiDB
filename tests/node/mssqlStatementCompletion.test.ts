@@ -129,7 +129,6 @@ it.each([
     count: undefined,
     prefix: "SET NOCOUNT ON; ",
     prior: "affected row count unavailable",
-    // Without a count, the INSERT is only possible work.
     status: "unknown",
   },
 ])("attributes completed inserts $label to the prior GO batch", async ({

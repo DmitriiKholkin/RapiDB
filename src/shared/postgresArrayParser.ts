@@ -1,8 +1,3 @@
-/**
- * Parses PostgreSQL array text. `delimiter` is the element type's
- * `pg_type.typdelim`: "," for every built-in type except `box`, which uses
- * ";" as its values contain commas.
- */
 export function parsePostgresArrayLiteral(
   input: string,
   parseElement: (token: string) => unknown = (token) => token,

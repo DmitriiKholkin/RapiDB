@@ -36,18 +36,13 @@ const FIXTURE_TABLES = [
 export interface Profile {
   engine: SqlEngineId;
   label: string;
-  /** The exposed connection and the names MCP addresses the fixture by. */
   exposed: StoredConnectionConfig;
   database: string;
   schema: string;
-  /** MCP name of a fixture table, from its logical name. */
   name(logical: string): string;
-  /** The column name as the engine stores it, from its logical name. */
   col(logical: string): string;
-  /** Native, qualified and quoted, of a fixture table. */
   qualified(logical: string): string;
   nativeDatabases: string;
-  /** Null when the schema list is the database itself. */
   nativeSchemas: string | null;
   nativeObjects: string;
   nativeIndexes: string;
@@ -59,18 +54,12 @@ export interface Profile {
   bigCell?: string;
   sleep?(seconds: number): string;
   runQuery: boolean;
-  /** Statements that change something, each to be refused. */
   writes: string[];
-  /** A script whose second statement names a missing table. */
   missingTableName: string;
-  /** The statement of a script whose first part returns rows. */
   partialScript?(missing: string): string;
-  /** Wrong-port profile: must fail with the generic answer. None for a file. */
   wrongPortProfile?: StoredConnectionConfig;
   wrongPasswordProfile?: StoredConnectionConfig;
-  /** MCP page reads by sort: the sort column name MCP expects. */
   sortColumn: string;
-  /** Native query returning the names of the database, one column "name". */
 }
 
 function requireFn<T>(value: T | undefined, name: string): T {
@@ -103,7 +92,6 @@ function seedConnection(
 }
 
 function wrongPort(connection: StoredConnectionConfig): StoredConnectionConfig {
-  // A port nothing listens on: the connection itself is refused.
   return { ...connection, id: `${connection.id}-wrong-port`, port: 5499 };
 }
 
@@ -172,7 +160,6 @@ const SQLITE_WRITES = [
 
 export async function buildProfile(
   engine: SqlEngineId,
-  // A file of the caller's own instead of the shared seed file.
   sqliteFilePath?: string,
 ): Promise<{
   profile: Profile;
@@ -398,7 +385,6 @@ export async function buildProfile(
   }
 }
 
-/** Values as the two sides can be compared: one canonical text per cell. */
 function normalize(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "boolean") return value ? "1" : "0";
@@ -413,7 +399,6 @@ function normalize(value: unknown): string | null {
     );
   if (timestamp) {
     const offset = timestamp[3] ?? "Z";
-    // "+00", "+0530" and "+05:30" all name the same instant.
     const zone =
       offset === "Z" || offset.includes(":")
         ? offset
@@ -443,9 +428,6 @@ function rowsOf(
   );
 }
 
-// A table of the size-budget test's own, created and dropped by it through
-// the engine's client: rows of six distinct 384-character values, about
-// 2.4 KiB of JSON each, so a page of 50 does not fit one response.
 const WIDE_TABLES: Partial<
   Record<
     SqlEngineId,
@@ -486,11 +468,6 @@ const WIDE_TABLES: Partial<
   },
 };
 
-// A table of the valueOffset test's own, with one row of long values: text
-// with a character of two UTF-16 units across a part's edge, binary, and
-// where the engine has them, JSON and the other large object types. Each
-// column names how its value as MCP returns it is checked against the
-// engine's own client.
 const LONG_TEXT = `x${"abc😀".repeat(1500)}`;
 const LONG_BINARY_HEX = `0x${"00ff".repeat(1300)}`;
 type LongValueCheck = "text" | "binary" | "json";
@@ -563,7 +540,6 @@ const LONG_VALUE_TABLES: Record<
   },
 };
 
-/** The text of the tool result in a raw HTTP answer, and its other keys. */
 function wireResult(body: string): { keys: string[]; texts: string[] } {
   const json = body.trimStart().startsWith("{")
     ? body
@@ -597,11 +573,6 @@ function dataOf(reply: McpToolReply): Record<string, unknown> {
   return reply.data;
 }
 
-/**
- * The matrix of MCP against one engine: every check compares the MCP answer
- * with a direct query made by the engine's own client.
- */
-/** What each engine offers MCP; a cell that does not apply is skipped, not passed. */
 const CAPABILITIES: Record<
   SqlEngineId,
   { sleep: boolean; wrongPort: boolean }
@@ -673,7 +644,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         profile.exposed,
         ...(profile.wrongPortProfile ? [profile.wrongPortProfile] : []),
         ...(profile.wrongPasswordProfile ? [profile.wrongPasswordProfile] : []),
-        // Same engine, no mcpAccess: must stay invisible.
         {
           ...profile.exposed,
           id: hiddenId,
@@ -778,7 +748,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         });
         expect(hidden.isError, tool).toBe(true);
         expect(missing.isError, tool).toBe(true);
-        // The answer echoes the id it was asked for, so only the id differs.
         expect(hidden.data.error, tool).toBe(NOT_FOUND(hiddenId));
         expect(hidden.text.split(hiddenId).join("<id>"), tool).toBe(
           missing.text.split("no-such-connection-zz").join("<id>"),
@@ -843,10 +812,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       "pages a schema of 1,501 tables with nextOffset, each once, and finds one deep in it by name",
       "the scratch schema is created with a PostgreSQL DO block",
       async () => {
-        // A schema of its own: the fixture schema is compared before and
-        // after the write refusals.
         const scratch = "mcp_list_paging";
-        // Sorted between t1450 and t1451: past what the first page holds.
         const deep = "t1450_Ünïcode_Needle";
         await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
         try {
@@ -1028,8 +994,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       "says that pages can repeat or skip rows on a view, not on a partitioned table without a key",
       "a PostgreSQL partitioned table orders by tableoid and ctid",
       async () => {
-        // A schema of its own: the fixture schema is compared before and
-        // after the write refusals.
         const scratch = "mcp_order_check";
         await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
         try {
@@ -1124,8 +1088,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           },
           sql: `${col("page_group")} IN (1, 2)`,
         },
-        // RapiDB's "like" is a literal contains-match: % and _ in the value
-        // are text, not wildcards (see literalContainsPattern in the drivers).
         {
           label: "like (contains)",
           filter: { column: col("title"), operator: "like", value: "Row 4" },
@@ -1136,7 +1098,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           filter: { column: col("title"), operator: "like", value: "Row 4%" },
           sql: `${col("title")} LIKE '%Row 4!%%' ESCAPE '!'`,
         },
-        // Exact text: the whole value, not the rows whose title contains it.
         {
           label: "text eq",
           filter: {
@@ -1244,7 +1205,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           sql: "SELECT 1",
         });
         expect(sql.isError).toBe(true);
-        // The refused alias explains the missing query, and comes first.
         expect(sql.text).toMatch(
           /^Input validation error: Invalid arguments for tool run_query: Unknown parameter "sql" \(use "query"\)/,
         );
@@ -1256,8 +1216,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         runQuery.mockRestore();
       }
 
-      // RapiDB's own refusal of a value the column cannot take, as written.
-      // SQLite stores any value in any column, so there it is compared.
       const malformed = await stack.call("read_table", {
         ...base,
         filters: [{ column: col("id"), operator: "eq", value: "12abc" }],
@@ -1351,7 +1309,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           table: name("pagination_rows"),
         });
         expect(reply.isError, reply.text).toBe(true);
-        // The schema is what is missing: the answer says so.
         expect(reply.data.error).toBe(
           `Schema "NO_SUCH_MCP_SCHEMA" was not found in database "${profile.database}". Use list_schemas to see the available schema names.`,
         );
@@ -1512,7 +1469,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             truth = await (truth as { getData(): Promise<unknown> }).getData();
           }
 
-          // The cut says how long the whole value is.
           const cut = await stack.call("read_table", {
             ...base,
             columns: [column],
@@ -1563,8 +1519,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             expect(whole, column).toBe(String(truth));
             if (column.toLowerCase() === "body") {
               expect(whole).toBe(LONG_TEXT);
-              // Unit 500 is the second half of an emoji: the part starts
-              // at its first half, and a note says so.
               const inside = await stack.call("read_table", {
                 ...base,
                 columns: [column],
@@ -1646,7 +1600,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           ).toMatch(
             /response size budget.*continue with offset \d+ \(nextOffset\)/,
           );
-          // Whole rows, equal to the engine's own.
           expect(mcpRows(first)).toEqual(truth.slice(50, 50 + returned));
 
           const read = [...mcpRows(first)];
@@ -1668,7 +1621,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           expect(last.hasMore).toBe(false);
           expect(read).toEqual(truth.slice(50));
 
-          // The answer goes over the wire once, as one text block.
           const wire = await stack.rawPost({
             headers: { authorization: `Bearer ${stack.token}` },
             body: JSON.stringify({
@@ -1689,8 +1641,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             `[mcp-matrix:${engine}-size] read_table page 2 of 50 wide rows: ${returned} rows, text ${Buffer.byteLength(first.text, "utf8")} bytes, HTTP body ${Buffer.byteLength(wire.body, "utf8")} bytes, ${calls} calls for the rest of the table`,
           );
 
-          // Columns: a subset in the given order, sorted and filtered by a
-          // column that is not returned.
           const narrow = await stack.call("read_table", {
             ...base,
             columns: [col("c3"), col("c1")],
@@ -1778,13 +1728,9 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           reply: reply.text.slice(0, 240),
         });
         expect(reply.isError, statement).toBe(true);
-        // Refused by RapiDB before it is sent: a database's own refusal
-        // (or its "no such function") would not start like this.
         expect(String(reply.data.error), statement).toMatch(/^\[RapiDB\] /);
       }
-      // The database itself, read by its own client: nothing may have moved.
       expect(await checksum()).toBe(before);
-      // Recorded for the report.
       console.log(
         `[mcp-matrix:${engine}] write outcomes ${JSON.stringify(outcomes)}`,
       );
@@ -1836,13 +1782,9 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             connectionId: id(),
             query,
           });
-          // MySQL sends each statement as a request of its own, and
-          // PostgreSQL and SQLite count the statements they completed: the
-          // driver knows which failed.
           expect(String(dataOf(reply).error), query).toMatch(
             /^The script stopped part-way: statement 2 of 2 failed; the 1 result set\(s\) shown came before the error\./,
           );
-          // What the first statement returned is kept, in an error.
           expect(mcpRows(reply), query).toEqual([["1"]]);
           expect(reply.isError, query).toBe(true);
           expect(reply.text, query).not.toMatch(
@@ -1912,8 +1854,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         query: "SELEC 1",
       });
       expect(reply.isError).toBe(true);
-      // RapiDB's own refusal, not the database's: the native client reports a
-      // syntax error for the same text, which MCP does not forward.
       expect(String(dataOf(reply).error)).toMatch(/^\[RapiDB\] /);
       expect(stack.manager.isConnected(id())).toBe(connectedBefore);
     });
@@ -2023,7 +1963,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           MCP_LIMITS.operationTimeoutMs - 2_000,
         );
         expect(elapsedMs).toBeLessThan(MCP_LIMITS.operationTimeoutMs + 5_000);
-        // A separate connection, not MCP's, still reads the same database.
         const probe = await native.rows(
           `SELECT COUNT(*) AS n FROM ${qualified("pagination_rows")}`,
         );
@@ -2083,7 +2022,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         );
         const elapsed = Date.now() - startedAt;
         expect(slow.every((reply) => reply.isError === false)).toBe(true);
-        // Four in parallel take two seconds, the fifth waits for one of them.
         expect(elapsed).toBeGreaterThan(3_500);
       },
       120_000,
@@ -2091,14 +2029,11 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
   });
 }
 
-// A table of the write tests' own, created and dropped by them through the
-// engine's client; the shared seed is never written to.
 export const WRITE_TABLES: Record<
   SqlEngineId,
   {
     create(table: string): string;
     drop(table: string): string;
-    /** A write that only finishes after `seconds`, if the engine can wait. */
     slowInsert?(table: string, id: number, seconds: number): string;
   }
 > = {
@@ -2138,8 +2073,6 @@ export const WRITE_TABLES: Record<
   },
 };
 
-// With binary logging on, only an account with SUPER may create a function
-// that writes, and drop one it created: the compose stack's root.
 async function asMysqlRoot(sql: string): Promise<void> {
   const mysql = await import("mysql2/promise");
   const root = await mysql.createConnection({
@@ -2155,7 +2088,6 @@ async function asMysqlRoot(sql: string): Promise<void> {
   }
 }
 
-/** execute_write against one engine, checked with the engine's own client. */
 export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
   const tables = WRITE_TABLES[engine];
   describe(`MCP writes live on ${engine}`, () => {
@@ -2265,7 +2197,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         });
         expect(reply.data, connectionId).toEqual({ error });
       }
-      // run_query stays read-only on a connection that allows writes.
       const viaQuery = await stack.call("run_query", {
         connectionId: writable.id,
         query: statement,
@@ -2327,7 +2258,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         answer = async () => true;
         const before = await probeState();
 
-        // One implicit transaction: the second insert undoes the first.
         const withRows = await execute(
           `INSERT INTO ${probe()} (id, note) VALUES (50, 'a') RETURNING id; INSERT INTO ${probe()} (id, note) VALUES (50, 'dup')`,
         );
@@ -2350,8 +2280,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         });
         expect(await probeState()).toBe(before);
 
-        // Committed part-way by the script itself: the driver reports the
-        // COMMIT that the server confirmed.
         const committed = await execute(
           `INSERT INTO ${probe()} (id, note) VALUES (52, 'kept') RETURNING id; COMMIT; INSERT INTO ${probe()} (id, note) VALUES (52, 'dup')`,
         );
@@ -2379,7 +2307,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         const before = await probeState();
         const created = profile.qualified("mcp_write_probe_ctas");
         try {
-          // Its tag is SELECT 1, though it returns no rows.
           const reply = await execute(
             `BEGIN; CREATE TABLE ${created} AS SELECT 1 AS value; COMMIT; INSERT INTO ${profile.qualified("mcp_write_probe_missing")} VALUES (1)`,
           );
@@ -2418,8 +2345,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         const before = await probeState();
         const proc = profile.qualified("mcp_write_probe_proc");
         const index = profile.qualified("mcp_write_probe_cic");
-        // A CALL or DO sent on its own can COMMIT inside: the driver cannot
-        // tell whether it did before its error.
         const mayHaveCommitted = {
           outcome: "unknown",
           error: expect.stringMatching(
@@ -2455,14 +2380,12 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           const concurrent = await execute(
             `CREATE UNIQUE INDEX CONCURRENTLY mcp_write_probe_cic ON ${probe()} (note)`,
           );
-          // It commits in steps: the failed build leaves its index.
           expect(concurrent.data).toMatchObject({
             outcome: "unknown",
             error: expect.stringMatching(
               /CREATE INDEX CONCURRENTLY.*invalid index.*pg_index\.indisvalid/,
             ),
           });
-          // The failed build leaves an invalid index behind.
           expect(
             await native.rows(
               `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('${index}')`,
@@ -2623,7 +2546,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
             : "execute_write runs only writes, and this statement only reads: run it with run_query (or read rows with read_table). Nothing ran.",
       });
       expect(asked).toEqual([]);
-      // A read mixed with a write stays a write.
       const mixed = await execute(
         engine === "oracle"
           ? `SELECT ID FROM ${probe()};\nDELETE FROM ${probe()} WHERE ID = -1`
@@ -2677,7 +2599,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
             const alone = await execute("BEGIN IMMEDIATE");
             expect(alone.data.outcome, alone.text).toBe("failed");
           }
-          // What committed before the open transaction stays.
           const kept = await execute(
             engine === "postgres"
               ? `${insert(161)}; COMMIT; BEGIN; ${insert(162)}`
@@ -2717,7 +2638,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           "The database reported this error. Nothing took effect: Oracle rolled the statement back, and nothing ran before it.",
       };
       try {
-        // A single statement is atomic.
         const single = await execute(insert(163, "dup"));
         expect(single.data.outcome, single.text).toBe("failed");
         if (engine === "mssql") {
@@ -2736,7 +2656,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         }
         expect(await probeRows()).toEqual(before);
 
-        // A failed transaction is rolled back as a whole.
         if (engine !== "oracle") {
           const begin = {
             postgres: "BEGIN",
@@ -2766,7 +2685,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           expect(await probeRows()).toEqual(before);
         }
 
-        // Committed work then an error: partial, with the database's text.
         const committed = await execute(
           (engine === "mysql" || engine === "mssql"
             ? [insert(166), insert(163, "dup"), insert(167)]
@@ -2803,8 +2721,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
             `INSERT INTO ${probe()} (id, note) VALUES (168, 'a\\b')`,
           );
           expect(reply.isError, reply.text).toBe(false);
-          // PostgreSQL with standard_conforming_strings on keeps it; MySQL
-          // without NO_BACKSLASH_ESCAPES reads \b as an escape.
           const [row] = await native.rows(
             `SELECT note FROM ${probe()} WHERE id = 168`,
           );
@@ -2837,7 +2753,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           outcome: "failed",
           databaseError: "Msg 50001, Level 16, Line 1: explicit THROW probe",
         });
-        // A session option before a rejected statement changed no data.
         await native.exec(
           `INSERT INTO ${probe()} (id, note) VALUES (169, 'existing')`,
         );
@@ -2898,7 +2813,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           const block = await execute(
             `BEGIN INSERT INTO ${probe()} (ID, NOTE) VALUES (172, 'block'); COMMIT; INSERT INTO ${probe()} (ID, NOTE) VALUES (172, 'dup'); END;`,
           );
-          // Nothing shows what the block committed: its outcome is unknown.
           expect(block.data).toMatchObject({
             outcome: "unknown",
             error: expect.stringMatching(
@@ -2959,7 +2873,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           expect(String(reply.data.error)).toMatch(/read.only transaction/i);
           expect(await probeRows()).not.toContain("80:written by a read");
 
-          // The Table Viewer reads without a read-only transaction.
           const { TableReadService } = await import(
             "../../../src/extension/table/tableReadService"
           );
@@ -3004,7 +2917,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           outcome: "applied",
           schemaRefreshed: true,
         });
-        // DDL has no row count: none is reported, and the answer says so.
         expect(reply.data).not.toHaveProperty("affectedRows");
         expect(reply.data.notes).toEqual([
           expect.stringMatching(/^affectedRows is left out: .* It is not 0\.$/),

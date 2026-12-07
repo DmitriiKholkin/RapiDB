@@ -7,7 +7,6 @@ import { isQueryNotSent, withReportedQueryError } from "./queryOutcomeMarks";
 import { isSqliteInterrupt } from "./sqliteQueryError";
 import type { QueryResult } from "./types";
 
-/** The first request failed after dispatch in a sequential multi-request script. */
 export function firstScriptRequestFailure(
   error: unknown,
   total: number,
@@ -33,25 +32,17 @@ export function firstScriptRequestFailure(
   );
 }
 
-// A query outcome is "known" when the database itself answered with an error
-// for the request on a live session: the request finished (statements before
-// the failing one may have taken effect, the failing one did not complete).
-// Transport failures, timeouts, cancellation, session loss, fatal errors and
-// errors that leave the effect of the failing statement open stay unknown.
-
 function pgOutcomeKnown(error: DatabaseError): boolean {
   const code = typeof error.code === "string" ? error.code.toUpperCase() : "";
   if (!/^[0-9A-Z]{5}$/.test(code)) return false;
   return !(
-    (
-      code.startsWith("08") || // connection exception
-      code.startsWith("57") || // operator intervention: cancel, shutdown
-      code.startsWith("58") || // system / I/O error
-      code === "40003" || // statement completion unknown
-      code === "25P03" || // idle-in-transaction timeout terminates the session
-      code === "XX001" ||
-      code === "XX002"
-    ) // data / index corruption
+    code.startsWith("08") ||
+    code.startsWith("57") ||
+    code.startsWith("58") ||
+    code === "40003" ||
+    code === "25P03" ||
+    code === "XX001" ||
+    code === "XX002"
   );
 }
 
@@ -70,11 +61,8 @@ function mssqlOutcomeKnown(error: MssqlLikeError): boolean {
     error.code === "EREQUEST" &&
     typeof error.number === "number" &&
     error.number > 0 &&
-    // 3980: batch aborted by a client attention (cancel).
     error.number !== 3980 &&
-    // A trigger can write outside the transaction after rolling it back.
     error.number !== MSSQL_TRIGGER_ENDED_TRANSACTION &&
-    // Severity 20+ terminates the connection.
     !(typeof error.class === "number" && error.class >= 20)
   );
 }
@@ -87,12 +75,7 @@ interface MysqlLikeError {
 }
 
 const MYSQL_UNKNOWN_OUTCOME_ERRNOS = new Set([
-  1317, // ER_QUERY_INTERRUPTED (KILL QUERY / cancellation)
-  1053, // ER_SERVER_SHUTDOWN
-  3024, // ER_QUERY_TIMEOUT (max_execution_time)
-  3169, // ER_SESSION_WAS_KILLED
-  1927, // ER_CONNECTION_KILLED (MariaDB)
-  1969, // ER_STATEMENT_TIMEOUT (MariaDB)
+  1317, 1053, 3024, 3169, 1927, 1969,
 ]);
 
 function mysqlOutcomeKnown(error: MysqlLikeError): boolean {
@@ -100,7 +83,6 @@ function mysqlOutcomeKnown(error: MysqlLikeError): boolean {
     error.fatal !== true &&
     typeof error.errno === "number" &&
     error.errno >= 1000 &&
-    // 2000-2999 are client library (CR_*) errors, not server replies.
     (error.errno < 2000 || error.errno >= 3000) &&
     !MYSQL_UNKNOWN_OUTCOME_ERRNOS.has(error.errno) &&
     (typeof error.sqlState === "string" ||
@@ -109,14 +91,7 @@ function mysqlOutcomeKnown(error: MysqlLikeError): boolean {
 }
 
 const ORACLE_UNKNOWN_OUTCOME = new Set([
-  1013, // user requested cancel
-  1089, // immediate shutdown in progress
-  3113, // end-of-file on communication channel
-  3114, // not connected
-  3135, // connection lost contact
-  28, // session killed
-  2396, // idle time exceeded
-  4068, // existing state of packages discarded (package state reset)
+  1013, 1089, 3113, 3114, 3135, 28, 2396, 4068,
 ]);
 
 function oracleOutcomeKnown(error: {
@@ -128,7 +103,6 @@ function oracleOutcomeKnown(error: {
     typeof error.code === "string" &&
     error.code.startsWith("ORA-") &&
     error.errorNum > 0 &&
-    // Net errors, but not ORA-12899 (value too large for a column).
     !(
       error.errorNum >= 12_000 &&
       error.errorNum < 13_000 &&
@@ -138,9 +112,6 @@ function oracleOutcomeKnown(error: {
   );
 }
 
-// RapiDB reads from MongoDB with BSON options that keep every value as the
-// server sent it. An error reply of such a read arrives undecoded as well:
-// its code is then an Int32, not a number.
 export function mongoErrorCode(error: MongoServerError): number | undefined {
   const code: unknown = error.code;
   if (code instanceof Int32) return code.value;
@@ -157,12 +128,9 @@ function mongoOutcomeKnown(error: MongoServerError): boolean {
     return false;
   }
   const code = mongoErrorCode(error) ?? -1;
-  // Interrupted, MaxTimeMSExpired, ExceededTimeLimit, shutdown / step-down.
   return ![11600, 11601, 11602, 50, 262, 91, 189, 10107, 13435].includes(code);
 }
 
-// Endpoints that execute item by item: an error response can follow writes
-// that were already applied, and the body is not a complete per-item report.
 const ELASTICSEARCH_PARTIAL_ENDPOINT =
   /(?:^|\/)_(?:bulk|update_by_query|delete_by_query|reindex)(?:[/?]|$)/;
 
@@ -180,10 +148,7 @@ function elasticsearchOutcomeKnown(error: errors.ResponseError): boolean {
     typeof status === "number" &&
     status >= 400 &&
     status < 500 &&
-    // 408 request timeout, 425 too early, 429 rejected/throttled, 499 client
-    // closed request (proxies): the request may have been or still be running.
     ![408, 425, 429, 499].includes(status) &&
-    // A retried request may have been applied by an earlier attempt.
     (meta?.attempts === undefined || meta.attempts === 0) &&
     meta?.aborted !== true &&
     typeof path === "string" &&
@@ -191,9 +156,6 @@ function elasticsearchOutcomeKnown(error: errors.ResponseError): boolean {
   );
 }
 
-// Client faults that DynamoDB reports without applying the request, except
-// for errors the SDK treats as retryable (throttling, conflicts with other
-// in-flight transactions) and errors that do not prove the request finished.
 const DYNAMODB_UNKNOWN_OUTCOME = new Set([
   "ProvisionedThroughputExceededException",
   "RequestLimitExceeded",
@@ -203,8 +165,6 @@ const DYNAMODB_UNKNOWN_OUTCOME = new Set([
   "ReplicatedWriteConflictException",
   "LimitExceededException",
 ]);
-// TransactionCanceledException cancels the whole transaction; only these
-// per-item reasons prove that no conflicting or throttled work is involved.
 const DYNAMODB_KNOWN_CANCELLATION_REASONS = new Set([
   "None",
   "ConditionalCheckFailed",
@@ -256,8 +216,6 @@ export {
 
 const BATCH_ROLLED_BACK = Symbol("rapidb.queryBatchRolledBack");
 
-// Marks a query error after which nothing the script did was committed,
-// the statements before the failing one included.
 export function markQueryBatchRolledBack(error: unknown): unknown {
   if (error && typeof error === "object") {
     Object.defineProperty(error, BATCH_ROLLED_BACK, { value: true });
@@ -296,9 +254,6 @@ function knownOutcome(error: unknown): boolean | undefined {
     return mysqlOutcomeKnown(candidate);
   }
   if ("errorNum" in candidate) return oracleOutcomeKnown(candidate);
-  // The SQLite process marks an error the engine itself raised; it can reach
-  // this side under another name, such as MutationNotExecutedError for a
-  // statement SQLite refused to prepare ("incomplete input").
   if (
     (candidate.name === "SqliteError" ||
       (error instanceof Error && candidate.sqliteEngineReported === true)) &&
@@ -309,16 +264,11 @@ function knownOutcome(error: unknown): boolean | undefined {
   return undefined;
 }
 
-/**
- * The error in the `cause` chain that decides the outcome, when it is one the
- * database itself reported for the request (see the comment at the top).
- */
 export function findServerReportedQueryError(
   error: unknown,
 ): object | undefined {
   const seen = new Set<unknown>();
   let current: unknown = error;
-  // Drivers may wrap the native error (line numbers, context) via `cause`.
   while (current && typeof current === "object" && !seen.has(current)) {
     seen.add(current);
     const known = knownOutcome(current);

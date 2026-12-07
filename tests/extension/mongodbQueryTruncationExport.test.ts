@@ -476,7 +476,6 @@ describe("MongoDB query truncation through controller and file export", () => {
         promoteValues: false,
         bsonRegExp: true,
         raw: true,
-        // The Query Editor's Stop reaches the command through it.
         signal: expect.any(AbortSignal),
       },
     );

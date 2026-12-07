@@ -175,8 +175,6 @@ describe.each(READ_METHODS)("MongoDB %s query budgets", (method) => {
     expect(result.truncated === true).toBe(count > 100);
   });
 
-  // A caller with a row limit of its own (MCP) names it; the query editor
-  // names none and keeps the default sample of 100 tested above.
   it.each([
     [249, 250],
     [250, 250],

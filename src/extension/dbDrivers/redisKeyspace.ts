@@ -17,8 +17,6 @@ export function isRedisUnprefixedKeysTable(table: string): boolean {
   return table === REDIS_UNPREFIXED_KEYS_TABLE;
 }
 
-// Whether SCAN MATCH redisKeyspacePattern(table) (and the unprefixed-keys
-// check) would return this key: every pattern is a literal prefix and "*".
 export function isRedisKeyInKeyspace(table: string, key: Buffer): boolean {
   if (isRedisUnprefixedKeysTable(table)) return !key.includes(0x3a);
   const prefix = Buffer.from(
@@ -27,10 +25,6 @@ export function isRedisKeyInKeyspace(table: string, key: Buffer): boolean {
   return key.subarray(0, prefix.length).equals(prefix);
 }
 
-// The keys an eq or in filter on key can match, for reading them directly
-// instead of scanning the keyspace: only keys SCAN could return for the table
-// (lossless UTF-8, inside its prefix). Undefined (scan) without such a filter
-// or past the limit.
 export function redisKeyLookupCandidates(
   table: string,
   filters: readonly FilterExpression[],

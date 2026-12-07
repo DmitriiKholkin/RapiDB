@@ -26,9 +26,6 @@ vi.mock("../../../src/extension/panels/webviewShell", () => ({
 const TABLE = "mcp_cancel_probe";
 const QUALIFIED = `[${NATIVE_TARGETS.mssql.schema}].[${TABLE}]`;
 
-// A read blocked by another session's uncommitted write waits on SQL Server
-// until something cancels it. Once the MCP client has given up, that has to
-// be RapiDB, at once, not its own time limit 30 s later.
 describe("MCP cancellation reaches SQL Server", () => {
   const exposed: StoredConnectionConfig = {
     ...(TEST_CONNECTION_SEEDS.mssql.connection as StoredConnectionConfig),
@@ -43,8 +40,6 @@ describe("MCP cancellation reaches SQL Server", () => {
   let stack: McpStack;
   const clients: Client[] = [];
 
-  // Requests of any session that wait for a lock of the session holding it.
-  // Read as sa: a login without VIEW SERVER STATE sees only its own sessions.
   async function blockedRequests(): Promise<number> {
     const result = await admin
       .request()
@@ -56,7 +51,6 @@ describe("MCP cancellation reaches SQL Server", () => {
   }
 
   async function expectNoBlockedRequestSoon(): Promise<void> {
-    // Far below the 30 s MCP time limit, which would also end it.
     await vi.waitFor(async () => expect(await blockedRequests()).toBe(0), {
       timeout: 3_000,
       interval: 100,
@@ -111,8 +105,6 @@ describe("MCP cancellation reaches SQL Server", () => {
   });
 
   it("cancels run_query when a 2025-era client times out", async () => {
-    // The SDK's default era: a timeout sends notifications/cancelled in a
-    // request of its own and leaves the call's HTTP request open.
     const client = new Client({ name: "rapidb-live-cancel", version: "1.0.0" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(stack.server.url), {
@@ -189,8 +181,6 @@ describe("MCP cancellation reaches SQL Server", () => {
     );
   });
 
-  // The client destroys the socket and sends nothing else. Each round runs
-  // after a successful call, as a client that goes on working would.
   it("cancels run_query every time the client destroys the socket", async () => {
     const call = (id: number, query: string) => {
       const body = JSON.stringify({
@@ -240,7 +230,6 @@ describe("MCP cancellation reaches SQL Server", () => {
         `SELECT COUNT(*) AS n FROM ${QUALIFIED}`,
       );
       try {
-        // Without a blocked request there is nothing to cancel: fail.
         await vi.waitFor(async () => expect(await blockedRequests()).toBe(1), {
           timeout: 5_000,
           interval: 50,

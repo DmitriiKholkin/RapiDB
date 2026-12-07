@@ -380,7 +380,6 @@ it.each([
     type: "deleteRows",
     payload: {
       operationId,
-      // The repeated selection must not inflate the planned operation count.
       primaryKeysList: [...keys, keys[0]],
       noSqlDeleteObservationIds: [...ids, ids[0]],
     },
@@ -813,7 +812,6 @@ describe("M4 clean table delete recovery", () => {
     const execute = vi
       .spyOn(TableDataService.prototype, "executePreparedDeletePlan")
       .mockImplementation(() => {
-        // Synchronous interruption at driver entry, with no UI dirty flag.
         s.disconnect();
         return settling;
       });

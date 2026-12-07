@@ -3492,7 +3492,6 @@ describe("ConnectionFormPanel MCP access availability", () => {
     ["user", undefined],
     ["workspace", true],
     ["unknown", true],
-    // A manager that cannot say where connections are stored gets no toggle.
     [undefined, true],
   ] as const)("tells the form when connections come from %s settings", async (source, unavailable) => {
     const context = {

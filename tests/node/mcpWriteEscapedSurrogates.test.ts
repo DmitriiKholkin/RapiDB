@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 
-// Half of a UTF-16 surrogate pair written as an escape is no character: the
-// review would show the escape while the database stores U+FFFD, keeps it or
-// refuses it. execute_write refuses it before the review, as it does when the
-// statement text itself holds one.
 const REFUSAL =
   /"statement" contains U\+(D[89A-F][0-9A-F]{2}) \(written as an escape\), half of a UTF-16 surrogate pair without its other half\..*Nothing ran/s;
 
@@ -93,7 +89,6 @@ describe("escaped lone surrogates in execute_write", () => {
   it.each([
     ["elasticsearch", 'PUT /idx/_doc/1\n{"\\ud83d\\ude00":"\\ud83d\\ude00"}'],
     ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\ud83d\\ude00"}}}'],
-    // A backslash followed by "ud800" is text, not an escape.
     ["elasticsearch", 'PUT /idx/_doc/1\n{"a":"\\\\ud800"}'],
     ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\\\ud800"}}}'],
   ] as const)("keeps a whole character or a backslash on %s", (engine, statement) => {

@@ -68,16 +68,6 @@ import {
 } from "./queryErrorOutcome";
 import { markRequestRefusal } from "./requestRefusal";
 
-/**
- * What an own-session write kept, by the statements SQL Server completed:
- * DML that changed rows ("some"), statements it does not identify as reads
- * or DML, such as DDL or EXEC ("possible"), each outside a transaction or in
- * one that ended other than by rollback. Work of a transaction SQL Server
- * rolled back (or that RapiDB's session reset rolls back) is not kept.
- */
-// CurCmd values SQL Server sends for statements that change no data, as
-// observed: SET of a session option ON (0xB9) or OFF (0xBA), an IF condition
-// (0xC0), USE (0xE2), PRINT (0xF7) and SAVE TRANSACTION (0xD6).
 const MSSQL_SAVE_TRANSACTION_COMMAND = 0xd6;
 const MSSQL_SET_OPTION_COMMANDS = new Set([0xb9, 0xba]);
 const MSSQL_NON_WRITING_COMMANDS = new Set([
@@ -87,12 +77,7 @@ const MSSQL_NON_WRITING_COMMANDS = new Set([
   0xf7,
   MSSQL_SAVE_TRANSACTION_COMMAND,
 ]);
-// ROLLBACK TRANSACTION (ABORT). One after which the transaction is still
-// open went back to a savepoint: it undid only the work after it.
 const MSSQL_ROLLBACK_COMMAND = 0xd2;
-// EXECUTE, as observed on the DONEPROC that ends a procedure. The end of a
-// procedure shows no change of its own, and SET NOCOUNT ON keeps SQL Server
-// from reporting the statements it ran (DONEINPROC).
 const MSSQL_EXECUTE_COMMAND = 0xe0;
 
 type MssqlPendingWork = { dml: boolean; other: boolean; unclear: boolean };
@@ -103,21 +88,13 @@ class MssqlWriteWork {
   private keptUnclear = false;
   private pendingDml = false;
   private pendingOther = false;
-  // Work that a ROLLBACK to a savepoint RapiDB could not tell may have left.
   private pendingUnclear = false;
-  // What was pending at each SAVE TRANSACTION of the open transaction. Their
-  // names are not known: a rollback to one is followed exactly only where
-  // every savepoint holds the same.
   private savepoints: MssqlPendingWork[] = [];
   private wasInTransaction = false;
   private rolledBackSince = false;
-  // A rollback SQL Server reported that no ROLLBACK statement of the script
-  // has completed after: until one does, it is SQL Server's, at an error.
   private rollbackUnexplained = false;
   private rolledBackAtError = false;
-  /** Whether a transaction was open when a statement failed. */
   openAtError = false;
-  /** Whether a procedure ran, whose changes SQL Server may not have shown. */
   ranProcedure = false;
 
   constructor(
@@ -125,7 +102,6 @@ class MssqlWriteWork {
     private readonly editorExecution: boolean,
   ) {}
 
-  /** Whether SQL Server, not the script's ROLLBACK, rolled one back. */
   get rolledBackTransaction(): boolean {
     return this.rolledBackAtError || this.rollbackUnexplained;
   }
@@ -139,16 +115,11 @@ class MssqlWriteWork {
     this.rollbackUnexplained = true;
   }
 
-  /**
-   * The error may have come from a procedure: what it did before its error,
-   * and committed on its own, is not known.
-   */
   failedInProcedure(): void {
     this.ranProcedure = true;
     this.keptUnclear = true;
   }
 
-  /** A statement failed; SQL Server reports a rollback it caused first. */
   failed(): void {
     this.rolledBackAtError ||= this.rollbackUnexplained;
     this.rollbackUnexplained = false;
@@ -157,7 +128,6 @@ class MssqlWriteWork {
 
   completed(metadata: MssqlStatementCompletionMetadata | undefined): void {
     if (this.rollbackUnexplained) {
-      // The script's own ROLLBACK reports its rollback before it completes.
       this.rolledBackAtError ||= metadata?.curCmd !== MSSQL_ROLLBACK_COMMAND;
       this.rollbackUnexplained = false;
     }
@@ -174,14 +144,11 @@ class MssqlWriteWork {
       return;
     }
     if (metadata?.curCmd === MSSQL_EXECUTE_COMMAND) {
-      // What the procedure changed is not known: it may have committed it.
       this.ranProcedure = true;
       if (nowInTransaction) this.pendingUnclear = true;
       else this.keptUnclear = true;
       return;
     }
-    // Only a positive count shows DML changed rows. With SET NOCOUNT ON it
-    // completes without one: it may have changed rows (possible work).
     const rowCount = metadata?.rowCount;
     const isDml = isMssqlDmlCompletion(metadata);
     const dml =
@@ -200,8 +167,6 @@ class MssqlWriteWork {
     }
   }
 
-  // The work pending again is what was pending at the savepoint; with
-  // several savepoints, at one of them.
   private rolledBackToSavepoint(): void {
     const candidates = this.savepoints;
     const all = (key: keyof MssqlPendingWork) =>
@@ -221,7 +186,6 @@ class MssqlWriteWork {
     this.pendingOther = all("other");
   }
 
-  // A transaction that ended without SQL Server rolling it back committed.
   private settle(nowInTransaction: boolean): void {
     if (this.wasInTransaction && !nowInTransaction && !this.rolledBackSince) {
       this.keptDml ||= this.pendingDml;
@@ -238,12 +202,6 @@ class MssqlWriteWork {
     this.rolledBackSince = false;
   }
 
-  /**
-   * Whether DML SQL Server reported changing rows was committed, as of the
-   * last statement it completed: outside a transaction, or in one that ended
-   * other than by a rollback. Unlike kept(), this reads nothing of the
-   * session's state now, which a lost connection leaves unknown.
-   */
   get committedDml(): boolean {
     return this.keptDml;
   }
@@ -257,7 +215,6 @@ class MssqlWriteWork {
         : "none";
   }
 
-  /** Whether all that may have been kept is work whose savepoint was unclear. */
   get onlyUnclear(): boolean {
     return !this.keptDml && !this.keptOther && this.keptUnclear;
   }
@@ -352,8 +309,6 @@ export function parseMssqlBatches(sql: string): MssqlBatch[] {
   return batches;
 }
 
-// Whether the script's code turns XACT_ABORT off: the words in a comment or
-// a string do not.
 export function setsMssqlXactAbortOff(sql: string): boolean {
   const words = scanSqlForCap(sql, "mssql").map((token) =>
     token.kind === "word" ? token.text.toUpperCase() : "",
@@ -366,9 +321,6 @@ export function setsMssqlXactAbortOff(sql: string): boolean {
   );
 }
 
-// The words that start a T-SQL statement other than a procedure call: a
-// batch that starts with any other name calls that procedure (EXEC may be
-// left out of the first statement of a batch).
 const MSSQL_STATEMENT_HEADS = new Set(
   `ADD ALTER BACKUP BEGIN BREAK BULK CHECKPOINT CLOSE COMMIT CONTINUE CREATE
   DBCC DEALLOCATE DECLARE DELETE DENY DISABLE DROP ELSE ENABLE END EXEC EXECUTE
@@ -378,9 +330,6 @@ const MSSQL_STATEMENT_HEADS = new Set(
   WRITETEXT`.split(/\s+/),
 );
 
-// Whether a batch's code runs a procedure or dynamic SQL (EXEC, EXECUTE, or
-// a procedure called without EXEC as the batch's first statement): its error
-// may come from within one. Unreadable text may.
 function runsMssqlProcedure(sql: string): boolean {
   try {
     const tokens = scanSqlForCap(sql, "mssql");
@@ -388,7 +337,6 @@ function runsMssqlProcedure(sql: string): boolean {
     const head = tokens[first];
     return (
       (head !== undefined &&
-        // A name (not a label, name:) that does not start a statement.
         ((head.kind === "word" &&
           !MSSQL_STATEMENT_HEADS.has(head.text.toUpperCase())) ||
           head.kind === "quoted") &&
@@ -689,7 +637,6 @@ interface IndexDdlRow {
   is_descending_key: boolean | number;
   is_included_column: boolean | number;
   type_desc?: string | null;
-  /** sys.xml_indexes: 0 primary, 1 secondary, 2 and 3 selective. */
   xml_index_type?: number | null;
   secondary_type_desc?: string | null;
   using_xml_index?: string | null;
@@ -889,11 +836,6 @@ type MssqlRollbackFence = {
   invoked: () => boolean;
 };
 
-// mssql releases the connection to the pool as soon as COMMIT/ROLLBACK fails, so
-// a failed end must poison and close it first or its transaction stays pooled.
-// If the server rolls back during the end, mssql's abort handler has already
-// released the connection and its own continuation would throw, so the result
-// goes to onDetached instead.
 function fenceFailedMssqlTransactionEnd(
   transaction: mssql.Transaction,
   method: "commitTransaction" | "rollbackTransaction",
@@ -1579,8 +1521,6 @@ function readTediousExactVariantValue(
   const baseType = buf.readUInt8(offset + 4);
   const propBytes = buf.readUInt8(offset + 5);
   const valueOffset = offset + 6;
-  // Tedious's Variant reader bypasses the top-level temporal readers. Decode
-  // here, while the base type, scale and (for datetimeoffset) offset still exist.
   const temporalType = TEDIOUS_VARIANT_MODERN_TEMPORAL_TYPES.get(baseType);
   if (temporalType !== undefined) {
     const hasScale = temporalType !== "Date";
@@ -1729,9 +1669,6 @@ function mssqlCharindexContains(
     params: [value],
   };
 }
-// Parameters bind as nvarchar, which converts a char or varchar column and can
-// cost its index. ASCII text is the same in every code page, so it is cast to
-// varchar instead; other text keeps nvarchar so it is never changed to "?".
 const MSSQL_UNIQUEIDENTIFIER_RE =
   /^(?:\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 function mssqlTextParamExpr(column: ColumnTypeMeta, value: string): string {
@@ -2701,9 +2638,6 @@ export class MSSQLDriver extends BaseDBDriver {
       const key = JSON.stringify([source.name, source.visibleCtes]);
       const cached = cteResolution.get(key);
       if (cached !== undefined) return cached;
-      // SQL Server, not JS case folding (or an assumed catalog collation),
-      // resolves CTE names. Describe a generated query with only identifier
-      // names and a fresh marker. No user expressions are sent or evaluated.
       const marker = `rapidb_${randomUUID().replaceAll("-", "")}`;
       const ctes = source.visibleCtes
         .map((name) => `${quote([name])} AS (SELECT 1 AS ${quote([marker])})`)
@@ -2748,9 +2682,6 @@ export class MSSQLDriver extends BaseDBDriver {
         .request()
         .input("source", mssql.NVarChar, quote(name))
         .input("database", mssql.NVarChar, database);
-      // sys.tables has version-specific flags. Read the single catalog
-      // row's available fields rather than naming optional columns in SQL:
-      // SQL Server binds those names before it can evaluate any condition.
       const result = await session.execute(request, (tracked) =>
         tracked.query<SourceMetadata>(`
           SELECT t.*, t.object_id AS objectId,
@@ -2805,10 +2736,6 @@ export class MSSQLDriver extends BaseDBDriver {
         canonical = quote(qualified);
         const lockedId = locked.get(canonical);
         if (lockedId === undefined) {
-          // A shared table lock held to rollback is incompatible with the
-          // schema modification lock SQL Server needs for DDL. Probe a row,
-          // not a constant-false SELECT (which needn't access the table).
-          // Disallow substitution by an indexed view.
           await session.execute(session.request(), (request) =>
             request.batch(
               `DECLARE @rapidb_touch int; SELECT TOP (1) @rapidb_touch = 1 FROM ${canonical} WITH (TABLOCK, HOLDLOCK) OPTION (EXPAND VIEWS);`,
@@ -2828,8 +2755,6 @@ export class MSSQLDriver extends BaseDBDriver {
         }
         replacements.set(originalName, canonical);
       }
-      // Fully qualify the verified table so an unqualified source cannot
-      // resolve to a new name in the caller's default schema at execution.
       pinnedSql += sql.slice(offset, source.start) + canonical;
       offset = source.end;
     }
@@ -2844,8 +2769,6 @@ export class MSSQLDriver extends BaseDBDriver {
     throwIfQueryCancelled(operationContext);
     const database = operationContext?.database;
     const start = Date.now();
-    // The script is checked before a session opens: an error here sent
-    // nothing, so the run's outcome is known.
     let hardCap: ReturnType<typeof queryCollectionLimit>;
     let read: ReturnType<typeof singleReadOnlySelect> | undefined;
     let batches: ReturnType<typeof parseMssqlBatches>;
@@ -2887,16 +2810,11 @@ export class MSSQLDriver extends BaseDBDriver {
     this.querySessions.add(session);
     let failedResult: QueryResult | undefined;
     let resultError: Error | undefined;
-    // Set where the failed result reports work committed before a batch
-    // that got no answer: it stands also after a cancellation.
     let interruptedAfterCommit = false;
     let dispatched = false;
     try {
       return await session.run(async () => {
         if (database !== undefined) {
-          // A raw batch changes the context of this leased connection, not the
-          // profile or the pool. Verify the server's literal catalog name before
-          // sending any user batch, separately from its SQL and result sets.
           const result = await session.execute(session.request(), (request) =>
             request.batch<{ databaseName: string }>(
               `USE [${escapeMssqlId(database)}]; SELECT DB_NAME() AS databaseName;`,
@@ -2948,8 +2866,6 @@ export class MSSQLDriver extends BaseDBDriver {
         );
         let earlierWork = false;
         let countedAny = false;
-        // What a write did, by the statements SQL Server completed and the
-        // transactions it rolled back (writes run with XACT_ABORT ON).
         const observedWork = new MssqlWriteWork(
           () => session.hasOpenTransaction(),
           !operationContext?.ownSession,
@@ -2970,10 +2886,7 @@ export class MSSQLDriver extends BaseDBDriver {
                   : Math.max(0, hardCap - retainedRows);
               let batchResult: QueryResult;
               let batchDmlCompleted = false;
-              // Whether SQL Server completed any statement of this batch
-              // (also one inside a procedure, or the procedure itself).
               let batchStatementCompleted = false;
-              // What SQL Server completed in this batch after an error.
               const afterError = { error: false, completed: false, set: false };
               submittedBatches++;
               try {
@@ -2997,7 +2910,6 @@ export class MSSQLDriver extends BaseDBDriver {
                       batchStatementCompleted = true;
                       if (!afterError.error) return;
                       afterError.completed = true;
-                      // A SET of some option (which one is not reported).
                       afterError.set ||=
                         metadata?.curCmd === undefined ||
                         MSSQL_SET_OPTION_COMMANDS.has(metadata.curCmd);
@@ -3013,7 +2925,6 @@ export class MSSQLDriver extends BaseDBDriver {
                   work?.committedDml &&
                   (session.hasStopped() || !isServerReportedQueryError(error))
                 ) {
-                  // Reported below, with the work committed before it.
                   batchResult = {
                     columns: [],
                     rows: [],
@@ -3059,9 +2970,6 @@ export class MSSQLDriver extends BaseDBDriver {
                 const rolledBack = observedWork.rolledBackTransaction;
                 const mayHaveCommitted =
                   kept !== "none" || observedWork.ranProcedure;
-                // MS-TDS DONE leaves CurCmd values to the server. A completed
-                // unclassified statement (e.g. TRUNCATE) may have changed data.
-                // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/3c06f110-98bd-4d5b-b836-b1ba66452cb7
                 const onlyUnclassified = !batchDmlCompleted && !earlierWork;
                 const summary = [
                   mayHaveCommitted
@@ -3089,11 +2997,6 @@ export class MSSQLDriver extends BaseDBDriver {
                 (session.hasStopped() ||
                   batchResult.serverReportedError !== true)
               ) {
-                // The batch got no answer of the server's (a lost connection,
-                // a session it killed, a timeout, a cancellation), thrown or
-                // after its result sets, once rows SQL Server reported were
-                // committed: that work stays, whatever became of the rest.
-                // The copy leaves the error behind the result out.
                 interruptedAfterCommit = true;
                 batchResult = {
                   ...batchResult,
@@ -3112,8 +3015,6 @@ export class MSSQLDriver extends BaseDBDriver {
                   ),
                 };
               }
-              // A read-only query is the one SELECT it was checked to be:
-              // an error after its first rows is that statement's.
               if (batchResult.error && read) {
                 batchResult.failedStatement = { number: 1, of: 1 };
               }
@@ -3148,8 +3049,7 @@ export class MSSQLDriver extends BaseDBDriver {
                     };
               lastResult.affectedRows = affectedRowsUnknown
                 ? undefined
-                : // Own-session writes: no count is not a count of 0 (DDL).
-                  work && !countedAny
+                : work && !countedAny
                   ? undefined
                   : affectedRows;
               if (affectedRowsUnknown) lastResult.affectedRowsUnknown = true;
@@ -3168,9 +3068,6 @@ export class MSSQLDriver extends BaseDBDriver {
                     submittedBatches === 1
                       ? ""
                       : ` Prior ${submittedBatches === 2 ? "batch 1" : `batches 1–${submittedBatches - 1}`} completed: ${priorAffectedRows === undefined ? "affected row count unavailable" : `${priorAffectedRows} ${priorAffectedRows === 1 ? "row" : "rows"} affected`}.`;
-                  // A transaction still open after the error is rolled back
-                  // when RapiDB resets the session; a failed reset reports an
-                  // unknown outcome instead of this result.
                   const open = session.hasOpenTransaction();
                   const reportedError = reportedQueryErrorOf(batchResult);
                   const procName = Reflect.get(
@@ -3180,11 +3077,6 @@ export class MSSQLDriver extends BaseDBDriver {
                   if (
                     (typeof procName === "string" && procName !== "") ||
                     (runsMssqlProcedure(batch) &&
-                      // A batch whose own text does not parse never ran:
-                      // the EXEC in it did not either. Its error alone
-                      // cannot tell (a procedure can rethrow the same
-                      // syntax error of its dynamic SQL, with no procedure
-                      // name and, under SET NOCOUNT ON, no completion).
                       !(
                         !batchStatementCompleted &&
                         currentParams === undefined &&
@@ -3212,8 +3104,6 @@ export class MSSQLDriver extends BaseDBDriver {
                     : "";
                   lastResult.affectedRows = undefined;
                   lastResult.writeReport = {
-                    // Only DML that SQL Server reported changing rows shows
-                    // that work stays.
                     status:
                       kept === "none"
                         ? "failed"
@@ -3249,8 +3139,6 @@ export class MSSQLDriver extends BaseDBDriver {
           );
         }
         if (work && !lastResult.error && session.hasOpenTransaction()) {
-          // Rolled back when the session is reset: a failed reset reports
-          // the outcome as unknown instead.
           const kept = work.kept();
           throw new OpenTransactionRolledBackError(
             "MSSQL script ended with an open transaction; it cannot be reported as successful.",
@@ -3288,9 +3176,6 @@ export class MSSQLDriver extends BaseDBDriver {
       this.querySessions.delete(session);
     }
   }
-  // XACT_ABORT as the session has it now; false when that cannot be read.
-  // Asked after a failed batch: with no SET completed after the error, it is
-  // the setting the failing statement ran under.
   private async sessionXactAbortOff(
     session: MssqlQuerySession,
   ): Promise<boolean> {
@@ -3306,18 +3191,6 @@ export class MSSQLDriver extends BaseDBDriver {
     }
   }
 
-  /**
-   * Whether SQL Server cannot compile the batch's own text, with the error it
-   * reported for the batch among the reasons: then none of it ran. Asked of
-   * sp_describe_undeclared_parameters, which compiles the text in this
-   * session (its settings) without running it or the procedures and dynamic
-   * SQL it names, and fails such a text with error 11501 ("could not be
-   * analyzed because of compile errors") after the compile errors. False
-   * where it cannot tell. Only a parse error comes wrapped in 11501: one of
-   * name resolution, which SQL Server can also raise while running a batch
-   * (a table missing at compile time, a temporary table or table the batch
-   * creates), comes alone (208, 207) and never matches.
-   */
   private async batchFailsToParse(
     session: MssqlQuerySession,
     batch: string,
@@ -3367,7 +3240,6 @@ export class MSSQLDriver extends BaseDBDriver {
       onStatementComplete?: (
         metadata: MssqlStatementCompletionMetadata | undefined,
       ) => void;
-      /** A statement completed with an error. */
       onStatementError?: () => void;
     },
   ): Promise<QueryResult> {
@@ -3387,16 +3259,12 @@ export class MSSQLDriver extends BaseDBDriver {
       let receivedRecordset = false;
       let resultSetsTruncated = false;
       let streamError: Error | undefined;
-      // Rowset classification is independent of procedure-boundary accounting.
-      // DONEPROC does not identify the parent; ambiguous totals stay unknown.
       let completionTracked = false;
       let recordsetOpen = false;
       let pendingCount: Omit<MssqlCompletionCount, "command"> | undefined;
       const statementAffectedRows = new MssqlAffectedRows();
       let unclassifiedCountSeen = false;
       let omittedDmlCount = false;
-      // A count of DML completed at the top level: without one, an own
-      // session's batch (DDL alone) reports no count rather than 0.
       let dmlCounted = false;
 
       const onRecordset = (columnsMeta: MssqlArrayColumnMeta[]) => {
@@ -3447,7 +3315,6 @@ export class MSSQLDriver extends BaseDBDriver {
         retainedRowCount++;
       };
       const onAffected = (count: number) => {
-        // Without completion metadata a rowset may be SELECT or OUTPUT DML.
         unclassifiedCountSeen ||= count > 0;
         pendingCount = { count, closesRecordset: recordsetOpen };
         recordsetOpen = false;
@@ -3474,13 +3341,9 @@ export class MSSQLDriver extends BaseDBDriver {
           dmlCounted = true;
         }
         if (metadata?.sqlError === false && isMssqlDmlCompletion(metadata)) {
-          // Preserve the legacy Query Editor count; own-session write
-          // reports must distinguish a suppressed count from a counted zero.
           omittedDmlCount ||= reportWrite && metadata.rowCount === undefined;
           if (metadata.rowCount !== 0) telemetry?.onDmlComplete();
         }
-        // A SELECT assignment has DONE_COUNT but no recordset. Only the
-        // server's CurCmd can distinguish it from DML (including inside RPC).
         statementAffectedRows.complete(
           event,
           pending && metadata?.sqlError !== true
@@ -3663,8 +3526,6 @@ export class MSSQLDriver extends BaseDBDriver {
       if (!map.has(row.idx_name)) {
         const unique = isSetFlag(row.is_unique);
         const primary = isSetFlag(row.is_pk);
-        // Heaps and B-tree indexes are ordinary; XML, spatial, columnstore
-        // and hash indexes are named by their kind.
         const kind =
           row.index_type !== undefined &&
           ![0, 1, 2].includes(Number(row.index_type)) &&
@@ -3678,7 +3539,6 @@ export class MSSQLDriver extends BaseDBDriver {
           primary,
           ...(isSetFlag(row.has_filter) ? { partial: true } : {}),
           ...(kind ? { kind } : {}),
-          // A UNIQUE index of its own is not a constraint.
           ...(unique && !primary
             ? { uniqueConstraint: isSetFlag(row.is_uq) }
             : {}),
@@ -3754,8 +3614,6 @@ export class MSSQLDriver extends BaseDBDriver {
       }
     }
     if (![1, 2, 5, 6].includes(indexType)) {
-      // A plain CREATE INDEX would describe another index (spatial, hash,
-      // selective XML and the like need options this does not read).
       throw new Error(
         `RapiDB does not generate the definition of the ${first.type_desc ?? `type ${indexType}`} index "${indexName}".`,
       );
@@ -4163,8 +4021,6 @@ export class MSSQLDriver extends BaseDBDriver {
           (right.PK_ORDINAL ?? Number.MAX_SAFE_INTEGER),
       )
       .map((row) => this.quoteIdentifier(row.COLUMN_NAME));
-    // The primary key with its own name, and the table's other indexes and
-    // unique constraints after the table, as SQL Server stores them.
     const qualifiedName = this.qualifiedTableName("", schema, table);
     const indexes = await this.getIndexes(database, schema, table);
     const primary = indexes.find((index) => index.primary);
@@ -4213,8 +4069,6 @@ export class MSSQLDriver extends BaseDBDriver {
     } else if (pkCols.length > 1) {
       colDefs.push(`  PRIMARY KEY (${pkCols.join(", ")})`);
     }
-    // An object left out is named, not dropped without a word. A line break
-    // in its name would end the comment: it is written as an escape.
     const commentName = (name: string) =>
       this.quoteIdentifier(name).replace(
         /[\n\r\u0085\u2028\u2029]/g,
@@ -4237,14 +4091,11 @@ export class MSSQLDriver extends BaseDBDriver {
           `-- Index ${commentName(index.name)}${index.kind ? ` (${index.kind})` : ""} is not included: RapiDB could not generate its definition.`,
         );
       } else if (ddl.startsWith("CREATE XML INDEX ")) {
-        // A secondary XML index needs the primary one it uses.
         usingOthers.push(ddl);
       } else {
         indexDdl.push(ddl);
       }
     }
-    // Foreign keys and CHECK constraints, as ALTER TABLE statements.
-    // Like CREATE TABLE, both targets are relative to the current database.
     const constraintDdl: string[] = [];
     try {
       const [foreignKeys, checks] = await Promise.all([
@@ -4763,16 +4614,9 @@ export class MSSQLDriver extends BaseDBDriver {
     let commitAttempted = false;
     let commitFence: MssqlRollbackFence | undefined;
     let serverRollbackError: MutationNotExecutedError | undefined;
-    // When SQL Server rolled the transaction back, in the order of its
-    // tokens: at or after the first error (XACT_ABORT undoing the failing
-    // statement's transaction), or before any error, as a trigger's ROLLBACK
-    // does; statements after that one run outside the transaction.
-    // (Set in callbacks: the cast keeps TypeScript from narrowing it.)
     let serverRollback = "none" as "none" | "after-error" | "before-error";
     let errorSeen = false;
     let triggerEndedTransaction = false;
-    // Without the connection's events the order is not known: the outcome
-    // of a server rollback then stays unknown.
     const acquired = (tx as unknown as { _acquiredConnection?: unknown })
       ._acquiredConnection as
       | {
@@ -4952,7 +4796,6 @@ export class MSSQLDriver extends BaseDBDriver {
       const onServerRollback = (aborted?: boolean) => {
         if (aborted !== true || !commitFence?.invoked()) return;
         serverRolledBack = true;
-        // tedious normally reports the COMMIT error first; this only bounds the wait.
         rollbackSettleTimer = setImmediate(settleDetachedCommit, undefined);
       };
       commitFence = fenceFailedMssqlTransactionEnd(
@@ -4972,8 +4815,6 @@ export class MSSQLDriver extends BaseDBDriver {
       if (serverRollbackError !== undefined && error === serverRollbackError) {
         throw error;
       }
-      // mssql drops the connection once a sent COMMIT fails, so a rollback can
-      // only fail with ENOTBEGUN; report the unknown commit outcome instead.
       if (commitAttempted && commitFence?.invoked()) {
         const closeError = commitFence?.closeError();
         const errors: unknown[] = [error];
@@ -5005,11 +4846,6 @@ export class MSSQLDriver extends BaseDBDriver {
             "A trigger ended the transaction.",
           );
         }
-        // SQL Server already rolled the transaction back at the statement's
-        // error (writes run with XACT_ABORT ON): mssql then refuses the
-        // ROLLBACK with EABORT. A trigger can raise an error before rolling
-        // back and then write outside the transaction; error 3609 marks
-        // that the trigger ended the transaction, regardless of token order.
         const serverRolledBack =
           !commitAttempted &&
           serverRollback === "after-error" &&
@@ -5089,7 +4925,6 @@ export class MSSQLDriver extends BaseDBDriver {
           ? "nvarchar(128)"
           : column.type),
     });
-    // A bit is 0 or 1: an order adds nothing to eq and neq.
     if (enriched.valueSemantics === "bit") {
       return {
         ...enriched,
@@ -5129,7 +4964,6 @@ export class MSSQLDriver extends BaseDBDriver {
     );
   }
   protected override supportsExactTextFilter(nativeType: string): boolean {
-    // SQL Server has no = for the legacy LOB types or xml.
     return !["text", "ntext", "xml"].includes(baseTypeName(nativeType));
   }
   override quoteIdentifier(name: string): string {
@@ -5303,8 +5137,6 @@ export class MSSQLDriver extends BaseDBDriver {
           `${mssqlSqlVariantDisplayExpression(quoted)} AS ${quoted}`,
         );
       } else {
-        // Variant primary keys keep their usual cell display; the exact typed
-        // identity is projected separately by buildTablePrimaryKeyExpr.
         projection.push(`${quoted} AS ${quoted}`);
       }
       if (
@@ -5916,8 +5748,6 @@ export class MSSQLDriver extends BaseDBDriver {
       typeof val === "string" &&
       (operator === "eq" || operator === "neq" || operator === "in")
     ) {
-      // SQL Server converts only the first 36 characters of a longer string,
-      // so a UUID with extra characters would match the stored one.
       const entries = operator === "in" ? splitSqlFilterList(val) : [val];
       if (entries.some((entry) => !MSSQL_UNIQUEIDENTIFIER_RE.test(entry))) {
         throw markRequestRefusal(

@@ -229,7 +229,6 @@ describe("SQLite maintainer pin bootstrap", () => {
       minGlibcxx: "3.4.31",
     });
     expect(result.pins?.prebuilds["linux-arm64"]).toMatchObject({
-      // libm's GLIBC_2.29 is the highest glibc version across all libraries.
       minGlibc: "2.29",
       minGlibcxx: "3.4.21",
     });

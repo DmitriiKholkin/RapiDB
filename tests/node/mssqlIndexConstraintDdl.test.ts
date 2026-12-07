@@ -391,8 +391,6 @@ describe("MSSQL index and constraint DDL", () => {
     ).rejects.toThrow("permission denied on sys.check_constraints");
   });
 
-  // A UNIQUE index of its own is an index, not a constraint: the name is
-  // the foreign key's.
   it("shows the foreign key when a standalone unique index shares its name", async () => {
     const driver = makeDriver(sharedNameFixtures);
 
@@ -417,8 +415,6 @@ describe("MSSQL index and constraint DDL", () => {
     ).toEqual([expect.objectContaining({ name: "uq_users_login" })]);
   });
 
-  // XML, spatial and other indexes are listed with their kind; a definition
-  // RapiDB does not generate is named in the table's DDL, not left out.
   const kindFixtures = {
     indexListRows: [
       ...indexListRows,
@@ -506,8 +502,6 @@ describe("MSSQL index and constraint DDL", () => {
     expect(lines).toContain(
       "-- Index [sp_shape] (SPATIAL) is not included: RapiDB could not generate its definition.",
     );
-    // The secondary XML index is the last index; the table's foreign keys
-    // and CHECK constraints follow the indexes.
     const indexLines = lines.filter((line) => !line.startsWith("ALTER TABLE "));
     expect(indexLines.at(-1)).toBe(
       "CREATE XML INDEX [sx_doc] ON [dbo].[users] ([doc]) USING XML INDEX [px_doc] FOR PATH;",

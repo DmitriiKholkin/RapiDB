@@ -31,8 +31,6 @@ export const SQLITE_WORKER_METHODS = [
 
 export type SQLiteWorkerMethod = (typeof SQLITE_WORKER_METHODS)[number];
 
-// The worker and host share the OS monotonic clock, unlike performance.now(),
-// whose origin is process-local.
 export function sqliteConnectionNow(): number {
   return Number(process.hrtime.bigint()) / 1e6;
 }
@@ -41,7 +39,7 @@ export interface SQLiteWorkerRequest {
   id: number;
   method: SQLiteWorkerMethod | "connect" | "disconnect";
   args: unknown[];
-  deadline: number; // Monotonic milliseconds for connect, wall time otherwise.
+  deadline: number;
   config?: SQLiteWorkerConfig;
   runtimeTargets?: string[];
   managedRuntimePackage?: string;
@@ -65,12 +63,9 @@ export interface SQLiteWorkerResponse {
     verificationFailure?: TransactionVerificationFailure;
     rollbackConfirmed?: boolean;
     executionState?: "not-executed" | "unknown";
-    /** SQLite itself raised the error, possibly wrapped on the way out. */
     engineReported?: boolean;
     engineCode?: string;
-    /** See OpenTransactionRolledBackError. */
     openTransactionRollback?: OpenTransactionRollback;
-    /** See markQueryNoEffect. */
     noEffectReason?: string;
   };
 }

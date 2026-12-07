@@ -8,8 +8,6 @@ import { TableDialogs } from "../../src/webview/components/table/TableDialogs";
 import type { QueryResult } from "../../src/webview/store";
 import { clearPostedMessages, getPostedMessages } from "./testUtils";
 
-// Keep the real MonacoEditor component and its clipboard handlers/actions.
-// Only the editor engine and virtual layout need a DOM-test implementation.
 vi.mock("monaco-editor", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../mocks/monaco-editor")>();
@@ -63,7 +61,6 @@ const result: QueryResult = {
     { __col_0: 6, __col_1: null },
     { __col_0: 7 },
   ],
-  // An explicit marker wins even over a normalized null raw value.
   missingCells: [{ rowIndex: 0, columnIndex: 1 }],
   rowCount: 7,
   executionTimeMs: 1,
@@ -134,7 +131,6 @@ function copy(dialog: HTMLElement, route: CopyRoute) {
     const action = within(dialog).queryByRole("menuitem", { name: "Copy" });
     if (action) fireEvent.click(action);
   }
-  // A viewer-level Copy button must not be an untested escape hatch.
   const button = within(dialog).queryByRole("button", { name: /^Copy$/ });
   if (button) fireEvent.click(button);
   return getPostedMessages()
@@ -181,7 +177,6 @@ describe("query missing-cell preview copy regression", () => {
       expect(dialog.textContent).toContain(
         isNull ? "value is NULL (no value)." : "Text data in value.",
       );
-      // The existing context menu requires a selection; empty text has none.
       expect(copy(dialog, route)).toEqual(
         route === "context" && text === "" ? [] : [text || "\n"],
       );
@@ -223,7 +218,6 @@ describe("query missing-cell preview copy regression", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     const absent = await openCell(cell(view.container, 0));
     expect(copy(absent, "native")).toEqual([]);
-    // A previously mounted editor must not retain a live clipboard handler.
     fireEvent(
       oldEditor,
       new Event("copy", { bubbles: true, cancelable: true }),
@@ -356,7 +350,6 @@ describe("query result-set preview lifecycle through QueryModeTableGrid", () => 
     view.rerender(<QueryModeTableGrid status="success" result={data} />);
     expect(screen.queryByRole("dialog")).toBe(dialog);
     expect(document.activeElement).toBe(focus);
-    // Selecting the already-active tab is another real parent state update.
     fireEvent.click(
       screen.getByRole("tab", {
         name: kind === "missing" ? "Result 1 (3)" : "Result 2 (3)",

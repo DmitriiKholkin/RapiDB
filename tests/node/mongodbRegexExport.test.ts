@@ -48,7 +48,6 @@ describe("MongoDB native regex decoding and EJSON export", () => {
       isView: async () => false,
       ...(fallback
         ? {
-            // No server criteria: the page filters in the extension.
             buildMongoFilterCriteria: () => undefined,
           }
         : {}),

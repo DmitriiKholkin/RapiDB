@@ -4,18 +4,11 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { queryNoEffectReason } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { QueryResult } from "../../src/extension/dbDrivers/types";
 
-// What an MCP write reports when a MariaDB script fails after, or at, a
-// SET STATEMENT var = value[, ...] FOR <statement>: MariaDB runs the inner
-// statement with those variables set for it, so RapiDB classifies it by the
-// inner statement. MySQL 8 has no SET STATEMENT, so mysql2 replies are
-// mocked with a MariaDB handshake.
-
 type Reply = {
   rows?: number;
   info?: string;
   inTransaction?: boolean;
   warnings?: readonly (readonly [string, number])[];
-  /** A row set without the OK packet that reports the transaction state. */
   resultSet?: boolean;
 };
 
@@ -29,7 +22,6 @@ function harness(
     sqlMode?: string;
     notes?: number;
     failing?: Record<string, Error>;
-    /** The catalog lists a table without transactions (MyISAM). */
     nonTransactional?: boolean;
   } = {},
 ) {
@@ -99,7 +91,6 @@ function harness(
         if (options.nonTransactional && text.includes("information_schema")) {
           return [[["qa", "t", 1]], []];
         }
-        // No non-transactional tables, no triggers.
         return [[], []];
       },
     ),
@@ -190,8 +181,6 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
     expect(result?.writeReport?.status).toBe("unknown");
   });
 
-  // A row set read before the error comes back with the result: the
-  // outcome is in its report instead of a thrown error.
   it.each([
     ["on its own", ""],
     [
@@ -313,7 +302,6 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
   });
 
   it("does not take a SET STATEMENT without FOR for a plain SET", async () => {
-    // Not valid MariaDB; were it to complete, RapiDB cannot tell what ran.
     const statement = "SET STATEMENT max_statement_time = 5";
     const { result } = await run(`${statement}; ${MISSING}`);
     expect(result?.writeReport?.status).toBe("unknown");

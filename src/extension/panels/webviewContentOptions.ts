@@ -6,7 +6,6 @@ export interface WebviewContentResources {
   extraLocalResourceRoots?: vscode.Uri[];
 }
 
-// Changing these after panel creation can re-render its initial HTML without a CSP.
 export function webviewContentOptions({
   extensionUri,
   includeMediaRoot = false,

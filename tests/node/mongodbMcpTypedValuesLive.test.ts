@@ -30,11 +30,6 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-/**
- * MongoDB values through MCP, with the server of the compose stack
- * (RAPIDB_LIVE_NOSQL=1): two different stored values never read the same
- * (QA w2-mongodb).
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -53,7 +48,6 @@ const connection: StoredConnectionConfig = {
 const BYTES = Buffer.from([0x00, 0xff]);
 const OID = new ObjectId("00112233445566778899aabb");
 
-// Each value as MCP returns it, by _id.
 const EXPECTED: Record<string, unknown> = {
   "01": { $numberLong: "4" },
   "02": "4",
@@ -251,7 +245,6 @@ liveDescribe(
     });
 
     it.each([
-      // MongoDB 7+ answers ok for a collection that does not exist.
       ["a missing collection", "drop_missing", false, "failed"],
       ["an existing collection", "drop_existing", true, "partial"],
     ])("answers a drop of %s before a rejected insert by what the drop did", async (_label, name, exists, outcome) => {

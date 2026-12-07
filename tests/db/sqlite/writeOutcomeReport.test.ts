@@ -2,8 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
 import type { SQLiteDatabase } from "../../../src/extension/dbDrivers/sqliteRuntime";
 
-// What an MCP write reports SQLite committed when a script fails, checked
-// against what the table holds afterwards.
 describe("SQLite write outcome after a failing script", () => {
   const driver = new SQLiteCoreDriver({
     id: "write-outcome-report",
@@ -43,8 +41,6 @@ describe("SQLite write outcome after a failing script", () => {
     });
   });
 
-  // An insert through a view runs an INSTEAD OF trigger: changes() counts 0
-  // for the view, but total_changes() counts the trigger's insert.
   it("keeps work an INSTEAD OF trigger did through a view, committed before the error", async () => {
     const db = await connect();
     db.exec(
@@ -60,8 +56,6 @@ describe("SQLite write outcome after a failing script", () => {
     });
   });
 
-  // PRAGMA keeps RapiDB from wrapping the script in a savepoint, so each
-  // statement commits on its own.
   it("keeps work an INSTEAD OF trigger did through a view outside a transaction", async () => {
     const db = await connect();
     db.exec(
@@ -106,8 +100,6 @@ describe("SQLite write outcome after a failing script", () => {
     expect(ids(db)).toEqual([10]);
   });
 
-  // SQLite's RELEASE also releases every savepoint set after the named one,
-  // so a later ROLLBACK TO a repeated name reaches the earlier savepoint.
   it("follows a RELEASE that also released later savepoints", async () => {
     const db = await connect();
     await expect(
@@ -118,8 +110,6 @@ describe("SQLite write outcome after a failing script", () => {
     expect(ids(db)).toEqual([10]);
   });
 
-  // SQLite folds only ASCII letters in savepoint names: "Ä" and "ä" are two
-  // savepoints, so ROLLBACK TO "Ä" undoes the insert made after it.
   it("tells savepoint names apart that differ in non-ASCII case", async () => {
     const db = await connect();
     await expect(
@@ -160,8 +150,6 @@ describe("SQLite write outcome after a failing script", () => {
     expect(ids(db)).toEqual([10]);
   });
 
-  // A leading PRAGMA keeps the script out of the savepoint RapiDB runs
-  // other scripts in, so each statement commits on its own.
   it("does not count a CREATE TABLE IF NOT EXISTS that found the table as work", async () => {
     const db = await connect();
     await expect(
@@ -200,8 +188,6 @@ describe("SQLite write outcome after a failing script", () => {
     ).rejects.toThrow(/no such table: missing_zz/);
   });
 
-  // TEMP objects live only in the session, which the MCP write worker
-  // discards: changes to them are not durable work.
   it.each([
     "PRAGMA user_version; CREATE TEMP TABLE stage (id); INSERT INTO stage VALUES (5); INSERT INTO t VALUES (10, 'duplicate');",
     "PRAGMA user_version; CREATE TEMPORARY TABLE stage (id); INSERT INTO temp.stage VALUES (5); UPDATE \"TEMP\".stage SET id = 6; DELETE FROM stage; CREATE TEMP VIEW sv AS SELECT 1; DROP TABLE stage; INSERT INTO t VALUES (10, 'duplicate');",
@@ -236,7 +222,6 @@ describe("SQLite write outcome after a failing script", () => {
     ["PRAGMA user_version = 42;", "user_version", 42],
     ["BEGIN; PRAGMA application_id = 7; COMMIT;", "application_id", 7],
     ["PRAGMA main.user_version(5);", "user_version", 5],
-    // Every spelling of the name SQLite's tokenizer accepts.
     ["PRAGMA 'user_version'=13;", "user_version", 13],
     ['PRAGMA "user_version" = 14;', "user_version", 14],
     ["PRAGMA [user_version]=15;", "user_version", 15],
@@ -268,8 +253,6 @@ describe("SQLite write outcome after a failing script", () => {
     expect(ids(db)).toEqual([10]);
   });
 
-  // REINDEX rebuilds indexes without changing what they hold: with none to
-  // rebuild it did nothing, and otherwise its reply does not say.
   it("does not count a REINDEX without a persistent index as work", async () => {
     await connect();
     await expect(write("REINDEX; SELECT * FROM missing_zz;")).rejects.toThrow(
@@ -282,24 +265,19 @@ describe("SQLite write outcome after a failing script", () => {
     db.exec("CREATE INDEX t_val ON t (val)");
     const result = await write("REINDEX; SELECT * FROM missing_zz;");
     expect(result.writeReport?.status).toBe("unknown");
-    // A ROLLBACK undoes it.
     await expect(
       write("BEGIN; REINDEX t; ROLLBACK; SELECT * FROM missing_zz;"),
     ).rejects.toThrow(/no such table: missing_zz/);
-    // A COMMIT keeps whatever it did.
     const committed = await write(
       "BEGIN; REINDEX t; COMMIT; SELECT * FROM missing_zz;",
     );
     expect(committed.writeReport?.status).toBe("unknown");
-    // ROLLBACK TO undoes only what came after the savepoint.
     const kept = await write(
       "BEGIN; REINDEX t; SAVEPOINT s; ROLLBACK TO s; COMMIT; SELECT * FROM missing_zz;",
     );
     expect(kept.writeReport?.status).toBe("unknown");
   });
 
-  // ANALYZE creates sqlite_stat1 the first time, a schema change; after that
-  // it rewrites the statistics, which may come out the same.
   it("counts an ANALYZE that created sqlite_stat1 as work, and a later one as possible work", async () => {
     const db = await connect();
     db.exec("CREATE INDEX t_val ON t (val)");

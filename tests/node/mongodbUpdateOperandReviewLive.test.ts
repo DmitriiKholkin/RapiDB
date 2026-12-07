@@ -4,12 +4,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseMongoQueryOperations } from "../../src/extension/dbDrivers/mongodb";
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 
-/**
- * The write review marks a document with a $regex or $literal key as data
- * (<document …>) where an update operator stores it as written, and shows
- * it as an operator where the server reads it as one: checked against the
- * server of the compose stack (RAPIDB_LIVE_NOSQL=1).
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -59,7 +53,6 @@ liveDescribe("MongoDB review of update operator operands (live)", () => {
       ['"l":{"$slice":5,"$each":[<document {"$literal":2}>]}'],
     ],
     [
-      // $pull reads {$regex: "^a"} as a condition: "ab" is removed.
       'db.c.updateOne({_id: 1}, {$pull: {l: {$regex: "^a"}}})',
       { l: ["b"] },
       ['"l":{"$regex":"^a"}'],

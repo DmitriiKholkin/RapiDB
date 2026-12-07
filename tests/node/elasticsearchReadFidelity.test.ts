@@ -14,7 +14,6 @@ type Reply = {
   status?: number;
   body: string;
   hang?: boolean;
-  // Answers once this settles.
   after?: Promise<unknown>;
 };
 type Request = { method: string; path: string; body: string };
@@ -138,8 +137,6 @@ describe("Elasticsearch document numbers beyond 2^53", () => {
     }));
     try {
       const result = await f.driver.query("GET /records/_doc/e00000");
-      // A field cannot be a number cell: its source stays exact JSON, as
-      // in a search hit.
       expect(plainRows(result)).toEqual([
         expect.objectContaining({
           _id: "e00000",
@@ -170,7 +167,6 @@ describe("Elasticsearch document numbers beyond 2^53", () => {
     expect(number._source).toBe('{"serial":9007199254740993}');
     expect(text.serial).toBe("9007199254740993");
     expect(text._source).toBeUndefined();
-    // Safe numbers stay columns of their own.
     expect(await get('{"serial":42,"f":0.5}')).toEqual(
       expect.objectContaining({ serial: 42, f: 0.5 }),
     );
@@ -433,7 +429,6 @@ describe("Elasticsearch point in time lifecycle", () => {
 
 describe("Elasticsearch points in time on a read-only query", () => {
   const readOnly = { readOnly: true } as const;
-  // Each open answers a new id; a close answers success.
   async function pitFixture() {
     let opened = 0;
     return fixture((request) =>
@@ -514,7 +509,6 @@ describe("Elasticsearch points in time on a read-only query", () => {
         readOnly,
       );
       await f.driver.query(close("pit-1-next"), undefined, readOnly);
-      // Closed: neither id is RapiDB's any more.
       await expect(
         f.driver.query(close("pit-1"), undefined, readOnly),
       ).rejects.toThrow(/opened on this connection/);
@@ -884,7 +878,6 @@ describe("Elasticsearch points in time on a read-only query", () => {
         leases: 1,
         ids: 4,
       });
-      // An evicted alias is no longer RapiDB's to close.
       await expect(
         f.driver.query(close("pit-1-r2"), undefined, readOnly),
       ).rejects.toThrow(/opened on this connection/);
@@ -918,8 +911,6 @@ describe("Elasticsearch points in time on a read-only query", () => {
   });
 
   describe("with a search in flight across the expiry", () => {
-    // A search that answers once released: dispatched before the opened
-    // keep_alive passes, answering a renewed id after it.
     async function inFlightFixture(connectionId: string) {
       let release = () => {};
       const released = new Promise<void>((resolve) => {
@@ -963,7 +954,6 @@ describe("Elasticsearch points in time on a read-only query", () => {
         );
         await waitForRequests(f.requests, 2);
         clock.mockReturnValue(now + 2000);
-        // Still counted while the search is in flight.
         await expect(
           f.driver.query(close("someone-elses"), undefined, readOnly),
         ).rejects.toThrow(/opened on this connection/);
@@ -1077,7 +1067,6 @@ describe("Elasticsearch points in time on a read-only query", () => {
         ids: 1,
       });
       clock.mockReturnValue(now + 31_000);
-      // Any use of the registries, here by another connection.
       await expect(
         other.driver.query(close("someone-elses"), undefined, readOnly),
       ).rejects.toThrow(/opened on this connection/);

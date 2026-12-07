@@ -65,8 +65,6 @@ async function showSavedQuery(
     options?.isBookmarked,
     undefined,
     databaseScope,
-    // Legacy entries still open, but cannot inherit the current target until
-    // the user explicitly confirms it in the query panel.
     parseQueryTargetBinding({
       connectionId: entry.connectionId,
       sessionKey: entry.targetSessionKey,

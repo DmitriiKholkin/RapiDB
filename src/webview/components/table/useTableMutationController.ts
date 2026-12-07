@@ -289,7 +289,6 @@ function persistedEditMatchesOriginal(
   newVal: string | null,
   originalVal: unknown,
 ): boolean {
-  // Explicit NULL is not the same as a missing field (undefined).
   return originalVal !== undefined && newVal === toEditValue(originalVal);
 }
 
@@ -585,8 +584,6 @@ export function useTableMutationController({
     newRows.length > 0 ||
     structuredCellDialogDirty ||
     (editCell !== null && inlineEditorDirty);
-  // The host survives a webview reload. Report the first state even when clean,
-  // so a lost, non-persisted editor draft cannot leave its old dirty flag set.
   const hasDeleteRecovery = reconciliation?.kind === "delete";
   const reportedUnsavedChangesRef = useRef<string | null>(null);
   useEffect(() => {
@@ -905,7 +902,6 @@ export function useTableMutationController({
         requiresExplicitRead: true,
         operationId,
       });
-      // A malformed acknowledgement is not evidence about any row. Retain all drafts.
       if (kind === "apply") {
         clearApplyRequestState();
         setApplyStatus({
@@ -922,121 +918,157 @@ export function useTableMutationController({
       }
     };
 
-    const unApply = onMessage<unknown>(
-      "applyResult",
-      // Do not process any row evidence until the whole reply has been checked.
-      (payload) => {
-        const active = activeOperationRef.current;
-        if (
-          active?.kind !== "apply" ||
-          !isRecord(payload) ||
-          payload.operationId !== active.id
-        )
-          return;
-        const updateCount = applyRowIndexesRef.current.length;
-        if (!isApplyResult(payload, updateCount, newRowsRef.current.length)) {
-          handleInvalidResult("apply");
-          return;
-        }
-        const conflictRows = getApplyConflictRows(payload, updateCount);
-        if (payload.conflictRows !== undefined && !conflictRows) {
-          handleInvalidResult("apply");
-          return;
-        }
-        const {
-          success,
-          error,
-          warning,
-          failedRows,
+    const unApply = onMessage<unknown>("applyResult", (payload) => {
+      const active = activeOperationRef.current;
+      if (
+        active?.kind !== "apply" ||
+        !isRecord(payload) ||
+        payload.operationId !== active.id
+      )
+        return;
+      const updateCount = applyRowIndexesRef.current.length;
+      if (!isApplyResult(payload, updateCount, newRowsRef.current.length)) {
+        handleInvalidResult("apply");
+        return;
+      }
+      const conflictRows = getApplyConflictRows(payload, updateCount);
+      if (payload.conflictRows !== undefined && !conflictRows) {
+        handleInvalidResult("apply");
+        return;
+      }
+      const {
+        success,
+        error,
+        warning,
+        failedRows,
+        rowOutcomes,
+        insertApplied,
+        changesPossible,
+        outcomeUnknown,
+      } = payload;
+      activeOperationRef.current = null;
+      setApplying(false);
+
+      if (conflictRows) {
+        const signatures = new Set(
+          conflictRows.map((requestIndex) => {
+            const rowIndex = applyRowIndexesRef.current[requestIndex];
+            const signature = rowPrimaryKeySignature(
+              rowsRef.current[rowIndex],
+              pkColsRef.current,
+              mongoIdTypesRef.current[rowIndex],
+              mongoRowIdentity,
+            );
+            return signature ?? `unresolved-row:${rowIndex}`;
+          }),
+        );
+        const restore = buildPendingRestoreState(
+          pendingEditsRef.current,
+          rowsRef.current,
+          pkColsRef.current,
+          mongoIdTypesRef.current,
+          mongoRowIdentity,
+          unresolvedPendingEditsRef.current,
+          rowValueTypesRef.current,
+        );
+        restore.entries = restore.entries.map((entry) =>
+          signatures.has(entry.originalSignature)
+            ? { ...entry, applyConflict: true }
+            : entry,
+        );
+        pendingRestoreRef.current = restore;
+        const conflictView = tableDraftKey
+          ? getCommittedView?.(tableDraftKey)
+          : undefined;
+        const recovery = {
+          kind: "apply",
+          unknown: false,
+          applyConflict: true,
+          conflictView,
+        } as const;
+        setReconciliation({
+          ...recovery,
+          verified: false,
+          requiresExplicitRead: true,
+        });
+        persistDraft(
+          recovery,
+          pendingEditsRef.current,
+          newRowsRef.current,
+          unresolvedPendingEditsRef.current,
+          restore,
+        );
+        setApplyStatus({
+          tone: "error",
+          message: error
+            ? `${APPLY_CONFLICT_WARNING} ${error}`
+            : APPLY_CONFLICT_WARNING,
+        });
+      } else if (success) {
+        setReconciliation(null);
+        history.clear();
+        pasteStructureEpochRef.current++;
+        setNewRows([]);
+        const nextPending = getRetainedPendingEdits(
+          applyPendingSnapshotRef.current,
+          applyRowIndexesRef.current,
           rowOutcomes,
-          insertApplied,
-          changesPossible,
-          outcomeUnknown,
-        } = payload;
-        activeOperationRef.current = null;
-        setApplying(false);
+          failedRows,
+        );
 
-        if (conflictRows) {
-          // No writes were made. Keep the complete draft, including the rows
-          // skipped by the driver and any history for those rows.
-          const signatures = new Set(
-            conflictRows.map((requestIndex) => {
-              const rowIndex = applyRowIndexesRef.current[requestIndex];
-              const signature = rowPrimaryKeySignature(
-                rowsRef.current[rowIndex],
-                pkColsRef.current,
-                mongoIdTypesRef.current[rowIndex],
-                mongoRowIdentity,
-              );
-              return signature ?? `unresolved-row:${rowIndex}`;
-            }),
-          );
-          const restore = buildPendingRestoreState(
-            pendingEditsRef.current,
-            rowsRef.current,
-            pkColsRef.current,
-            mongoIdTypesRef.current,
-            mongoRowIdentity,
-            unresolvedPendingEditsRef.current,
-            rowValueTypesRef.current,
-          );
-          restore.entries = restore.entries.map((entry) =>
-            signatures.has(entry.originalSignature)
-              ? { ...entry, applyConflict: true }
-              : entry,
-          );
-          pendingRestoreRef.current = restore;
-          const conflictView = tableDraftKey
-            ? getCommittedView?.(tableDraftKey)
-            : undefined;
-          const recovery = {
-            kind: "apply",
-            unknown: false,
-            applyConflict: true,
-            conflictView,
-          } as const;
-          setReconciliation({
-            ...recovery,
-            verified: false,
-            requiresExplicitRead: true,
-          });
-          persistDraft(
-            recovery,
-            pendingEditsRef.current,
-            newRowsRef.current,
-            unresolvedPendingEditsRef.current,
-            restore,
-          );
-          setApplyStatus({
-            tone: "error",
-            message: error
-              ? `${APPLY_CONFLICT_WARNING} ${error}`
-              : APPLY_CONFLICT_WARNING,
-          });
-        } else if (success) {
-          setReconciliation(null);
-          history.clear();
-          pasteStructureEpochRef.current++;
-          setNewRows([]);
-          const nextPending = getRetainedPendingEdits(
-            applyPendingSnapshotRef.current,
-            applyRowIndexesRef.current,
-            rowOutcomes,
-            failedRows,
-          );
+        setPending(nextPending);
+        setApplyStatus(
+          warning
+            ? {
+                tone: "warning",
+                message: warning,
+              }
+            : null,
+        );
 
-          setPending(nextPending);
-          setApplyStatus(
-            warning
-              ? {
-                  tone: "warning",
-                  message: warning,
-                }
-              : null,
-          );
+        const restoreState = buildPendingRestoreState(
+          nextPending,
+          rowsRef.current,
+          pkColsRef.current,
+          mongoIdTypesRef.current,
+          mongoRowIdentity,
+          unresolvedPendingEditsRef.current,
+          rowValueTypesRef.current,
+        );
+        pendingRestoreRef.current =
+          restoreState.entries.length > 0 ? restoreState : null;
 
+        preserveScrollPositionRef.current();
+        fetchPageRef.current();
+      } else {
+        const shouldReconcile =
+          Boolean(insertApplied) ||
+          changesPossible === true ||
+          outcomeUnknown === true;
+        const hasDriverRowOutcomes = rowOutcomes?.some(
+          ({ status }) =>
+            status === "applied" ||
+            status === "not_applied" ||
+            status === "unknown",
+        );
+        const failedPending = hasDriverRowOutcomes
+          ? getRetainedPendingEdits(
+              applyPendingSnapshotRef.current,
+              applyRowIndexesRef.current,
+              rowOutcomes,
+              failedRows,
+            )
+          : pendingEditsRef.current;
+        if (hasDriverRowOutcomes) {
+          setPending(failedPending);
+        }
+        if (shouldReconcile) {
+          if (insertApplied) {
+            pasteStructureEpochRef.current++;
+            setNewRows([]);
+          }
           const restoreState = buildPendingRestoreState(
-            nextPending,
+            failedPending,
             rowsRef.current,
             pkColsRef.current,
             mongoIdTypesRef.current,
@@ -1046,197 +1078,146 @@ export function useTableMutationController({
           );
           pendingRestoreRef.current =
             restoreState.entries.length > 0 ? restoreState : null;
-
-          preserveScrollPositionRef.current();
-          fetchPageRef.current();
-        } else {
-          const shouldReconcile =
-            Boolean(insertApplied) ||
-            changesPossible === true ||
-            outcomeUnknown === true;
-          const hasDriverRowOutcomes = rowOutcomes?.some(
-            ({ status }) =>
-              status === "applied" ||
-              status === "not_applied" ||
-              status === "unknown",
-          );
-          const failedPending = hasDriverRowOutcomes
-            ? getRetainedPendingEdits(
-                applyPendingSnapshotRef.current,
-                applyRowIndexesRef.current,
-                rowOutcomes,
-                failedRows,
-              )
-            : pendingEditsRef.current;
-          if (hasDriverRowOutcomes) {
-            setPending(failedPending);
-          }
-          if (shouldReconcile) {
-            if (insertApplied) {
-              pasteStructureEpochRef.current++;
-              setNewRows([]);
-            }
-            const restoreState = buildPendingRestoreState(
-              failedPending,
-              rowsRef.current,
-              pkColsRef.current,
-              mongoIdTypesRef.current,
-              mongoRowIdentity,
-              unresolvedPendingEditsRef.current,
-              rowValueTypesRef.current,
-            );
-            pendingRestoreRef.current =
-              restoreState.entries.length > 0 ? restoreState : null;
-            setReconciliation({
-              kind: "apply",
-              unknown: outcomeUnknown === true,
-              verified: false,
-            });
-            preserveScrollPositionRef.current();
-            fetchPageRef.current();
-          } else {
-            pendingRestoreRef.current = null;
-            setReconciliation(null);
-          }
-
-          const failureMessage = error ?? "Apply failed";
-          const needsUnknownOutcomeWarning =
-            outcomeUnknown &&
-            !/(?:outcome.{0,24}unknown|may have been applied|refresh and verify)/i.test(
-              failureMessage,
-            );
-          const message = insertApplied
-            ? `${failureMessage}. Insert was applied, but update changes were not.`
-            : needsUnknownOutcomeWarning
-              ? `${failureMessage} The write outcome is unknown. Refresh and verify before retrying.`
-              : failureMessage;
-          setApplyStatus({
-            tone: "error",
-            message:
-              outcomeUnknown && newRowsRef.current.length > 0 && !insertApplied
-                ? `${message} ${UNKNOWN_INSERT_WARNING}`
-                : outcomeUnknown
-                  ? `${message} The first refresh may precede a late write; refresh again and verify before retrying.`
-                  : message,
-          });
-        }
-
-        applyPendingSnapshotRef.current = new Map();
-        applyRowIndexesRef.current = [];
-      },
-    );
-
-    const unDelete = onMessage<unknown>(
-      "deleteResult",
-      // Do not remove any pending edits based on a malformed acknowledgement.
-      (payload) => {
-        const active = activeOperationRef.current;
-        if (
-          active?.kind !== "delete" ||
-          !isRecord(payload) ||
-          payload.operationId !== active.id
-        )
-          return;
-        if (
-          !isDeleteResult(payload, deleteRequestSignaturesRef.current.length)
-        ) {
-          handleInvalidResult("delete");
-          return;
-        }
-        const {
-          success,
-          error,
-          changesPossible,
-          outcomeUnknown,
-          affectedRows,
-          rowOutcomes,
-        } = payload;
-        activeOperationRef.current = null;
-        setDeleting(false);
-        const deletedSignatures = new Set<string>();
-        for (const outcome of rowOutcomes ?? []) {
-          const signature =
-            deleteRequestSignaturesRef.current[outcome.rowIndex];
-          if (outcome.status === "deleted" && signature) {
-            deletedSignatures.add(signature);
-          }
-        }
-        deleteRequestSignaturesRef.current = [];
-        if (deletedSignatures.size > 0) {
-          const retainPending = (pending: PendingEdits): PendingEdits =>
-            new Map(
-              [...pending].filter(([rowIdx]) => {
-                const signature = rowPrimaryKeySignature(
-                  rowsRef.current[rowIdx],
-                  pkColsRef.current,
-                  mongoIdTypesRef.current[rowIdx],
-                  mongoRowIdentity,
-                );
-                return !signature || !deletedSignatures.has(signature);
-              }),
-            );
-          const retainEntries = (entries: PendingRestoreEntry[]) =>
-            entries.filter(
-              (entry) => !deletedSignatures.has(entry.originalSignature),
-            );
-          const nextPending = retainPending(pendingEditsRef.current);
-          pendingEditsRef.current = nextPending;
-          setPending(nextPending);
-          const nextUnresolved = retainEntries(
-            unresolvedPendingEditsRef.current,
-          );
-          unresolvedPendingEditsRef.current = nextUnresolved;
-          setUnresolvedPendingEdits(nextUnresolved);
-          if (pendingRestoreRef.current) {
-            pendingRestoreRef.current = {
-              entries: retainEntries(pendingRestoreRef.current.entries),
-            };
-          }
-          history.remap((snapshot) => ({
-            ...snapshot,
-            pendingEdits: retainPending(snapshot.pendingEdits),
-            unresolvedPendingEdits: retainEntries(
-              snapshot.unresolvedPendingEdits ?? [],
-            ),
-            editCell: null,
-          }));
-        }
-        setMutationError(
-          success
-            ? null
-            : {
-                untilRowsCommit: changesPossible === false,
-                message: outcomeUnknown
-                  ? unknownDeleteWarning(affectedRows, error)
-                  : (error ??
-                    `Delete may have partially changed the data (${affectedRows} row(s) confirmed deleted). Refresh and verify before retrying.`),
-              },
-        );
-        if (changesPossible !== false) {
           setReconciliation({
-            kind: "delete",
+            kind: "apply",
             unknown: outcomeUnknown === true,
             verified: false,
-            operationId: active.id,
-            requiresExplicitRead:
-              outcomeUnknown && deleteConnectionInvalidatedRef.current,
           });
-          pendingRestoreRef.current = buildPendingRestoreState(
-            pendingEditsRef.current,
-            rowsRef.current,
-            pkColsRef.current,
-            mongoIdTypesRef.current,
-            mongoRowIdentity,
-            unresolvedPendingEditsRef.current,
-            rowValueTypesRef.current,
-          );
           preserveScrollPositionRef.current();
           fetchPageRef.current();
         } else {
+          pendingRestoreRef.current = null;
           setReconciliation(null);
         }
-      },
-    );
+
+        const failureMessage = error ?? "Apply failed";
+        const needsUnknownOutcomeWarning =
+          outcomeUnknown &&
+          !/(?:outcome.{0,24}unknown|may have been applied|refresh and verify)/i.test(
+            failureMessage,
+          );
+        const message = insertApplied
+          ? `${failureMessage}. Insert was applied, but update changes were not.`
+          : needsUnknownOutcomeWarning
+            ? `${failureMessage} The write outcome is unknown. Refresh and verify before retrying.`
+            : failureMessage;
+        setApplyStatus({
+          tone: "error",
+          message:
+            outcomeUnknown && newRowsRef.current.length > 0 && !insertApplied
+              ? `${message} ${UNKNOWN_INSERT_WARNING}`
+              : outcomeUnknown
+                ? `${message} The first refresh may precede a late write; refresh again and verify before retrying.`
+                : message,
+        });
+      }
+
+      applyPendingSnapshotRef.current = new Map();
+      applyRowIndexesRef.current = [];
+    });
+
+    const unDelete = onMessage<unknown>("deleteResult", (payload) => {
+      const active = activeOperationRef.current;
+      if (
+        active?.kind !== "delete" ||
+        !isRecord(payload) ||
+        payload.operationId !== active.id
+      )
+        return;
+      if (!isDeleteResult(payload, deleteRequestSignaturesRef.current.length)) {
+        handleInvalidResult("delete");
+        return;
+      }
+      const {
+        success,
+        error,
+        changesPossible,
+        outcomeUnknown,
+        affectedRows,
+        rowOutcomes,
+      } = payload;
+      activeOperationRef.current = null;
+      setDeleting(false);
+      const deletedSignatures = new Set<string>();
+      for (const outcome of rowOutcomes ?? []) {
+        const signature = deleteRequestSignaturesRef.current[outcome.rowIndex];
+        if (outcome.status === "deleted" && signature) {
+          deletedSignatures.add(signature);
+        }
+      }
+      deleteRequestSignaturesRef.current = [];
+      if (deletedSignatures.size > 0) {
+        const retainPending = (pending: PendingEdits): PendingEdits =>
+          new Map(
+            [...pending].filter(([rowIdx]) => {
+              const signature = rowPrimaryKeySignature(
+                rowsRef.current[rowIdx],
+                pkColsRef.current,
+                mongoIdTypesRef.current[rowIdx],
+                mongoRowIdentity,
+              );
+              return !signature || !deletedSignatures.has(signature);
+            }),
+          );
+        const retainEntries = (entries: PendingRestoreEntry[]) =>
+          entries.filter(
+            (entry) => !deletedSignatures.has(entry.originalSignature),
+          );
+        const nextPending = retainPending(pendingEditsRef.current);
+        pendingEditsRef.current = nextPending;
+        setPending(nextPending);
+        const nextUnresolved = retainEntries(unresolvedPendingEditsRef.current);
+        unresolvedPendingEditsRef.current = nextUnresolved;
+        setUnresolvedPendingEdits(nextUnresolved);
+        if (pendingRestoreRef.current) {
+          pendingRestoreRef.current = {
+            entries: retainEntries(pendingRestoreRef.current.entries),
+          };
+        }
+        history.remap((snapshot) => ({
+          ...snapshot,
+          pendingEdits: retainPending(snapshot.pendingEdits),
+          unresolvedPendingEdits: retainEntries(
+            snapshot.unresolvedPendingEdits ?? [],
+          ),
+          editCell: null,
+        }));
+      }
+      setMutationError(
+        success
+          ? null
+          : {
+              untilRowsCommit: changesPossible === false,
+              message: outcomeUnknown
+                ? unknownDeleteWarning(affectedRows, error)
+                : (error ??
+                  `Delete may have partially changed the data (${affectedRows} row(s) confirmed deleted). Refresh and verify before retrying.`),
+            },
+      );
+      if (changesPossible !== false) {
+        setReconciliation({
+          kind: "delete",
+          unknown: outcomeUnknown === true,
+          verified: false,
+          operationId: active.id,
+          requiresExplicitRead:
+            outcomeUnknown && deleteConnectionInvalidatedRef.current,
+        });
+        pendingRestoreRef.current = buildPendingRestoreState(
+          pendingEditsRef.current,
+          rowsRef.current,
+          pkColsRef.current,
+          mongoIdTypesRef.current,
+          mongoRowIdentity,
+          unresolvedPendingEditsRef.current,
+          rowValueTypesRef.current,
+        );
+        preserveScrollPositionRef.current();
+        fetchPageRef.current();
+      } else {
+        setReconciliation(null);
+      }
+    });
 
     const unMutationPreview = onMessage<TableMutationPreviewPayload>(
       "tableMutationPreview",
@@ -1244,8 +1225,6 @@ export function useTableMutationController({
         const active = activeOperationRef.current;
         if (!active || payload?.operationId !== active.id) return;
         if (payload.kind === "deleteRows" && active.kind === "delete") {
-          // Receiving a preview proves the host hasn't executed the delete.
-          // Persist the marker again before sending confirmation.
           setPersistedMutation(undefined);
           persistDraft();
         }
@@ -2385,7 +2364,6 @@ export function useTableMutationController({
       if (!mod || event.altKey) return;
 
       const key = event.key.toLowerCase();
-      // Non-Latin layouts (e.g. Cyrillic) report a localized key; fall back to the physical key.
       const letter = /^[a-z]$/.test(key)
         ? key
         : /^\P{ASCII}$/u.test(event.key) && event.code.startsWith("Key")

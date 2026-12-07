@@ -86,7 +86,6 @@ async function openClient(timeoutMs = 100) {
   clients.push(client);
   const index = workers.length;
   const opening = client.open(config, timeoutMs);
-  // Tests sometimes advance the clock past rejection before inspecting it.
   void opening.catch(() => undefined);
   await vi.advanceTimersByTimeAsync(0);
   const worker = workers[index];

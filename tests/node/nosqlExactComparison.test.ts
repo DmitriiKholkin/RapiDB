@@ -476,7 +476,6 @@ function mongo(documents: Record<string, unknown>[], emptySchema = false) {
   Object.assign(driver, {
     requireDb: () => ({ collection: () => ({ find }) }),
     isView: async () => false,
-    // No server criteria: the page filters in the extension.
     planMongoTableRead: (localFilters: unknown) => ({
       criteria: {},
       localFilters,

@@ -19,7 +19,6 @@ export function getMongoConnectionUri(
 }
 
 export function parseMongoUriPathAndQuery(uri: string): URL {
-  // A placeholder host lets URL normalize the path without parsing the seed list.
   const match = /^mongodb(?:\+srv)?:\/\/[^/?#]*(.*)$/.exec(uri);
   if (!match) throw new Error("Invalid MongoDB connection URI.");
   return new URL(`mongodb://placeholder${match[1]}`);
@@ -56,7 +55,6 @@ function decodeMongoUriOptionName(option: string): string {
 }
 
 export function assertMongoUriOptionNameEncoding(uri: string): void {
-  // URLSearchParams would silently accept malformed escapes in option names.
   const { query } = splitMongoUriQuery(uri);
   for (const option of query?.split("&") ?? []) {
     decodeMongoUriOptionName(option);
@@ -101,7 +99,7 @@ export function getMongoFormUri(
   try {
     assertMongoUriOptionNameEncoding(value);
   } catch {
-    return value; // Leave invalid escapes visible to the editor's validation.
+    return value;
   }
   const params = new URLSearchParams(match[3]);
   let changed = false;

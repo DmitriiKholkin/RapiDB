@@ -104,7 +104,6 @@ describe("QueryPanelController", () => {
         getQueryRowLimit: () => 100,
         addToHistory: vi.fn(async () => undefined),
       };
-      // Return false to model a result dropped by the transport.
       const view = {
         getActiveConnectionId: () => connectionId,
         getInitialConnectionId: () => connectionId,
@@ -1968,9 +1967,6 @@ describe("QueryPanelController", () => {
     expect(showWarningMessage).not.toHaveBeenCalled();
   });
 
-  // A cancelled read that cannot have written gets a known outcome; a write,
-  // or a SELECT that can call a function that writes,
-  // keeps the unknown one.
   it.each([
     ["sqlite", "SELECT * FROM items", "read", "/test/hk.db"],
     ["sqlite", "SELECT * FROM items", "lost", ":memory:"],
@@ -2071,8 +2067,6 @@ describe("QueryPanelController", () => {
     );
   });
 
-  // MongoDB, Elasticsearch and DynamoDB cancel through the query's signal;
-  // they have no cancelCurrentOperation. Stop aborts that signal.
   it("stops a query through its signal when the driver has no cancel hook", async () => {
     let received: AbortSignal | undefined;
     const driver = {

@@ -151,7 +151,6 @@ describe("ES-3: server-generated metadata numbers", () => {
     }>(
       '{"hits":{"hits":[{"_id":"a","_source":{"sort":1},"sort":[9223372036854775807,"x",1.5]}]},"aggregations":{"max_price":{"value":9.223372036854776E18},"sum":{"value":0.1},"top":{"hits":{"hits":[{"sort":[-9223372036854775808]}]}}}}',
     );
-    // search_after takes them back as the same numbers.
     expect(stringifyElasticsearchJson(parsed.hits.hits[0])).toBe(
       '{"_id":"a","_source":{"sort":1},"sort":[9223372036854775807,"x",1.5]}',
     );
@@ -315,7 +314,6 @@ describe("ES-4: search hits with fields and highlight", () => {
       const result = await f.driver.query(
         'POST /records/_search\n{"_source":false,"fields":["a","b.c"],"highlight":{"fields":{"title":{}}}}',
       );
-      // "_source": false: Elasticsearch sent none, and none is made up.
       expect(result.columns).toEqual(["_id", "fields", "highlight"]);
       expect(plainRows(result)).toEqual([
         {

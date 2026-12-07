@@ -602,7 +602,6 @@ export class TableMutationService {
       },
     );
     if (result.error) throw new Error(result.error);
-    // An unavailable mutation total is not a confirmed zero-row write.
     const affectedRows = result.affectedRowsUnknown
       ? undefined
       : (result.affectedRows ?? result.rowCount);

@@ -23,7 +23,6 @@ type OracleTemporalIdentityKind = NonNullable<
 >;
 
 function oracleTemporalIdentityFormat(kind: OracleTemporalIdentityKind) {
-  // The signed year and calendar must agree across pooled sessions.
   const fraction = kind === "date" ? "" : ".FF9";
   return `'SYYYY-MM-DD HH24:MI:SS${fraction}', 'NLS_DATE_LANGUAGE=American NLS_CALENDAR=Gregorian'`;
 }
@@ -41,8 +40,6 @@ export function oracleTemporalIdentityProjection(
       ? `SYS_EXTRACT_UTC(CAST(${name} AS TIMESTAMP(9) WITH TIME ZONE))`
       : name;
   const text = `TO_CHAR(${expression}, ${oracleTemporalIdentityFormat(kind)})`;
-  // If a zone conversion cannot round-trip to the stored key, do not
-  // publish an identity that might reconstruct to another row.
   return kind === "localTimeZone"
     ? `CASE WHEN ${name} = ${oracleLocalTimestampFromUtc(expression)} THEN ${text} END`
     : text;

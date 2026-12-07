@@ -594,7 +594,6 @@ describe("Explorer definition source binding", () => {
     drivers.mockReturnValue(driver as unknown as IDBDriver);
     try {
       await manager.saveConnection(profile);
-      // Open Routine's ordinary cold path should connect and then read.
       if (command === "showDDL") await manager.connectTo(id);
       const key = manager.getQueryTargetSessionKey(id);
       const pending = run(command);
@@ -1240,7 +1239,6 @@ describe("QueryPanel", () => {
       });
       await startedA.promise;
 
-      // A new document requests initial state from the same panel controller.
       await send("getConnections");
       await send("activeConnectionChanged", binding(targetB.id));
       const newRun = send("executeQuery", {
@@ -1250,8 +1248,6 @@ describe("QueryPanel", () => {
       });
       await startedB.promise;
 
-      // A stale Stop (or an unscoped one from an older client) must not
-      // warn about A or cancel B, even if both used the same operation ID.
       await send("cancelQuery", {
         connectionId: targetA.id,
         operationId: "qp_103:1",

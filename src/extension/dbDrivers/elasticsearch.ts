@@ -126,13 +126,10 @@ class SshTlsHttpConnection extends HttpConnection {
   }
 }
 
-// Failed items listed in a write report; the counts cover all of them.
 const ELASTICSEARCH_REPORTED_ITEM_ERRORS = 20;
 const ELASTICSEARCH_READ_ONLY_QUERY_REASON =
   '[RapiDB] Read-only Elasticsearch connections allow only GET requests, POST _search requests, and opening or closing a point in time (POST /<index>/_pit without a body, DELETE /_pit with a body of only its "id").';
 const MAX_ELASTICSEARCH_BROWSING_SNAPSHOTS = 8;
-// Points in time a read-only query opens: a context RapiDB owns, which only
-// it may close there, kept alive at most this long and this many at a time.
 const READ_ONLY_PIT_MAX_KEEP_ALIVE_MS = 10 * 60_000;
 const READ_ONLY_PIT_DEFAULT_KEEP_ALIVE = "1m";
 const MAX_READ_ONLY_PITS = 20;
@@ -146,8 +143,6 @@ const ELASTICSEARCH_TIME_UNIT_MS: Readonly<Record<string, number>> = {
   nanos: 1e-6,
 };
 
-// Milliseconds of an Elasticsearch time value such as "30s"; undefined for
-// any other text (including -1, which never expires).
 function elasticsearchDurationMs(value: string): number | undefined {
   const match = /^(\d+)(d|h|m|s|ms|micros|nanos)$/.exec(value);
   return match
@@ -159,10 +154,6 @@ function readOnlyRefusal(message: string): Error {
   return markQueryNotSent(markRequestRefusal(new Error(message))) as Error;
 }
 
-// A query parameter a read-only query does not send on a read, in any value:
-// refresh on a document GET (with realtime=false) refreshes the shards, which
-// makes writes searches did not see visible to them. The other reads take
-// none (Elasticsearch refuses it there); no read needs it.
 function readOnlyParameterRefusal(
   command: Pick<ElasticsearchRestCommand, "method" | "path" | "queryParams">,
 ): string | undefined {
@@ -171,35 +162,22 @@ function readOnlyParameterRefusal(
     : undefined;
 }
 
-// How long a disconnect waits for the closes of the points in time read-only
-// queries opened on the connection.
 const READ_ONLY_PIT_DISCONNECT_CLOSE_MS = 1000;
 
-// The ids a search answered for a point in time that stay recorded, besides
-// the one it was opened with: Elasticsearch needs only the latest.
 const READ_ONLY_PIT_ANSWERED_IDS = 3;
 
 type ReadOnlyPitLease = {
   openedId: string;
-  // The opened id and the latest ids searches answered, latest last.
   ids: Set<string>;
   expiresAt: number;
-  // Searches on it in flight: it is not forgotten for its expiry meanwhile,
-  // since one dispatched before the expiry may still renew it.
   pinned: number;
-  // Closed or forgotten: a search answering later does not record it again.
   forgotten: boolean;
 };
 type ReadOnlyPitRegistry = {
-  // Each lease under each of its ids.
   pits: Map<string, ReadOnlyPitLease>;
   opening: number;
 };
 
-// The points in time read-only queries opened, by connection: every driver of
-// the connection shares them, so that one a disconnect could not close still
-// counts, and can still be closed, after a reconnect (a new driver) until its
-// keep_alive has passed.
 const readOnlyPitRegistries = new Map<string, ReadOnlyPitRegistry>();
 
 function readOnlyPitRegistryFor(connectionId: string): ReadOnlyPitRegistry {
@@ -211,7 +189,6 @@ function readOnlyPitRegistryFor(connectionId: string): ReadOnlyPitRegistry {
   return registry;
 }
 
-// A connection's registry is dropped once nothing is recorded or opening.
 function releaseReadOnlyPitRegistry(connectionId: string): void {
   const registry = readOnlyPitRegistries.get(connectionId);
   if (registry && registry.pits.size === 0 && registry.opening === 0) {
@@ -219,10 +196,6 @@ function releaseReadOnlyPitRegistry(connectionId: string): void {
   }
 }
 
-// Forgets the expired points in time of every connection, not only the one
-// in use, so that a connection never used again (removed, or renamed) does
-// not keep its own forever; empty registries are dropped. A point in time a
-// search is in flight on is kept until the search answers.
 function sweepReadOnlyPitRegistries(): void {
   const now = Date.now();
   for (const [connectionId, registry] of readOnlyPitRegistries) {
@@ -248,8 +221,6 @@ export function readOnlyPitRegistryStateForTests(
     : undefined;
 }
 
-// A point in time that is gone already is HTTP 404 with the usual reply,
-// succeeded false: an answer, not an error.
 function closedPitReply(
   error: unknown,
 ): { succeeded?: unknown; num_freed?: unknown } | undefined {
@@ -275,14 +246,11 @@ interface ElasticsearchRestCommand {
   body?: unknown;
 }
 
-// The native type of the column of a hit's sort values.
 export const ELASTICSEARCH_SORT_VALUES_TYPE = "search_after";
 
 export const ELASTICSEARCH_SUPPORTED_REQUESTS =
   'Supported requests: PUT /<index> (create), DELETE /<index>, GET or PUT /<index>/_mapping or /_settings, GET or POST /<index>/_search or /_search, GET /<index>/_doc/<id>, PUT or POST /<index>/_doc/<id>, POST /<index>/_doc, POST /<index>/_update/<id>, DELETE /<index>/_doc/<id>, POST /_aliases, POST /<index>/_pit?keep_alive=<time> (open a point in time) and DELETE /_pit with {"id": "<pit id>"} (close it). Send several as a script, one request after another.';
 
-// The optimistic concurrency tokens of a hit or document GET, those that
-// Elasticsearch returned (if_seq_no and if_primary_term take the last two).
 type ElasticsearchVersionTokens = {
   _version?: unknown;
   _seq_no?: unknown;
@@ -299,8 +267,6 @@ function versionTokensOf(
   );
 }
 
-// The columns of a document GET other than source fields, found or not
-// (fields: the stored fields it asked for).
 const ELASTICSEARCH_GET_COLUMNS: ReadonlySet<string> = new Set([
   "_id",
   "_index",
@@ -372,13 +338,9 @@ type ElasticsearchBrowsingSnapshot = {
 };
 
 function isElasticsearchIndexUuid(value: unknown): value is string {
-  // Elasticsearch's generated base64url UUID. In particular, reject "_na_".
   return typeof value === "string" && /^[A-Za-z0-9_-]{22}$/.test(value);
 }
 
-// eq and in on _id are looked up with an ids query instead of reading the
-// whole index; the filters are still applied to the documents read. No
-// document has an empty _id, and the ids query refuses one.
 function elasticsearchIdsQuery(
   filters: readonly FilterExpression[],
 ): { ids: { values: string[] } } | undefined {
@@ -414,8 +376,6 @@ function hasCompleteStoredSource(
     return false;
   const { settings, mappings, defaults } = entry;
   if (defaults !== undefined && !isRecord(defaults)) return false;
-  // Get Index returns typeless mappings. Do not mistake a typed response for
-  // an unfiltered mapping.
   if (Object.hasOwn(mappings, "_doc")) return false;
   const source = Object.hasOwn(mappings, "_source") ? mappings._source : {};
   if (!isRecord(source)) return false;
@@ -438,9 +398,6 @@ function hasCompleteStoredSource(
   const setting = (name: string) =>
     Object.hasOwn(settings, name) ? settings[name] : defaults?.[name];
   const mode = setting("index.mapping.source.mode");
-  // Older servers configure source mode in the mapping, not in settings.
-  // Only trust the implicit default for a standard index. Settings values
-  // supplied by Elasticsearch may use uppercase enum names.
   return (
     (typeof mode === "string" && mode.toLowerCase() === "stored") ||
     (mode === undefined && setting("index.mode") === "standard")
@@ -451,7 +408,6 @@ export class ElasticsearchDriver implements IDBDriver {
   private client: Client | null = null;
   private connected = false;
   private readonly pitReaders = new Set<ElasticsearchPitSession>();
-  // Opens of read-only points in time in flight, settled once recorded.
   private readonly readOnlyPitOpens = new Set<Promise<void>>();
   private readonly browsingSnapshots = new WeakMap<
     AbortSignal,
@@ -470,13 +426,10 @@ export class ElasticsearchDriver implements IDBDriver {
     private readonly timeoutSettingsProvider: DriverTimeoutSettingsProvider = getDefaultDriverTimeoutSettings,
   ) {}
 
-  // Points in time read-only queries opened on this connection, under each
-  // id a search answered for them, until closed or expired.
   private get readOnlyPitRegistry(): ReadOnlyPitRegistry {
     return readOnlyPitRegistryFor(this.config.id);
   }
 
-  // Reading does not create the connection's registry; only an open does.
   private get readOnlyPits(): Map<string, ReadOnlyPitLease> {
     return readOnlyPitRegistries.get(this.config.id)?.pits ?? new Map();
   }
@@ -619,12 +572,6 @@ export class ElasticsearchDriver implements IDBDriver {
       );
   }
 
-  // Closes the points in time read-only queries opened on the connection,
-  // with the client they were opened with, before it closes. Those it cannot
-  // confirm closed stay recorded until their keep_alive passes: they still
-  // count, and a read-only query may still close them after a reconnect.
-  // Opens still in flight are waited for (for a bounded time) so that the
-  // points in time they answer are closed too.
   private async closeReadOnlyPits(client: Client): Promise<void> {
     if (this.readOnlyPitOpens.size > 0) {
       await drainElasticsearchCleanup(
@@ -643,7 +590,6 @@ export class ElasticsearchDriver implements IDBDriver {
     try {
       await Promise.allSettled(
         leases.map(async (lease) => {
-          // The latest id a search answered for it.
           const id = [...lease.ids].at(-1);
           if (id === undefined) return;
           try {
@@ -768,8 +714,6 @@ export class ElasticsearchDriver implements IDBDriver {
       return true;
     }
 
-    // Opening or closing a point in time allocates or frees a bounded
-    // search context, as a search does; Elasticsearch grants both with read.
     if (
       command.method === "POST" &&
       command.pathSegments.length === 2 &&
@@ -786,7 +730,6 @@ export class ElasticsearchDriver implements IDBDriver {
     );
   }
 
-  // The id of DELETE /_pit with a body of only a non-empty "id" string.
   private pitIdToClose(command: ElasticsearchRestCommand): string | undefined {
     const body = this.commandBodyAsObject(command.body);
     return command.method === "DELETE" &&
@@ -800,14 +743,11 @@ export class ElasticsearchDriver implements IDBDriver {
       : undefined;
   }
 
-  // A read-only query keeps a point in time alive for at most 10 minutes:
-  // refused before anything of the script is sent.
   private assertReadOnlyPitKeepAlive(command: ElasticsearchRestCommand): void {
     const kind = this.resolveRestCommandKind(command);
     const label = `${command.method} ${command.path}`;
     if (kind === "openPit") {
       const values = command.queryParams.getAll("keep_alive");
-      // None takes the default; more than one is not one time to check.
       if (values.length > 0)
         this.readOnlyKeepAliveMs(
           values.length === 1 ? values[0] : undefined,
@@ -834,8 +774,6 @@ export class ElasticsearchDriver implements IDBDriver {
     return ms;
   }
 
-  // A read-only query owns the point in time it opens: bounded in number
-  // and lifetime, and recorded for its close.
   private async openReadOnlyPit<T extends { id: string }>(
     command: ElasticsearchRestCommand,
     queryParams: Record<string, unknown>,
@@ -865,9 +803,6 @@ export class ElasticsearchDriver implements IDBDriver {
       } finally {
         registry.opening -= 1;
       }
-      // Recorded even when the connection closed meanwhile: it is open on
-      // the server, and the reconnected connection counts it and may close
-      // it.
       if (typeof response.id === "string") {
         registry.pits.set(response.id, {
           openedId: response.id,
@@ -901,9 +836,6 @@ export class ElasticsearchDriver implements IDBDriver {
     releaseReadOnlyPitRegistry(this.config.id);
   }
 
-  // Runs a search, keeping the point in time a read-only query opened that
-  // it names (still unexpired at dispatch) recorded while it is in flight:
-  // the search may renew it, and answer its new id, after the old expiry.
   private async searchOnReadOnlyPit<T extends { pit_id?: unknown }>(
     body: unknown,
     search: () => Promise<T>,
@@ -914,7 +846,6 @@ export class ElasticsearchDriver implements IDBDriver {
     if (pit) pit.pinned += 1;
     try {
       const response = await search();
-      // The point in time first: an incomplete search still answers it.
       if (pit) this.followReadOnlyPit(pit, body, response);
       return response;
     } finally {
@@ -923,15 +854,11 @@ export class ElasticsearchDriver implements IDBDriver {
     }
   }
 
-  // A search on a point in time a read-only query opened keeps it alive for
-  // its keep_alive, and may answer another id for it. Called with the reply
-  // of an incomplete search too: the ids it answers stay usable.
   private followReadOnlyPit(
     pit: ReadOnlyPitLease,
     body: unknown,
     response: { pit_id?: unknown },
   ) {
-    // Closed while the search was in flight: no longer RapiDB's.
     if (pit.forgotten || !isRecord(body) || !isRecord(body.pit)) return;
     const { keep_alive: keepAlive } = body.pit;
     const ms =
@@ -942,8 +869,6 @@ export class ElasticsearchDriver implements IDBDriver {
       pit.expiresAt = Math.max(pit.expiresAt, Date.now() + ms);
     const answered = response.pit_id;
     if (typeof answered !== "string" || answered.length === 0) return;
-    // The answered id becomes the latest; the oldest answered ids beyond
-    // the bound are forgotten (the opened id is kept).
     pit.ids.delete(answered);
     pit.ids.add(answered);
     this.readOnlyPits.set(answered, pit);
@@ -1186,7 +1111,6 @@ export class ElasticsearchDriver implements IDBDriver {
     try {
       commands = this.parseRestCommands(trimmed);
     } catch (error: unknown) {
-      // RapiDB's own words about the request text.
       throw markQueryNotSent(
         error instanceof Error ? markRequestRefusal(error) : error,
       );
@@ -1203,18 +1127,12 @@ export class ElasticsearchDriver implements IDBDriver {
     return this.executeRestCommands(commands, startedAt, options);
   }
 
-  /**
-   * The requests query() sends for this text, in order, parsed and checked
-   * as query() does. Throws what query() throws for a text it refuses.
-   */
   static describeQueryRequests(sql: string): {
     items: string[];
     mayChangeSchema: boolean;
     changesSearchContext: boolean;
-    /** Each request's parsed body, as the serializer is given it. */
     bodies: unknown[];
   } {
-    // Parsing uses no connection state.
     const parser = Object.create(
       ElasticsearchDriver.prototype,
     ) as ElasticsearchDriver;
@@ -1238,7 +1156,6 @@ export class ElasticsearchDriver implements IDBDriver {
     try {
       statements = this.splitRestStatements(input);
     } catch (error) {
-      // A _bulk body is NDJSON, which no statement form here can hold.
       const bulk = /^\s*(POST|PUT)\s+(\/[^\s?]*_bulk)(?=[\s?]|$)/im.exec(input);
       if (!bulk) throw error;
       throw new Error(
@@ -1293,7 +1210,6 @@ export class ElasticsearchDriver implements IDBDriver {
     let counted = false;
     let mutated = false;
     let definiteWrite = false;
-    // Acknowledged requests that may have changed nothing.
     let possibleWrite = false;
     let partialError: string | undefined;
     let serverReportedError = false;
@@ -1329,19 +1245,16 @@ export class ElasticsearchDriver implements IDBDriver {
             (!options?.retainScriptFailure &&
               !this.isReadOnlyRestCommand(command)))
         ) {
-          // Only reads ran before it.
           this.markRejectedAsWhole(command, error);
           throw error;
         }
         scriptError = error;
         if (!mutated && this.isReadOnlyRestCommand(command)) {
-          // A read failed after reads: their results are kept.
           const message =
             error instanceof Error ? error.message : String(error);
           serverReportedError = isServerReportedQueryError(error);
           failedStatement = index + 1;
           partialError = `Elasticsearch statement ${index + 1} of ${total} failed after ${index} of ${total} statement${total === 1 ? "" : "s"} returned results${index + 1 < total ? "; the remaining statements were not sent" : ""}. ${message}`;
-          // Only reads ran: nothing was written.
           reports.push({
             status: "failed",
             summary: "Earlier statements only read data; nothing was written.",
@@ -1454,23 +1367,17 @@ export class ElasticsearchDriver implements IDBDriver {
       ...(partialError !== undefined && serverReportedError
         ? { serverReportedError: true }
         : {}),
-      // Which statement failed is known for a rejected write, and for any
-      // read that failed after reads.
       ...(partialError !== undefined &&
       failedStatement !== undefined &&
       (serverReportedError || !mutated)
         ? { failedStatement: { number: failedStatement, of: total } }
         : {}),
-      // A request whose outcome is unknown may have changed rows: the total
-      // is not verified.
       ...(reports.some(({ status }) => status === "unknown")
         ? { affectedRowsUnknown: true }
         : {}),
       ...(reports.length > 0
         ? {
             writeReport: {
-              // A change an earlier reply confirmed stays applied whatever
-              // became of a later request.
               status: definiteWrite
                 ? ("partial" as const)
                 : reports.some(({ status }) => status === "unknown")
@@ -1510,11 +1417,6 @@ export class ElasticsearchDriver implements IDBDriver {
     );
   }
 
-  // What a write request that succeeded proves it changed. A document write
-  // says so in its result (noop and not_found count 0 rows), creating an index
-  // or deleting one named index always changes it. Mappings, settings and
-  // aliases are acknowledged also when the request re-applies what is already
-  // there, and a delete of a pattern or with ignore_unavailable may match none.
   private restWriteEvidence(
     command: ElasticsearchRestCommand,
     result: QueryResult,
@@ -1534,15 +1436,12 @@ export class ElasticsearchDriver implements IDBDriver {
     return "possible";
   }
 
-  // A rejected request that changes one document or creates one index, or
-  // only reads, changed nothing.
   private markRejectedAsWhole(
     command: ElasticsearchRestCommand,
     error: unknown,
   ): void {
     if (!isServerReportedQueryError(error)) return;
     const kind = this.resolveRestCommandKind(command);
-    // One target named, no list or pattern: the request is checked whole.
     const singleTarget = !/[,*]/.test(command.pathSegments[0] ?? "");
     if (
       [
@@ -1810,9 +1709,6 @@ export class ElasticsearchDriver implements IDBDriver {
   private validateRestCommand(command: ElasticsearchRestCommand): void {
     const kind = this.resolveRestCommandKind(command);
     const label = `${command.method} ${command.path}`;
-    // filter_path changes the reply's shape, which the results and write
-    // outcomes are read from. A scroll can be neither continued nor cleared
-    // here and would hold a search context open until it expires.
     const refused = [
       "filter_path",
       ...(kind === "search" ? ["scroll"] : []),
@@ -1826,15 +1722,12 @@ export class ElasticsearchDriver implements IDBDriver {
         }`,
       );
     }
-    // Another format (yaml, cbor, smile) is a reply RapiDB would misread:
-    // results and write outcomes are read from the JSON reply.
     const formats = command.queryParams.getAll("format");
     if (formats.some((format) => format.toLowerCase() !== "json")) {
       throw new Error(
         `${label}: RapiDB reads Elasticsearch replies as JSON only: send the request without the format parameter (or with format=json).`,
       );
     }
-    // The profile of a search is a reply section RapiDB does not return.
     if (
       kind === "search" &&
       isRecord(command.body) &&
@@ -1968,7 +1861,6 @@ export class ElasticsearchDriver implements IDBDriver {
             { index: firstSegment, querystring: queryParams } as never,
             ...transportArgs,
           );
-      // A search takes the id as pit.id, and answers the id to go on with.
       return {
         ...this.buildSingleRowQueryResult({ pit_id: response.id }, startedAt),
         responseMetadata: [{ pit_id: response.id }],
@@ -2054,9 +1946,6 @@ export class ElasticsearchDriver implements IDBDriver {
           ...transportArgs,
         );
       } catch (error) {
-        // A GET of a missing document is HTTP 404 with the usual reply,
-        // whose found is false: an answer, not an error. A missing index
-        // is an error document instead.
         const body =
           error instanceof errors.ResponseError
             ? (error.body as { found?: unknown; error?: unknown } | undefined)
@@ -2087,11 +1976,6 @@ export class ElasticsearchDriver implements IDBDriver {
           ? { fields: stringifyElasticsearchJson(fields) }
           : {}),
       };
-      // Source fields are columns of their own, unless one has the name of
-      // a column a GET answers, or is a number kept as its exact text (beyond
-      // 2^53, say), which a cell would show as a string, or is -0.0, which a
-      // cell would show as 0: then the source is one _source column of exact
-      // JSON, as in a search hit.
       const isRawJson = (JSON as { isRawJSON?: (value: unknown) => boolean })
         .isRawJSON;
       const row = !isRecord(source)
@@ -2152,7 +2036,6 @@ export class ElasticsearchDriver implements IDBDriver {
           id: thirdSegment,
         },
         startedAt,
-        // "noop": the update would not have changed the document.
         response.result === "noop" ? 0 : 1,
       );
     }
@@ -2169,9 +2052,6 @@ export class ElasticsearchDriver implements IDBDriver {
           ...transportArgs,
         );
       } catch (error) {
-        // Elasticsearch answers a delete of a missing document with HTTP 404
-        // and its usual reply, whose result is "not_found": it deleted
-        // nothing. A missing index is an error document instead.
         const body =
           error instanceof errors.ResponseError
             ? (error.body as { result?: unknown; error?: unknown } | undefined)
@@ -2246,8 +2126,6 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      // Aliases are not documents: no row count. Since 8.14 the reply can
-      // also list each action, with an error for those that failed.
       const reply = response as {
         acknowledged?: unknown;
         errors?: unknown;
@@ -2285,8 +2163,6 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         startedAt,
       );
-      // An action that did not fail proves no change: re-adding an alias
-      // that is already there is acknowledged too.
       return reply.errors === true || failed.length > 0
         ? {
             ...result,
@@ -2434,8 +2310,6 @@ export class ElasticsearchDriver implements IDBDriver {
     startedAt: number,
   ): QueryResult {
     const hits = response.hits.hits;
-    // Not tracked ("track_total_hits": false): absent, or -1 with
-    // rest_total_hits_as_int. Unknown, never a count.
     const reportedTotal = response.hits.total;
     const total =
       reportedTotal === undefined || reportedTotal === -1
@@ -2453,7 +2327,6 @@ export class ElasticsearchDriver implements IDBDriver {
         _id: row._id,
         ...(includeIndex ? { _index: hit._index } : {}),
         ...versionTokensOf(hit),
-        // "_source": false leaves it out of the reply.
         ...(hit._source !== undefined ? { _source: row._source } : {}),
         ...(hit._explanation !== undefined
           ? { _explanation: stringifyElasticsearchJson(hit._explanation) }
@@ -2464,15 +2337,12 @@ export class ElasticsearchDriver implements IDBDriver {
         ...(hit.highlight !== undefined
           ? { highlight: stringifyElasticsearchJson(hit.highlight) }
           : {}),
-        // The values search_after takes to continue after this hit.
         ...(hit.sort !== undefined
           ? { sort: stringifyElasticsearchJson(hit.sort) }
           : {}),
       };
     });
     const rowsResult = this.buildRowsQueryResult(rows, startedAt);
-    // Marks the sort column, whose JSON text MCP returns as the array that
-    // search_after takes back as it is.
     const hitsResult = rowsResult.columns.includes("sort")
       ? {
           ...rowsResult,
@@ -2493,9 +2363,7 @@ export class ElasticsearchDriver implements IDBDriver {
                 ? { value: total, relation: "eq" }
                 : total,
           },
-          // A PIT search continues with the id of its latest reply.
           ...(pitId ? { pit_id: pitId } : {}),
-          // terminate_after stopped it: hits and total are partial.
           ...(response.terminated_early === true
             ? { terminated_early: true }
             : {}),
@@ -2602,7 +2470,6 @@ export class ElasticsearchDriver implements IDBDriver {
     ]);
     const previous = this.browsingSnapshots.get(scope);
     if (previous) {
-      // Never silently switch PITs once the viewer may have seen its order.
       const reader = previous.reader;
       if (!reader || reader.signal.aborted || previous.key !== key) {
         reader?.expireBrowsingSnapshot();
@@ -2683,7 +2550,6 @@ export class ElasticsearchDriver implements IDBDriver {
         rows,
         rowUpdateBlockReasons: this.sourceUpdateBlockReasons(rows),
         totalCount,
-        // _shard_doc is a PIT tie-breaker, not a unique effective sort across reads.
         uniqueOrder: false,
         executionTimeMs: Math.round(performance.now() - startTime),
       };
@@ -2885,7 +2751,6 @@ export class ElasticsearchDriver implements IDBDriver {
             totalCount > fullIndexSafetyCap ||
             readCount > fullIndexSafetyCap
           ) {
-            // A filtered or sorted export reads the same way.
             throw markRequestRefusal(
               new Error(
                 "ids" in query
@@ -2987,8 +2852,6 @@ export class ElasticsearchDriver implements IDBDriver {
         client.openPointInTime({ index: table, keep_alive: "1m" }, options),
       (result) => reader.recordPitId(result.id),
     );
-    // PIT IDs are opaque. Confirm the named generations on both sides
-    // of PIT creation before issuing write identities for its hits.
     if (indexUuids.size) {
       try {
         const settings = await reader.request((options) =>
@@ -3006,7 +2869,6 @@ export class ElasticsearchDriver implements IDBDriver {
         }
       } catch {
         reader.check();
-        // Being unable to confirm metadata makes rows read-only, not unreadable.
         indexUuids.clear();
       }
     }
@@ -3018,7 +2880,6 @@ export class ElasticsearchDriver implements IDBDriver {
             { index: table, ...SOURCE_INDEX_SETTINGS },
             {
               signal,
-              // Optional edit metadata must leave time for the actual read.
               requestTimeout: Math.max(1, Math.floor(requestTimeout / 3)),
               maxRetries: 0,
             },
@@ -3031,7 +2892,6 @@ export class ElasticsearchDriver implements IDBDriver {
         }
       } catch {
         reader.check();
-        // Source metadata is required for editing, not for reading/deleting.
       }
     }
     return {
@@ -3046,7 +2906,6 @@ export class ElasticsearchDriver implements IDBDriver {
     _shards?: { failed?: number };
   }): void {
     if (response.timed_out || (response._shards?.failed ?? 0) > 0) {
-      // RapiDB's own words: an MCP client gets them as they are.
       throw markRequestRefusal(
         new Error(
           "Elasticsearch search returned incomplete results (server timeout or shard failure). Retry after resolving the cluster error.",
@@ -3231,7 +3090,6 @@ export class ElasticsearchDriver implements IDBDriver {
           updateRowOutcomes,
           rowIndex,
           affectedRows,
-          // A 4xx on the first attempt rejected this document's write.
           writeMayHaveApplied && !versionConflict && !serverRejected,
         );
       }
@@ -3274,8 +3132,6 @@ export class ElasticsearchDriver implements IDBDriver {
         context ? { signal: context.signal } : undefined,
       );
     } catch (error) {
-      // One document is indexed all or nothing: a 4xx on the request's first
-      // attempt (isServerReportedQueryError) wrote nothing.
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(
           error instanceof Error ? error.message : String(error),
@@ -3992,9 +3848,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     let settings: ElasticsearchIndexSettings;
     try {
       throwIfTransactionCancelled(context);
-      // Check the hit's concrete index, not the alias/data stream originally
-      // browsed. Never cache this check across writes. Elasticsearch's document
-      // APIs cannot condition writes on index UUID; this is not atomic.
       settings = await client.indices.getSettings(
         { index, name: "index.uuid", local: false },
         context ? { signal: context.signal } : undefined,
@@ -4034,9 +3887,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     let metadata: unknown;
     try {
       throwIfTransactionCancelled(context);
-      // Check mapping, effective settings and UUID together on the hit's
-      // concrete index immediately before dispatch, not on the browsed alias.
-      // Like the delete generation check, this cannot be atomic with the write.
       metadata = await client.indices.get(
         { index, ...SOURCE_INDEX_SETTINGS },
         context ? { signal: context.signal } : undefined,

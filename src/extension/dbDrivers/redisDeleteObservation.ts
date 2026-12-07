@@ -2,11 +2,6 @@ import { REDIS_READ_BUDGET } from "../../shared/safetyContracts";
 
 export const REDIS_DELETE_EVIDENCE_BYTES = 64 * 1024;
 
-// Redis 7/8 object.c uses the actual backing allocation (zmalloc_size), not
-// a sample estimate, for these compact encodings. They are uncompressed;
-// integer decoding and score formatting add only constant bytes per element.
-// Other encodings (including compressed quicklists) cannot use this proof.
-// Both the encoding check and the read must run in the same script.
 const helpers = `local key = KEYS[1]
 local limit = ${REDIS_DELETE_EVIDENCE_BYTES}
 local typeName = redis.call('TYPE', key).ok
@@ -46,9 +41,6 @@ local function hashEvidence(fields)
   return table.concat(parts)
 end`;
 
-// EVAL_RO starts in RESP2: all member/score strings remain raw bulk bytes,
-// and the hashes and WITHSCORES replies are flat arrays. DUMP is optional for
-// browsing, but if requested and permitted it uses the same bounded object.
 export const REDIS_OBSERVE_DELETE = `${helpers}
 if typeName ~= ARGV[1] then return false end
 if typeName == 'string' then

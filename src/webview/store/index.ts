@@ -27,15 +27,10 @@ export interface QueryResult extends QueryResultCounts {
   warnings?: string[];
   error?: string;
   cancelledRead?: true;
-  /** With `error`: the statement of the script that failed. */
   failedStatement?: { number: number; of: number };
-  /** With `error`: all statements ran, but the closing COMMIT failed. */
   closingCommitFailed?: true;
-  /** With `error`: all statements ran, but the closing savepoint release failed. */
   closingReleaseFailed?: true;
-  /** With `error`: what the script's earlier statements did, in RapiDB's words. */
   writeReport?: { status: "partial" | "failed" | "unknown"; summary: string };
-  /** With `error`: the database rolled back everything the script did. */
   batchRolledBack?: boolean;
 
   truncated?: boolean;
@@ -77,7 +72,6 @@ export type QueryErrorOutcome = Pick<
   | "batchRolledBack"
 >;
 
-/** The valid outcome fields of an untrusted query reply. */
 export function readQueryErrorOutcome(payload: unknown): QueryErrorOutcome {
   if (typeof payload !== "object" || payload === null) return {};
   const {

@@ -22,7 +22,6 @@ function fixture() {
   const mock = createElasticsearchPitMock(6);
   const ids = mock.documents.map((hit) => hit._id);
   const changeShardOrder = () => {
-    // Another PIT can see the same documents with different Lucene doc IDs.
     mock.documents.unshift(...mock.documents.splice(-2));
     mock.documents.forEach((hit, index) => {
       hit.sort = [index + 100];

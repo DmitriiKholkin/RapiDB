@@ -24,7 +24,6 @@ function failedScript(extra: Partial<QueryResult> = {}): QueryResult {
 
 describe("Query Editor script outcome after a failed statement", () => {
   it("says what earlier statements of the script did", () => {
-    // Store normalization must keep the driver's outcome fields.
     useQueryStore.getState().setResult(failedScript());
     render(
       <QueryModeTableGrid
@@ -249,7 +248,6 @@ describe("Query Editor script outcome after a failed statement", () => {
       />,
     );
     const hint = screen.getByText(/returned more data/).textContent ?? "";
-    // MongoDB, Redis and the SQL dialects limit rows differently.
     expect(hint).toContain("Add a row limit to your query");
     expect(hint).not.toMatch(/\bLIMIT\b|\bTOP\b|FETCH FIRST/);
   });

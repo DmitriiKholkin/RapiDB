@@ -287,8 +287,6 @@ describe("whole-line paste overlap regressions (installed Monaco runtime)", () =
 
   it("falls back without spreading when whole-line metadata accompanies multiple lines", () => {
     const text = "x\ny\n";
-    // Native PasteOperation accepts this metadata/payload combination as well:
-    // whole-line provenance suppresses spread before the multiline fallback.
     rememberClipboardData({
       text,
       isFromEmptySelection: true,
@@ -395,8 +393,6 @@ describe("whole-line paste overlap regressions (installed Monaco runtime)", () =
               expect(edits.every((edit) => edit.text === text)).toBe(true);
               assertNonOverlapping(edits);
               target.applyEdits(edits);
-              // All-empty batches retain whole-line semantics; every mixed
-              // batch uses Monaco's ordinary replacement commands as a unit.
               oracle.applyEdits(
                 nativeEdits(oracle, text, input, a === b && c === d),
               );

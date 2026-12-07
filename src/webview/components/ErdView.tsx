@@ -174,9 +174,6 @@ function persistedState(scopeKey: string): ErdViewState & LayoutOverrides {
     return empty;
   }
 
-  // Older panel snapshots stored automatic and user positions together.
-  // Keep them as separate compatibility anchors: even a point matching Dagre
-  // could be intentional, and a different point might be from an older graph.
   const { search, hideUnmatched, hideIsolated, viewport, nodePositions } =
     state;
   return {
@@ -371,8 +368,6 @@ function reflowAroundAnchors(
   }
   if (displaced.length === 0) return;
 
-  // Leave unaffected Dagre slots alone. For a blocked slot, scan down its
-  // column to the first free position, reserving that slot before the next one.
   occupied.sort((a, b) => a.y - b.y);
   for (const [id, { x, y: preferredY, height }] of displaced) {
     let y = preferredY;
@@ -1395,7 +1390,6 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
     const nodes = preparedFlowNodes.map((node) => ({
       ...node,
       dragging: draggingIds.has(node.id),
-      // A user move may have landed between the graph reply and this effect.
       position: Object.hasOwn(pinnedPositions, node.id)
         ? pinnedPositions[node.id]
         : node.position,
@@ -1448,8 +1442,6 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
       flowNodesRef.current = nodes;
       setFlowNodes(nodes);
 
-      // In this read-only, flat flow, position changes come from user movement.
-      // Measurement/selection changes and viewport changes must not pin cards.
       const moved = new Map<string, NodePosition>();
       let finishedMove = false;
       const { pinnedPositions, legacyPositions } = overridesRef.current;
@@ -1765,8 +1757,6 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
               onMove={handleMove}
               onMoveEnd={handleMoveEnd}
               defaultViewport={viewportRef.current}
-              // Only fit a fresh canvas. A reload or filter change should not
-              // move the user's camera while the scene is laid out again.
               fitView={!viewportRef.current}
               fitViewOptions={reactFlowFitViewOptions}
               minZoom={0.1}

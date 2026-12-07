@@ -16,8 +16,6 @@ vi.mock("../../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-// Final QA findings on SQLite (filters on NUMERIC columns holding text, a
-// CTE with a VALUES body, the stored-text note of neq), through MCP.
 describe("MCP final QA on SQLite", () => {
   let native: NativeSql;
   let stack: McpStack;

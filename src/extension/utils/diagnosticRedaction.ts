@@ -5,7 +5,6 @@ const SECRET_KEY =
   /^(?:password|passwd|pwd|passphrase|tlsCertificateKeyFilePassword|privateKey|keyPassphrase|tlsKeyPassphrase|sshPassword|sshPrivateKey|sshPassphrase|ssl[_-]?key|ssl[_-]?password|(?:x[_-]?)?api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|authorization|cookie|token|secret|client[_-]?secret|(?:aws)?AccessKeyId|(?:aws)?SecretAccessKey|(?:aws)?SessionToken|proxyPassword)$/i;
 const URI_SECRET_KEY =
   /^(?:auth|key|sig|proxyUsername|username|user|authMechanismProperties|aws[_-]?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key|session[_-]?token))$/i;
-// Redact signing metadata by name, but not unrelated occurrences of its values.
 const PUBLIC_SIGNING_METADATA =
   /^x-(?:amz|goog)-(?:algorithm|date|expires|signedheaders|content-sha256)$/i;
 const URI_KEY = /^(?:connectionUri|uri|endpoint|awsEndpoint)$/i;
@@ -183,8 +182,6 @@ function redactUriSpans(text: string): string {
     const hasLegacySecretKey = keys.some(
       (key) => SECRET_KEY.test(key) || URI_SECRET_KEY.test(key),
     );
-    // Signing values use URL encoding. Don't swallow prose or a second signed
-    // URL on the same line when no legacy query credentials need wider parsing.
     if (
       !quotedPassword &&
       !hasLegacySecretKey &&
@@ -271,7 +268,6 @@ export function redactDiagnosticValue(
       return UNINSPECTABLE;
     }
     try {
-      // Redacted errors keep the prototype but not internal slots, symbol or #private state: never call prototype methods that rely on them.
       const copy =
         item instanceof Error
           ? (Object.create(Object.getPrototypeOf(item)) as Error)

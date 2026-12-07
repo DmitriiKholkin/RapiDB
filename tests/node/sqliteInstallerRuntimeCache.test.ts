@@ -187,8 +187,6 @@ function legacyName(abi: number, suffix = "-pins-v5-0123456789abcdef") {
   return `electron-abi-${abi}-linux-x64${suffix}`;
 }
 
-// Install the current runtime through the real installer (with a mocked
-// registry), then age its use marker.
 async function installCurrent(root: string, idleDays = 90) {
   const pkg = pinFixturePackage();
   const urls = mockRegistry(() => ({ data: pkg.data }));
@@ -283,8 +281,6 @@ describe("SQLite obsolete runtime cleanup", () => {
     ]) {
       expect(existsSync(path)).toBe(true);
     }
-    // A runtime without a use marker is neither marked nor removed while its
-    // files are recent.
     expect(existsSync(join(unmarked, ".rapidb-last-used"))).toBe(false);
     expect(
       JSON.parse(readFileSync(join(`${locked}.lock`, "owner.json"), "utf8")),
@@ -451,7 +447,6 @@ describe("SQLite better-sqlite3 12.x (ABI-keyed) runtime migration", () => {
     expect(existsSync(join(untracked, ".rapidb-last-used"))).toBe(false);
     expect(existsSync(`${untracked}.lock`)).toBe(false);
 
-    // Everything is old except one nested file: still kept.
     ageTree(untracked, 31);
     const recent = new Date(Date.now() - 2 * DAY_MS);
     utimesSync(join(nested, "index.js"), recent, recent);
@@ -647,8 +642,6 @@ describe("SQLite runtime use recording", () => {
     setMarkerAge(f.currentRoot, 40);
     const allowInstall = vi.fn(() => false);
     reconfigure(f.root, allowInstall);
-    // Another window on a host that selects a different target sees this
-    // runtime as obsolete.
     const installerPath = "../../src/extension/utils/sqliteInstaller";
     const other = (await import(
       `${installerPath}?other-window`

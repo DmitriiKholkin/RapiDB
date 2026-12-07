@@ -6,7 +6,6 @@ function setDriverPoolQueryResult(
   driver: MSSQLDriver,
   recordset: unknown[],
 ): void {
-  // The table has no indexes or constraints; every other query gets the rows.
   const query = vi.fn(async (sql: string) => ({
     recordset:
       sql.includes("AS idx_name") || sql.includes("AS constraint_name")

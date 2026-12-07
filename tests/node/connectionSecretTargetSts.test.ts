@@ -44,7 +44,6 @@ describe("Secret binding of the DynamoDB STS endpoint", () => {
     expect(() =>
       assertConnectionSecretBinding(profile, document),
     ).not.toThrow();
-    // Changing (or adding) the STS endpoint does not inherit the secret.
     expect(() => assertConnectionSecretBinding(withSts, document)).toThrow(
       "do not match",
     );

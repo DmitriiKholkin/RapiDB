@@ -53,7 +53,6 @@ function mongo(
   return new MongoServerError({ errmsg, code, codeName });
 }
 
-// What the Elasticsearch client raises for a response with an error status.
 function elastic(statusCode: number, body: unknown): errors.ResponseError {
   return new errors.ResponseError({
     statusCode,
@@ -271,9 +270,6 @@ describe("describeDatabaseReportedError", () => {
     });
   });
 
-  // A connection that could not be opened, or was lost before the request
-  // was sent, is "not sent" too: its outcome is known, its text is not the
-  // request's (it names hosts and ports).
   it.each([
     [
       "a SQL Server connect timeout",
@@ -409,8 +405,6 @@ describe("describeDatabaseReportedError", () => {
       "a DynamoDB credential failure",
       dynamo("UnrecognizedClientException", "The security token is invalid"),
     ],
-    // Errors a server reports on a working session that are about the
-    // server, the session or other servers, not about the request.
     [
       "a mongos that cannot reach a shard",
       mongo(
@@ -539,8 +533,6 @@ describe("describeDatabaseReportedError", () => {
       "a PostgreSQL connection limit reported as an error",
       pg('too many connections for role "u"', "53300"),
     ],
-    // Carries no host, but class 57 is a cancel to the outcome classifier,
-    // so such an error is not taken as reported for the request at all.
     [
       "a PostgreSQL statement timeout",
       pg("canceling statement due to statement timeout", "57014"),
@@ -621,9 +613,6 @@ describe("describeDatabaseReportedError", () => {
     expect(describeDatabaseReportedError(error)).toBeUndefined();
   });
 
-  // RapiDB reads with BSON options that leave every value as the server
-  // sent it, so the error reply of a find or aggregate is not decoded
-  // either: its code is an Int32 object where the native client has a number.
   it("reads the code of a MongoDB error whose reply was left undecoded", () => {
     const undecoded = (code: unknown, codeName: string, errmsg: string) =>
       new MongoServerError({ errmsg, code, codeName });
@@ -646,7 +635,6 @@ describe("describeDatabaseReportedError", () => {
         ),
       )?.code,
     ).toBe("40324");
-    // The same classes stay out, however the code is carried.
     for (const error of [
       undecoded(
         new Int32(6),
@@ -663,7 +651,6 @@ describe("describeDatabaseReportedError", () => {
         "FailedToSatisfyReadPreference",
         "no host for set rs0",
       ),
-      // Not a code at all.
       undecoded({ value: 2 }, "BadValue", "looks like one"),
       undecoded("2", "BadValue", "a string"),
     ]) {

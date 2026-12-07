@@ -96,8 +96,6 @@ export function QueryEditorPanels({
       />
 
       <div style={{ flex: 1, overflow: "auto", minHeight: 0 }}>
-        {/* Reset the results fallback for a new operation without remounting
-            the editor or changing what the query controller is tracking. */}
         <ErrorBoundary
           key={`${status}:${result?.operationId ?? ""}`}
           context="Query results"

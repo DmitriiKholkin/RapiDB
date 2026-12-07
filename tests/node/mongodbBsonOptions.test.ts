@@ -77,7 +77,6 @@ function respond(command: Document): Document {
     const collection = command.find ?? command.aggregate;
     const lastStage = command.pipeline?.at(-1);
     if (lastStage?.$project?.t0) {
-      // A DBRef decodes as a DBRef on the client, but $type reports "object".
       return batch(collection, [{ _id: bsonDocument._id, t0: "object" }]);
     }
     if (collection === "empty") return batch(collection, []);

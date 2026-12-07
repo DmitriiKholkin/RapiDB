@@ -69,18 +69,10 @@ const SQLITE_RUNTIME_LAST_USED_FILE = ".rapidb-last-used";
 const SQLITE_RUNTIME_MANIFEST_FILE = "runtime.json";
 const SQLITE_RUNTIME_MANIFEST_SCHEMA = 3;
 const SQLITE_OBSOLETE_RUNTIME_MAX_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
-// Runtimes used this recently cannot be cleanup candidates, so their use can
-// be recorded without the runtime lock.
 const SQLITE_RUNTIME_RECENT_USE_MS = 7 * 24 * 60 * 60 * 1000;
 const SQLITE_RUNTIME_USE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const SQLITE_OBSOLETE_RUNTIME_MAX_REMOVALS = 3;
-// Bounds the mtime scan of a runtime written by a RapiDB version that did not
-// record use; larger trees are kept.
 const SQLITE_UNTRACKED_RUNTIME_MAX_ENTRIES = 10_000;
-// Errors that prove a runtime is incomplete or was tampered with. Any other
-// I/O error (EACCES, EPERM, EBUSY, EMFILE, EIO, ... — often an antivirus scan
-// or a sharing violation) is temporary: the runtime is neither used nor
-// replaced, and the connection fails with a retryable error.
 const SQLITE_RUNTIME_CORRUPTION_ERRORS = new Set([
   "ENOENT",
   "ENOTDIR",
@@ -88,8 +80,6 @@ const SQLITE_RUNTIME_CORRUPTION_ERRORS = new Set([
   "EISDIR",
 ]);
 const SQLITE_RUNTIME_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-// better-sqlite3 <= 12 runtimes were keyed by the host's Electron/Node ABI.
-// RapiDB never loads them again; they are removed once idle.
 const SQLITE_LEGACY_RUNTIME_NAME =
   "(?:electron|node)-abi-[0-9]+(?:-[a-z0-9]+){2,3}(?:-archive-v1|-pins-v[0-9]+-[0-9a-f]{16})?";
 const SQLITE_NAPI_RUNTIME_NAME =
@@ -118,7 +108,6 @@ export interface SQLiteInstalledRuntimeProbe {
 }
 
 export interface SQLiteInstallProgress {
-  // Aborted only by an explicit user cancellation of the installation.
   signal: AbortSignal;
   report(receivedBytes: number, totalBytes: number): void;
 }
@@ -127,7 +116,6 @@ interface SQLiteInstallerConfiguration {
   storageRoot: string;
   log?: (message: string) => void;
   allowInstall?: () => boolean | Promise<boolean>;
-  // False in an untrusted (Restricted Mode) workspace.
   isTrusted?: () => boolean;
   withInstallProgress?: <T>(
     task: (progress: SQLiteInstallProgress) => Promise<T>,
@@ -242,8 +230,6 @@ function assertHostNodeApi(plan: SQLitePackagePlan): void {
   }
 }
 
-// glibc prebuilds need a minimum glibc/libstdc++; refuse older hosts before
-// asking for consent or downloading anything.
 function assertHostLibraries(plan: SQLitePackagePlan): void {
   const error = sqliteHostLibraryRequirementError(
     currentHost(),
@@ -252,8 +238,6 @@ function assertHostLibraries(plan: SQLitePackagePlan): void {
   if (error) throw error;
 }
 
-// Throws for unsupported hosts; returns null only when the installer has not
-// been configured (development and tests without global storage).
 function currentLayout(): RuntimeLayout | null {
   if (!installerConfiguration) return null;
   const target = currentTarget();
@@ -311,8 +295,6 @@ function isRealDirectory(path: string): boolean {
 
 class RuntimeInvalid extends Error {}
 
-// A corrupted or incomplete runtime is reported as invalid; any other I/O
-// error is temporary and propagates as SQLiteRuntimeUnreadableError.
 function runtimeIoFailure(error: unknown, path: string): Error {
   const code = (error as NodeJS.ErrnoException)?.code;
   return code && SQLITE_RUNTIME_CORRUPTION_ERRORS.has(code)
@@ -328,8 +310,6 @@ function lstatRuntimePath(path: string): import("node:fs").Stats {
   }
 }
 
-// Every directory below the configured storage root must be a real directory;
-// the root itself is configured by VS Code and may be reached through links.
 function assertRealDirectoryChain(from: string, to: string): void {
   let directory = to;
   while (directory !== from) {
@@ -360,9 +340,6 @@ function readRuntimeFile(path: string): Buffer {
 
 type RuntimeEntryKind = "file" | "directory";
 
-// The complete set of entries a runtime may contain. Installation locks,
-// staging directories and tombstones are siblings of the runtime directory,
-// never inside it.
 function expectedRuntimeTree(
   layout: RuntimeLayout,
 ): Map<string, { kind: RuntimeEntryKind; required: boolean }> {
@@ -388,9 +365,6 @@ function expectedRuntimeTree(
   return expected;
 }
 
-// Names are compared exactly as readdir returns them, so a case variant
-// (lib/Util next to lib/util.js on a case-insensitive file system) or an
-// extensionless file that require() would resolve is never accepted.
 function assertExactRuntimeTree(
   layout: RuntimeLayout,
   runtimeRoot: string,
@@ -461,12 +435,6 @@ function assertRuntimeManifest(
   }
 }
 
-// A runtime is used only if its manifest matches, it contains exactly the
-// expected entries and every installed file, including the native binary,
-// still matches its reviewed SHA-256 pin. A corrupted or modified cache is
-// never loaded; it is reinstalled after consent instead. Returns false for an
-// invalid runtime and throws SQLiteRuntimeUnreadableError for a temporary I/O
-// error.
 function verifyRuntimeAt(
   layout: RuntimeLayout,
   runtimeRoot: string,
@@ -719,8 +687,6 @@ function removeAbandonedInstallDirectories(runtimeRoot: string): void {
       entry.startsWith(trashPrefix) &&
       SQLITE_RUNTIME_TRASH_PATTERN.test(entry)
     ) {
-      // Left behind when deleting a replaced runtime failed (for example a
-      // binary still loaded on Windows); this window holds the runtime lock.
       removeRuntimeTrash(path);
       continue;
     } else if (entry.startsWith(temporaryPrefix)) {
@@ -742,8 +708,6 @@ function removeAbandonedInstallDirectories(runtimeRoot: string): void {
   }
 }
 
-// Removes a runtime that was already renamed to an installer-owned trash name.
-// A symlink is unlinked, never followed; rmSync does not follow links inside.
 function removeRuntimeTrash(path: string): boolean {
   try {
     if (lstatSync(path).isSymbolicLink()) unlinkSync(path);
@@ -758,10 +722,6 @@ function removeRuntimeTrash(path: string): boolean {
   }
 }
 
-// Moves a runtime that failed verification out of the way with one atomic
-// rename under the runtime lock, then deletes it best effort. If it cannot be
-// moved (on Windows, typically because another window still has its binary
-// loaded) nothing is deleted.
 function moveInvalidRuntimeAside(runtimeRoot: string): void {
   const trash = `${runtimeRoot}.obsolete-${process.pid}-${randomUUID()}`;
   try {
@@ -854,8 +814,6 @@ async function isRuntimeUnlocked(runtimeRoot: string): Promise<boolean> {
   return true;
 }
 
-// Newest mtime anywhere in a runtime tree (symlinks are not followed), or
-// null if the tree cannot be read completely or is unexpectedly large.
 function newestTreeModification(root: string): number | null {
   let newest = Number.NEGATIVE_INFINITY;
   let entries = 0;
@@ -880,9 +838,6 @@ function newestTreeModification(root: string): number | null {
   return visit(root) ? newest : null;
 }
 
-// RapiDB versions that did not record use leave no marker. Such a runtime may
-// still be loaded by an old RapiDB in another window, so it is removed only
-// once nothing in it has changed for the idle period; no marker is created.
 function isIdle(runtimeRoot: string, lastUsedAt: number | null): boolean {
   if (lastUsedAt !== null) return isIdleSince(lastUsedAt);
   const modified = newestTreeModification(runtimeRoot);
@@ -908,8 +863,6 @@ async function removeObsoleteRuntime(runtimeRoot: string): Promise<boolean> {
     }
     untracked = lastUsedAt === null;
     renameSync(runtimeRoot, trash);
-    // Readers record stale use under this lock; this still catches lock-free
-    // use if clocks diverged by more than the recent-use margin.
     if (runtimeLastUsedAt(trash) !== lastUsedAt) {
       if (!existsSync(runtimeRoot)) {
         renameSync(trash, runtimeRoot);
@@ -931,15 +884,6 @@ async function removeObsoleteRuntime(runtimeRoot: string): Promise<boolean> {
   return true;
 }
 
-// Removes idle runtimes of other versions, targets or pin policies, including
-// ABI-keyed better-sqlite3 <= 12 runtimes. Only real directories with an
-// installer-created name inside the cache are touched, symlinks are never
-// followed, and a runtime is removed only under its own installation lock
-// once it has not been used for 30 days. Runtimes without a use marker
-// (written by RapiDB versions that did not record use) are removed only once
-// nothing in them has been modified for 30 days. Removal is an atomic rename
-// to an installer-owned trash name followed by a best-effort delete; leftover
-// trash is retried on later runs.
 export async function removeObsoleteSQLiteRuntimes(): Promise<string[]> {
   const removed: string[] = [];
   try {
@@ -1038,8 +982,6 @@ function removeEmptyVersionDirectory(versionRoot: string): void {
       isOlderThanIdleLimit(versionRoot) &&
       readdirSync(versionRoot).length === 0
     ) {
-      // rmdir never removes a non-empty directory, so a concurrent install
-      // into this version cannot lose files.
       rmdirSync(versionRoot);
     }
   } catch {}
@@ -1181,8 +1123,6 @@ interface DownloadLimits {
   signal?: AbortSignal;
 }
 
-// Every hop, including redirects, must be plain HTTPS to an allowed host on
-// the default port, without credentials.
 function isAllowedDownloadUrl(
   target: string,
   allowedHosts: readonly string[],
@@ -1441,14 +1381,10 @@ export function downloadToFile(
   });
 }
 
-// Decimal megabytes (10^6 bytes), as in the documentation.
 export function formatSQLiteDownloadSize(bytes: number): string {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-// Download the integrity-pinned npm tarball. Only HTTPS to the npm registry is
-// allowed, including for every redirect hop; the size must match the pin
-// exactly and the SHA-512 is checked before the archive is opened.
 export async function downloadPinnedSQLiteTarball(
   pin: SQLiteTarballPin,
   destination: string,
@@ -1560,7 +1496,6 @@ async function installManagedRuntime(
       }
 
       removeAbandonedInstallDirectories(runtimeRoot);
-      // An existing runtime here failed verification; never load or reuse it.
       moveInvalidRuntimeAside(runtimeRoot);
       const tempRoot = `${runtimeRoot}.tmp-${process.pid}-${Date.now()}`;
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1657,11 +1592,6 @@ export function probeInstalledBetterSqlite3Runtime(): SQLiteInstalledRuntimeProb
   };
 }
 
-/**
- * Whether opening a SQLite database now would ask the user to download the
- * runtime. Checks without installing, locking or prompting; a host that
- * cannot run the runtime at all fails on connect instead of asking.
- */
 export function sqliteRuntimeInstallNeedsConsent(): boolean {
   const layout = tryCurrentLayout();
   return layout !== null && !installedRuntimeValid(layout);

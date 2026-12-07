@@ -37,8 +37,6 @@ type MonacoHostGlobal = typeof globalThis & {
   };
 };
 
-// Monaco 0.53 preserves these runtime fields, omitted from monaco.d.ts.
-// Tracking prevents operation reduction from dropping per-selection identifiers.
 interface TrackedPasteOperation
   extends monaco.editor.IIdentifiedSingleEditOperation {
   identifier: { major: number; minor: number };
@@ -214,8 +212,6 @@ export function formatSQLOrError(
   if (!sql.trim()) {
     return { result: sql };
   }
-  // sql-formatter can replace a required newline between PostgreSQL string
-  // pieces with a space. Keep the original query rather than rewriting it.
   if (dialect === "postgresql" && hasPostgresStringContinuation(sql)) {
     return { result: sql };
   }
@@ -634,8 +630,6 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           }),
         );
         editor.executeEdits("paste", operations, (inverseEdits) => {
-          // Touching inverses use document order, not input order. Auto-trim
-          // edits may also be added, without an identifier. Match by identity.
           const insertedRanges = new Map<number, monaco.Range>();
           for (const edit of inverseEdits as IdentifiedInverseEdit[]) {
             if (edit.identifier?.minor === 0) {

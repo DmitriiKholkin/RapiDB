@@ -24,19 +24,13 @@ const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 128 * 1024 * 1024;
 const INSTALLABLE_FILE =
   /^(?:package\.json|LICENSE|lib\/(?:[a-z0-9-]+\/)?[a-z0-9-]+\.js)$/;
-// Package files that are reviewed as unused at runtime and never installed.
-// Every other file must be pinned (INSTALLABLE_FILE or a prebuild) or the
-// refresh fails for review.
 const IGNORED_PACKAGE_FILE = /^(?:README\.md|binding\.gyp|deps\/.+|src\/.+)$/;
 const PREBUILD_FILE = /^prebuilds\/[^/]+\.node$/;
-// Non-literal require() calls reviewed in better-sqlite3's lib/binding.js;
-// they load only the nativeBinding path RapiDB passes or node-gyp outputs.
 const REVIEWED_DYNAMIC_REQUIRES = new Map([
   ["lib/binding.js", new Set(["filename", "getPrebuildPath() || filename"])],
 ]);
 const GLIBC_TARGETS = new Set(["linux-x64", "linux-arm64"]);
 const MUSL_TARGETS = new Set(["linuxmusl-x64", "linuxmusl-arm64"]);
-// Shared libraries a Linux prebuild may depend on; anything else is reviewed.
 const GLIBC_ALLOWED_LIBRARIES = new Set([
   "libc.so.6",
   "libm.so.6",
@@ -126,7 +120,6 @@ async function readTarball(bytes) {
   return files;
 }
 
-// Fails on any package file that is neither pinned nor explicitly ignored.
 export function classifySQLitePackageFiles(paths) {
   const pinned = [];
   const prebuilds = [];
@@ -153,9 +146,6 @@ function requireArgument(source, open) {
   return null;
 }
 
-// Every require() in the installed JavaScript must load a Node.js builtin or
-// a relative path that resolves to a pinned file (or a pinned prebuild). Any
-// other require, or an unreviewed dynamic one, fails the refresh.
 export function auditSQLiteRequires(files, pinnedPaths, prebuildPaths = []) {
   const known = new Set([...pinnedPaths, ...prebuildPaths]);
   const builtins = new Set(builtinModules);
@@ -205,8 +195,6 @@ export function auditSQLiteRequires(files, pinnedPaths, prebuildPaths = []) {
     );
 }
 
-// Reads the glibc/libstdc++ symbol versions a Linux prebuild needs from its
-// ELF .gnu.version_r section and checks its library dependencies.
 export function linuxPrebuildRequirements(target, bytes) {
   const elf = readElfRequirements(bytes);
   const arch = target.split("-").pop();

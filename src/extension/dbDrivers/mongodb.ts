@@ -187,16 +187,14 @@ const MONGO_ROW_MUTATION_ROUTER =
   "MongoDB Table Viewer cannot edit or delete rows through a router, load-balanced endpoint, or direct shard/config server. It does not support shard-key routing, and _id alone may not identify the selected document. Use the Query Editor with the full document key (including the shard key) on a sharded collection.";
 const MONGO_ROW_MUTATION_UNVERIFIED =
   "MongoDB Table Viewer cannot edit or delete rows because it could not verify a standalone or non-sharded replica set. Check the connection topology and permissions (older replica sets require collStats), or use the Query Editor with an explicit, unique document key.";
-const MONGO_MIN_SUPPORTED_WIRE_VERSION = 8; // MongoDB 4.2 (Node driver 7.2)
+const MONGO_MIN_SUPPORTED_WIRE_VERSION = 8;
 
-// MongoDB permits collection-scoped discovery only when both flags are set.
 const MONGO_AUTHORIZED_COLLECTION_NAMES = {
   authorizedCollections: true,
   nameOnly: true,
 } as const;
 
 function toMongoTableTotalCount(value: unknown): number {
-  // countDocuments is typed as number, but inherits the URI's BSON options.
   let count = value;
   if (value instanceof Int32 || value instanceof Double) {
     count = value.valueOf();
@@ -308,7 +306,6 @@ const MONGOSH_ISODATE_RE =
 const MONGOSH_ISODATE_MIN_MS = -62167219200000;
 const MONGOSH_ISODATE_MAX_MS = 253402300799999;
 
-// listIndexes fields getIndexes reports by name; the rest are options.
 const MONGO_DESCRIBED_INDEX_FIELDS = new Set([
   "v",
   "key",
@@ -330,11 +327,6 @@ const MONGODB_MUTATION_ARGUMENT_COUNTS = new Map([
   ["deleteOne", 1],
   ["deleteMany", 1],
 ]);
-// Fields MongoDB's driver sets on the commands it sends: $db from the
-// database a command runs on, lsid from its session (with txnNumber,
-// autocommit and startTransaction in a transaction), $clusterTime and
-// $readPreference. Written in a command, each is replaced or sent beside the
-// driver's own session, so the review would not show what runs.
 const MONGO_DRIVER_COMMAND_FIELDS = [
   "$db",
   "lsid",
@@ -344,10 +336,6 @@ const MONGO_DRIVER_COMMAND_FIELDS = [
   "$clusterTime",
   "$readPreference",
 ];
-// The index options MongoDB's driver (7.x) sends in createIndex as written,
-// in the index or (commitQuorum) in the command. It leaves out any other
-// option and a commitQuorum of null, sends version as v, and names an index
-// whose name is null. A null value of the other options is sent as null.
 const MONGO_CREATE_INDEX_OPTIONS = new Set([
   "background",
   "unique",
@@ -919,8 +907,6 @@ function reviveMongoshInteger(
     : Long.fromString(integer.toString());
 }
 
-// Values the parser made from the clock or a fresh ObjectId. The driver
-// parses the text again when it runs it, so these differ from the run's.
 const mongoshExecutionTimeValues = new WeakSet<object>();
 
 function executionTimeValue<T extends object>(value: T, generated: boolean): T {
@@ -928,11 +914,6 @@ function executionTimeValue<T extends object>(value: T, generated: boolean): T {
   return value;
 }
 
-/**
- * Whether a value of parseMongoQueryOperations is the current time
- * ("date") or a new ObjectId ("objectId") taken when it was parsed: running
- * the text takes its own.
- */
 export function mongoshExecutionTimeKind(
   value: unknown,
 ): "date" | "objectId" | undefined {
@@ -1162,8 +1143,6 @@ function reviveMongoshValue(value: unknown): unknown {
         return new Timestamp({ t, i });
       }
       case "Code":
-        // BSON sends any scope as a document, and none for a falsy one: only
-        // a plain document is sent as written.
         if (args[1] == null) return new Code(String(args[0]));
         if (
           typeof args[1] !== "object" ||
@@ -1249,10 +1228,6 @@ function parseMongoshOperations(queryText: string): MongoshOperation[] {
   return operations;
 }
 
-/**
- * The operations query() runs for this text, in order, parsed and checked as
- * query() does. Throws what query() throws for a text it refuses.
- */
 export function parseMongoQueryOperations(
   queryText: string,
 ): MongoshOperation[] {
@@ -1282,10 +1257,6 @@ const MONGOSH_SUPPORTED_OPERATIONS = new Set([
   "drop",
 ]);
 
-// The BSON serializer writes undefined as null, or leaves the field out
-// under the connection's ignoreUndefined option: a filter field that is
-// undefined may match null or vanish, widening the filter to every
-// document. No statement holds it, so what is shown or reviewed is what runs.
 function findMongoshUndefined(
   value: unknown,
   path: string,
@@ -1327,8 +1298,6 @@ function assertNoMongoshUndefined({
   args,
   chainOps,
 }: MongoshOperation): void {
-  // An argument that is undefined is one left out: only a value inside a
-  // document, array or scope goes through BSON.
   const inside = (values: readonly unknown[], name: string) =>
     values
       .map((value, index) =>
@@ -1343,7 +1312,6 @@ function assertNoMongoshUndefined({
       .map((chain) => inside(chain.args, `${chain.op}()`))
       .find((path) => path !== undefined);
   if (found === undefined) return;
-  // Only the request's own names: MCP shows the message as it is.
   throw markRequestRefusal(
     new Error(
       `MongoDB ${op} has the value undefined at ${found}. Depending on the connection's ignoreUndefined option MongoDB's driver sends it as null or leaves the field out, which can widen a filter to every document. Write null to match or store null, or {$exists: false} for a field that is missing. No operations were submitted.`,
@@ -1582,11 +1550,6 @@ function assertNoMongoDriverCommandFields(
   );
 }
 
-// createCollection and createView run one create command, with the options
-// as written (see the createCollection handler). Its name is the first
-// argument: an option named create would replace it. MongoDB's driver and
-// mongosh create a collection with encryptedFields together with two more
-// collections and an index, which the review would not show.
 function assertMongoCreateOptions(
   op: string,
   options: Record<string, unknown> | undefined,
@@ -1714,33 +1677,14 @@ const MONGODB_READ_ONLY_CHAIN_OPS = new Set([
   "close",
 ]);
 
-// Operations on one document, index or collection, which the server
-// applies whole or not at all.
-// Errors MongoDB raises while it parses a request or resolves its names and
-// options, before it runs it.
 const MONGO_PARSE_REFUSAL_CODES = new Set([
-  9, // FailedToParse
-  13, // Unauthorized
-  26, // NamespaceNotFound
-  27, // IndexNotFound
-  40, // ConflictingUpdateOperators
-  59, // CommandNotFound
-  72, // InvalidOptions
-  73, // InvalidNamespace
-  115, // CommandNotSupported
-  166, // CommandNotSupportedOnView
-  168, // InvalidPipelineOperator
+  9, 13, 26, 27, 40, 59, 72, 73, 115, 166, 168,
 ]);
-// The server's parser of command fields (IDL) refuses a field or value it
-// does not take with these texts before anything runs, for example an
-// invalid $merge option.
 function isMongoRequestParseError(error: MongoServerError): boolean {
   return /^(?:BSON field '|Enumeration value '|Unrecognized pipeline stage name: ')/.test(
     error.message,
   );
 }
-// Operations that can write documents one by one before an error about one
-// of them: only parse refusals prove they wrote nothing.
 const MONGO_MULTI_DOCUMENT_OPERATIONS = new Set([
   "adminCommand",
   "aggregate",
@@ -1750,24 +1694,8 @@ const MONGO_MULTI_DOCUMENT_OPERATIONS = new Set([
   "insertMany",
   "updateMany",
 ]);
-// Errors MongoDB raises while it checks a request, before it runs it.
 const MONGO_REFUSED_BEFORE_RUNNING_CODES = new Set([
-  2, // BadValue
-  9, // FailedToParse
-  13, // Unauthorized
-  14, // TypeMismatch
-  26, // NamespaceNotFound
-  27, // IndexNotFound
-  40, // ConflictingUpdateOperators
-  59, // CommandNotFound
-  72, // InvalidOptions
-  73, // InvalidNamespace
-  85, // IndexOptionsConflict
-  86, // IndexKeySpecsConflict
-  115, // CommandNotSupported
-  166, // CommandNotSupportedOnView
-  168, // InvalidPipelineOperator
-  197, // InvalidIndexSpecificationOption
+  2, 9, 13, 14, 26, 27, 40, 59, 72, 73, 85, 86, 115, 166, 168, 197,
 ]);
 const MONGO_SINGLE_TARGET_OPERATIONS = new Set([
   "insertOne",
@@ -1778,7 +1706,6 @@ const MONGO_SINGLE_TARGET_OPERATIONS = new Set([
   "createView",
   "drop",
 ]);
-// Raw commands that change at most one document, as a whole.
 const MONGO_SINGLE_DOCUMENT_COMMANDS = new Set([
   "findAndModify",
   "findandmodify",
@@ -1795,10 +1722,6 @@ function isMongoSingleTargetOperation(operation: MongoshOperation): boolean {
   );
 }
 
-// An aggregate whose only write is the $out ending its pipeline. MongoDB
-// writes $out to a temporary collection and renames it over the target at
-// the end, so an error of the aggregate leaves the target as it was (and
-// drops the temporary collection).
 function isMongoOutOnlyAggregate(operation: MongoshOperation): boolean {
   const command = operation.args[0];
   const pipeline =
@@ -1822,11 +1745,6 @@ function isMongoOutOnlyAggregate(operation: MongoshOperation): boolean {
   );
 }
 
-/**
- * Marks a server error of an operation as one of which nothing took effect,
- * where MongoDB's rules prove it: the operation changes one document, index
- * or collection as a whole, or the server refused it before running it.
- */
 function markMongoNoEffect(error: unknown, operation: MongoshOperation): void {
   if (!isServerReportedQueryError(error)) return;
   if (
@@ -1850,7 +1768,6 @@ function markMongoNoEffect(error: unknown, operation: MongoshOperation): void {
     );
   } else if (
     error instanceof MongoServerError &&
-    // Reported after the rename, which may have happened.
     !(error instanceof MongoWriteConcernError) &&
     findServerReportedQueryError(error) === error &&
     isMongoOutOnlyAggregate(operation)
@@ -1862,12 +1779,6 @@ function markMongoNoEffect(error: unknown, operation: MongoshOperation): void {
   }
 }
 
-/**
- * The result of a write the server stopped with an error that does not prove
- * nothing took effect: $merge, insertMany or a raw command can write
- * documents one by one before it, and stay written (MongoDB documents this
- * for $merge at a validation error). No count says how many.
- */
 function mongoUnknownAfterServerError(
   error: unknown,
   operation: MongoshOperation,
@@ -1920,9 +1831,6 @@ function isReadOnlyMongoOperation(operation: MongoshOperation): boolean {
   }
 }
 
-// Commands that only read, taken by name (the first field, as the server
-// takes it). aggregate passes the same stage check as the helper. hello is
-// left out: its reply names the replica set's hosts.
 const MONGO_READ_ONLY_COMMANDS = new Set([
   "ping",
   "buildInfo",
@@ -1936,7 +1844,6 @@ const MONGO_READ_ONLY_COMMANDS = new Set([
   "collStats",
   "dbStats",
 ]);
-// The read commands whose reply opens a cursor (an explain answers without).
 const MONGO_CURSOR_COMMANDS = new Set([
   "find",
   "aggregate",
@@ -1944,9 +1851,6 @@ const MONGO_CURSOR_COMMANDS = new Set([
   "listIndexes",
 ]);
 
-// Whether the server takes an explain field as asking for an explain, as
-// it reads a flag: false, null and a zero number ask for the normal command,
-// which opens a cursor. Any other value is taken to ask for one.
 function mongoExplainRequested(value: unknown): boolean {
   if (value === undefined || value === null || typeof value === "boolean")
     return value === true;
@@ -1966,20 +1870,14 @@ function opensMongoCursor(command: Document): boolean {
   );
 }
 
-// How long a read command's cursor cleanup may take.
 const MONGO_CURSOR_CLEANUP_TIMEOUT_MS = 1_000;
 
-// SDK 7.2 cursor members (marked internal) that read the command's own reply
-// without iterating: its initialization, the reply it keeps, and the options
-// its initializing command is sent with (runCursorCommand takes no signal;
-// the killCursors of its cleanup does not use these options).
 interface MongoCursorInternals {
   cursorInit(): Promise<void>;
   documents: { toObject(options: Document): Document } | null;
   cursorOptions: { signal?: AbortSignal };
 }
 
-// Fields that would make a read part of a session's transaction.
 const MONGO_TRANSACTION_COMMAND_FIELDS = [
   "lsid",
   "txnNumber",
@@ -2103,8 +2001,6 @@ function withMongoFilterRefusal<T>(
   }
 }
 
-// The table page samples again; it compares a filter value as the metadata
-// the filter was validated against says, or refuses.
 function isMongoDisplayTextColumn(column: ColumnTypeMeta): boolean {
   return (
     column.category === "text" &&
@@ -2424,8 +2320,6 @@ function parseMongoTableDbRef(value: string): DBRef | null {
       "Enter a MongoDB DBRef with $ref, $id, optional $db, and any custom fields as Extended JSON.",
     );
   }
-  // The SDK's DBRef types declare ObjectId, but the wire decoder accepts
-  // other BSON IDs. The table-only string marker disambiguates legacy text.
   if (typeof $id === "object" && Object.hasOwn($id, "$string")) {
     const { $string } = $id as { $string?: unknown };
     if (Object.keys($id).length !== 1 || typeof $string !== "string") {
@@ -2455,8 +2349,6 @@ function formatMongoTableDbRef(value: DBRef): string | null {
     }
     const text = BSON.EJSON.stringify(document, { relaxed: false });
     const restored = parseMongoTableDbRef(text);
-    // Extended JSON has reserved shapes. Do not make a DBRef editable if
-    // parsing would reinterpret a literal document or lose a BSON value.
     if (
       restored &&
       Buffer.from(BSON.serialize({ value })).equals(
@@ -2465,9 +2357,7 @@ function formatMongoTableDbRef(value: DBRef): string | null {
     ) {
       return text;
     }
-  } catch {
-    // Keep the original display for references the table editor cannot round-trip.
-  }
+  } catch {}
   return null;
 }
 
@@ -2756,7 +2646,6 @@ function serializeMongoJsonExportRow(
     .join(",")}}`;
 }
 
-// Per-item errors listed in a write report; the counts cover all of them.
 const MONGO_REPORTED_WRITE_ERRORS = 20;
 
 function mongoReplyInteger(value: unknown): number | undefined {
@@ -2771,8 +2660,6 @@ function mongoReplyInteger(value: unknown): number | undefined {
     : undefined;
 }
 
-// The write errors of a reply as MongoDB reports each one: its position in
-// the request, its code and its message.
 function mongoWriteItemErrors(
   errors: readonly unknown[],
 ): QueryWriteItemError[] {
@@ -2791,10 +2678,6 @@ function mongoWriteItemErrors(
   });
 }
 
-// What a write that reported errors did, by the counts of what it changed
-// (not of what it matched): some took effect when one of them is above 0,
-// nothing when the reply gave every one of them and each is 0. Otherwise
-// it is not known.
 function mongoWriteEffect(
   changes: readonly (number | undefined)[],
 ): "failed" | "partial" | "unknown" {
@@ -2834,15 +2717,12 @@ function mongoWriteReport(
   };
 }
 
-// The write report of a raw command's reply that has write errors.
 function mongoCommandWriteReport(
   commandName: string | undefined,
   reply: Document,
   errorCount: number,
 ): QueryWriteReport {
   const writeErrors = Array.isArray(reply.writeErrors) ? reply.writeErrors : [];
-  // The bulkWrite command (MongoDB 8) counts each kind of change on its own;
-  // nMatched counts documents matched, changed or not.
   if (reply.nErrors !== undefined) {
     const counts = Object.fromEntries(
       ["nInserted", "nMatched", "nModified", "nUpserted", "nDeleted"].map(
@@ -2861,10 +2741,6 @@ function mongoCommandWriteReport(
   const upserted = Array.isArray(reply.upserted)
     ? reply.upserted.length
     : undefined;
-  // n counts what an insert or a delete wrote. For an update (or a command
-  // not known here) it counts the documents matched, changed or not: what
-  // took effect is what nModified and upserted count, and without
-  // nModified only an upsert proves a change.
   return mongoWriteReport(
     writeErrors,
     errorCount,
@@ -2879,9 +2755,6 @@ function mongoCommandWriteReport(
   );
 }
 
-// The documents a raw insert, update or delete command wrote, as its reply
-// counts them: for update, the modified and the upserted ones, as the
-// collection helpers count modifiedCount.
 function mongoRawWriteCount(
   commandName: string | undefined,
   reply: Document,
@@ -2894,9 +2767,6 @@ function mongoRawWriteCount(
   return modified === undefined ? undefined : modified + upserted;
 }
 
-// What a completed raw command's reply proves it changed where no count of
-// written documents says it. Kept apart from the result's fields: a script
-// adds up only what the replies prove.
 type MongoWriteEffect = "changed" | "unchanged";
 const mongoReplyWriteEffects = new WeakMap<QueryResult, MongoWriteEffect>();
 
@@ -2905,8 +2775,6 @@ function mongoCommandWriteEffect(
   reply: Document,
 ): MongoWriteEffect | undefined {
   switch (commandName) {
-    // Since MongoDB 7.0 dropping a collection that does not exist answers
-    // ok, without the namespace and index count of a drop.
     case "drop":
       return reply.ns !== undefined || reply.nIndexesWas !== undefined
         ? "changed"
@@ -2924,7 +2792,6 @@ function mongoCommandWriteEffect(
       if (last === null || typeof last !== "object") return undefined;
       if (last.upserted !== undefined) return "changed";
       const n = mongoReplyInteger(last.n);
-      // n counts the document found: an update may have left it as it was.
       if (n === 0) return "unchanged";
       return n !== undefined && n > 0 && last.updatedExisting === undefined
         ? "changed"
@@ -2970,12 +2837,9 @@ function promoteMongoCommandDisplayDocument(
   );
 }
 
-// Retain the former numeric and symbol display/CSV promotion, but leave regexes
-// native so the formatter can render the original PCRE pattern and BSON options.
 function promoteMongoCommandDisplayValue(value: unknown): unknown {
   if (value instanceof Int32 || value instanceof Double) return value.valueOf();
   if (value instanceof Long && !(value instanceof Timestamp)) {
-    // BSON's promotion includes ±2^53, not just JS safe integers.
     const integer = value.toBigInt();
     const max = 2n ** 53n;
     return integer >= -max && integer <= max ? Number(integer) : value;
@@ -3165,7 +3029,6 @@ function formatMongoDisplayValue(value: unknown): unknown {
   return value;
 }
 
-// A date beyond the JavaScript range, by its stored milliseconds.
 function mongoOutOfRangeDateJson(
   value: Date,
 ): { $date: { $numberLong: string } } | undefined {
@@ -3175,9 +3038,6 @@ function mongoOutOfRangeDateJson(
     : { $date: { $numberLong: milliseconds.toString() } };
 }
 
-// In JSON, a Long, a Decimal128 and a string of the same digits would read
-// the same, as would binary values of different subtypes: these keep their
-// Extended JSON form.
 function toMongoQueryJsonValue(value: unknown): unknown {
   const tag = bsonTypeTag(value);
   if (tag === "Long" || tag === "Decimal128" || tag === "Binary") {
@@ -3201,8 +3061,6 @@ function toMongoQueryJsonValue(value: unknown): unknown {
   return toMongoJsonValue(value);
 }
 
-// A query cell. A top-level value has the plain display form, its column a
-// category; values inside a document or an array have no column type.
 function formatMongoQueryValue(value: unknown): unknown {
   if (
     Array.isArray(value) ||
@@ -3492,8 +3350,6 @@ function isMongoBulkTransportFailure(
           error.err === undefined &&
           error.result?.getWriteConcernError?.() === undefined))) ||
     isMongoBulkTransportFailure(error.cause, seen) ||
-    // The SDK stores the original exception as the wrapper's errorResponse,
-    // which is normally a reply document on genuine server errors.
     (error instanceof MongoBulkWriteError &&
       isMongoBulkTransportFailure(error.errorResponse, seen))
   );
@@ -3504,7 +3360,6 @@ function mongoConfirmedBulkInserts(error: MongoBulkWriteError): number {
     error.err !== undefined ||
     error.result?.getWriteConcernError?.() !== undefined
   ) {
-    // This accumulator can include a batch whose write concern was not met.
     return 0;
   }
   const accumulated = mongoReplyInteger(error.result?.insertedCount) ?? 0;
@@ -3514,8 +3369,6 @@ function mongoConfirmedBulkInserts(error: MongoBulkWriteError): number {
     timeout.cause instanceof MongoServerError
       ? timeout.cause.errorResponse
       : undefined;
-  // The SDK wraps a client-side operation timeout before merging its reply,
-  // so this batch's count does not overlap with the accumulator.
   const unmerged =
     reply && mongoReplyInteger(reply.ok) === 1 && !reply.writeConcernError
       ? (mongoReplyInteger(reply.n) ?? 0)
@@ -3903,13 +3756,10 @@ export class MongoDBDriver implements IDBDriver {
     _schema: string,
     table: string,
   ): Promise<IndexMeta[]> {
-    // Stored BSON types, so that an Int64 in a predicate is not rounded.
     const indexes = await this.requireDb(database)
       .collection(table)
       .indexes({ ...getMetadataSdkOptions(), ...MONGO_NATIVE_BSON_OPTIONS });
     return indexes.map((index) => {
-      // What listIndexes stores beyond the fields above: the TTL
-      // (expireAfterSeconds), sparse, collation, hidden and the like.
       const options = Object.fromEntries(
         Object.entries(index)
           .filter(
@@ -3921,7 +3771,6 @@ export class MongoDBDriver implements IDBDriver {
       return {
         name: index.name ?? "index",
         columns: Object.keys(index.key),
-        // The _id index is always unique; listIndexes does not say so.
         unique: Boolean(index.unique) || index.name === "_id_",
         primary: index.name === "_id_",
         ...(index.partialFilterExpression
@@ -3972,8 +3821,6 @@ export class MongoDBDriver implements IDBDriver {
         ? index.key
         : {};
     const weights: unknown = index.weights;
-    // listIndexes represents text fields with an internal key pair. Rebuild
-    // the public key spec at the same position in a compound index.
     const key =
       rawKey._fts === "text" && weights && typeof weights === "object"
         ? Object.fromEntries(
@@ -4082,8 +3929,6 @@ export class MongoDBDriver implements IDBDriver {
     const startedAt = Date.now();
     const readOnlyQuery =
       options?.readOnly === true || this.config.readOnly === true;
-    // The script is parsed and checked before its first request: an error
-    // here sent nothing, so the run's outcome is known.
     let operations: ReturnType<typeof parseMongoshOperations>;
     try {
       operations = parseMongoshOperations(trimmed);
@@ -4110,11 +3955,6 @@ export class MongoDBDriver implements IDBDriver {
           ? ([sdkOptions] as const)
           : ([] as const);
       const { dbName, collName, op, args: opArgs, chainOps } = operation;
-      // Under a timeoutMS (RapiDB's deadline or the connection's), MongoDB's
-      // driver replaces the maxTimeMS a command sets for itself with the time
-      // left, so the limit sent would not be the one reviewed. Such a command
-      // runs with timeoutMS 0, which sends its maxTimeMS as written, and is
-      // aborted here when the timeout passes, with the driver's own error.
       const withOwnMaxTimeMS = async <T>(
         run: (sdk: MongoSdkOptions) => Promise<T>,
       ): Promise<T> => {
@@ -4170,9 +4010,6 @@ export class MongoDBDriver implements IDBDriver {
                 ? error.cause.errorResponse
                 : undefined;
           if (!response) throw error;
-          // The SDK decodes these error replies before applying our BSON
-          // options. Preserve embedded write diagnostics, but don't claim
-          // lossless export or treat a bare timeout as a write reply.
           const failure = this.buildMongoCommandQueryResult(
             commandName,
             response,
@@ -4185,8 +4022,6 @@ export class MongoDBDriver implements IDBDriver {
         }
         if (
           ["insert", "update", "delete", "bulkwrite"].includes(commandName) &&
-          // Db.command sends the command as given; unlike collection helpers,
-          // it does not inherit the connection's write concern.
           mongoReplyInteger(command.writeConcern?.w) === 0
         ) {
           return mongoUnacknowledgedWrite(startedAt);
@@ -4198,7 +4033,6 @@ export class MongoDBDriver implements IDBDriver {
           true,
           options?.omitRawWriteDiagnostics,
         );
-        // A reply naming its write errors still counts what took effect.
         const written =
           result.error === undefined || result.writeReport !== undefined
             ? mongoRawWriteCount(commandName, reply)
@@ -4256,11 +4090,6 @@ export class MongoDBDriver implements IDBDriver {
           );
           return runRawCommand(cmd);
         },
-        // Sent as one create command with the options as written: the
-        // driver's createCollection helper takes some options for itself
-        // (dbName and authdb pick the database, driver settings and null
-        // values are left out) and creates more collections for
-        // encryptedFields, which validateMongoshOperation refuses.
         createCollection: async () => {
           const name = String(opArgs[0]);
           const result = await runRawCommand({
@@ -4310,8 +4139,6 @@ export class MongoDBDriver implements IDBDriver {
             | Record<string, unknown>
             | undefined) ?? {})
         : {};
-      // A read helper's maxTimeMS (validated as a safe integer) is sent as
-      // written, as in a raw command.
       const helperOptions = requestedHelperOptions;
       const withHelperSdkOptions = <T>(
         run: (sdk: MongoSdkOptions) => Promise<T>,
@@ -4354,11 +4181,6 @@ export class MongoDBDriver implements IDBDriver {
         single
           ? mongoCollection.deleteOne(normalizeCriteria(), ...sdkArgs)
           : mongoCollection.deleteMany(normalizeCriteria(), ...sdkArgs);
-      // updateMany and deleteMany change documents one by one and stop at a
-      // write error. The SDK throws only the error, without the reply's
-      // counts: the documents changed before it are not known. Its index is
-      // the request's, not a document's, so even an error at index 0 does
-      // not say that nothing changed.
       const stoppedAtWriteError = (error: unknown): QueryResult | undefined => {
         if (
           !(error instanceof MongoServerError) ||
@@ -4470,7 +4292,6 @@ export class MongoDBDriver implements IDBDriver {
                 error instanceof MongoBulkWriteError
                   ? mongoConfirmedBulkInserts(error)
                   : 0;
-              // Zero can just be the SDK's initial counter, before any reply.
               const confirmed = inserted > 0;
               const summary = `MongoDB could not confirm the bulk insert outcome.${confirmed ? ` Server replies confirmed ${inserted} inserted document(s); the total is unknown.` : ""}`;
               return {
@@ -4481,8 +4302,6 @@ export class MongoDBDriver implements IDBDriver {
                 affectedRowsUnknown: true,
                 error: summary,
                 writeReport: {
-                  // Confirmed inserts stay; the rest of the outcome, and
-                  // so the total, is unknown (affectedRowsUnknown).
                   status: confirmed ? "partial" : "unknown",
                   summary,
                   ...(confirmed
@@ -4491,9 +4310,6 @@ export class MongoDBDriver implements IDBDriver {
                 },
               };
             }
-            // The server answered with errors for some of the documents, and
-            // with how many it inserted. A write concern error leaves that
-            // open, and is passed on as it is.
             const writeErrors =
               error instanceof MongoBulkWriteError
                 ? [error.writeErrors].flat()
@@ -4659,8 +4475,6 @@ export class MongoDBDriver implements IDBDriver {
       );
     };
 
-    // A server error is thrown only where it proves that nothing of the
-    // operation took effect; otherwise the operation's outcome is unknown.
     const runOperation = async (
       operation: MongoshOperation,
       availableSlots?: number,
@@ -4681,8 +4495,6 @@ export class MongoDBDriver implements IDBDriver {
 
     if (operations.length === 1) {
       const result = await runOperation(operations[0]);
-      // A timed-out bulk operation can still carry confirmed counts from
-      // earlier replies. Do not replace that result with a deadline error.
       if (result.error === undefined || result.affectedRowsUnknown !== true)
         throwIfQueryCancelled(options);
       else options?.signal?.throwIfAborted();
@@ -4704,10 +4516,7 @@ export class MongoDBDriver implements IDBDriver {
     let definiteWrite = false;
     let unknownWrite = false;
     let uncountedWrite = false;
-    // Completed statements whose replies do not say whether they changed
-    // anything.
     const unknownEffects: number[] = [];
-    // The native error of the statement that stopped the script.
     let scriptError: unknown;
     const reports: QueryWriteReport[] = [];
     const statementRows: number[] = [];
@@ -4740,9 +4549,6 @@ export class MongoDBDriver implements IDBDriver {
         result = await runOperation(operation, availableSlots);
       } catch (error: unknown) {
         const aborted = isQueryAbort(error, options?.signal);
-        // A read that fails without a server's report (a lost connection,
-        // say) still keeps what earlier statements returned; a cancellation
-        // by the caller ends a script that wrote nothing.
         if (
           !completedWrite &&
           !isServerReportedQueryError(error) &&
@@ -4762,8 +4568,6 @@ export class MongoDBDriver implements IDBDriver {
             ? ` Nothing of statement ${index + 1} took effect.`
             : ` The outcome of statement ${index + 1} is unknown.`;
         partialError = `MongoDB ${statement} ${failure}.${index > 0 ? " Earlier statements completed." : ""}${effect}${!options?.retainScriptFailure && index + 1 < total ? " Later statements were not run." : ""}`;
-        // A server error thrown for a write proves that nothing of it took
-        // effect (see runOperation).
         recordReport(index + 1, {
           status:
             (partialErrorReportedByServer &&
@@ -4779,8 +4583,6 @@ export class MongoDBDriver implements IDBDriver {
       affectedRowsUnknown ||= result.affectedRowsUnknown === true;
       if (result.writeReport) {
         recordReport(index + 1, result.writeReport);
-        // Some of it took effect, but no count says how much: the script's
-        // total would be too low.
         uncountedWrite ||=
           result.writeReport.status === "partial" &&
           result.affectedRows === undefined;
@@ -4792,9 +4594,6 @@ export class MongoDBDriver implements IDBDriver {
             : "MongoDB did not confirm what took effect.",
         });
       } else if (!isReadOnlyMongoOperation(operation)) {
-        // Only a count above 0 or a reply that says so proves a change; a
-        // count of 0 or a reply saying so (a drop of a missing collection)
-        // proves none. Without either it is not known.
         const effect =
           typeof result.affectedRows === "number"
             ? result.affectedRows > 0
@@ -4803,8 +4602,6 @@ export class MongoDBDriver implements IDBDriver {
             : mongoReplyWriteEffects.get(result);
         definiteWrite ||= effect === "changed";
         if (effect === undefined) unknownEffects.push(index + 1);
-        // A write without a count (findAndModify, other raw commands, index
-        // and collection changes) leaves the script's total unknown.
         uncountedWrite ||= result.affectedRows === undefined;
         statementReports.push({
           statement: index + 1,
@@ -4910,9 +4707,6 @@ export class MongoDBDriver implements IDBDriver {
       ...(reports.length > 0
         ? {
             writeReport: {
-              // Confirmed work stays whatever a later statement did; the
-              // statements whose effect is not known stay "unknown" in
-              // statements, and the total is left out.
               status: definiteWrite
                 ? "partial"
                 : unknownWrite || unknownEffects.length > 0
@@ -5043,8 +4837,6 @@ export class MongoDBDriver implements IDBDriver {
       filterColumns,
     );
     const offset = Math.max(0, (request.page - 1) * request.pageSize);
-    // Building the comparisons refuses a value the field's type cannot read
-    // before any document is read.
     const { criteria, localFilters, requiresClientSideSort } =
       this.planMongoTableRead(normalizedFilters, filterColumns, request.sort);
     const clientEquality = this.buildClientScalarEquality(
@@ -5099,7 +4891,6 @@ export class MongoDBDriver implements IDBDriver {
         budget.acceptDisplay(row);
         rows.push(row);
       }
-      // DBRef editor text is installed after the historical filter/sort view.
       await this.prepareTableDbRefCells(
         request,
         rows,
@@ -5431,8 +5222,6 @@ export class MongoDBDriver implements IDBDriver {
                 ...(options ? { $options: options } : {}),
               },
             };
-            // A later ObjectId can match only a hexadecimal substring. Match
-            // its display text even if no ObjectId made it into the sample.
             if (
               (column?.category === "text" || column?.mongoMixedNumericText) &&
               /^[a-f0-9]{0,24}$/i.test(filter.value.trim())
@@ -5536,7 +5325,6 @@ export class MongoDBDriver implements IDBDriver {
     column: ColumnTypeMeta | undefined,
   ): unknown[] {
     const normalized = unwrapQuotedMongoDisplay(value);
-    // A field of one text type compares the value as given, quotes included.
     if (this.isExactTextColumn(column)) {
       return [column?.nativeType === "symbol" ? new BSONSymbol(value) : value];
     }
@@ -5548,8 +5336,6 @@ export class MongoDBDriver implements IDBDriver {
       if (!MONGO_NUMERIC_LITERAL_RE.test(normalized)) return [value];
       const decimal = Decimal128.fromString(normalized);
       const double = Number(normalized);
-      // MongoDB may compare a fractional Double and Decimal128 as unequal.
-      // Safe integers already compare equally across the two BSON types.
       return Number.isFinite(double) &&
         !Number.isSafeInteger(double) &&
         String(double) === normalized
@@ -5587,11 +5373,6 @@ export class MongoDBDriver implements IDBDriver {
     );
   }
 
-  /**
-   * On a field whose sampled values are all numbers or all ObjectIds, an
-   * operand of another type would only match nothing: refuse it, and say how
-   * to compare with a string that is stored there all the same.
-   */
   private assertTypedFilterOperands(
     filter: FilterExpression,
     column: ColumnTypeMeta | undefined,
@@ -5785,9 +5566,6 @@ export class MongoDBDriver implements IDBDriver {
     table: string,
     sdkOptions: () => MongoSdkOptions,
   ): Promise<string | undefined> {
-    // Do not infer uniqueness from a sample of documents, shard count, or the
-    // collection's current state on mongos. A namespace can become sharded
-    // between preview/preflight and the write. Require a non-shard mongod.
     if (client.options?.loadBalanced) return MONGO_ROW_MUTATION_ROUTER;
     const probeOptions = () => {
       const options = sdkOptions();
@@ -5808,7 +5586,6 @@ export class MongoDBDriver implements IDBDriver {
       try {
         hello = await admin.command({ hello: 1 }, probeOptions());
       } catch (error) {
-        // MongoDB 4.2 and early 4.4 only support the legacy handshake name.
         if (!(error instanceof MongoServerError) || error.code !== 59)
           throw error;
         hello = await admin.command({ isMaster: 1 }, probeOptions());
@@ -5837,11 +5614,6 @@ export class MongoDBDriver implements IDBDriver {
       if (typeof hello.setName !== "string" || !hello.setName) {
         return MONGO_ROW_MUTATION_UNVERIFIED;
       }
-      // hello has no documented field that identifies a shard member (shards
-      // are replica sets since 3.6; isImplicitDefaultMajorityWC is reported by
-      // ordinary replica sets too). On every version, $collStats on a shard
-      // member reports the local shard name, without config.collections access.
-      // Anything else than one local entry for this namespace is unverified.
       const db = client.db(database || this.defaultDatabaseName());
       const stats = await db
         .collection(table)
@@ -5860,8 +5632,6 @@ export class MongoDBDriver implements IDBDriver {
       }
       return undefined;
     } catch {
-      // No privilege, unsupported command/reply, or a probe timeout is never
-      // evidence of an unsharded target. Browsing can still proceed.
       sdkOptions().signal?.throwIfAborted();
       return MONGO_ROW_MUTATION_UNVERIFIED;
     }
@@ -5995,9 +5765,6 @@ export class MongoDBDriver implements IDBDriver {
         ? await collection.insertOne(request.values, options)
         : await collection.insertOne(request.values);
     } catch (error) {
-      // One document is inserted atomically: an error the server reported
-      // for it (a duplicate _id, a failed validation) wrote nothing. Write
-      // concern and transport errors stay unknown (isServerReportedQueryError).
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(
           error instanceof Error ? error.message : String(error),
@@ -6485,7 +6252,6 @@ export class MongoDBDriver implements IDBDriver {
 
   formatOutputValue(value: unknown, column: ColumnTypeMeta): unknown {
     if (typeof value === "string" && column.nativeType === "dbRef") {
-      // Identity-free query results use the historical display, not table input.
       const normalized = unwrapQuotedMongoDisplay(value);
       return formatMongoDisplayValue(
         parseLegacyMongoDisplayDbRef(normalized) ?? normalized,
@@ -6726,14 +6492,6 @@ export class MongoDBDriver implements IDBDriver {
     return this.requireClient().db(database || this.defaultDatabaseName());
   }
 
-  // A read command that opens a cursor (find, aggregate, listCollections,
-  // listIndexes) may leave it open on the server. A read-only query cannot
-  // follow it with getMore, so it is closed rather than left until the
-  // server's idle timeout. The SDK's cursor keeps the server, session and
-  // (load-balanced) connection that own it, so its killCursors reaches them;
-  // a separate command could go elsewhere. Only the reply to the command
-  // itself is read, never a getMore, and the close is bounded: a stalled
-  // cleanup does not hold the call.
   private async readFirstCursorBatch(
     dbName: string | undefined,
     command: Document,
@@ -6746,21 +6504,16 @@ export class MongoDBDriver implements IDBDriver {
       ...MONGO_EXPORT_BSON_OPTIONS,
     });
     const internals = cursor as unknown as MongoCursorInternals;
-    // A cancellation reaches the command as it does a db.command: the SDK
-    // gives up its connection, and the session stays the cursor's.
     if (signal) internals.cursorOptions.signal = signal;
     const close = () =>
       cursor
         .close({
           timeoutMS: Math.max(
             1,
-            // timeoutMS 0 (a command with its own maxTimeMS) has no limit.
             Math.min(MONGO_CURSOR_CLEANUP_TIMEOUT_MS, timeoutMS || Infinity),
           ),
         })
-        .catch(() => undefined); // The server closes an idle cursor itself.
-    // The SDK's own initialization, without the getMore that hasNext() runs
-    // after an empty first batch.
+        .catch(() => undefined);
     let settled = false;
     const init = internals.cursorInit().finally(() => {
       settled = true;
@@ -6783,8 +6536,6 @@ export class MongoDBDriver implements IDBDriver {
       return response.toObject(MONGO_EXPORT_BSON_OPTIONS);
     } finally {
       if (onAbort) signal?.removeEventListener("abort", onAbort);
-      // After an abort the command may still answer: close what it opens
-      // then, without waiting for it here.
       if (settled) await close();
       else void init.then(close, () => undefined);
     }
@@ -6834,7 +6585,6 @@ export class MongoDBDriver implements IDBDriver {
     };
   }
 
-  /** The stored document a row of readTablePage shows, as read. */
   tableRowDocument(
     row: Record<string, unknown>,
   ): Record<string, unknown> | undefined {
@@ -6951,10 +6701,6 @@ export class MongoDBDriver implements IDBDriver {
       categories: new Set(),
       textNativeTypes: new Set(),
     });
-    // Types and filters come from the first writableSampleLimit documents,
-    // the documents describeColumns samples, so a table page compares a filter
-    // value as the metadata it was validated against says. Later documents
-    // only add fields.
     const fields = new Map<
       string,
       { sample: Observation; all: Observation; writable: boolean }
@@ -7037,8 +6783,6 @@ export class MongoDBDriver implements IDBDriver {
           categories.every(
             (candidate) => candidate === "text" || isNumericCategory(candidate),
           );
-        // Exact text needs one BSON type: a string never equals an ObjectId
-        // or a symbol with the same characters.
         const operators =
           categories.length === 1
             ? categories[0] === "text" && observedTextNativeTypes.size > 1
@@ -7142,8 +6886,6 @@ export class MongoDBDriver implements IDBDriver {
     const options = sdkOptions();
     const typesById = new Map<string, Document>();
     try {
-      // The SDK's raw path supplies provenance directly. This fallback is
-      // only for decoded adapters which don't supply the original bytes.
       const collection = this.requireDb(database).collection(table);
       const budget = new MongoTableReadBudget("schema sample");
       const cursor = collection.aggregate(
@@ -7211,8 +6953,6 @@ export class MongoDBDriver implements IDBDriver {
           schema?.set(name, MONGO_DB_POINTER_TYPE);
           continue;
         }
-        // Add lossless editor text only to table pages, after fallback filtering
-        // and sorting have used the historical display values.
         const text = formatMongoTableDbRef(value);
         if (text === null) {
           schema?.set(name, { category: "other", nativeType: "bsonDbRef" });
@@ -7334,8 +7074,6 @@ export class MongoDBDriver implements IDBDriver {
         return false;
       }
 
-      // Contains on strings mixed with ObjectIds matches the displayed text
-      // of both, whichever type the sample met first.
       return (
         column.category === "json" ||
         column.category === "array" ||
@@ -7529,7 +7267,6 @@ export class MongoDBDriver implements IDBDriver {
       : [];
     const writeErrorCount = Math.max(
       writeErrors.length,
-      // The bulkWrite command returns individual errors in a cursor.
       typeof display.nErrors === "number" &&
         Number.isSafeInteger(display.nErrors)
         ? display.nErrors
@@ -7565,8 +7302,6 @@ export class MongoDBDriver implements IDBDriver {
       typeof display.n === "number" && Number.isSafeInteger(display.n)
         ? ` The server reported n=${display.n}.`
         : "";
-    // A reply that names its write errors and no write concern error says
-    // what it did: what it counts took effect, the items it lists did not.
     const writeReport =
       preserveBson &&
       writeErrorCount > 0 &&

@@ -1,7 +1,3 @@
-// Statement boundaries follow SQLite's sqlite3_complete() state machine:
-// a CREATE [TEMP] TRIGGER statement only ends at a `;` that directly follows
-// `; END` (whitespace and comments aside), so `;` inside the trigger body,
-// CASE ... END and columns named END/BEGIN do not split it.
 type SQLiteScanState =
   | "start"
   | "normal"
@@ -18,7 +14,6 @@ type SQLiteScanToken =
   | "temp"
   | "trigger"
   | "end";
-// Mirrors trans[][] in SQLite's complete.c (whitespace/comments: no change).
 function nextSQLiteScanState(
   state: SQLiteScanState,
   token: SQLiteScanToken,
@@ -45,9 +40,7 @@ function nextSQLiteScanState(
   }
 }
 const SQLITE_WORD_CHAR_RE = /[A-Za-z0-9_$\u0080-\uffff]/;
-// tokenize.c's CC_SPACE, not JavaScript whitespace (e.g. NBSP is an ID char).
 const SQLITE_SPACE_RE = /[\t\n\f\r ]/;
-// Trim leading BOM trivia for keyword checks, but never a BOM ending an ID.
 const SQLITE_TRIM_TRIVIA_RE = /^[\t\n\f\r \uFEFF]+|[\t\n\f\r ]+$/g;
 function sqliteScanKeywordToken(word: string): SQLiteScanToken {
   switch (word.toUpperCase()) {
@@ -128,8 +121,6 @@ export function splitSQLiteScript(sql: string): string[] {
       buf = "";
       continue;
     }
-    // tokenize.c's CC_BOM is TK_SPACE only at the start of a token.
-    // Keep FEFF in the word loop below: IdChar consumes it inside identifiers.
     if (sql[i] === "\uFEFF") {
       buf += sql[i++];
       continue;

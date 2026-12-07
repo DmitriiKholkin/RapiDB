@@ -14,7 +14,6 @@ import { mockMongoCursorIterator } from "../support/mockMongoCursorIterator";
 
 type MongoDocument = Record<string, unknown>;
 
-// find() honours limit() only: criteria are asserted, not evaluated.
 function setup(documents: MongoDocument[]) {
   const driver = new MongoDBDriver({ id: "s", name: "S", type: "mongodb" });
   const find = vi.fn((_criteria: unknown, _options?: unknown) => {
@@ -50,7 +49,6 @@ function setup(documents: MongoDocument[]) {
       }),
     },
   });
-  // The criteria of the page read; the first find() calls are schema samples.
   const pageCriteria = () =>
     find.mock.calls.find(
       ([criteria]) =>
@@ -113,7 +111,6 @@ describe("MongoDB filters use the schema observation they were validated against
       .catch((caught: unknown) => caught);
     expect(isRequestRefusal(error)).toBe(true);
     expect(String(error)).toContain("Refresh the table");
-    // Only the schema sample was read.
     expect(find).toHaveBeenCalledTimes(1);
     expect(find.mock.calls[0]?.[0]).toEqual({});
   });
@@ -312,7 +309,6 @@ describe("MongoDB Contains on strings mixed with ObjectIds", () => {
     );
     expect(page.rows.map((row) => row._id).sort()).toEqual([1, 2]);
     expect(page.totalCount).toBe(2);
-    // Compared in RapiDB: no $regex, which would match the strings only.
     expect(JSON.stringify(find.mock.calls)).not.toContain("$regex");
   });
 
@@ -426,7 +422,6 @@ describe("MongoDB string fields take Equals, Not equal and In list values as giv
       .catch((caught: unknown) => caught);
     expect(isRequestRefusal(error)).toBe(true);
     expect(String(error)).toContain("[RapiDB Filter] Column v");
-    // The schema sample only: no page read and no scan in the extension.
     expect(find).toHaveBeenCalledTimes(1);
     expect(find.mock.calls[0]?.[0]).toEqual({});
   });

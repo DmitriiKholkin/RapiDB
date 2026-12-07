@@ -41,8 +41,6 @@ vi.mock("vscode", () => {
 
 type Exposure = "answers" | "refuses" | "cannot say";
 
-// The provider asks the manager, as the MCP server does; "refuses" is a
-// manager whose connections come from workspace settings.
 async function connectionNode(
   config: Record<string, unknown>,
   exposure: Exposure = "answers",

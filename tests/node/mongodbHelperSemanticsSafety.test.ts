@@ -14,7 +14,6 @@ function harness() {
     find: vi.fn(() => cursor),
     deleteMany: vi.fn(async () => ({ deletedCount: 1 })),
   };
-  // createCollection and createView run one raw create command.
   const command = vi.fn(async () => ({ ok: 1 }));
   const driver = new MongoDBDriver({
     id: "cursor-safety",

@@ -67,7 +67,6 @@ describe("EditInput", () => {
     const label = screen.getByLabelText("Cell value");
     expect(label.tagName).toBe("TEXTAREA");
     expect((label as HTMLTextAreaElement).value).toBe("line one\nline two");
-    // Shift+Enter adds a line instead of committing; Enter commits.
     fireEvent.keyDown(label, { key: "Enter", shiftKey: true });
     expect(onCommit).not.toHaveBeenCalled();
     fireEvent.keyDown(label, { key: "Enter" });

@@ -92,8 +92,6 @@ function renderController(canEditRows = true) {
       selected: new Set<number>(),
     }),
   );
-  // These hook tests observe transitions; initial synchronization is covered
-  // separately by the real TableView reload regressions below.
   clearPostedMessages();
   return controller;
 }

@@ -83,7 +83,6 @@ describe("driver-owned result budgets", () => {
       },
     );
     expect(result.error).toBeUndefined();
-    // The script commits itself: its count is not reported (see below).
     expect(result.affectedRows).toBeUndefined();
     expect(result.affectedRowsWithheld).toBe("transaction-control");
     expect(result.resultSets?.[0]).toMatchObject({
@@ -855,10 +854,10 @@ describe("driver-owned result budgets", () => {
           request.emit("row", [set * 1000 + row, -row]);
           drained++;
         }
-        await tokens.complete(0xc1, 1000); // SELECT rowset, not DML.
+        await tokens.complete(0xc1, 1000);
       }
       await finished;
-      await tokens.complete(0xc5, 60000); // Parent UPDATE completion.
+      await tokens.complete(0xc5, 60000);
       return { rowsAffected: [60000], recordsets: [] };
     });
     let settled = false;

@@ -1,4 +1,3 @@
-/** Server-native array text, separate from the JSON shown in the grid. */
 export interface PostgresArrayPrimaryKeyValue {
   $rapidbPgArrayKey: string;
 }

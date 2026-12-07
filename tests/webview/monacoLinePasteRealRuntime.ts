@@ -28,9 +28,6 @@ export interface RealMonacoRuntime {
   };
 }
 
-// Bundle the installed Monaco directly, outside Vitest's monaco-editor mock
-// alias. Only CSS is omitted: models, paste commands and overlap validation
-// execute the unmodified upstream implementation, in the jsdom environment.
 export function loadRealMonaco(): RealMonacoRuntime {
   const require = createRequire(import.meta.url);
   const packageRoot = dirname(require.resolve("monaco-editor/package.json"));
@@ -52,7 +49,6 @@ export { PasteOperation } from ${JSON.stringify(paste)};`,
     loader: { ".css": "empty", ".ttf": "dataurl" },
     logLevel: "silent",
   };
-  // esbuild must run in Node, not jsdom's cross-realm Uint8Array globals.
   const bundle = execFileSync(
     process.execPath,
     [

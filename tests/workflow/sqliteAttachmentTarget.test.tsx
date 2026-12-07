@@ -33,7 +33,6 @@ async function withSQLiteViewer(
   scenario.tableFixture = {
     ...scenario.tableFixture,
     database: schema,
-    // Also exercise the workflow's database-only location for main.
     schema: schema === "main" ? undefined : schema,
   };
   const context = await bootstrapWorkflowContext({
@@ -263,8 +262,6 @@ it.each([
         },
       });
       const preview = await getPreview(viewer, "insert");
-      // The alias, slot, and empty PRAGMA database_list filename are the same
-      // at both ends of this script. Original values also match the update.
       await driver.query(
         `/* swap */ DETACH DATABASE "AuX"; ATTACH '${file}' AS aux;
          CREATE TABLE aux.${table} (id INTEGER PRIMARY KEY, label TEXT, amount INTEGER);
@@ -300,7 +297,6 @@ it.each([
         rows: [{ __col_0: 1, __col_1: 10 }],
       });
 
-      // A metadata refresh cannot rebind the original viewer or show replacement rows.
       const pages = () =>
         viewer.hostMessages().filter(({ type }) => type === "tableData");
       const pageCount = pages().length;
@@ -370,7 +366,6 @@ it.each([
       await driver.query("ATTACH ':memory:' AS unrelated");
       if (schema === "aux") await driver.query("ATTACH ':memory:' AS aux");
       await seedTable(driver, `${schema}.${table}`, "original");
-      // An unqualified main target must not resolve to a temp shadow table.
       await seedTable(driver, `temp.${table}`, "shadow");
     },
     async ({ driver, table, viewer, identity, refreshSchema }) => {

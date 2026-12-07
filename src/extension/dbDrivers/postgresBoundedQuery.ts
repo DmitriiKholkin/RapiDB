@@ -32,8 +32,6 @@ const POSTGRES_AFFECTED_ROW_COMMANDS: ReadonlySet<string> = new Set([
   "MERGE",
 ]);
 
-// Command tags count only the top-level statement (never trigger work), so a
-// script's DML total is the sum of its DML tags; SELECT/SHOW tags are skipped.
 export function addPostgresAffectedRows(
   total: number | undefined,
   result: { command?: string | null; rowCount?: number | null },
@@ -43,11 +41,6 @@ export function addPostgresAffectedRows(
   return (total ?? 0) + (result.rowCount ?? 0);
 }
 
-// Tags (their first word) of statements that start, end or roll back a
-// transaction or part of one (END and ABORT report COMMIT and ROLLBACK),
-// and of DO and CALL, whose code
-// can do so too. After one of them, a DML tag can count rows that were
-// rolled back.
 const POSTGRES_TRANSACTION_CONTROL_COMMANDS: ReadonlySet<string> = new Set([
   "BEGIN",
   "START",
@@ -71,26 +64,17 @@ export function isPostgresTransactionControlCommand(
   );
 }
 
-/**
- * A SAVEPOINT, RELEASE or ROLLBACK statement of a script, by the tag its
- * completion reports. `savepoint` is the name it gives (as PostgreSQL
- * compares it); a ROLLBACK without one ends the transaction. `unreadable`:
- * RapiDB could not read which savepoint the statement names.
- */
 export interface PostgresSavepointStatement {
   tag: "SAVEPOINT" | "RELEASE" | "ROLLBACK";
   savepoint?: string;
   unreadable?: true;
 }
 
-/** A PREPARE TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED statement. */
 export interface PostgresPreparedStatement {
   action: "prepare" | "commit" | "rollback";
-  /** The transaction identifier, where RapiDB could read it. */
   gid?: string;
 }
 
-/** What RapiDB read of one statement of a script (postgresScriptStatements). */
 export interface PostgresScriptStatement {
   hiddenWrite: boolean;
   commitsInside?: PostgresCommitsInside;
@@ -187,32 +171,11 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
   readonly resultSets: BoundedPgResultSet[] = [];
   resultSetsTruncated = false;
   affectedRows: number | undefined;
-  /** Whether a statement's tag is one of transaction control. */
   transactionControl = false;
   committedWork = false;
-  /**
-   * A statement that ends or settles a transaction completed: COMMIT (or
-   * END), or COMMIT/ROLLBACK PREPARED and PREPARE TRANSACTION. Without one,
-   * nothing a script did can have been committed before its end.
-   */
   transactionSettled = false;
-  /**
-   * Whether a COMMIT may have committed work: RapiDB could not tell what a
-   * ROLLBACK before it undid (see `savepointStatements`).
-   */
   committedWorkUnclear = false;
-  /**
-   * The script's SAVEPOINT, RELEASE and ROLLBACK statements, in order: the
-   * nth such tag completes the nth of them (no other statement reports these
-   * tags). ROLLBACK TO SAVEPOINT reports the tag ROLLBACK as well, and undoes
-   * only the work done after the savepoint.
-   */
   savepointStatements: readonly PostgresSavepointStatement[] | undefined;
-  /**
-   * The script's statements, in order (see postgresScriptStatements): which
-   * can write under a SELECT or EXPLAIN tag. Where they are not known, any
-   * statement of such a script can (`hiddenWrite`).
-   */
   scriptStatements:
     | {
         statements?: readonly PostgresScriptStatement[];
@@ -220,39 +183,23 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
         conditionalDdl?: boolean;
       }
     | undefined;
-  /**
-   * Whether the session receives NOTICEs, in English, for the whole script:
-   * then a DDL statement with IF [NOT] EXISTS that skipped its work says so
-   * ("…, skipping"), and one that did not did its work. Set by the caller,
-   * which also passes on the session's notices (handleNotice).
-   */
   noticesShowSkips = false;
-  /**
-   * Transactions PREPARE TRANSACTION left prepared that no later COMMIT or
-   * ROLLBACK PREPARED of the script settled, by identifier (undefined where
-   * RapiDB could not read it), with the work each holds. They outlive the
-   * session, holding their locks.
-   */
   readonly preparedTransactions = new Map<
     string | undefined,
     { work: boolean; unclear: boolean }
   >();
-  /** The statements PostgreSQL completed (one CommandComplete each). */
   completedStatements = 0;
   private savepointStatementIndex = 0;
-  /** The open transaction's savepoints, with whether work preceded each. */
   private savepoints: { name: string; work: boolean; unclear: boolean }[] = [];
   private savepointTags = 0;
   private pendingWorkUnclear = false;
   private pendingWork = false;
-  /** Whether the statement now running described a result set. */
   private statementReturnsRows = false;
   private activeResultSet: BoundedPgResultSet | undefined;
   private activeResultSetCompleted = false;
   private retainedRowCount = 0;
   private seenResultSetCount = 0;
   private retainedColumnCount = 0;
-  /** Whether the running statement reported that it skipped its work. */
   private statementSkipped = false;
 
   constructor(
@@ -276,8 +223,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
       if (wireBytes === undefined) {
         output.truncatedBySize = true;
       } else {
-        // Match pg's parser-error handling, which reports the error at
-        // ReadyForQuery. A size limit is NOT a parser/execution error.
         let decoded: unknown[];
         try {
           decoded = this._result.parseRow(message.fields);
@@ -294,8 +239,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
       this.retained.add(row);
       this.retainedRowCount++;
     } else {
-      // Keep a prefix in each set. Drain/count subsequent rows and continue
-      // executing the script without decoding data that won't be displayed.
       this.retained.rowCount++;
       output.truncated = true;
     }
@@ -345,14 +288,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
     this._accumulateRows = false;
   }
 
-  /**
-   * A NOTICE the session received while the script ran. Only the statement's
-   * own skip notice counts ('relation "x" already exists, skipping', 'table
-   * "x" does not exist, skipping'): that one has no context (live-checked).
-   * A notice of code
-   * the statement ran (a function, trigger or event trigger, also its own
-   * IF [NOT] EXISTS DDL) carries the context it was raised in.
-   */
   handleNotice(notice: {
     severity?: string;
     message?: string;
@@ -361,7 +296,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
     if (
       notice.severity === "NOTICE" &&
       !notice.where &&
-      // Also 'operator class "x" does not exist for access method "y", …'.
       /\b(?:already exists|does not exist)\b.*, skipping$/s.test(
         notice.message ?? "",
       )
@@ -414,16 +348,9 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
       /^(CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE|REFRESH|SECURITY LABEL|IMPORT FOREIGN SCHEMA|REASSIGN OWNED)\b/.test(
         tag,
       ) ||
-      // REINDEX, CLUSTER and ANALYZE of one table or index run in the
-      // transaction (a COMMIT keeps the rebuilt index or table, the
-      // statistics).
       /^(REINDEX|CLUSTER|ANALYZE)$/.test(tag) ||
-      // CREATE TABLE … AS, SELECT … INTO and CREATE MATERIALIZED VIEW report
-      // a SELECT tag, but describe no result set.
       (/^SELECT\b/.test(tag) && !this.statementReturnsRows)
     ) {
-      // DDL with IF [NOT] EXISTS reports its tag also where it skipped its
-      // work; only its NOTICE tells.
       const conditional = this.scriptStatements?.statements
         ? statementInfo?.conditional
         : this.scriptStatements?.conditionalDdl
@@ -435,8 +362,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
         this.pendingWorkUnclear = true;
       }
     } else if (
-      // What DO and CALL changed, and what a data-modifying WITH under a
-      // SELECT or an EXPLAIN ANALYZE wrote, no tag counts.
       tag === "DO" ||
       tag === "CALL" ||
       ((/^SELECT\b/.test(tag) || tag === "EXPLAIN") &&
@@ -466,11 +391,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
       : undefined;
   }
 
-  /**
-   * COMMIT PREPARED commits the work of the transaction it names: work the
-   * script prepared, or work RapiDB did not see (prepared before the script
-   * or under an identifier it could not read). ROLLBACK PREPARED undoes it.
-   */
   private settlePrepared(
     action: "commit" | "rollback",
     statement: PostgresScriptStatement | undefined,
@@ -500,7 +420,6 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
   ): void {
     const next = this.savepointStatements?.[this.savepointStatementIndex++];
     const statement = next?.tag === tag && !next.unreadable ? next : undefined;
-    // Past a statement that does not match, the rest cannot be matched.
     if (next?.tag !== tag) this.savepointStatements = undefined;
     const name = statement?.savepoint;
     let index = this.savepoints.length - 1;
@@ -515,21 +434,14 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
         });
     } else if (tag === "RELEASE") {
       if (index >= 0) this.savepoints.length = index;
-    } else if (
-      (statement && name === undefined) ||
-      // ROLLBACK TO needs a savepoint of the transaction.
-      this.savepointTags === 0
-    ) {
+    } else if ((statement && name === undefined) || this.savepointTags === 0) {
       this.endTransaction();
     } else if (index >= 0) {
-      // Work done before the savepoint stays in the transaction.
       const savepoint = this.savepoints[index];
       this.savepoints.length = index + 1;
       this.pendingWork = savepoint.work;
       this.pendingWorkUnclear = savepoint.unclear;
     } else {
-      // A rollback of the whole transaction, or to a savepoint RapiDB could
-      // not follow: what of the transaction's work stays is not known.
       this.pendingWorkUnclear ||= this.pendingWork;
       this.pendingWork = false;
     }

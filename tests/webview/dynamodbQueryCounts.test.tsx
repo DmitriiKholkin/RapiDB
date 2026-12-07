@@ -76,7 +76,6 @@ async function execute(
     return response;
   });
   const driver = new DynamoDBDriver(connection);
-  // The actual driver parses and dispatches commands; only AWS I/O is stubbed.
   Object.assign(driver, { client: { send }, connected: true });
   const identity = {
     connectionId: connection.id,
@@ -261,8 +260,6 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
       [{}, new Error("Connection interrupted")],
     );
     expect(commands).toEqual(["PutItemCommand", "PutItemCommand"]);
-    // The failing request's outcome, and so the total, is unknown; the
-    // completed requests' count is still shown as such.
     expectCounts(result, {
       rowCount: 0,
       affectedRows: 1,
@@ -335,7 +332,6 @@ describe("DynamoDB query counts across the extension/webview bridge", () => {
       affectedRowsKind: "processed-writes",
       affectedRowsUnknown: true,
     });
-    // Only the completed requests' count is known: say so.
     expect(
       screen.getByText(/3 write requests processed in completed requests/),
     ).toBeTruthy();

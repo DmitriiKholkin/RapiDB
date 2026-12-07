@@ -398,7 +398,6 @@ describe("Elasticsearch REST request boundaries (real SDK + HTTP)", () => {
         /^\[RapiDB\] Read-only Elasticsearch queries do not send the refresh query parameter \(GET \/records\/_doc\/selected\)/,
       );
       expect(f.requests.filter((entry) => entry.method !== "HEAD")).toEqual([]);
-      // A write-enabled query still sends it as written.
       await f.driver.query("GET /records/_doc/selected?refresh=true");
       expect(
         f.requests.find((entry) => entry.method === "GET")?.url.search,

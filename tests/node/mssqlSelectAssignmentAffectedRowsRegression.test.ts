@@ -19,8 +19,6 @@ const { RequestTokenHandler } = require("tedious/lib/token/handler") as {
   RequestTokenHandler: new (connection: object, request: object) => object;
 };
 
-// Microsoft SqlClient TdsEnums, not inferred from the submitted SQL text:
-// https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsEnums.cs
 const SELECT = 0xc1;
 const INSERT = 0xc3;
 const DELETE = 0xc4;
@@ -37,7 +35,6 @@ function done(curCmd: number, count?: number, event = 0xfd) {
 }
 
 function rowset(count: number, curCmd = SELECT) {
-  // COLMETADATA(Int column 'id'), ROWs, DONE; parsed by the real tedious parser.
   const metadata = Buffer.from([
     0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 2, 0x69, 0, 0x64, 0,
   ]);
@@ -95,8 +92,6 @@ function harness(
       if (request) {
         cancellations.push(request);
         request.canceled = true;
-        // Like tedious, finish the callback only after the response parser
-        // ends; it must not clear native.canceled while tokens still drain.
         request.error = new mssql.RequestError("Canceled.", "ECANCEL");
       }
     },
@@ -113,8 +108,6 @@ function harness(
     request.on("doneProc", (...args) => nativeProcedureEvents.push(args));
     const handler = new RequestTokenHandler(connection, request);
     handlers.push(handler);
-    // Use the real Connection parser factory and RequestTokenHandler, not a
-    // fabricated native emit carrying metadata that tedious actually drops.
     const parser = (
       bridgeAvailable ? connection.createTokenStreamParser : originalParser
     ).call(connection, batches[batch++], handler) as EventEmitter;
@@ -180,7 +173,6 @@ describe("MSSQL SELECT assignment counts through the real SDK/token parser", () 
       expect(parsedCommands).toEqual(
         first ? [SELECT, UPDATE] : [UPDATE, SELECT],
       );
-      // Actual tedious emits only rowCount, more, rows; CurCmd is lost here.
       expect(nativeEvents).toEqual(
         (first ? [count, 5] : [5, count]).map((n) => [n, true, []]),
       );
@@ -339,8 +331,6 @@ describe("MSSQL SELECT assignment counts through the real SDK/token parser", () 
         affectedRowsUnknown: true,
         rowCount: 0,
       });
-      // Classification still reaches the raw SDK tokens. DONEPROC cannot
-      // establish a top-level mutation total, even when RETURN is available.
       expect(parsedCommands).toEqual(
         first ? [SELECT, UPDATE, 0xe0] : [UPDATE, SELECT, 0xe0],
       );
@@ -359,7 +349,6 @@ describe("MSSQL SELECT assignment counts through the real SDK/token parser", () 
     const sql = "SELECT assignment or DML";
     expect((await known.driver.query(sql)).affectedRows).toBe(5);
     expect((await unknown.driver.query(sql)).affectedRows).toBeUndefined();
-    // Identical SDK counts do not identify command types without CurCmd.
     expect(unknown.sdkCounts).toEqual(known.sdkCounts);
   });
 
@@ -457,7 +446,6 @@ describe("MSSQL SELECT assignment counts through the real SDK/token parser", () 
     expect(connection.closed).toBe(true);
     expect(natives).toHaveLength(1);
     expect(cancellations).toEqual(natives);
-    // The real tedious Request.callback clears canceled before returning.
     expect(natives[0].canceled).toBe(false);
     expect(sdkCounts).toEqual([]);
   });

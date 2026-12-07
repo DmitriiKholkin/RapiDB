@@ -102,8 +102,6 @@ function redactMutationDiagnostics(
     const message = redact(outcome.message);
     return message === outcome.message ? outcome : { ...outcome, message };
   };
-  // Do not redact the full payload: row identities, columns, and status
-  // fields are used for reconciliation and are not diagnostic text.
   const safe = {
     ...payload,
     ...(payload.error !== undefined && {
@@ -292,13 +290,9 @@ export class TablePanel {
   private pageReadAbortController = new AbortController();
   private browsingSnapshot?: { key: string; controller: AbortController };
   private readonly inFlightPageRequests = new Map<string, Promise<TablePage>>();
-  // Only opaque handles cross the webview boundary. Keep the current and
-  // preceding page replies so a click racing a new reply keeps its own proof.
   private readonly noSqlDeletePages: Array<
     Map<string, NoSqlDeleteObservation>
   > = [];
-  // Export may encounter a selected sparse attribute only in a later chunk.
-  // Keep its display descriptor separate from the schema used for mutations.
   private readonly dynamoExportColumns = new Map<string, ColumnTypeMeta>();
   private sqliteAttachmentTarget?: SQLiteAttachmentTarget;
 
@@ -1276,8 +1270,6 @@ export class TablePanel {
         .getDriver(this.connectionId)
         ?.getSQLiteAttachmentTarget?.(schema);
       if (!target) throw new Error(SQLITE_ATTACHMENT_CHANGED);
-      // Pin the viewer, not just the latest metadata: old rows, queued edits,
-      // undo history and previews may still refer to this attachment.
       this.sqliteAttachmentTarget ??= target;
       this.svc.bindSQLiteAttachmentTarget(this.sqliteAttachmentTarget);
     }
@@ -1392,7 +1384,6 @@ export class TablePanel {
     intent: TableInitPayload["intent"] = "initialize",
   ): void {
     if (this.closeIfSessionChanged()) return;
-    // Preserve the driver's catalog scope attached to this metadata array.
     const reference = this.connectionManager
       .getDriver(this.connectionId)
       ?.getTableDataReference?.(
@@ -1469,8 +1460,6 @@ export class TablePanel {
       if (!isCurrentSession()) return;
       browsingSnapshot?.throwIfAborted();
       this.getSQLiteAttachmentScope();
-      // A reloaded webview can request verification before a late delete has
-      // settled. Do not let that read lift its retry fence.
       if ([...this.deleteOperations.values()].includes("executing")) {
         throw new Error(
           "A delete is still in progress. Refresh again after it finishes.",
@@ -1488,8 +1477,6 @@ export class TablePanel {
         normalizedFilters,
         normalizedSort,
       );
-      // Conflict review must observe a new read, never a pre-conflict read
-      // already in flight for the same page. The panel's target stays pinned.
       const freshRead =
         raw.refreshMetadata || raw.conflictRefresh || raw.refreshData;
       let inFlightRequest = freshRead
@@ -1545,7 +1532,6 @@ export class TablePanel {
       const pageScopedExtraColumns = connectionType === "dynamodb";
       let extraColumns: ColumnTypeMeta[] = [];
       if (pageScopedExtraColumns) {
-        // A client-side sort or filter may materialize more than this page.
         const pageAttributeNames = new Set(
           result.rows.flatMap((row) => Object.keys(row)),
         );
@@ -2206,8 +2192,6 @@ export class TablePanel {
         ),
       );
       const reorderedColumns = columnOrder.map((name) => {
-        // DynamoDB exports native AttributeValue envelopes even when a sparse
-        // field is absent or has a different inferred type in another chunk.
         const column = sparseColumns.get(name) ?? knownColumns.get(name);
         if (!column) {
           throw new Error(
@@ -2377,8 +2361,6 @@ export class TablePanel {
       return;
     }
 
-    // Post-mutation reads (including verification of an uncertain write) must
-    // not read from a PIT opened before the write.
     if (
       result.payload.success ||
       result.payload.changesPossible ||
@@ -2388,8 +2370,6 @@ export class TablePanel {
       this.resetBrowsingSnapshot();
     }
     if (result.type === "deleteResult" && !this.disposed) {
-      // A verification request must not join a page read started before the
-      // delete settled.
       this.inFlightPageRequests.clear();
       this.deleteOperations.set(
         operationId,

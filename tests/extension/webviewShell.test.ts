@@ -63,10 +63,6 @@ describe("webview CSP", () => {
   });
 });
 
-// VS Code re-renders a webview's current HTML when its content options
-// change. A panel created with other options than the shell then sets had its
-// empty initial HTML rendered first, and VS Code logged "created a webview
-// without a content security policy" for each such panel.
 describe("webview content options", () => {
   it.each([
     false,

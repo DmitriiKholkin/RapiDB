@@ -236,8 +236,6 @@ function isSshFingerprintSha256(value: string | undefined): boolean {
     return false;
   }
 
-  // A 32-byte digest uses 43 base64 characters and one optional "=".
-  // The last character's two unused bits must be zero.
   return /^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=?$/.test(value.trim());
 }
 
@@ -701,7 +699,6 @@ export function validateConnectionConfig(
 function buildElasticsearchCloudIdValidationIssues(
   config: Partial<ConnectionConfig>,
 ): ConnectionValidationIssue[] {
-  // The SDK uses a truthy Cloud ID instead of any supplied endpoint.
   const cloudId = config.cloudId;
   if (config.type !== "elasticsearch" || !cloudId) return [];
   const invalid = (message: string) => [
@@ -716,8 +713,6 @@ function buildElasticsearchCloudIdValidationIssues(
     return invalid('Elasticsearch Cloud ID must use the format "name:base64".');
   }
 
-  // Match Buffer's permissive handling of ASCII input: both alphabets, ignored
-  // separators, and optional padding. Leave non-ASCII input to the SDK decoder.
   if (/[\u0080-\uffff]/.test(encoded)) return [];
   const base64 = encoded
     .split("=", 1)[0]
@@ -823,8 +818,6 @@ export function buildMongoConnectionValidationIssues(
         if (!(error instanceof Error)) throw error;
         invalid("connectionUri", error.message);
       }
-      // The driver rejects empty or repeated URI options before considering
-      // credentials or a legacy explicit authSource override.
       const authSources = parsedUri.searchParams.getAll("authSource");
       if (authSources.length > 1 || authSources.includes("")) {
         invalid(
@@ -977,8 +970,6 @@ export function buildDynamoValidationIssues(
   const issues: ConnectionValidationIssue[] = [];
   const region = config.awsRegion;
   if (typeof region === "string" && region.trim()) {
-    // Smithy checks the resolved region's hostname label even with a custom
-    // endpoint. Preserve its legacy FIPS forms and wildcard exception.
     const resolvedRegion =
       region.startsWith("fips-") || region.endsWith("-fips")
         ? region.replace(/fips-(dkr-|prod-)?|-fips/, "")

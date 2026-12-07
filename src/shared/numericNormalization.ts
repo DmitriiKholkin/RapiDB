@@ -88,10 +88,8 @@ export function normalizeNumericToken(
   }
 
   value = stripCurrencyAffixes(value);
-  // A leading sign can precede the currency affix, e.g. "-$ 1 234".
   value = value.replace(/^([+-])\s*\p{Sc}[\p{Sc}\s]*/u, "$1");
   if (/\s/.test(value)) {
-    // Only remove spaces that separate thousands groups in the integer part.
     if (!SPACE_GROUPED_RE.test(value)) return null;
     value = value.replace(/[ \u00a0\u202f]/g, "");
   }

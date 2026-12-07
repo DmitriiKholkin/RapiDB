@@ -12,9 +12,6 @@ const review = (statement: string, sqlDialect: never | string) =>
   });
 
 describe("formatting a statement for review", () => {
-  // A server setting (MySQL NO_BACKSLASH_ESCAPES, PostgreSQL
-  // standard_conforming_strings) decides where such a literal ends, so a
-  // layout could resize whitespace the server reads as data.
   it.each([
     ["mysql", "UPDATE t SET p = 'C:\\', note = 'x  y' WHERE id = 1"],
     ["mysql", "UPDATE t SET p = _utf8mb4'a\\'b' WHERE id = 1"],
@@ -31,7 +28,6 @@ describe("formatting a statement for review", () => {
   });
 
   it("reads SQL Server block comments as nested, as SQL Server does", () => {
-    // SQL Server: one comment up to the second "*/", then the UPDATE.
     const statement =
       "/* a /* b */ ' */ UPDATE t SET note = '  x  ' WHERE id = 1 --'";
     expect(sqlReviewTokens(statement, "transactsql")?.[0]).toBe(
@@ -51,7 +47,6 @@ describe("formatting a statement for review", () => {
     const statement =
       "BEGIN INSERT INTO QA5_T (TAG) VALUES (q'[first\n' select  ' second]'); END;";
     const formatted = review(statement, "plsql");
-    // Either a faithful layout or none: never a different literal.
     if (formatted !== undefined) {
       expect(formatted).toContain("q'[first\n' select  ' second]'");
     }
@@ -64,11 +59,9 @@ describe("formatting a statement for review", () => {
     ["postgresql", "SELECT E'a\\'  b' AS x"],
     ["postgresql", "DO $body$ BEGIN   RAISE NOTICE 'a;  b'; END $body$"],
     ["postgresql", "SELECT 'a'\n'b'"],
-    // A backslash in a MySQL literal keeps the original (see above).
     ["mysql", "INSERT INTO t VALUES ('it''s  -- not a comment')"],
     ["transactsql", "INSERT INTO [my  table] VALUES (N'two  spaces')"],
     ["sqlite", "INSERT INTO `a  b` VALUES ('x  y')"],
-    // sql-formatter splits PostgreSQL's record operators into "* =" and "* <>".
     ["postgresql", "SELECT ROW(1)::t *= ROW(1)::t, ROW(1)::t *<> ROW(2)::t"],
   ])("never changes literals and quoted names (%s)", (dialect, statement) => {
     const formatted = review(statement, dialect);
@@ -99,7 +92,6 @@ describe("formatting a statement for review", () => {
     expect(
       review("insert into t values (1)\nGO\nselect 1", "transactsql"),
     ).toBeUndefined();
-    // A repeat count and comments keep the line a separator.
     expect(
       review("UPDATE t SET x=1;\nGO 2 /* note */\nPRINT 'two';", "transactsql"),
     ).toBeUndefined();
@@ -112,7 +104,6 @@ describe("formatting a statement for review", () => {
   });
 
   it("keeps scripts the layout would turn into separator lines", () => {
-    // sql-formatter puts a column named go, or delimiter, on its own line.
     expect(review("SELECT a, go FROM t", "transactsql")).toBeUndefined();
     expect(review("SELECT a, delimiter FROM t", "mysql")).toBeUndefined();
   });
@@ -137,8 +128,6 @@ describe("formatting a statement for review", () => {
   });
 });
 
-// The same rule for JSON request bodies (DynamoDB): only existing whitespace
-// between two tokens may change.
 describe("whitespace between JSON tokens in a review layout", () => {
   const json = (statement: string) =>
     formatStatementForReview(statement, { language: "json" });
@@ -171,10 +160,6 @@ const SQL_DIALECTS = [
   "plsql",
 ] as const;
 
-// Whether two tokens touch can change what they mean: MySQL reads
-// "COUNT (*)" differently from "COUNT(*)" unless IGNORE_SPACE is set, and
-// "- -1", "> =" or "x .y" are not "--1", ">=" or "x.y". A layout may change
-// how much whitespace separates two tokens, never whether any does.
 describe("whitespace between tokens in a review layout", () => {
   it.each(
     SQL_DIALECTS,
@@ -185,7 +170,6 @@ describe("whitespace between tokens in a review layout", () => {
         dialect,
       ),
     ).toBe(
-      // "(SELECT" and "u)" touch in the original, so they touch here too.
       "UPDATE t\nSET\n  n = (SELECT\n      COUNT (*)\n    FROM\n      u)\nWHERE\n  m = (SELECT\n      COUNT(*)\n    FROM\n      u)",
     );
   });
@@ -205,9 +189,7 @@ describe("whitespace between tokens in a review layout", () => {
     expect(review("SELECT a - -1, b > = 2, x.y FROM t", "postgresql")).toBe(
       "SELECT\n  a - -1,\n  b > = 2,\n  x.y\nFROM\n  t",
     );
-    // sql-formatter writes "x .y" as "x.y": show the original instead.
     expect(review("SELECT x .y FROM t", "postgresql")).toBeUndefined();
-    // Without a space after "--" MySQL reads 1--1 as 1 - -1, not a comment.
     const mysql = review("SELECT 1--1 FROM t", "mysql");
     if (mysql !== undefined) expect(mysql).toContain("1--1 FROM t");
   });

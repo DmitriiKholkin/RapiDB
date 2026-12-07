@@ -12,7 +12,6 @@ import {
 } from "./sqliteWorkerProtocol";
 import { TransactionVerificationError } from "./transactionVerification";
 
-// The engine's own error keeps this name; wrappers carry it as their cause.
 function sqliteCause(error: unknown): (Error & { code?: string }) | undefined {
   for (
     let current = error, depth = 0;

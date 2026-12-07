@@ -182,8 +182,6 @@ describe("SSH HTTP driver options", () => {
 
     await driver.connect();
 
-    // The SDK normalizes an empty path and does not send endpoint query
-    // parameters. Our pin uses that effective destination.
     const effectiveEndpoint = new URL(endpoint);
     effectiveEndpoint.search = "";
     expect(dynamoMocks.constructorCalls[0]).toMatchObject({

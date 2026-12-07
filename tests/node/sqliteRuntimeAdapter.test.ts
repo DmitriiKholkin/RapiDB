@@ -313,8 +313,6 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
         "SELECT JULIANDAY(?) = JULIANDAY(?), RAPIDB_DATETIME_KEY(?), RAPIDB_DATETIME_KEY(?)",
         [stored, canonical, stored, canonical],
       );
-      // SQLite >= 3.54 (better-sqlite3 13.x) accepts hour 24 only as exactly
-      // 24:00:00; RapiDB's sort keys still normalize it modulo the day.
       expect(keys.rows[0].__col_0, stored).toBe(
         /24:00:00(?:[Z+-]|$)/.test(stored) ? 1 : null,
       );
@@ -356,9 +354,6 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
   it("carries hour 24 across BC/year-zero boundaries and rejects invalid clock components", async () => {
     const { driver } = await createDriver();
     await driver.connect();
-    // RapiDB's keys carry hour 24 into the next proleptic day. SQLite 3.54
-    // (better-sqlite3 13.x) rejects 24:30 and carries -0001-12-31 24:00 into
-    // year -0002, so its JULIANDAY no longer agrees for these inputs.
     for (const [stored, canonical, sqliteAgrees] of [
       ["-0001-12-31 24:00:00", "0000-01-01 00:00:00", 0],
       ["0000-02-29 24:00:00", "0000-03-01 00:00:00", 1],

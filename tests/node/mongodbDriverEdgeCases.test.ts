@@ -221,8 +221,6 @@ describe("MongoDB read helper arguments", () => {
     expect(aggregate).not.toHaveBeenCalled();
   });
 
-  // With a timeoutMS the SDK would replace maxTimeMS with the time left; see
-  // mongodbSdkCommandFidelity.test.ts for what is sent.
   it("forwards maxTimeMS as written under a query deadline, with timeoutMS 0 and a signal", async () => {
     const { driver, aggregate, countDocuments } = createHarness([]);
     const deadline = Date.now() + 60_000;
@@ -386,7 +384,6 @@ describe("MongoDB table page server reads", () => {
       find.mockImplementation((criteria) => {
         const regex = (criteria as { $or?: [{ v: { $regex: string } }] })
           .$or?.[0].v.$regex;
-        // Model MongoDB $regex: BSON numbers do not match a string pattern.
         const rows =
           find.mock.calls.length === 1
             ? schemaDocuments

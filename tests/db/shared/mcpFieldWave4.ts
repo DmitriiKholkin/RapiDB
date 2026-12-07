@@ -8,10 +8,6 @@ import type { NativeSql, SqlEngineId } from "./mcpNativeSql";
 import { buildProfile, type Profile, WRITE_TABLES } from "./mcpSqlMatrix";
 import { type McpStack, startMcpStack } from "./mcpStack";
 
-// Round M: what the fourth MCP field test found, on each SQL engine, through
-// the real MCP stack and checked against the engine's own client.
-
-// A statement that only reads and calls only built-in functions.
 const BUILT_IN_READ: Record<SqlEngineId, string> = {
   postgres: "SELECT now(), current_database()",
   mysql: "SELECT NOW(), UUID(), DATABASE()",
@@ -122,7 +118,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
         filters: [{ column: id, operator: "eq", value: "abc" }],
       });
       if (engine === "sqlite") {
-        // SQLite keeps each value's type: the text is compared as stored.
         expect(word.isError).toBe(false);
         expect(word.data.rows).toEqual([]);
         expect(word.data.notes).toEqual([
@@ -302,7 +297,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
           });
           expect(read.isError, read.text).toBe(false);
           expect(concurrentError).toMatch(/lock request time out/i);
-          // The table was empty: the lock probe still held a table lock.
           await native.exec(alter);
         } finally {
           spy.mockRestore();
@@ -399,8 +393,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
               connectionId: readOnly.id,
               query,
             });
-            // The read-only SCN can initially predate the test table's DDL.
-            // Retry only that known fixture race, with a fresh transaction.
             if (String(result.data.error).startsWith("ORA-01466:"))
               throw new Error(result.text);
             return result;
@@ -418,8 +410,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
       }, 15_000);
 
       it("allows actual columns but refuses an existing parameterless routine as a column expression", async () => {
-        // This seeded routine only calculates a total. No mutation or
-        // autonomous transaction is needed to exercise Oracle name resolution.
         const actual = await native.rows(
           `SELECT ${profile.qualified("fixture_total_amount")} AS total FROM dual`,
         );
@@ -534,7 +524,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
             tool,
           ).toEqual({ error });
         }
-        // An existing schema answers as before.
         expect(
           (
             await stack.call("list_objects", {
@@ -576,7 +565,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
             [2, null, null, null, null, "2.5"],
             [3, "text", "ü", "0x4869", -0.25, "12345678901234567890"],
           ]);
-          // The filters agree with what is shown, as Oracle's IS NULL does.
           for (const [operator, ids] of [
             ["is_null", [2]],
             ["is_not_null", [1, 3]],
@@ -597,7 +585,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
             `SELECT ID FROM ${lobs} WHERE C IS NULL ORDER BY ID`,
           );
           expect(native2.map((row) => Number(row.id))).toEqual([2]);
-          // Bytes that are not hex are refused before Oracle answers ORA-06553.
           expect(
             (
               await read({
@@ -627,7 +614,6 @@ export function registerMcpFieldWave4(engine: SqlEngineId): void {
         expect(
           await native.rows(`SELECT NOTE FROM ${probe()} WHERE ID = 31`),
         ).toEqual([{ note: "open" }]);
-        // A plain INSERT is committed too, without the note.
         const plain = await write(
           `INSERT INTO ${probe()} (ID, NOTE) VALUES (32, 'plain')`,
         );

@@ -4,11 +4,6 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { queryNoEffectReason } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { QueryResult } from "../../src/extension/dbDrivers/types";
 
-// How an MCP write classifies the statements of a MySQL script that fails,
-// with mysql2 replies mocked (a localized server, or replies a live server
-// cannot be made to send). Live counterparts: tests/db/mysql/
-// scriptOutcomeClassification.test.ts.
-
 type Reply = { rows?: number; info?: string; inTransaction?: boolean };
 
 const MISSING = "SELECT * FROM missing_zz";
@@ -92,7 +87,6 @@ function harness(
         if (text === "SELECT @@SESSION.sql_mode, DATABASE()") {
           return [[[sqlMode, "qa"]], []];
         }
-        // No non-transactional tables, no triggers.
         return [[], []];
       },
     ),
@@ -157,7 +151,6 @@ describe("MySQL outcome classification with backslashes in string literals", () 
 
   it("reads an upsert with a backslash literal as an upsert", async () => {
     const upsert = String.raw`INSERT INTO t (id, p) VALUES (1, 'C:\x'), (2, 'C:\y') ON DUPLICATE KEY UPDATE p = VALUES(p)`;
-    // Both rows were duplicates left as they were (CLIENT_FOUND_ROWS: 1 each).
     const { result } = await run(`${upsert}; ${MISSING}`, {
       [upsert]: { rows: 2, info: "Records: 2  Duplicates: 2  Warnings: 0" },
     });
@@ -166,7 +159,6 @@ describe("MySQL outcome classification with backslashes in string literals", () 
 });
 
 describe("MySQL UPDATE outcome on a server with localized messages", () => {
-  // ER_UPDATE_INFO and ER_INSERT_INFO from share/messages_to_clients.txt.
   const update = "UPDATE t SET n = n WHERE id = 1";
 
   it.each([
@@ -182,7 +174,6 @@ describe("MySQL UPDATE outcome on a server with localized messages", () => {
       "unknown",
     ],
     [
-      // No change RapiDB can read: possible, not definite.
       "French, changed",
       "Enregistrements correspondants: 1  Modifiés: 1  Warnings: 0",
       "unknown",

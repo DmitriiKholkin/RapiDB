@@ -196,7 +196,6 @@ describe("Elasticsearch Table Viewer source completeness", () => {
       _source: JSON.stringify(hit._source),
     });
     const edit = updateFor(page.rows[0]);
-    // Subsequent metadata availability must not promote a read whose source was unverified.
     await expect(previewUpdate(driver, request.table, edit)).rejects.toThrow(
       blockMessage,
     );
@@ -218,7 +217,6 @@ describe("Elasticsearch Table Viewer source completeness", () => {
     }))
       exported.push(...chunk.rows);
     expect(exported[0]._source).toBe(JSON.stringify(hit._source));
-    // Neither delete nor insert depends on the current document's source.
     await expect(
       driver.deleteRows({
         ...request,
@@ -283,7 +281,6 @@ describe("Elasticsearch Table Viewer source completeness", () => {
     await expect(
       previewUpdate(driver, table, updateFor(page.rows[0])),
     ).rejects.toThrow(blockMessage);
-    // After browsing, the alias/data stream no longer needs to resolve to the old index.
     client.indices.get.mockImplementation(async ({ index }) =>
       index === fullIndex
         ? full

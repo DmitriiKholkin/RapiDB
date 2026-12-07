@@ -7,11 +7,6 @@ import type {
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// A write script cancelled while a later statement runs, after a COMMIT
-// Oracle confirmed: the committed work stays, so the write is "partial";
-// the cancelled statement is unknown. (The test account cannot end another
-// session, ALTER SYSTEM KILL SESSION: a lost connection is covered with
-// mocked replies in tests/node/sqlWriteInterruptedAfterCommit.test.ts.)
 describe("Oracle write cancelled after a commit (live)", () => {
   let driver: IDBDriver;
   let external: IDBDriver;
@@ -59,7 +54,6 @@ describe("Oracle write cancelled after a commit (live)", () => {
         (result) => ({ result }),
         (error: unknown) => ({ error }),
       );
-    // The committed row is visible to another session once COMMIT ran.
     let committed = false;
     for (let attempt = 0; attempt < 200 && !committed; attempt++) {
       const found = await external.query(
@@ -78,7 +72,6 @@ describe("Oracle write cancelled after a commit (live)", () => {
 
     const { result, error } = await pending;
     expect(error).toBeUndefined();
-    // Oracle answers the break once the sleep returns: ORA-01013.
     expect(result?.error).toMatch(/ORA-01013/);
     expect(result?.writeReport?.status).toBe("partial");
     expect(result?.failedStatement).toEqual({ number: 3, of: 3 });

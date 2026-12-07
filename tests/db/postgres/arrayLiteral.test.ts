@@ -56,8 +56,6 @@ describe("B03 PostgreSQL array literals (live)", () => {
         "SELECT array_fill(7,ARRAY[2],ARRAY[0]) AS a, array_fill(7,ARRAY[2],ARRAY[0])::text AS literal",
       ),
     );
-    // Non-default bounds keep PostgreSQL's own text: [7,7] would read the
-    // same as '{7,7}'.
     expect(row?.a).toBe("[0:1]={7,7}");
     expect(row?.literal).toBe("[0:1]={7,7}");
     const column = { ...(await arrayColumn()), nativeType: "integer[]" };
@@ -551,8 +549,6 @@ describe("B03 PostgreSQL array literals (live)", () => {
     expect(row?.element).toBe(input.slice(1, -1));
   });
 
-  // PostgreSQL separates box elements with ';' (pg_type.typdelim), as a box
-  // is written with commas. A value read from the server must save back.
   it("edits box[] values with the type's own ';' delimiter, bounded or not", async () => {
     const boxTable = "box_elements";
     await driver.query(
@@ -611,10 +607,8 @@ describe("B03 PostgreSQL array literals (live)", () => {
       { id: 1, b: bounded, dims: "[0:1]" },
       { id: 2, b: plain, dims: "[1:2]" },
       { id: 3, b: plain, dims: "[1:2]" },
-      // Default bounds: PostgreSQL writes no prefix.
       { id: 4, b: "{{(1,1),(0,0)};{(2,2),(0,0)}}", dims: "[1:2][1:1]" },
     ]);
-    // A comma does not separate box elements: one element, wrong shape.
     const column = columns.find((entry) => entry.name === "b");
     if (!column) throw new Error("Missing box column");
     expect(column.postgresArrayDelimiter).toBe(";");
@@ -623,9 +617,6 @@ describe("B03 PostgreSQL array literals (live)", () => {
     ).toThrow(/Invalid PostgreSQL array literal/);
   });
 
-  // PostgreSQL stores the bounds, not their spelling: all-1 lower bounds
-  // come back without a prefix, others in plain decimal. Read-back
-  // verification compares the numbers.
   it.each([
     ["i", "[1:2]={7,7}", "{7,7}", "[1:2]"],
     ["i", "[+0:+1]={7,7}", "[0:1]={7,7}", "[0:1]"],

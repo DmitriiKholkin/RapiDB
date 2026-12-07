@@ -2,9 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
 import type { SQLiteDatabase } from "../../../src/extension/dbDrivers/sqliteRuntime";
 
-// A script with a statement RapiDB does not run in a savepoint (PRAGMA) runs
-// each statement on its own. INSERT OR FAIL keeps the rows it inserted
-// before the conflict, so the failing statement itself committed work.
 describe("SQLite script whose failing statement committed rows of its own", () => {
   const driver = new SQLiteCoreDriver({
     id: "script-failed-statement-work",
@@ -55,8 +52,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(db.all("SELECT id FROM items")).toEqual([{ id: 1 }]);
   });
 
-  // RAISE(ABORT) undoes the statement's own changes, also those its
-  // triggers made, although total_changes() counted them.
   it("does not claim kept changes when a trigger aborted the failing statement", async () => {
     const db = await connect();
     db.exec(
@@ -72,7 +67,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
       );
     expect(db.all("SELECT id FROM items")).toEqual([]);
     expect(db.all("SELECT id FROM audit")).toEqual([]);
-    // RAISE(FAIL) would have kept the rows; the error does not say which.
     expect(outcome.result?.writeReport?.status).toBe("unknown");
     expect(outcome.result?.writeReport?.summary).not.toMatch(/kept/i);
     expect(outcome.result?.error).toMatch(/refused/);
@@ -94,8 +88,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(result?.writeReport?.status).toBe("unknown");
   });
 
-  // An UPSERT's DO UPDATE always resolves conflicts with ABORT, which undoes
-  // the whole INSERT OR FAIL, the rows it inserted and their triggers' work.
   it("does not claim kept changes when an UPSERT's DO UPDATE failed", async () => {
     const db = await connect();
     db.exec(
@@ -138,8 +130,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(db.all("SELECT id, code FROM items")).toEqual([
       { id: 1, code: "a" },
     ]);
-    // The DO UPDATE itself hit the UNIQUE index: the error is thrown, or
-    // returned with an unknown outcome, never a claim of kept changes.
     expect(
       outcome.error instanceof Error
         ? outcome.error.message
@@ -149,8 +139,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(outcome.result?.writeReport?.summary ?? "").not.toMatch(/kept the/i);
   });
 
-  // ON UPDATE CASCADE reaches the child's trigger, whose UPSERT aborts the
-  // whole statement, the parent's update and the cascade's included.
   it("does not claim kept changes when an UPDATE OR FAIL cascades to a child with triggers", async () => {
     const db = await connect();
     db.exec(`
@@ -185,7 +173,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(outcome.result?.writeReport?.summary).not.toMatch(/kept the/i);
   });
 
-  // An UPDATE fires only ON UPDATE actions.
   it("still reports kept rows for UPDATE OR FAIL whose referencing keys take no update action", async () => {
     const db = await connect();
     db.exec(`
@@ -228,7 +215,6 @@ describe("SQLite script whose failing statement committed rows of its own", () =
     expect(result.writeReport?.status).toBe("unknown");
   });
 
-  // A trigger's own UPSERT can abort the whole statement under OR FAIL.
   it("does not claim kept changes for INSERT OR FAIL on a table with triggers", async () => {
     const db = await connect();
     db.exec(

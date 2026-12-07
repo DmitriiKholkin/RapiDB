@@ -3,8 +3,6 @@ import type { ColumnTypeMeta } from "../../shared/tableTypes";
 import { NULL_SENTINEL } from "../../shared/tableTypes";
 
 const TSV_NULL_MARKER = "NULL";
-// Some system clipboards terminate plain text at a NUL byte. Frame this exact
-// literal without NULs; a quoted field always preserves the spelling as text.
 const TSV_LEGACY_NULL_LITERAL = "\\x00__NULL__\\x00";
 const DATE_KEYWORD_RE =
   /^(?:[+-]?infinity|epoch|now|today|tomorrow|yesterday)$/i;
@@ -266,8 +264,6 @@ export function validatePasteValue(
     };
   }
 
-  // Redis stores strings verbatim and interprets collection input using the
-  // key's actual type. Its inferred comparison category must not coerce either.
   if (column.redisValue) return { valid: true, coercedValue: value };
 
   switch (column.category) {

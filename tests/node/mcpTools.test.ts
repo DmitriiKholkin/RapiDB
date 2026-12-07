@@ -93,8 +93,6 @@ function connection(
   };
 }
 
-// The guards under test are the ones the real drivers publish. A driver is
-// only constructed here, never connected.
 function realCapabilities(config: ConnectionConfig): DriverCapabilities {
   const driver: IDBDriver = (() => {
     switch (config.type) {
@@ -168,23 +166,15 @@ interface Harness {
     getPage: ReturnType<typeof vi.fn>;
   };
   connections: ConnectionConfig[];
-  /** The user's sessions, as the connection manager sees them. */
   connected: Set<string>;
-  /** What MCP opened for itself: one entry per SQLite process it started. */
   sqliteOpened: ConnectionConfig[];
   source: { value: "user" | "workspace" };
-  /** What MCP's own SQLite process reports for PRAGMA journal_mode. */
   journalMode: { value: string };
-  /** The timeout settings each of those processes was given. */
   sqliteTimeouts: Array<() => { dbOperationTimeoutMs: number }>;
   events: {
     connections: MockEventEmitter<void>;
     session: MockEventEmitter<string>;
   };
-  /**
-   * What the connection manager does before it closes a driver of its own
-   * (of all, without an id); `closed` stands for that driver being closed.
-   */
   releaseHandles(
     connectionId: string | undefined,
     closed?: Promise<void>,
@@ -205,9 +195,6 @@ function createHarness(
     connect: vi.fn(async () => undefined),
     isConnected: vi.fn(() => true),
     listDatabases: vi.fn(async () => [{ name: "app", schemas: [] }]),
-    // Most tests use a fixture schema "public", even when faking a driver
-    // that normally lists a synthetic name. Tests that model those names use
-    // the alternate fixture names below.
     listSchemas: vi.fn(async (database: string) =>
       [
         "public",
@@ -295,8 +282,6 @@ function createHarness(
     createSqliteDriver: (config, settings) => {
       sqliteOpened.push(config);
       sqliteTimeouts.push(settings);
-      // The question MCP asks its own process when it has opened the file
-      // is answered here, so `driver.query` only sees what a tool sends.
       return {
         ...driver,
         query: (sql: string, ...rest: unknown[]) =>
@@ -329,7 +314,6 @@ function createHarness(
   };
 }
 
-// What node-postgres raises for an error response of the server.
 function pgError(
   message: string,
   code: string,
@@ -341,7 +325,6 @@ function pgError(
   });
 }
 
-// The shape of a mysql2 error for an error packet of the server.
 function mysqlError(
   message: string,
   errno: number,
@@ -357,7 +340,6 @@ function mysqlError(
   });
 }
 
-// A column as the table reader describes it, with the filters it accepts.
 function column(name: string, filterOperators: string[]) {
   return {
     name,
@@ -466,7 +448,6 @@ describe("McpToolService", () => {
         { length: count },
         (_, index) => `t${String(index).padStart(4, "0")}`,
       );
-    // What one listed object costs in the response, its separator included.
     const objectBytes = JSON.stringify({ name: "t0000", type: "table" }).length;
     const fitting = (objects: number) =>
       ENVELOPE_RESERVE_BYTES + objects * (objectBytes + 1);
@@ -592,7 +573,6 @@ describe("McpToolService", () => {
         "ORDERS_2024",
         "customer_orders",
       ];
-      // Room for the first two matches, not for the third.
       const harness = withObjects(names, {
         responseBytes: ENVELOPE_RESERVE_BYTES + 85,
       });
@@ -655,7 +635,6 @@ describe("McpToolService", () => {
       const find = async (nameContains: string) =>
         namesOf(await listObjects(harness, { nameContains }));
 
-      // A lone capital sigma finds the word-final ς, and the reverse.
       expect(await find("Σ")).toEqual(["ΟΔΟΣ_old", "οδός"]);
       expect(await find("ς")).toEqual(["ΟΔΟΣ_old", "οδός"]);
       expect(await find("izmir")).toEqual(["İZMIR_orders"]);
@@ -902,7 +881,6 @@ describe("McpToolService", () => {
         await mongo.tools.listDatabases({ connectionId: "mongodb-1" }),
       );
 
-      // The connection's own database first, as the explorer lists it.
       expect(databases).toEqual({
         databases: ["app", "zeta", "alpha", "app_archive"],
         totalCount: 4,
@@ -994,7 +972,6 @@ describe("McpToolService", () => {
       expect(harness.manager.getDriverForQuery).not.toHaveBeenCalled();
       expect(harness.driver.query).not.toHaveBeenCalled();
       expect(harness.reader.getPage).not.toHaveBeenCalled();
-      // Not even the log may name a connection that MCP cannot see.
       expect(JSON.stringify(logs)).not.toContain("pg connection");
     });
 
@@ -1192,8 +1169,6 @@ describe("McpToolService", () => {
       const { options } = lastQueryCall(harness);
       expect(options.readOnly).toBe(true);
       expect(options.signal).toBeInstanceOf(AbortSignal);
-      // An internal token is assigned per operation by the timeout layer;
-      // MCP must never borrow one that a panel could also hold.
       expect(options.requestToken).toBeUndefined();
       expect(options.deadline).toBeGreaterThan(Date.now());
       expect(options.deadline).toBeLessThanOrEqual(
@@ -1215,7 +1190,6 @@ describe("McpToolService", () => {
 
       expect(outcome.isError).toBe(true);
       expect(harness.driver.query).not.toHaveBeenCalled();
-      // A refused query does not even open the connection.
       expect(harness.manager.connectTo).not.toHaveBeenCalled();
       expect(harness.manager.getDriverForQuery).not.toHaveBeenCalled();
       expect(harness.sqliteOpened).toEqual([]);
@@ -1565,7 +1539,6 @@ describe("McpToolService", () => {
       expect(outcome.isError, outcome.text).toBe(false);
       const rows = parse(outcome).rows as unknown[][];
       expect(Object.is(rows[0][0], -0)).toBe(true);
-      // A document cell is its JSON text.
       expect(rows[0][1]).toBe('{"v":-0.0}');
     });
 
@@ -1662,8 +1635,6 @@ describe("McpToolService", () => {
           ...(maxRows === undefined ? {} : { maxRows }),
         });
 
-      // Without it a find that has no limit() returns the driver's default
-      // sample of 100 documents, whatever the call allows.
       await run(1000);
       expect(lastQueryCall(mongo).options.sampleRows).toBe(1000);
       await run();
@@ -1685,8 +1656,6 @@ describe("McpToolService", () => {
     });
 
     it("names the driver's own limit, not the row limit, when the row limit was not reached", async () => {
-      // A driver that flags its result as cut with fewer rows than the call
-      // allows: the limit that was reached is not the call's.
       const mongo = createHarness([connection("mongodb")]);
       mongo.driver.query.mockResolvedValue(
         queryResult(
@@ -1710,7 +1679,6 @@ describe("McpToolService", () => {
       expect(wide.truncationReasons).toEqual([
         "The database driver returned only part of the result, at a limit of its own.",
       ]);
-      // A limit that was reached is the one named.
       expect((await run()).truncationReasons).toEqual([
         expect.stringContaining(`row limit of ${MCP_LIMITS.defaultRows}`),
       ]);
@@ -1718,7 +1686,6 @@ describe("McpToolService", () => {
         expect.stringContaining("row limit of 40"),
       ]);
 
-      // A Redis result that is whole says nothing about a limit.
       const small = createHarness([connection("redis")]);
       small.driver.query.mockResolvedValue(
         queryResult(["value"], [["a"], ["b"]], { truncated: false }),
@@ -1732,8 +1699,6 @@ describe("McpToolService", () => {
       expect(whole.truncated).toBe(false);
       expect(whole).not.toHaveProperty("truncationReasons");
 
-      // Another engine's driver that stops early, and one that says it
-      // stopped at its size limit: one reason each, neither names the rows.
       const redis = createHarness([connection("redis")]);
       redis.driver.query.mockResolvedValue(
         queryResult(["value"], [["a"], ["b"]], { truncated: true }),
@@ -1765,8 +1730,6 @@ describe("McpToolService", () => {
     });
 
     describe("Redis replies as rows", () => {
-      // What the Redis driver attaches for MCP: each statement's command
-      // and its reply as the driver formats it.
       function redisReplies(
         statements: Array<[command: string, reply: unknown]>,
       ): QueryResult {
@@ -1893,7 +1856,6 @@ describe("McpToolService", () => {
           ),
         ]);
 
-        // A page that only ends the scan is no sign that COUNT was ignored.
         const last = await runRedis([["HSCAN h 7 COUNT 2", ["0", fields]]], {
           maxRows: 2,
         });
@@ -2372,7 +2334,6 @@ describe("McpToolService", () => {
       expect(long.endsWith(hint)).toBe(true);
       expect(long.startsWith("[RapiDB Filter] Column ccc")).toBe(true);
 
-      // Refused for something other than the operator: no hint.
       for (const filter of [
         { column: "name", operator: "like", value: "" },
         { column: "blob", operator: "eq", value: "x" },
@@ -2527,7 +2488,6 @@ describe("McpToolService", () => {
           value,
         ).toEqual([note]);
       }
-      // Once for several such filters.
       expect(
         await read([
           { column: "name", operator: "like", value: "%a" },
@@ -2536,7 +2496,6 @@ describe("McpToolService", () => {
       ).toEqual([note]);
       for (const filters of [
         [{ column: "name", operator: "like", value: "100" }],
-        // _ alone is common in plain values.
         [{ column: "name", operator: "like", value: "user_id" }],
         [{ column: "name", operator: "like", value: "a_b" }],
         [{ column: "name", operator: "eq", value: "%100%" }],
@@ -2668,7 +2627,6 @@ describe("McpToolService", () => {
       expect(parse(outcome)).toEqual({
         error: 'relation "missing" does not exist',
       });
-      // The log names the kind of error only: the text echoes the query.
       expect(logs.map((record) => record.message)).toEqual([
         expect.stringMatching(
           /^MCP run_query on "pg connection": failed after \d+ ms: database error \(42P01\)$/,
@@ -2687,7 +2645,6 @@ describe("McpToolService", () => {
         query: `SELECT * FROM "${guesses.join(" | ")}"`,
       });
 
-      // Every guess comes back exactly as sent, the right one included.
       expect(parse(outcome)).toEqual({ error: echoed });
       expect(outcome.text).not.toContain("[REDACTED]");
     });
@@ -2784,8 +2741,6 @@ describe("McpToolService", () => {
       expect(logs[0].message).toContain("driver or connection error: ");
     });
 
-    // A driver marks a connection that failed before the query went out as
-    // "not sent": the outcome is known, the text is still the driver's.
     it.each([
       [
         "mssql",
@@ -2892,8 +2847,6 @@ describe("McpToolService", () => {
 
     it("answers a script that failed part-way with a fixed text, not the driver's", async () => {
       const harness = createHarness([connection("pg")]);
-      // As the PostgreSQL driver composes it: its own redaction has already
-      // replaced the password among the guesses the client sent.
       harness.driver.query.mockResolvedValue(
         queryResult(["one"], [[1]], {
           error:
@@ -2915,12 +2868,10 @@ describe("McpToolService", () => {
           "The script stopped part-way: one of its statements failed; the 1 result set(s) shown came before the error (the last of them is incomplete if its own statement is the one that failed). The error of a statement inside a script is not returned; run the statements one at a time to see it.",
         notes: ["RapiDB note about the run"],
       });
-      // The rows before the failure come back, but the call failed.
       expect(outcome.isError).toBe(true);
       for (const echoed of ["[REDACTED]", "letmein", "qwerty", "relation"]) {
         expect(outcome.text).not.toContain(echoed);
       }
-      // The database's text echoes the query, so the log does not keep it.
       expect(logs.map((record) => record.message)).toContain(
         'MCP run_query on "pg connection" stopped part-way: database error in a later statement',
       );
@@ -2977,9 +2928,6 @@ describe("McpToolService", () => {
         return harness.tools.runQuery({ connectionId: "mysql-1", query });
       };
 
-      // One statement that failed after its columns came: that statement
-      // failed, there is no other statement to run alone, so its error is
-      // shown as for any failed query.
       const recursion = await run(
         "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1002) SELECT n FROM seq",
         failedAfterColumns(
@@ -3000,7 +2948,6 @@ describe("McpToolService", () => {
           "The query failed while it returned its results: what is shown was read before the error and is incomplete. The database reported: Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.",
       });
 
-      // Not where the error policy hides the error's text.
       const hidden = await run(
         "SELECT n FROM t",
         failedAfterColumns(
@@ -3022,8 +2969,6 @@ describe("McpToolService", () => {
       });
       expect(hidden.text).not.toContain("db.internal");
 
-      // A later statement of a script: named by its position, and an error
-      // although earlier rows came back.
       const script = await run(
         "SELECT 1; SELECT * FROM missing_zz",
         failedAfterColumns(
@@ -3045,8 +2990,6 @@ describe("McpToolService", () => {
       });
       expect(script.text).not.toContain("missing_zz");
 
-      // A long multibyte error is charged before the rows are fitted: the
-      // rows that fit stay next to it, within the response limit.
       const longError = "数据库错误".repeat(2800);
       expect(Buffer.byteLength(longError)).toBeGreaterThan(40 * 1024);
       harness.driver.query.mockResolvedValueOnce(
@@ -3082,8 +3025,6 @@ describe("McpToolService", () => {
         });
 
       for (const failure of [
-        // What the server answers, as a read with lossless BSON options and
-        // as any other command carries its code.
         new MongoServerError({
           errmsg:
             "Executor error during find command :: caused by :: operation exceeded time limit on shard-02.internal.example",
@@ -3095,7 +3036,6 @@ describe("McpToolService", () => {
           code: 50,
           codeName: "MaxTimeMSExpired",
         }),
-        // What the driver raises when it enforces the limit itself.
         new MongoOperationTimeoutError("Timed out during socket read (5ms)"),
         new Error("find failed", {
           cause: new MongoOperationTimeoutError("Timed out"),
@@ -3113,7 +3053,6 @@ describe("McpToolService", () => {
         ),
       );
 
-      // Another interruption stays what it was.
       harness.driver.query.mockRejectedValue(
         new MongoServerError({
           errmsg: "operation was interrupted",
@@ -3135,10 +3074,6 @@ describe("McpToolService", () => {
           "The script stopped part-way: one of its statements failed. Neither the error nor the results before it are returned for this script; run the statements one at a time to see them.",
       };
 
-      // A driver that throws for a script (the SQLite driver returns the
-      // earlier result sets of a read instead; see
-      // tests/db/sqlite/readScriptEarlierResults.test.ts) leaves nothing of
-      // the first statement's result.
       harness.driver.query.mockRejectedValue(
         sqliteError("no such table: password_letmein_missing_table"),
       );
@@ -3157,7 +3092,6 @@ describe("McpToolService", () => {
         expect(parse(outcome)).toEqual(fixed);
         expect(outcome.text).not.toMatch(/letmein|no_col_zz|no such/);
       }
-      // The engine's text echoes the query: the log keeps the kind only.
       expect(logs.map((record) => record.message)).toContainEqual(
         expect.stringMatching(
           /^MCP run_query on "sqlite connection": failed after \d+ ms: script stopped part-way: database error \(no code\)$/,
@@ -3165,7 +3099,6 @@ describe("McpToolService", () => {
       );
       expect(JSON.stringify(logs)).not.toContain("letmein");
 
-      // One statement is no script, whatever follows its semicolon.
       harness.driver.query.mockRejectedValue(
         sqliteError("no such table: missing"),
       );
@@ -3185,8 +3118,6 @@ describe("McpToolService", () => {
       });
       expect(parse(lost).error).toContain("could not be completed");
 
-      // PostgreSQL throws for a script only when its first statement
-      // failed: that is the database's answer to the request.
       const pg = createHarness([connection("pg")]);
       pg.driver.query.mockRejectedValue(
         pgError('relation "missing" does not exist', "42P01"),
@@ -3203,8 +3134,6 @@ describe("McpToolService", () => {
 
     it("keeps the replies before a Redis statement that failed part-way, never the failed reply", async () => {
       const harness = createHarness([connection("redis")]);
-      // The driver puts the reply of the rejected command into the row, and
-      // attaches the replies of the statements before it.
       const failed = () =>
         queryResult(["results"], [[["1", "(error) MOVED 866 10.0.0.7:6381"]]], {
           error:
@@ -3231,7 +3160,6 @@ describe("McpToolService", () => {
           "The script stopped part-way: statement 2 of 2 failed; the 1 result set(s) shown came before the error. The error of a statement inside a script is not returned; run that statement alone to see it.",
       });
 
-      // A result without the statements' replies keeps nothing.
       harness.driver.query.mockResolvedValueOnce(failed());
       const bare = await harness.tools.runQuery({
         connectionId: "redis-1",
@@ -3484,7 +3412,6 @@ describe("McpToolService", () => {
       const oracle = new OracleDriver({ ...base, type: "oracle" });
       const sqlite = new SQLiteCoreDriver({ ...base, type: "sqlite" });
       const mongo = new MongoDBDriver({ ...base, type: "mongodb" });
-      // A column as the driver describes it, with the filters it allows.
       const enrich = (driver: IDBDriver, nativeType: string): ColumnTypeMeta =>
         (
           driver as unknown as {
@@ -3553,7 +3480,6 @@ describe("McpToolService", () => {
                 : items.length > 0
                   ? { Items: items }
                   : {
-                      // As many items as asked for, and always more after.
                       Items: Array.from(
                         { length: command.input?.Limit ?? 100 },
                         (_, index) => ({
@@ -3586,8 +3512,6 @@ describe("McpToolService", () => {
         { id: { S: "a" }, n: { N: "1" }, t: { S: "x" }, b: { BOOL: true } },
       ];
 
-      // Every place that marks a refusal, each made to throw by the code
-      // that owns it, and the text it has to carry.
       const sites: Array<[string, () => unknown, RegExp]> = [
         [
           "filterSql: filters that are not a list",
@@ -3883,7 +3807,6 @@ describe("McpToolService", () => {
           error:
             "includeTotalCount was refused on DynamoDB: these filters are applied in RapiDB, so the total count would read more than 5000 candidate items. The same read without includeTotalCount works and pages through the matches (follow nextOffset); or narrow the filters to a key condition.",
         });
-        // Without the count the driver's own refusal is shown as it is.
         expect(parse(await read())).toEqual({ error: refusal.message });
       });
 
@@ -3959,7 +3882,6 @@ describe("McpToolService", () => {
       });
 
       it("does not take a refusal for a sign that nothing was sent", async () => {
-        // The DynamoDB sort refusal comes after the reads it counts.
         const refusal = await thrown(() =>
           dynamo()([], { column: "t", direction: "asc" }),
         );
@@ -4024,7 +3946,6 @@ describe("McpToolService", () => {
           table: "users",
         });
 
-        // The marker is included in the 2000-character cap.
         const marker = `…[truncated: ${refusal.message.length} UTF-16 code units in total]`;
         expect(parse(outcome).error).toBe(
           `${refusal.message.slice(0, 2000 - marker.length)}${marker}`,
@@ -4111,14 +4032,11 @@ describe("McpToolService", () => {
       "SELECT ts_rewrite('a'::tsquery, 'select pg_advisory_lock(1), null')",
       "SELECT * FROM crosstab('select pg_notify(''c'', ''x''), 1, 1') AS ct(a text, b int)",
       "SELECT * FROM dblink('dbname=app', 'delete from users') AS t(a int)",
-      // pgRouting, which the query editor allows on a read-only connection,
-      // and its internal functions.
       "SELECT * FROM _pgr_dijkstra('select pg_terminate_backend(1)::bigint as id, 1 as source, 2 as target, 1 as cost', ARRAY[1]::bigint[], ARRAY[2]::bigint[], true, false, true, 0)",
       "SELECT * FROM _trsp('select * from edges', 'select 1', ARRAY[1], ARRAY[2], true)",
       'SELECT * FROM public."_v4trsp"($q$select * from edges$q$, $q$select 1$q$, $q$select 2$q$, true)',
       "SELECT * FROM pgr_dijkstra('select pg_terminate_backend(1)::bigint as id, 1 as source, 2 as target, 1 as cost', 1, 2)",
       'SELECT * FROM public."pgr_astar"($q$select * from edges$q$, 1, 2)',
-      // adminpack, refused for every read-only connection.
       "SELECT pg_file_write('/tmp/x', 'data', false)",
       "SELECT pg_file_unlink('pg_hba.conf')",
     ])("PostgreSQL refuses SQL passed as text in %s", async (query) => {
@@ -4293,7 +4211,6 @@ describe("McpToolService", () => {
       ]);
       expect(parse(described).ddl).toBe("CREATE TABLE users (id int);");
       expect(parse(page).rows).toEqual([[7]]);
-      // Table pages are RapiDB's own statements; no query text is involved.
       expect(harness.driver.query).not.toHaveBeenCalled();
     });
   });
@@ -4306,7 +4223,6 @@ describe("McpToolService", () => {
       });
       const finish: Array<() => void> = [];
       let started = 0;
-      // Never looks at the signal, as a driver that cannot cancel.
       harness.driver.query.mockImplementation(
         () =>
           new Promise<QueryResult>((resolve) => {
@@ -4324,7 +4240,6 @@ describe("McpToolService", () => {
           expect.stringContaining("exceeded the MCP time limit"),
         ),
       );
-      // Two reached the driver; two never left the queue.
       expect(started).toBe(2);
 
       const whileStuck = await Promise.all([run(), run(), run()]);
@@ -4347,7 +4262,6 @@ describe("McpToolService", () => {
       });
       harness.driver.query.mockImplementation(() => new Promise(() => {}));
       await harness.tools.runQuery({ connectionId: "pg-1", query: "SELECT 1" });
-      // The slot is still taken: another database call cannot start.
       const blocked = await harness.tools.listDatabases({
         connectionId: "pg-1",
       });
@@ -4442,7 +4356,6 @@ describe("McpToolService", () => {
       const client = new AbortController();
       let seen: ReturnType<typeof getMetadataContext>;
       harness.driver[method].mockImplementation(async () => {
-        // What a driver reads to cancel its own catalog queries.
         seen = getMetadataContext();
         client.abort();
         return new Promise(() => {});
@@ -4956,11 +4869,9 @@ describe("McpToolService", () => {
       expect(plain.rows).toEqual([
         ["bin", "RedisBinary(0x0001feff)"],
         ["list", '["RedisBinary(0x00ff)","text"]'],
-        // A marker is returned as its text, like RedisBinary(0x…).
         ["big", "RedisValueTooLarge(list, 1001 entries)"],
       ]);
 
-      // "RedisBinary(0x" is 14 characters: byte n starts at 14 + 2n.
       const parted = parse(
         await withKeys(rows).tools.readTable({
           ...target,
@@ -4972,7 +4883,6 @@ describe("McpToolService", () => {
         { part: "feff)", start: 18, end: 23, totalLength: 23, ended: true },
       ]);
 
-      // A marker is not stored text: valueOffset returns it whole, with a note.
       const marker = parse(
         await withKeys([{ key: "big", value: tooLarge }]).tools.readTable({
           ...target,
@@ -4985,7 +4895,6 @@ describe("McpToolService", () => {
         expect.stringContaining("valueOffset does not apply to it"),
       ]);
 
-      // Another engine's object of the same shape is left as it is.
       const other = parse(
         await withKeys(rows, "mongodb").tools.readTable(target),
       );
@@ -5011,7 +4920,6 @@ describe("McpToolService", () => {
         [rows[2], JSON.stringify([literal, literalLabel])],
       ]);
       const harness = withKeys(rows);
-      // The driver records the labels for the rows it read.
       Object.setPrototypeOf(harness.driver, RedisDriver.prototype);
       Object.assign(harness.driver, {
         tableRowLabelledValue: (row: object) => labelled.get(row),
@@ -5045,8 +4953,6 @@ describe("McpToolService", () => {
       );
       expect(unread.notes).toEqual([note]);
 
-      // Only for a row the answer returns: not for one past the page, nor
-      // for one the response size budget left out.
       const budgeted = withKeys([
         { key: "a", value: "x".repeat(300) },
         { key: "b".repeat(450), value: notLoaded },
@@ -5067,8 +4973,6 @@ describe("McpToolService", () => {
       expect(past).not.toHaveProperty("notes");
     });
 
-    // The value column's category, and so the filters it accepts, comes
-    // from the stored values, which anyone can change between two calls.
     it("validates value filters against the values stored at each call, not an earlier one", async () => {
       const harness = createHarness([connection("redis")]);
       const tools = new McpToolService({
@@ -5120,8 +5024,6 @@ describe("McpToolService", () => {
     };
     const filler = "w".repeat(MCP_LIMITS.cellChars);
 
-    // A table of `count` rows of about 1.5 KiB each, read in whole pages
-    // as the table reader does.
     function withWideTable(count: number) {
       const harness = createHarness([connection("pg")]);
       harness.driver.listObjects.mockResolvedValue([
@@ -5213,7 +5115,6 @@ describe("McpToolService", () => {
       expect(seen).toEqual(
         Array.from({ length: 137 }, (_, index) => index + 1),
       );
-      // An offset inside a page is read from that page and the next one.
       const pages = harness.reader.getPage.mock.calls.map((call) => call[4]);
       expect(pages.length).toBeGreaterThan(4);
     });
@@ -5278,8 +5179,6 @@ describe("McpToolService", () => {
       expect(harness.reader.getPage).toHaveBeenCalledTimes(2);
     });
 
-    // As the table reader answers when its COUNT query fails: a lower bound
-    // that only knows about the page it read.
     function withFailingCount(count: number) {
       const harness = createHarness([connection("pg")]);
       const table = Array.from({ length: count }, (_, index) => ({
@@ -5398,7 +5297,6 @@ describe("McpToolService", () => {
     it("charges the columns and one separator per row to the budget", async () => {
       const columns = [{ name: "id", type: "int4" }];
       const rowBytes = JSON.stringify([1]).length + 1;
-      // Room for exactly three rows of one digit.
       const responseBytes =
         ENVELOPE_RESERVE_BYTES +
         Buffer.byteLength(JSON.stringify(columns)) +
@@ -5860,7 +5758,6 @@ describe("McpToolService", () => {
       );
     });
 
-    // Each set is charged what it takes, not every reason it could get.
     it.each([
       [60, false],
       [900, true],
@@ -5896,8 +5793,6 @@ describe("McpToolService", () => {
       expect(data.truncationReasons).toContain(
         `${count - kept.length} more result set(s) were left out after the ${kept.length} returned, to keep the response under the size budget of 48 KiB. For reads, request fewer columns or narrow the query. Do not replay writes to retrieve their output.`,
       );
-      // The budget the reason names is what ran out: what is left is the
-      // reserve kept for the envelope and about one set's own.
       expect(bytes).toBeGreaterThan(
         MCP_LIMITS.responseBytes - ENVELOPE_RESERVE_BYTES - 2 * 1024,
       );
@@ -5940,8 +5835,6 @@ describe("McpToolService", () => {
 
     it("charges the columns and reasons of each result set, not only its rows", async () => {
       const harness = createHarness([connection("pg")]);
-      // About 1.7 KiB of column names per set and one short row: 30 sets
-      // are over the budget on their column lists alone.
       const columns = Array.from(
         { length: 40 },
         (_, index) => `a_long_result_column_name_number_${index}`,
@@ -6105,7 +5998,6 @@ describe("McpToolService", () => {
       for (const outcome of [query, page, schemas]) {
         expect(outcome.isError).toBe(false);
       }
-      // One process for all three calls, and never the user's session.
       expect(harness.sqliteOpened).toEqual([
         expect.objectContaining({
           id: "sqlite-1",
@@ -6125,8 +6017,6 @@ describe("McpToolService", () => {
         harness.tools.runQuery({ connectionId: "sqlite-1", query: "SELECT 1" });
       await run();
       harness.driver.isConnected.mockReturnValue(false);
-      // The process a statement over the time limit took with it is gone;
-      // its replacement answers again.
       harness.driver.connect.mockImplementation(async () => {
         harness.driver.isConnected.mockReturnValue(true);
       });
@@ -6198,13 +6088,10 @@ describe("McpToolService", () => {
         userHandleClosed = resolve;
       });
 
-      // What the connection manager awaits before it closes its driver.
       await harness.releaseHandles("sqlite-1", closed);
 
       expect(harness.driver.disconnect).toHaveBeenCalledOnce();
       expect(harness.tools.sqliteSessionCount).toBe(0);
-      // A call that arrives in between must not open the file again: its
-      // read-only handle would be the last one to close.
       expect(parse(await run())).toEqual({
         error:
           "The connection changed while the request was running. Retry the request.",
@@ -6244,7 +6131,6 @@ describe("McpToolService", () => {
       const run = () =>
         harness.tools.listDatabases({ connectionId: "sqlite-1" });
       await run();
-      // The process is gone; closing what is left of it takes a moment.
       harness.driver.isConnected.mockReturnValue(false);
       harness.driver.disconnect.mockImplementation(
         () => new Promise((resolve) => setTimeout(resolve, 20)),
@@ -6266,7 +6152,6 @@ describe("McpToolService", () => {
       expect(harness.tools.sqliteSessionCount).toBe(1);
 
       await harness.tools.dispose();
-      // The dead one and its replacement, each closed once.
       expect(harness.driver.disconnect).toHaveBeenCalledTimes(2);
       expect(harness.tools.sqliteSessionCount).toBe(0);
     });
@@ -6289,7 +6174,6 @@ describe("McpToolService", () => {
           "The operation exceeded the MCP time limit of 0 seconds for SQLite databases that are not in WAL mode and was cancelled. Narrow the request.",
       });
       expect(Date.now() - startedAt).toBeLessThan(1_000);
-      // The statement itself was given no more than that either.
       const { options } = lastQueryCall(harness);
       expect(options.deadline).toBeLessThanOrEqual(startedAt + 1_000);
     });
@@ -6299,7 +6183,6 @@ describe("McpToolService", () => {
       ["WAL", MCP_LIMITS.operationTimeoutMs],
       ["delete", MCP_LIMITS.sqliteRollbackJournalMs],
       ["truncate", MCP_LIMITS.sqliteRollbackJournalMs],
-      // An answer that cannot be read is not taken for WAL.
       ["", MCP_LIMITS.sqliteRollbackJournalMs],
     ])("journal mode %j: statements get %i ms, in the process as well", async (mode, limitMs) => {
       const harness = createHarness([connection("sqlite")]);
@@ -6314,7 +6197,6 @@ describe("McpToolService", () => {
       const { options } = lastQueryCall(harness);
       expect(options.deadline).toBeGreaterThan(before + limitMs - 1_000);
       expect(options.deadline).toBeLessThanOrEqual(Date.now() + limitMs);
-      // The operation timeout the process itself enforces.
       expect(harness.sqliteTimeouts.at(-1)?.().dbOperationTimeoutMs).toBe(
         limitMs,
       );
@@ -6328,19 +6210,16 @@ describe("McpToolService", () => {
       const lost = new Error(
         "[RapiDB] SQLite disconnected. /home/user/private/data.db",
       );
-      // By the user's Disconnect.
       const disconnected = createHarness([connection("sqlite")]);
       disconnected.driver.query.mockImplementation(async () => {
         await disconnected.releaseHandles("sqlite-1");
         throw lost;
       });
-      // By another call's time limit, which took the process with it.
       const killed = createHarness([connection("sqlite")]);
       killed.driver.query.mockImplementation(async () => {
         killed.driver.isConnected.mockReturnValue(false);
         throw lost;
       });
-      // The same failure with the process still there is no reason to retry.
       const alive = createHarness([connection("sqlite")]);
       alive.driver.query.mockRejectedValue(lost);
       const run = (harness: Harness) =>
@@ -6353,10 +6232,6 @@ describe("McpToolService", () => {
     });
 
     it("reports the time limit when its own process says a statement ran out of time", async () => {
-      // The process enforces the call's limit with a timer of its own, which
-      // can fire a moment before the clock here has reached the deadline:
-      // a statement that expired while it waited in the queue of a process
-      // that is still there.
       const expired = Object.assign(
         new DriverTimeoutError("dbOperation", "query", 3000),
         {
@@ -6379,8 +6254,6 @@ describe("McpToolService", () => {
           "The operation exceeded the MCP time limit of 3 seconds for SQLite databases that are not in WAL mode and was cancelled. Narrow the request.",
       });
 
-      // On a session shared with the editor the same error is the user's
-      // own operation timeout, which is not MCP's limit.
       const shared = createHarness([connection("pg")]);
       shared.driver.query.mockRejectedValue(
         new DriverTimeoutError("dbOperation", "query", 1000),
@@ -6432,7 +6305,6 @@ describe("McpToolService", () => {
             'Connection "sqlite connection" could not be opened. Check that the configured SQLite database file exists and that RapiDB can read it.',
         })),
       );
-      // One attempt for the three of them, and nothing left of it.
       expect(harness.sqliteOpened).toHaveLength(1);
       expect(harness.tools.sqliteSessionCount).toBe(0);
     });
@@ -6446,7 +6318,6 @@ describe("McpToolService", () => {
             fail = reject;
           }),
       );
-      // Ending the process is what makes the open fail.
       harness.driver.disconnect.mockImplementation(async () => {
         fail(new Error("[RapiDB] SQLite disconnected."));
       });
@@ -6508,7 +6379,6 @@ describe("McpToolService", () => {
       await stopped.tools.dispose();
       expect(stopped.driver.disconnect).toHaveBeenCalledOnce();
       expect(stopped.tools.sqliteSessionCount).toBe(0);
-      // Nothing listens any more.
       stopped.events.session.fire("sqlite-1");
       expect(stopped.driver.disconnect).toHaveBeenCalledOnce();
     });
@@ -6746,8 +6616,6 @@ describe("McpToolService", () => {
 
     it("leaves _identity out of the columns of the next page read for an offset inside a page", async () => {
       const harness = withIndex();
-      // The first page's _identity is left out before the next page's
-      // columns are merged in, so only that merge can bring it back.
       harness.reader.getPage.mockImplementation(
         async (_c, _d, _s, _t, page: number) => {
           const ids = page === 1 ? [1, 2] : [3, 4];
@@ -6896,7 +6764,6 @@ describe("McpToolService", () => {
       table: "orders",
     };
 
-    // A count of 10 the driver kept, read back while the table has 25 items.
     function withCount(type: ConnectionConfig["type"], cached = false) {
       const harness = createHarness([connection(type)]);
       harness.reader.getColumns.mockResolvedValue([column("pk", ["eq"])]);
@@ -7221,9 +7088,7 @@ describe("McpToolService", () => {
     harness.driver.query.mockResolvedValue({
       ...queryResult(["sk"], [["1"], ["2"]]),
       responseMetadata: [
-        // A Query of rows whose filter matched nothing on this page.
         { request: 1, LastEvaluatedKey: lastEvaluatedKey, Count: 0 },
-        // A COUNT that stopped at its Limit, in a script that returned rows.
         {
           request: 2,
           Select: "COUNT",
@@ -7309,7 +7174,6 @@ describe("McpToolService", () => {
   });
 
   it("does not let a count-only Elasticsearch search in a script take a row from a later search", async () => {
-    // The driver's real script result, from replies of a stubbed client.
     const esDriver = new ElasticsearchDriver(connection("elasticsearch"));
     const search = vi
       .fn()
@@ -7352,7 +7216,6 @@ describe("McpToolService", () => {
       truncated?: boolean;
     }>;
     expect(sets).toHaveLength(2);
-    // As for the same search sent alone: no row, the total is metadata.
     expect(sets[0]).toMatchObject({ columns: [], rows: [] });
     expect(sets[1].rows).toHaveLength(1);
     expect(sets[1].truncated).not.toBe(true);
@@ -7469,7 +7332,6 @@ describe("McpToolService", () => {
     );
     expect(reply.rows).toEqual([
       ["a", 7, '{"v":1}', ["9007199254740993", 1.5, "x", null], "[1]"],
-      // -0.0 has no JSON number of its own: the text keeps it.
       ["b", "9007199254740993", "{}", '[-0.0,"y"]', "[2]"],
     ]);
   });
@@ -7529,7 +7391,6 @@ describe("McpToolService", () => {
       ],
       truncationReasons: [
         expect.stringContaining("metadata did not fit"),
-        // The page's count of 0 is not the table's: a key says more follow.
         expect.stringContaining(
           "Request 1 counted one native page only: count 0 (scannedCount 1) is not the total.",
         ),

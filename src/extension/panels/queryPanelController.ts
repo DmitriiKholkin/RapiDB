@@ -125,10 +125,6 @@ function stoppedQueryMessage(message: string): string {
   return `[RapiDB] Query failed after a cancellation request. ${detail} ${UNKNOWN_STOP_OUTCOME}`;
 }
 
-// Engines whose reads, as the read-only rules accept them, cannot change data:
-// SQLite has no SQL-defined functions, SQL Server functions cannot write,
-// and the NoSQL rules allow only read commands. A PostgreSQL, MySQL or
-// Oracle SELECT can call a user function that writes.
 const READS_CANNOT_WRITE: ReadonlySet<ConnectionType> = new Set([
   "sqlite",
   "mssql",
@@ -138,7 +134,6 @@ const READS_CANNOT_WRITE: ReadonlySet<ConnectionType> = new Set([
   "dynamodb",
 ]);
 
-/** Whether a cancelled query only read data, so its outcome is known. */
 export function cancelledQueryOnlyReads(
   connectionManager: ConnectionManager,
   connectionId: string,
@@ -208,8 +203,6 @@ interface QueryPanelView {
   syncTitle(): void;
 }
 
-// Engines whose drivers stop a query when its signal aborts (they have no
-// cancelCurrentOperation).
 const SIGNAL_CANCELLED_QUERY_TYPES: ReadonlySet<string> = new Set([
   "mongodb",
   "elasticsearch",
@@ -226,7 +219,6 @@ interface ActiveQueryExecution extends QueryExecutionCancellationHandle {
   tracked?: TrackedQueryRun;
   completion?: Promise<void>;
   finish?: () => void;
-  /** Passed to the query; Stop aborts it where the driver has no cancel hook. */
   signal?: AbortSignal;
 }
 
@@ -251,7 +243,6 @@ export class QueryPanelController {
   private acceptedQueryRequestToken = 0;
   private readonly pinnedTarget;
   private disposed = false;
-  // Keep only metadata, not query text, errors, result rows, or export data.
   private readonly queryRuns = new Map<string, TrackedQueryRun>();
 
   private readonly activeQueryExecutions = new Map<
@@ -468,8 +459,6 @@ export class QueryPanelController {
   }
 
   async handleSchemaLoaded(connectionId: string): Promise<void> {
-    // A pinned panel loads and awaits its own database scope. An aggregate
-    // Explorer event may be for any database under this connection.
     if (this.pinnedTarget) return;
     if (!this.isValidTarget(connectionId, this.targetBinding?.sessionKey))
       return;
@@ -496,7 +485,6 @@ export class QueryPanelController {
   ): Promise<void> {
     if (this.targetBinding) {
       const changeToken = ++this.connectionChangeToken;
-      // Message handlers overlap while credentials are being read.
       this.targetChangePending = true;
       let verified = false;
       try {
@@ -539,7 +527,6 @@ export class QueryPanelController {
         (this.targetBinding.connectionId !== nextBinding.connectionId ||
           this.targetBinding.sessionKey !== nextBinding.sessionKey);
       if (changed) {
-        // Install the verified revision before acknowledging it or awaiting cancellation.
         this.targetBinding = nextBinding;
         ++this.schemaRequestToken;
         this.queryRequestToken = 0;
@@ -561,7 +548,6 @@ export class QueryPanelController {
         });
       }
       if (changed) {
-        // A document reloaded during verification won't know the request ID.
         this.publishTargetChange();
         void this.pushSchema(connectionId);
         await this.cancelOwnedQueryExecutions("superseded");
@@ -605,8 +591,6 @@ export class QueryPanelController {
     let status: QueryRunStatus = "unknown";
     if (tracked && sameQueryRun(tracked.run, request.run)) {
       const { connectionId, targetSessionKey } = tracked.run;
-      // Terminal summaries belong to the old target; a live operation for a
-      // retired target is no longer controllable from this panel.
       if (
         (tracked.status !== "accepted" && tracked.status !== "running") ||
         this.isValidTarget(connectionId, targetSessionKey)
@@ -631,7 +615,6 @@ export class QueryPanelController {
   ): Promise<void> {
     if (operationId && this.queryRuns.has(operationId)) return;
     if (!run) {
-      // Older documents do not send or recover a tracked identity.
       await this.executeQuery(
         queryText,
         connectionId,
@@ -673,7 +656,6 @@ export class QueryPanelController {
         tracked,
       );
     } finally {
-      // Supersede/retirement can suppress a reply; never leave a stale "running".
       if (tracked.status === "accepted") tracked.status = "not-run";
       else if (tracked.status === "running") tracked.status = "unknown";
     }
@@ -963,11 +945,6 @@ export class QueryPanelController {
             connectionId,
             queryText,
           ));
-      // Even if the view superseded this run, a driver response without an
-      // error is enough to record completion, without retaining its rows. An
-      // error the database itself reported on a live session (a typo, a
-      // constraint violation after earlier statements) is also a known,
-      // finished outcome, as is a cancelled read that could not write.
       if (tracked)
         tracked.status =
           result.error === undefined ||
@@ -1020,8 +997,6 @@ export class QueryPanelController {
         return displayResultSet;
       });
       if (connectionType === "pg" && webviewResult.resultSets?.length) {
-        // The grid reads these from the selected result set. Keep the required
-        // top-level keys, but don't serialize a second copy of the first set.
         webviewResult.columns = [];
         webviewResult.columnMeta = [];
         webviewResult.rows = [];
@@ -1090,7 +1065,6 @@ export class QueryPanelController {
           /^disconnects client\.?$/i.test(
             normalizeUnknownError(error, connection).message.trim(),
           );
-        // Even if Stop raced a database error, a read's outcome is known.
         if (
           cancelledQueryOnlyReads(
             this.connectionManager,
@@ -1184,8 +1158,6 @@ export class QueryPanelController {
     targetSessionKey?: string,
   ): ActiveQueryExecution {
     const cancelHook = typeof driver.cancelCurrentOperation === "function";
-    // These drivers have no cancel hook: their query stops when its signal
-    // aborts, and Stop aborts it.
     const connectionType =
       this.connectionManager.getConnection(connectionId)?.type;
     const bySignal =
@@ -1437,8 +1409,6 @@ export class QueryPanelController {
 
   private pushConnections(): void {
     const savedConnections = this.connectionManager.getConnections();
-    // A pinned editor sees only its own connection, but names can collide
-    // with connections outside that list.
     const nameCounts = new Map<string, number>();
     for (const { name } of savedConnections) {
       nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
@@ -1471,8 +1441,6 @@ export class QueryPanelController {
         ),
       }));
     if (this.targetBinding) {
-      // Retire operations for replaced targets without making the new target
-      // wait for the old driver. Any late callback still has its own token.
       for (const [id, execution] of this.activeQueryExecutions) {
         if (
           currentQueryTargetSessionKey(this.connectionManager, id) !==
@@ -1658,8 +1626,6 @@ export class QueryPanelController {
       this.view.postMessage(message);
       return;
     }
-    // Last-resort guard includes the full message (metadata, diagnostics and
-    // identity). A presentation failure cannot change a completed SQL run.
     this.view.setLastQueryResult(null);
     const summary = envelope({
       columns: [],

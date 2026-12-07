@@ -2,10 +2,7 @@ import { createServer, type Socket } from "node:net";
 import { types } from "node:util";
 import { BSON, type Document } from "mongodb";
 
-// Only emulate the server; the actual SDK handles URI parsing, option
-// inheritance, command/cursor execution, and BSON reply decoding.
 export async function startMongoWireFixture(
-  // The socket the command came on: a test can watch it close, or drop it.
   respond: (
     command: Document,
     socket: Socket,
@@ -23,7 +20,6 @@ export async function startMongoWireFixture(
         const length = pending.readInt32LE(0);
         const message = pending.subarray(0, length);
         pending = pending.subarray(length);
-        // Reply to the legacy OP_QUERY handshake with OP_REPLY, otherwise OP_MSG.
         const legacy = message.readInt32LE(12) === 2004;
         const command = legacy
           ? { ismaster: true }
@@ -39,7 +35,7 @@ export async function startMongoWireFixture(
                 maxWireVersion: 21,
               }
             : respond(command, socket);
-        if (!reply) continue; // Deliberately leave the request pending.
+        if (!reply) continue;
         const document = types.isUint8Array(reply)
           ? reply
           : BSON.serialize(reply);

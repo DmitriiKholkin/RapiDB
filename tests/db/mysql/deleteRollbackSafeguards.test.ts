@@ -8,11 +8,7 @@ import { resolveAdminConnectionSeed } from "../../runtime/testRuntimeConfig";
 
 describe("DELETE rollback safeguards (live MySQL)", () => {
   it.each([
-    // Without rollback the per-row check could not undo a partial delete,
-    // so the delete is refused while it is planned.
     ["MyISAM", /non-transactional MySQL engine MYISAM/],
-    // Each selected row has to delete exactly one row; the missing one
-    // rolls back the delete of the other.
     ["InnoDB", /Mutation affected 0 row\(s\); expected 1\./],
   ] as const)("preserves rows with a stale selection on %s", async (engine, refusal) => {
     const admin = await resolveAdminConnectionSeed("mysql");

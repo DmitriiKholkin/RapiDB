@@ -5,7 +5,6 @@ import { onMessage, postMessage } from "../utils/messaging";
 import { formatStatementForReview } from "../utils/reviewFormatting";
 import { LargeMonacoDialog } from "./LargeMonacoDialog";
 
-/** A layout for reading only; Run Once always sends the original text. */
 function formatForReview(review: McpWriteReviewContent): string | undefined {
   return formatStatementForReview(review.statement, review);
 }
@@ -65,8 +64,6 @@ export function McpWriteReviewView() {
             </strong>
             <div>Target: {review.target}</div>
             {review.operations && (
-              // For DynamoDB the same JSON can mean a read or a delete: say
-              // what RapiDB will send, not only in the collapsed list.
               <div>
                 Will run:{" "}
                 {review.operations.items.length.toLocaleString("en-US")} ×{" "}
@@ -119,7 +116,6 @@ export function McpWriteReviewView() {
                 style={{ paddingInlineStart: 24 }}
               >
                 {review.operations.items.map((item, index) => (
-                  // The parsed list is fixed and can contain duplicate commands.
                   // biome-ignore lint/suspicious/noArrayIndexKey: immutable list
                   <li key={index}>
                     <code>{item}</code>

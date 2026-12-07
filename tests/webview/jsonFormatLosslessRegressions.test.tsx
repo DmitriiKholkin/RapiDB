@@ -28,8 +28,6 @@ vi.mock("monaco-editor", async (importOriginal) => {
         const actions: ActionDescriptor[] = [];
         const instance = {
           ...base,
-          // Real Monaco emits a content change for executeEdits; the shared
-          // mock does not, so route edits through setValue to notify onChange.
           executeEdits: (_source: string, edits: Array<{ text: string }>) => {
             const text = edits[0]?.text;
             if (text !== undefined) base.setValue(text);

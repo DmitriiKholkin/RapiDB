@@ -19,7 +19,6 @@ describe("wasPostgresBatchRolledBack", () => {
     "INSERT INTO t (system, database) VALUES (1, 2); SELECT 1",
     'CREATE TABLE t2 (system int, concurrently int); CREATE INDEX idx ON t2 (concurrently); ALTER TABLE t2 ADD COLUMN "database" int',
     "ALTER TABLE t2 ADD COLUMN system int",
-    // Nothing ends the transaction BEGIN opens.
     "INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (1)",
     "START TRANSACTION; INSERT INTO t VALUES (1)",
   ])("claims a rollback for %s", (sql) => {
@@ -58,7 +57,6 @@ describe("wasPostgresBatchRolledBack", () => {
     "REFRESH MATERIALIZED VIEW m",
     "SELECT 1; CALL proc()",
     "SELECT 1; DO $$ BEGIN COMMIT; END $$",
-    // A lone read or a script that does not scan: nothing to claim.
     "SELECT 1",
     "SELECT 'unterminated",
   ])("does not claim a rollback for %s", (sql) => {

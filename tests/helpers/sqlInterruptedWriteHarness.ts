@@ -14,11 +14,6 @@ import {
   mockMssqlSessionPool,
 } from "./mssqlQuerySessionHarness";
 
-// SQL drivers whose replies are mocked so that a script commits work the
-// engine confirms and then loses its session on a later statement: the
-// connection breaks, the request is cancelled, or the server ends the
-// session. The errors name a host, which no answer may show.
-
 export const PRIVATE_HOST = "db.internal.example";
 
 export const oracleConnectionLost = () =>
@@ -46,11 +41,6 @@ const oracleCancelled = () =>
     },
   );
 
-/**
- * Oracle: INSERT reports 1 row, COMMIT completes; `failing` statements
- * reject with `error` (rollback and close of the broken session fail too),
- * and `hang` statements wait until RapiDB breaks the call (cancel).
- */
 export function oracleInterruptedHarness(
   options: {
     failing?: RegExp;
@@ -122,8 +112,6 @@ export const mysqlQueryInterrupted = () =>
     sqlState: "70100",
   });
 
-// ER_SESSION_WAS_KILLED, as an error packet on a session that is still open
-// (mysql2 would deliver it to the command, not as a fatal error).
 export const mysqlSessionKilled = () =>
   Object.assign(new Error(`Session was killed ${PRIVATE_HOST}`), {
     code: "ER_SESSION_WAS_KILLED",
@@ -131,11 +119,6 @@ export const mysqlSessionKilled = () =>
     sqlState: "HY000",
   });
 
-/**
- * MySQL: every statement reports `rows` changed rows (an INSERT 1) in
- * autocommit mode, or with `inTransaction` set; `failing` statements end
- * with `error`, `hang` statements wait for a cancellation.
- */
 export function mysqlInterruptedHarness(
   options: {
     failing?: string;
@@ -157,9 +140,6 @@ export function mysqlInterruptedHarness(
       queueMicrotask(() => {
         if (text === options.failing) {
           const error = (options.error ?? mysqlConnectionLost)();
-          // As mysql2 does: a server's error packet goes to the command; a
-          // lost connection only to the connection (the command has no
-          // callback).
           if (Reflect.get(error, "fatal") === true) native.emit("error", error);
           else command.emit("error", error);
           return;
@@ -229,17 +209,11 @@ export const mssqlConnectionLost = () =>
     },
   );
 
-/**
- * SQL Server: batch 1 completes an INSERT with `count` rows (autocommit,
- * DONE_COUNT); batch 2 completes `inBatchCount` rows when set and then loses
- * the connection, or with `hang` waits for a cancellation.
- */
 export function mssqlInterruptedHarness(
   options: {
     count?: number;
     inBatchCount?: number;
     hang?: boolean;
-    /** Batch 2 returns a row, then SQL Server reports the KILL (596). */
     killedAfterRows?: boolean;
   } = {},
 ) {
@@ -322,10 +296,6 @@ export const postgresCancelled = () =>
     { code: "57014", severity: "ERROR" },
   );
 
-/**
- * PostgreSQL: the server reports the command tags `tags`, then `error`
- * ends the script; a session error (no ReadyForQuery) unless `ready`.
- */
 export function postgresInterruptedHarness(
   tags: readonly string[],
   error: () => Error = postgresConnectionLost,

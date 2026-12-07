@@ -180,22 +180,16 @@ type McpTableReader = Pick<TableReadService, "getColumns" | "getPage">;
 export interface McpToolServiceOptions {
   connectionManager: McpConnectionManager;
   limits?: McpLimits;
-  /** A reader of table pages that reads through exactly this driver. */
   createTableReader?: (
     driver: IDBDriver,
     connection: ConnectionConfig,
   ) => McpTableReader;
-  /**
-   * Why opening this connection now would need the user at the screen, if
-   * it would. Such a connection is never opened on behalf of an MCP call.
-   */
   connectNeedsUser?: (connection: ConnectionConfig) => string | undefined;
   createSqliteDriver?: McpSqliteSessionsOptions["createDriver"];
 }
 
 export interface McpToolOutcome {
   isError: boolean;
-  /** JSON text, already bounded by the response byte limit. */
   text: string;
 }
 
@@ -213,9 +207,7 @@ export interface McpTableTarget {
 }
 
 export interface McpListInput {
-  /** Keeps only the names that contain this text, ignoring case. */
   nameContains?: string;
-  /** Entries to skip before the first one returned. */
   offset?: number;
 }
 
@@ -223,24 +215,17 @@ export interface McpListObjectsInput extends McpListInput {
   connectionId: string;
   database: string;
   schema: string;
-  /** Keeps only the objects of this type. */
   type?: DbObjectKind;
 }
 
 export interface McpReadTableInput extends McpTableTarget {
   page?: number;
-  /** Rows to skip before the first one returned; instead of `page`. */
   offset?: number;
   pageSize?: number;
-  /** The columns to return, in this order; all of them when left out. */
   columns?: string[];
   sort?: { column: string; direction?: "asc" | "desc" };
   filters?: McpFilterInput[];
   includeTotalCount?: boolean;
-  /**
-   * UTF-16 code units of each text value to skip: every such value is then
-   * returned as the part that starts there. Unrelated to the row `offset`.
-   */
   valueOffset?: number;
 }
 
@@ -255,16 +240,10 @@ export interface McpExecuteWriteInput {
   connectionId: string;
   statement: string;
   database?: string;
-  /** The agent's own explanation, shown to the user as unverified. */
   reason?: string;
 }
 
-/** What a write request may still rely on right before the write runs. */
 export interface McpWriteAuthority {
-  /**
-   * False once the server stopped, the token the request presented was
-   * replaced, or the workspace is no longer trusted.
-   */
   isCurrent(): boolean;
 }
 
@@ -273,34 +252,23 @@ interface McpCall {
   deadline: number;
   acquireSlot(): Promise<void>;
   session?: McpSession;
-  /**
-   * Stops waiting when the call is aborted. The work itself is counted
-   * against the concurrency cap until it has really ended.
-   */
   wait<T>(operation: Promise<T>): Promise<T>;
-  /** A metadata operation that is cancelled together with the call. */
   metadata<T>(run: () => Promise<T>): Promise<T>;
-  /** Gives the rest of the call no more than `ms`, and says why if it ends. */
   limit(ms: number, message: string): void;
   leases: McpDriverLease[];
-  /** Set once a write was handed to the driver. */
   writeSent?: boolean;
 }
 
-/** The driver one call works with, and the connection it belongs to. */
 interface McpSession {
   connection: ConnectionConfig;
   driver: IDBDriver;
-  /** False once the driver stopped being the one to use for the connection. */
   isCurrent(): boolean;
-  /** The session the user also works in, as opposed to MCP's own. */
   shared: boolean;
 }
 
 interface ShapedResultSets {
   resultSets: ShapedResultSet[];
   returnedRows: number;
-  /** The result sets as they go into the answer. */
   payload: Record<string, unknown> & {
     responseMetadata?: Record<string, unknown>[];
     truncated?: boolean;
@@ -316,20 +284,16 @@ interface ShapedResultSet {
   truncationReasons?: string[];
 }
 
-/** How far an execute_write call got, and why it stopped if it did. */
 interface McpWriteProgress {
   sent?: boolean;
-  /** For the user, when the write did not run. */
   reason?: string;
 }
 
 interface McpCallResult {
   payload: Record<string, unknown>;
-  /** The payload, already encoded. */
   text?: string;
   rows?: number;
   isError?: boolean;
-  /** Added to the log line; never statement text or data. */
   logNote?: string;
 }
 
@@ -345,8 +309,6 @@ const DATABASE_TIME_LIMIT_MESSAGE =
 const DRIVER_LIMIT_REASON =
   "The database driver returned only part of the result, at a limit of its own.";
 const KNOWN_DATABASES_TTL_MS = 30_000;
-// Their column list is inferred from a sample of the stored items: a field
-// can exist in items the sample did not include.
 const SAMPLED_COLUMN_ENGINES: ReadonlySet<ConnectionConfig["type"]> = new Set([
   "mongodb",
   "dynamodb",
@@ -357,24 +319,13 @@ const REDIS_MARKER_OFFSET_NOTE =
   "A RedisValueTooLarge, RedisValueNotLoaded or RedisValueUnavailable marker is returned whole: it stands for a value read_table did not read, so valueOffset does not apply to it. Read such a value with run_query (GETRANGE, LRANGE, HSCAN, SSCAN, ZSCAN or XRANGE), or retry a RedisValueNotLoaded row alone.";
 const REDIS_NOT_LOADED_NOTE =
   "Some values are RedisValueNotLoaded(…) markers: this page's read budget ran out before they were read. Read such a row alone (eq on its key) or with a smaller pageSize.";
-// Added to RapiDB's refusal of a filter's operator.
 const OPERATOR_REFUSAL_HINT =
   " like matches the value as literal text anywhere in the column (no wildcards); eq and in match whole values where the column allows them.";
-// Characters agents take for wildcards, which like matches as text. Not _,
-// which plain values such as user_id are full of.
 const LIKE_WILDCARD_LOOKALIKES = /[%*]/;
 const LIKE_LITERAL_NOTE =
   "A like filter value contains % or *: like matches %, _ and * as literal characters, not wildcards, and already matches anywhere in the text. For an exact match use eq where the column offers it.";
-// The hint and note above hold for text columns only: elsewhere like can
-// match a whole element (DynamoDB lists and sets) or test whether a range
-// contains the value (PostgreSQL ranges).
 const likeMatchesLiteralText = (column: { category?: string } | undefined) =>
   column?.category === "text";
-/**
- * SQLite keeps the type of each stored value, so eq, neq and in compare a
- * value that is not a number (or date) with what is stored, as text. Say so:
- * an empty answer then means no row holds that text, not a refused value.
- */
 function sqliteStoredTextFilterNotes(
   filters: readonly FilterExpression[],
   columns: readonly ColumnTypeMeta[],
@@ -422,12 +373,6 @@ function sqliteStoredTextFilterNotes(
   }
   return notes;
 }
-/**
- * Oracle numbers as JSON numbers where that loses nothing: a whole NUMBER in
- * the safe integer range, and every finite BINARY_FLOAT or BINARY_DOUBLE (the
- * driver gives its shortest exact text). Fractional NUMBER values stay exact
- * decimal text.
- */
 function oracleNumberKind(
   nativeType: string | undefined,
 ): "number" | "binary" | undefined {
@@ -469,7 +414,6 @@ function describeHitTotal(
   }
   return "unknown";
 }
-// The cursor each SCAN, SSCAN, HSCAN or ZSCAN of a Redis script returned.
 function redisScanCursors(
   replies: readonly RedisStatementReply[],
 ): Record<string, unknown>[] {
@@ -493,17 +437,11 @@ function describeCutRedisNames(command: string, rows: number[]): string {
         ? String(rows[0])
         : `${rows.slice(0, -1).join(", ")} and ${rows.at(-1)}`;
   const cut = `The name${one ? "" : "s"} in row${one ? "" : "s"} ${listed} (counting from 1) ${one ? "was" : "were"} cut to fit this response.`;
-  // A narrower MATCH returns fewer names, but not a longer cell.
   const narrower = `A narrower MATCH pattern returns fewer names at a time, but a name too long for one cell stays cut there.`;
   return command === "SCAN"
     ? `${cut} To read ${one ? "it" : "them"} whole, use read_table with table set to a narrower prefix (the start shown up to one of its ":", or __rapidb:all-keys), columns ["key"], a like filter on key with a part of the start shown, and valueOffset. ${narrower}`
     : `${cut} To read ${one ? "it" : "them"} whole, read the key's value with read_table (eq on key) and valueOffset. ${narrower}`;
 }
-/**
- * Keeps a Redis SCAN's cursor only where every element of its page is
- * returned: following it past an element left out would skip that element.
- * Returns the notes that say how to go on.
- */
 function settleRedisScanCursors(
   shaped: ShapedResultSets,
   sources: readonly Pick<FormattedQueryResultSet, "rows">[],
@@ -560,12 +498,6 @@ function settleRedisScanCursors(
   else delete shaped.payload.responseMetadata;
   return notes;
 }
-/**
- * A stored MongoDB value as MCP returns it: typed Extended JSON (see
- * toMongoTypedJson), where the grid's display text reads an Int64, a
- * Decimal128 and a string of the same digits alike. A value it cannot
- * convert keeps its display form.
- */
 function mongoTypedCell(stored: unknown, shown: unknown): unknown {
   try {
     return toMongoTypedJson(stored);
@@ -574,7 +506,6 @@ function mongoTypedCell(stored: unknown, shown: unknown): unknown {
   }
 }
 
-/** The cells of a MongoDB query result, typed from the stored values. */
 function withMongoTypedCells(
   formatted: ReturnType<typeof formatQueryResult>,
 ): ReturnType<typeof formatQueryResult> {
@@ -594,11 +525,6 @@ function withMongoTypedCells(
   };
 }
 
-/**
- * One result set per statement of a script whose rows the driver merged
- * (MongoDB), each with only the columns its own rows have: rows of different
- * collections never share a header.
- */
 function splitStatementRows(
   formatted: ReturnType<typeof formatQueryResult>,
   statementRows: readonly number[],
@@ -634,9 +560,6 @@ function splitStatementRows(
           ]),
         ),
       ),
-      // Rows past the limit, or a statement whose rows all fell past it. A
-      // cut the driver made is put on the statement it names, or, from a
-      // driver that does not say, on the last statement.
       truncated:
         start + count > end ||
         (statementTruncated !== undefined
@@ -670,11 +593,6 @@ const WRITE_DIALOG_BUSY =
   "Another write is waiting for confirmation in RapiDB. Nothing ran; try again once it has been answered.";
 const WRITE_IN_MEMORY_SQLITE =
   "execute_write is not available for in-memory SQLite databases: a statement that runs too long can only be stopped by ending the SQLite process, which would destroy the database.";
-// Engines disagree on whether these end a line, and so on what a "--" comment
-// hides; NUL ends the text for some drivers. The review could not show such a
-// statement as the database reads it, so it is refused before anyone is asked.
-// A lone UTF-16 surrogate (\p{Cs} under the u flag) is no character: sent as
-// UTF-8 it arrives as U+FFFD, while SQL Server's UTF-16 keeps it.
 const AMBIGUOUS_STATEMENT_CHARACTER =
   /\r(?!\n)|[\0\v\f\u0085\u2028\u2029]|\p{Cs}/u;
 const WRITE_AMBIGUOUS_CHARACTER = (code: number) =>
@@ -704,12 +622,10 @@ const WRITE_RESULT_LEFT_OUT =
   "The result sets were left out: they do not fit the MCP response limit.";
 const WRITE_COUNT_WITHHELD =
   "affectedRows is left out: the script may control its own transactions (BEGIN, COMMIT, ROLLBACK, a savepoint, or code that can run them), so the rows its statements reported can include rows it rolled back.";
-// UTF-16 code units of a database's error text added to a write's answer.
 const WRITE_DATABASE_ERROR_CHARS = 1000;
 const WRITE_LEFT_OPEN =
   "The script left a transaction open: RapiDB ended the session, and the database rolled that transaction back.";
 
-// The rules run_query applies to a query, on every connection.
 const RUN_QUERY_PREFLIGHT = {
   forceReadOnly: true,
   refuseServerFileAccess: true,
@@ -717,7 +633,6 @@ const RUN_QUERY_PREFLIGHT = {
   refuseRedisKeys: true,
 } as const;
 
-// The dialect used to describe unreadable text and to tell pure SQL reads apart.
 const PURE_READ_SQL_DIALECTS: Partial<
   Record<ConnectionConfig["type"], QueryEditorSqlDialect>
 > = {
@@ -728,16 +643,11 @@ const PURE_READ_SQL_DIALECTS: Partial<
   oracle: "plsql",
 };
 
-// "Request 3" or "Requests 1–3, 7": the native requests a note is about.
 function requestsNamed(entries: readonly Record<string, unknown>[]): string {
   const numbers = entries.map((entry) => Number(entry.request));
   return `Request${numbers.length === 1 ? "" : "s"} ${describeNumberList(numbers)}`;
 }
 
-// An Elasticsearch hit's sort values, which the driver gives as JSON text,
-// come back as the array search_after takes as it is. Only text that gives
-// back the same text is parsed: the driver keeps a value a number cannot hold
-// as an exact string.
 function withSortValuesAsJson<
   T extends {
     columns: readonly string[];
@@ -773,8 +683,6 @@ function withSortValuesAsJson<
   };
 }
 
-// The read-only guards word their refusals for read-only connections. On a
-// connection that is not read-only, run_query refuses for itself.
 function describeRunQueryRefusal(reason: string): string {
   const match =
     /^\[RapiDB\] Read-only (.+?) connections allow only (.+?)\.?$/s.exec(
@@ -784,9 +692,6 @@ function describeRunQueryRefusal(reason: string): string {
   return `[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only ${match[2]}${match[1] === "SQL" ? "" : ` on ${match[1]}`}.`;
 }
 
-// SQL Server and Oracle reads go through one SELECT at a time: text of
-// several SELECTs only, each one run_query takes, is refused as such rather
-// than as a write. Their number, or undefined for any other text.
 function separateSelectCount(
   query: string,
   type: ConnectionConfig["type"],
@@ -824,7 +729,6 @@ function separateSelectCount(
 const WRITE_CHECK_BEFORE_RETRY =
   "Check what took effect (with read_table or run_query) before any retry, and do not send the script again as it is.";
 
-// Why the outcome of a write that was sent is open, as far as it is known.
 function writeOutcomeUnknown(
   error: unknown,
   driver: Pick<IDBDriver, "isConnected">,
@@ -852,8 +756,6 @@ function describeOpenTransactionRollback({
       note: `Nothing took effect: no statement before that transaction committed anything.${extra} To keep a transaction's work, end the script with COMMIT.`,
     };
   }
-  // "partial" needs committed work; work that only may have been committed
-  // leaves the outcome unknown.
   return {
     outcome: earlierWork === "some" ? "partial" : "unknown",
     error: `${WRITE_LEFT_OPEN} ${
@@ -864,7 +766,6 @@ function describeOpenTransactionRollback({
   };
 }
 
-// The text of a script's failing statement that a write's answer may show.
 function describeReportedResultError(result: QueryResult): string | undefined {
   const native = reportedQueryErrorOf(result);
   if (native === undefined) return undefined;
@@ -876,7 +777,6 @@ function describeReportedResultError(result: QueryResult): string | undefined {
     class?: unknown;
     lineNumber?: unknown;
   };
-  // SQL Server: its own message header, as its tools print it.
   return candidate.name === "RequestError" &&
     typeof candidate.number === "number"
     ? `Msg ${candidate.number}, Level ${String(candidate.class)}${
@@ -905,13 +805,8 @@ function writeCountNotReported(engine: ConnectionConfig["type"]): string {
 }
 const WRITE_SCHEMA_NOT_REFRESHED =
   "The explorer was not refreshed: the connection's session changed while the write ran. Refresh it in RapiDB if the schema changed.";
-// Item errors and unprocessed requests listed in an answer at most, as far
-// as the response budget allows.
 const WRITE_REPORT_ITEMS = 20;
 
-// A write script that failed part-way. The failing statement is named only
-// where the driver sends each statement as one request: counting result
-// sets would name the wrong one after a statement that returns none.
 function writeStoppedMessage(
   failed: QueryResult["failedStatement"],
   errorShown = false,
@@ -939,9 +834,6 @@ function writeNotRun(reason: string): string {
   return `The write did not run: ${reason}.`;
 }
 
-// Where a confirmed statement starts. Each runs on a session that no
-// earlier statement can have changed (see sendWrite), so only the statement
-// itself can move it elsewhere.
 function describeWriteTarget(
   connection: ConnectionConfig,
   database: string | undefined,
@@ -951,7 +843,6 @@ function describeWriteTarget(
   const configured = connection.database?.trim();
   const endpointHost = (endpoint: string | undefined) => {
     try {
-      // Never show URI credentials or query parameters.
       return endpoint ? new URL(endpoint).host : undefined;
     } catch {
       return undefined;
@@ -1024,9 +915,6 @@ function hasExecutableSql(
         try {
           tokens = scanSqlForCap(part, engine);
         } catch (error) {
-          // PostgreSQL and MySQL drivers read such strings as the session
-          // does (standard_conforming_strings, NO_BACKSLASH_ESCAPES), or do
-          // not send them; a string is something to execute either way.
           if (
             !(error instanceof Error) ||
             error.message !== SESSION_BACKSLASH_MESSAGE
@@ -1049,7 +937,6 @@ function hasExecutableSql(
   }
 }
 
-// Engines whose driver reads in a transaction the server keeps read-only.
 const READ_ONLY_TRANSACTION_ENGINES: ReadonlySet<ConnectionConfig["type"]> =
   new Set(["pg", "mysql"]);
 
@@ -1066,10 +953,6 @@ const SQL_DIALECTS: Partial<
   sqlite: "sqlite",
 };
 
-// read_table reads any value it returns in parts with valueOffset. A query
-// result is not a table: there only a value the query reads from a table
-// can be read that way, and the engine's own functions add parts of
-// values the query computes.
 function longValueAdvice(
   connection: ConnectionConfig,
   cellChars: number,
@@ -1096,12 +979,7 @@ function longValueAdvice(
   return `${readTable}; a value the statement computes cannot be read past the cut through MCP.`;
 }
 
-// The Redis driver hands binary values to the grid as objects that also
-// carry the hex for edits. MCP returns the text the grid shows,
-// RedisBinary(0x…), as run_query does.
 function redisBinaryAsText(value: unknown): unknown {
-  // RedisValueTooLarge(…) and its kin stand for a value that was not read:
-  // returned whole, never as if it were the stored text.
   if (isRedisOversizedValueSnapshot(value)) {
     return new McpMarkerCell(value.displayValue);
   }
@@ -1115,10 +993,7 @@ function movedPartStartNote(valueOffset: number): string {
   return `valueOffset ${valueOffset} falls inside a character of two UTF-16 units in some value(s): their part starts one unit earlier, at its "start", so that the character is not split.`;
 }
 
-// The client's request echoed in an error is cut first, so that what RapiDB
-// adds after it is never cut away.
 const ECHO_CHARS = 200;
-/** `message` cut so that the whole of `hint` still fits after it. */
 function errorWithHint(
   message: string,
   hint: string,
@@ -1138,12 +1013,6 @@ const REDIS_BINARY_KEYS_NOTE =
 const DYNAMODB_RETRY_PAGE =
   "reissue the same native page with a smaller Limit (at most maxRows) or a narrower projection before advancing";
 
-/**
- * The DynamoDB metadata entries (as shaped for MCP) whose lastEvaluatedKey
- * would skip rows this response left out. Rows come in request order, and a
- * row request's count is the number of its rows; a COUNT returns none. An
- * entry without a count makes every key after it unsafe.
- */
 function withheldDynamoDbKeys(
   metadata: readonly Record<string, unknown>[],
   returnedRows: number,
@@ -1193,10 +1062,6 @@ function queryPagingAdvice(
   return "Use read_table with a narrower filter or a smaller page for stored rows; run_query is not available on this connection.";
 }
 
-// Columns a driver reads for its own use only, which nothing an MCP client
-// can do takes: Elasticsearch's signed row token is what the Table Viewer
-// hands back to edit or delete a document, while execute_write sends
-// requests by _id.
 const MCP_HIDDEN_COLUMNS: Partial<
   Record<ConnectionConfig["type"], ReadonlySet<string>>
 > = { elasticsearch: new Set(["_identity"]) };
@@ -1215,8 +1080,6 @@ function errorKind(error: unknown): string {
   return error instanceof Error ? error.name || "Error" : typeof error;
 }
 
-// Every prompt a connect can raise has to be listed here: an MCP call must
-// never put a consent dialog in front of the user.
 function connectNeedsUser(connection: ConnectionConfig): string | undefined {
   return connection.type === "sqlite" && sqliteRuntimeInstallNeedsConsent()
     ? "the SQLite runtime is not installed yet, and downloading it needs your confirmation"
@@ -1224,8 +1087,6 @@ function connectNeedsUser(connection: ConnectionConfig): string | undefined {
 }
 
 function connectionNotAvailable(connectionId: string): McpToolError {
-  // One answer for a missing connection and for one that did not opt in, so
-  // that a client cannot probe which connections exist.
   return new McpToolError(
     `Connection "${connectionId}" was not found or is not enabled for MCP.`,
     "connection not found or not enabled for MCP",
@@ -1256,14 +1117,6 @@ function formatSeconds(ms: number): string {
   return `${Math.round(ms / 1000)} seconds`;
 }
 
-// A script that fails part-way comes back from the driver as the results so
-// far plus one error string. That string has been through the driver's
-// value redaction, which replaces connection secrets, and its error object
-// is gone, so MCP can neither return it unaltered nor classify it. The
-// client gets a fixed text instead and can run the statements one by one.
-// Where the driver sends each statement as one request it names the one that
-// failed; a single statement is that statement, and its error is shown as
-// for any failed query (see describeDatabaseReportedError).
 function partialFailureMessage(
   resultSets: number,
   returnedResultSets = resultSets,
@@ -1295,8 +1148,6 @@ function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("Operation aborted", "AbortError");
 }
 
-// Stops waiting when the call is aborted. Work that cannot be cancelled keeps
-// running; nothing the caller does not own is cancelled on its behalf.
 function raceAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     operation.catch(() => undefined);
@@ -1348,7 +1199,6 @@ class McpCallLimiter {
       if (released) return;
       released = true;
       const next = this.waiters.shift();
-      // A waiter inherits the slot, so `active` stays unchanged.
       if (next) next();
       else this.active -= 1;
     };
@@ -1391,8 +1241,6 @@ function toFilterExpression(input: McpFilterInput): FilterExpression {
   return { column, operator, value };
 }
 
-// SQLite: a column without a declared type (a view's computed column such as
-// COUNT(*), or a table column declared without one) can hold any type.
 function columnTypeName(column: ColumnTypeMeta): string {
   return column.sqliteUntyped && !/^any$/i.test(column.nativeType.trim())
     ? "unknown"
@@ -1402,7 +1250,6 @@ function describeColumn(column: ColumnTypeMeta): Record<string, unknown> {
   return {
     name: column.name,
     type: columnTypeName(column),
-    // A SQLite rowid alias can accept NULL on INSERT but never stores it.
     nullable: column.nullable && !column.sqliteRowidAlias,
     ...(column.isPrimaryKey ? { primaryKey: true } : {}),
     ...(column.isForeignKey ? { foreignKey: true } : {}),
@@ -1415,14 +1262,9 @@ function describeColumn(column: ColumnTypeMeta): Record<string, unknown> {
 
 interface McpListPaging {
   offset: number;
-  /** nameContains, folded by foldName. */
   needle?: string;
 }
 
-// Case is ignored beyond ASCII too, one code point at a time, so that no
-// letter folds differently for the letters around it: "STRASSE" finds
-// "Straße", a lone "Σ" finds a word-final "ς", and "izmir" finds "İZMIR"
-// (whose "İ" lowers to "i" and a combining dot). Accents are not ignored.
 function foldName(name: string): string {
   return Array.from(name, (char) => char.toUpperCase().toLowerCase())
     .join("")
@@ -1463,9 +1305,6 @@ const OBJECT_KIND_ORDER = new Map<string, number>(
   DB_OBJECT_KINDS.map((kind, index) => [kind, index]),
 );
 
-// By type, then name in UTF-16 code units: the same order on every call,
-// which an offset needs. Some drivers return objects in no guaranteed order,
-// or order a function and a procedure of the same name either way.
 function compareObjects(
   left: { name: string; type: string },
   right: { name: string; type: string },
@@ -1477,9 +1316,6 @@ function compareObjects(
   );
 }
 
-// The tables Redis lists for its whole keyspace come first, in the driver's
-// order, before the key prefixes: in code units, "Users" would sort before
-// "__rapidb:all-keys".
 const REDIS_KEYSPACE_TABLES = [
   REDIS_ALL_KEYS_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
@@ -1497,8 +1333,6 @@ function compareRedisObjects(
   return rank(left.name) - rank(right.name) || compareObjects(left, right);
 }
 
-// Engines whose databases come in no guaranteed order; the others keep the
-// driver's order, which can put the connection's own database first.
 const UNORDERED_DATABASE_ENGINES: ReadonlySet<ConnectionConfig["type"]> =
   new Set(["mongodb"]);
 
@@ -1525,10 +1359,7 @@ export class McpToolService {
   >();
   private runningCalls = 0;
   private idleWaiters: Array<() => void> = [];
-  // One write confirmation per window at a time, until its dialog closed.
   private writeConfirmationOpen = false;
-  // The last confirmed write of each connection: the next one starts only
-  // once it has ended, so that two never overlap on one connection.
   private readonly writesInProgress = new Map<string, Promise<void>>();
 
   constructor(options: McpToolServiceOptions) {
@@ -1544,12 +1375,6 @@ export class McpToolService {
         ? { createDriver: options.createSqliteDriver }
         : {}),
     });
-    // A reader per call, on a manager that knows one driver only: it reads
-    // through the session the call verified, its column cache never
-    // outlives a schema change, and nothing of an open Table Viewer is
-    // touched. Where the engine has a read-only transaction, pages and
-    // counts are read in one, so that a view or function cannot write; a
-    // SQLite file is read through MCP's own read-only handle anyway.
     this.createTableReader =
       options.createTableReader ??
       ((driver, connection) =>
@@ -1559,8 +1384,6 @@ export class McpToolService {
               id === connection.id ? driver : undefined,
             getConnection: (id: string) =>
               id === connection.id ? connection : undefined,
-            // For what the reader writes to the local log about a failed
-            // count.
             getConnectionDiagnosticContext: (id: string) =>
               manager.getConnectionDiagnosticContext(id) ?? connection,
           } as unknown as ConnectionManager,
@@ -1576,9 +1399,6 @@ export class McpToolService {
       manager.onDidChangeConnectionSession?.((id) => {
         void this.sqliteSessions.close(id);
       }),
-      // Before the user's own handle on a file is closed, MCP's is: the
-      // handle that can write has to be the last one (see the manager). It
-      // also makes "Disconnect" release the file, opened by the user or not.
       manager.registerConnectionReleaseParticipant?.(
         (id, closed, outgoingFile) =>
           this.releaseSqliteHandles(id, closed, outgoingFile),
@@ -1588,7 +1408,6 @@ export class McpToolService {
     }
   }
 
-  /** The number of SQLite processes MCP currently keeps for itself. */
   get sqliteSessionCount(): number {
     return this.sqliteSessions.size;
   }
@@ -1630,12 +1449,10 @@ export class McpToolService {
     }
   }
 
-  /** Ends MCP's own SQLite processes; the next call opens what it needs. */
   closeSessions(): Promise<void> {
     return this.sqliteSessions.closeAll();
   }
 
-  /** Resolves when no call is running any more, or after `timeoutMs`. */
   whenIdle(timeoutMs: number): Promise<void> {
     if (this.runningCalls === 0) return Promise.resolve();
     return new Promise<void>((resolve) => {
@@ -1663,8 +1480,6 @@ export class McpToolService {
       signal,
       async () => {
         const budget = new McpByteBudget(this.limits);
-        // Copied field by field: nothing else from a connection profile, such
-        // as a host, user, URI or file path, may reach an MCP client.
         const fitted = fitItems(
           this.connectionManager
             .getConnections()
@@ -1677,8 +1492,6 @@ export class McpToolService {
               type: connection.type,
               ...(connection.folder ? { folder: connection.folder } : {}),
               connected: this.connectionManager.isConnected(connection.id),
-              // What the other tools will take on it; execute_write still
-              // checks for itself.
               runQuery: !isAnonymousSQLiteDatabase(connection),
               writes:
                 this.connectionManager.isConnectionWritableByMcp?.(
@@ -1786,7 +1599,6 @@ export class McpToolService {
             : session.driver.listObjects(input.database, input.schema),
         );
         this.assertCurrent(session);
-        // An empty list can mean a schema that does not exist.
         if (objects.length === 0) {
           await this.assertRealSchemaListed(session, input, call);
         }
@@ -1821,7 +1633,6 @@ export class McpToolService {
     );
   }
 
-  // Paging and nameContains only reach what the driver returned.
   private driverObjectLimitReason(connection: ConnectionConfig): string {
     const scope =
       "totalCount, nameContains, type and offset cover only the objects it returned";
@@ -1830,19 +1641,13 @@ export class McpToolService {
       : `The database driver returned only part of this schema's object list, at a limit of its own: ${scope}.`;
   }
 
-  /**
-   * The entries from the offset on that fit the response, with what it takes
-   * to continue right after the last one returned.
-   */
   private pageList<T>(
     entries: readonly T[],
     nameOf: (entry: T) => string,
     paging: McpListPaging,
     list: {
       label: string;
-      /** The arguments a request that continues has to repeat. */
       filters: string;
-      /** Fields that come before the entries. */
       scope?: Record<string, unknown>;
       driverReasons?: string[];
     },
@@ -1858,8 +1663,6 @@ export class McpToolService {
       new McpByteBudget(this.limits),
     );
     if (fitted.items.length === 0 && fitted.dropped > 0) {
-      // An answer without entries that points at the same offset would only
-      // be asked for again.
       throw new McpToolError(
         `The entry at offset ${offset} does not fit the response size budget of ${formatBytes(this.limits.responseBytes)} on its own. Continue with offset ${offset + 1} and the same ${filters} to skip it.`,
       );
@@ -1959,7 +1762,6 @@ export class McpToolService {
               input.includeDdl === true && session.connection.type !== "redis",
               () => driver.getCreateTableDDL(database, schema, table),
             ),
-            // A trigger can refuse or change a write: list them.
             readSection(
               "triggers",
               applicable("triggers") &&
@@ -2021,7 +1823,6 @@ export class McpToolService {
           })),
           "indexes",
         );
-        // A name the database does not store is not shown as one.
         const shapedForeignKeys = keepWithinBudget(
           foreignKeys?.map(({ generatedName, ...foreignKey }) =>
             generatedName
@@ -2109,8 +1910,6 @@ export class McpToolService {
       if (input.page !== undefined && input.offset !== undefined) {
         throw new McpToolError('Pass either "page" or "offset", not both.');
       }
-      // The row offset of the page has to stay an exact integer: a page past
-      // it is refused rather than read as another one.
       const page = input.page ?? 1;
       const maxOffset = BigInt(maxReadOffset(this.limits));
       if (
@@ -2205,8 +2004,6 @@ export class McpToolService {
             `Cannot sort by "${truncateText(sortColumn, ECHO_CHARS)}": the table has no such column. The table's columns are ${this.columnNameList(tableColumns.map(({ name }) => name))}.${sampledColumnsHint}`,
           );
         }
-        // Elasticsearch documents (_source) and other JSON objects have no
-        // order: the page would come back in _id order without saying so.
         const sortMeta = tableColumns.find(({ name }) => name === sortColumn);
         if (
           session.connection.type === "elasticsearch" &&
@@ -2222,7 +2019,6 @@ export class McpToolService {
         if (selected && !sampledColumns) {
           this.assertColumnsExist(selected, tableColumns);
         }
-        // One at a time, to know which filter the refusal is about.
         for (const filter of filters) {
           try {
             validateFilterExpressions([filter], tableColumns, {
@@ -2235,7 +2031,6 @@ export class McpToolService {
             const operatorRefused =
               column?.filterable === true &&
               !column.filterOperators.includes(filter.operator);
-            // RapiDB's own answer about the filter, in its own words.
             const message = error instanceof Error ? error.message : "";
             throw new McpToolError(
               message,
@@ -2275,16 +2070,12 @@ export class McpToolService {
             ),
           ),
         );
-      // The reader reads whole pages: an offset inside a page is read as the
-      // rest of that page and the start of the next one.
       const skip = offset % pageSize;
       const firstPage = Math.floor(offset / pageSize) + 1;
       const result = await readPage(
         firstPage,
         input.includeTotalCount !== true,
       ).catch((error: unknown) => {
-        // Without a sort of its own, a filtered DynamoDB page reads only as
-        // many candidates as it needs; the total count needs all of them.
         if (
           session.connection.type === "dynamodb" &&
           input.includeTotalCount === true &&
@@ -2328,8 +2119,6 @@ export class McpToolService {
           ];
         }
       }
-      // Without a column list up front, the names are checked against the
-      // columns of the page.
       if (selected && tableColumns.length === 0 && !sampledColumns) {
         this.assertColumnsExist(selected, pageColumns);
       }
@@ -2340,8 +2129,6 @@ export class McpToolService {
       }
       const sampledNames = new Set(tableColumns.map(({ name }) => name));
       if (sampledColumns) {
-        // Page-wide metadata may describe filtered or skipped documents.
-        // Add only attributes of the rows the caller actually reads.
         for (const [index, row] of available.entries()) {
           for (const name of Object.keys(row)) {
             const type = availableTypes[index]?.[name]?.nativeType;
@@ -2358,20 +2145,14 @@ export class McpToolService {
         name,
         type: typeOf.get(name) ?? null,
       }));
-      // A count that failed only gives a lower bound.
       const countKnown =
         input.includeTotalCount === true &&
         result.totalCountIsLowerBound !== true;
-      // The reader then reads one row past its page and counts it, so the
-      // bound tells whether more follow when the page is its own.
       const lowerBoundExact =
         input.includeTotalCount === true &&
         result.totalCountIsLowerBound === true &&
         skip === 0 &&
         !sampledColumns;
-      // The DynamoDB driver can answer with a count it kept from an earlier
-      // read of the same request, which writes made elsewhere since then do
-      // not change: hasMore does not rely on it there.
       const countMayBeKept = countKnown && result.totalCountFromCache === true;
       const inconsistentCount =
         countKnown && available.length === 0 && offset < result.totalCount;
@@ -2427,9 +2208,7 @@ export class McpToolService {
       ];
       const budget = new McpByteBudget(this.limits, columns);
       for (const note of notes) budget.take(note);
-      // Charged before the rows, and kept only when there is more to read.
       if (result.uniqueOrder === false) budget.take(NON_UNIQUE_ORDER_NOTE);
-      // Charged before the rows too, and kept only when a part moved.
       const movedStartNote =
         valueOffset !== undefined && valueOffset > 0
           ? movedPartStartNote(valueOffset)
@@ -2446,8 +2225,6 @@ export class McpToolService {
         session.driver instanceof RedisDriver ? session.driver : undefined;
       const rawCells = available.map((row) => {
         const stored = mongoDriver?.tableRowDocument(row);
-        // run_query's reversible labels, where the grid's text has literal
-        // text that looks like the label of bytes.
         const labelled = redisDriver?.tableRowLabelledValue(row);
         return names.map((name) =>
           labelled !== undefined && name === "value"
@@ -2465,7 +2242,6 @@ export class McpToolService {
           return isRedis ? redisBinaryAsText(cell) : cell;
         }),
       );
-      // Charged before the rows too, and kept only for a returned row.
       const notLoaded = (count: number) =>
         isRedis &&
         rawCells
@@ -2496,8 +2272,6 @@ export class McpToolService {
         notes.push(REDIS_NOT_LOADED_NOTE);
       }
       if (returned === 0 && shaped.droppedRows > 0) {
-        // An answer without rows that points at the same offset would only
-        // be asked for again.
         throw new McpToolError(
           valueOffset === undefined
             ? `The row at offset ${offset} does not fit the response size budget of ${formatBytes(this.limits.responseBytes)} on its own. Select fewer columns with "columns", or read its long values in parts with valueOffset.`
@@ -2507,8 +2281,6 @@ export class McpToolService {
       if (movedStartNote !== undefined && (shaped.movedPartStarts ?? 0) > 0) {
         notes.push(movedStartNote);
       }
-      // Without an exact count, a full page cannot tell whether it was the
-      // last.
       const hasMore =
         returned > 0 &&
         (shaped.droppedRows > 0 ||
@@ -2562,7 +2334,6 @@ export class McpToolService {
     });
   }
 
-  // Names as describe_table returns them, compared exactly.
   private assertColumnsExist(
     selected: readonly string[],
     columns: readonly Pick<ColumnTypeMeta, "name">[],
@@ -2572,7 +2343,6 @@ export class McpToolService {
     const unknown = selected.filter((name) => !known.has(name));
     if (unknown.length === 0) return;
     throw new McpToolError(
-      // The names asked for get half the room of the table's own.
       `"columns" names no such column: ${this.columnNameList(unknown, this.limits.columnNamesChars / 2)}. The table's columns are ${this.columnNameList([...known])}.`,
     );
   }
@@ -2608,8 +2378,6 @@ export class McpToolService {
           throw new McpToolError('"database" is not a valid database name.');
         }
       }
-      // Refuse before connecting, then decide again against the live driver:
-      // only the second answer is used to build what is sent.
       this.preflight(connection, query, rowLimit);
       const session = await this.acquire(connectionId, call);
       const current = this.requireConnection(connectionId);
@@ -2634,16 +2402,10 @@ export class McpToolService {
             ...(input.database !== undefined
               ? { database: input.database }
               : {}),
-            // Without it a MongoDB find or aggregate that has no limit()
-            // returns the driver's default sample of 100 documents.
             ...(current.type === "mongodb" ? { sampleRows: rowLimit } : {}),
           }),
         )
         .catch((error: unknown) => {
-          // A SQLite read returns the result sets before the statement that
-          // failed; a script that throws all the same (one that is not a
-          // read) is still a script that stopped part-way, so the engine's
-          // text is not returned either (see partialFailureMessage).
           const reported =
             current.type === "sqlite" &&
             splitSQLiteScript(prepared.queryText).length > 1
@@ -2663,9 +2425,6 @@ export class McpToolService {
           ? withMongoTypedCells(readResult)
           : readResult;
       const failedPartWay = formatted.error !== undefined;
-      // An Elasticsearch search without hits, aggregations or suggestions:
-      // the Query Editor shows its total as a row; the total is already in
-      // responseMetadata, and no document matched.
       const noHits =
         current.type === "elasticsearch" &&
         !formatted.resultSets?.length &&
@@ -2674,19 +2433,8 @@ export class McpToolService {
         (result.responseMetadata ?? []).some(
           (metadata) => metadata.hits !== undefined,
         );
-      // The Redis driver puts the reply of the failed command, error text
-      // included, into the result itself: only the replies of the commands
-      // before it, attached as statement replies, are kept.
-      // An Elasticsearch script: the Query Editor shows its results as one
-      // JSON cell; MCP returns each request's results as sets of their own,
-      // under the shared row limit.
-      // A Redis reply: the Query Editor shows it as one JSON cell; MCP
-      // returns one row per element of an array reply, a set per statement.
       const redisReplies =
         current.type === "redis" ? redisStatementRepliesOf(result) : undefined;
-      // In a script too, such a search (its only set, a total, with the
-      // request's hit total in responseMetadata) returns no row: its set is
-      // empty, and takes none of the shared row limit.
       const countedRequests = new Set(
         (result.responseMetadata ?? []).flatMap((metadata) =>
           metadata.hits !== undefined && typeof metadata.request === "number"
@@ -2745,7 +2493,6 @@ export class McpToolService {
               const entry = {
                 request: metadata.request ?? index + 1,
                 ...(Select !== undefined ? { select: Select } : {}),
-                // Pass a point in time on so that a client can page with it.
                 ...(pit_id !== undefined ? { pitId: pit_id } : {}),
                 ...(LastEvaluatedKey !== undefined
                   ? { lastEvaluatedKey: LastEvaluatedKey }
@@ -2763,9 +2510,6 @@ export class McpToolService {
               return Object.keys(entry).length === 1 ? [] : [entry];
             })
           : undefined;
-      // The database's own text for a failure, bounded; the message around
-      // it names how many sets were returned, so its longest form (none of
-      // them returned) is charged before the rows.
       const failed = result.failedStatement;
       const shownError =
         formatted.error !== undefined && failed?.of === 1
@@ -2808,9 +2552,6 @@ export class McpToolService {
         ? settleRedisScanCursors(shapedSets, sources, redisReplies)
         : [];
       const { resultSets, returnedRows } = shapedSets;
-      // A count DynamoDB returns with a lastEvaluatedKey covers one native
-      // page (1 MB or the request's Limit), not the table or the index.
-      // Judged per request: a script can mix counts with row reads.
       const partialCounts =
         current.type === "dynamodb"
           ? (nativeMetadata ?? []).filter(
@@ -2820,15 +2561,12 @@ export class McpToolService {
                 entry.count !== undefined,
             )
           : [];
-      // terminate_after: the hits and their total cover part of the matches.
       const stoppedEarly =
         current.type === "elasticsearch"
           ? (nativeMetadata ?? []).filter(
               (entry) => entry.terminatedEarly === true,
             )
           : [];
-      // One reason or note for all the requests it is about: notes about
-      // each of hundreds of requests would not fit next to the rows.
       if (stoppedEarly.length > 0) {
         const one = stoppedEarly.length === 1;
         shapedSets.payload.truncated = true;
@@ -2866,8 +2604,6 @@ export class McpToolService {
           failed,
           shownErrorText,
         );
-        // A database's own error echoes the query, so the log only says
-        // that there was one; any other detail is logged as usual.
         logger.warn(
           `MCP run_query on "${current.name}" stopped part-way: ${
             formatted.serverReportedError === true
@@ -2885,7 +2621,6 @@ export class McpToolService {
             )
           : [];
       const notes = [
-        // RapiDB's own remarks about the run, as written.
         ...(formatted.warnings ?? []).map((warning) => boundErrorText(warning)),
         ...(missingCollections.length > 0
           ? [
@@ -2955,17 +2690,11 @@ export class McpToolService {
           executionTimeMs: formatted.executionTimeMs,
         },
         rows: returnedRows,
-        // The results before a failure are kept, but the call failed.
         isError: error !== undefined,
       };
     });
   }
 
-  /**
-   * Runs one statement that may write, after the user confirmed its exact
-   * text. Nothing reaches the database before that, and nothing does when
-   * anything the confirmation relied on changed meanwhile.
-   */
   async executeWrite(
     input: McpExecuteWriteInput,
     signal: AbortSignal = new AbortController().signal,
@@ -2976,7 +2705,6 @@ export class McpToolService {
     const manager = this.connectionManager;
     let label = "execute_write";
     let holdsDialog = false;
-    // Once the user was asked: why the write did not run, for the user.
     const ended = new AbortController();
     const progress: McpWriteProgress = {};
     let asked = false;
@@ -2996,7 +2724,6 @@ export class McpToolService {
       const connection = this.requireConnection(connectionId);
       label = `execute_write on "${connection.name}"`;
       if (manager.isConnectionWritableByMcp?.(connection) !== true) {
-        // A read sent here is pointed to the read tools as well.
         let readPointer: string | undefined;
         try {
           readPointer =
@@ -3101,7 +2828,6 @@ export class McpToolService {
       if (connection.type === "sqlite" && file === undefined) {
         return notRun(SESSION_CHANGED_MESSAGE, "SQLite file not found");
       }
-      // The connect may have taken a while.
       if (signal.aborted) {
         return notRun(
           "The request was cancelled by the client.",
@@ -3109,8 +2835,6 @@ export class McpToolService {
         );
       }
       if (database !== undefined) {
-        // Only a name the connection lists is shown to the user; it is
-        // checked again once the user has answered.
         const checked = await this.run(
           "execute_write",
           connectionId,
@@ -3180,13 +2904,10 @@ export class McpToolService {
           return false;
         },
       );
-      // The flag stays until the dialog itself closes: a modal dialog cannot
-      // be withdrawn, and a second one would queue up behind it.
       holdsDialog = false;
       void answered.finally(() => {
         this.writeConfirmationOpen = false;
       });
-      // A Run chosen after the request stopped waiting is told it did not run.
       void answered.then((run) => {
         userChoseRun = run;
         if (run && ended.signal.aborted) notice?.(String(ended.signal.reason));
@@ -3256,21 +2977,11 @@ export class McpToolService {
       if (asked && !progress.sent) {
         const why = progress.reason ?? "the request ended";
         if (userChoseRun) notice?.(why);
-        // Closes what is still open of the dialog.
         ended.abort(why);
       }
     }
   }
 
-  // From here on the statement may have reached the database: nothing is
-  // thrown, so that no failure can be reported as one that ran into a limit
-  // before anything was sent.
-  //
-  // Deliberately not given the call's signal, and not raced against it: a
-  // write the user approved runs to completion even when the client cancels
-  // or disconnects, or the MCP time limit passes (stopping it part-way would
-  // leave a script half done). The driver's and database's own time limits
-  // still apply. Its outcome is then only logged (see run).
   private async sendWrite(
     input: McpExecuteWriteInput,
     connection: ConnectionConfig,
@@ -3297,9 +3008,6 @@ export class McpToolService {
           ...(manager.getDriverCapabilities(connectionId)?.boundedQueryResults
             ? { hardCap: rowLimit + 1 }
             : {}),
-          // Nothing an earlier statement left in a session reaches this one,
-          // and nothing this one leaves (a Redis SELECT or MULTI, a
-          // PostgreSQL SET) reaches the next.
           ownSession: true,
           ...(connection.type === "mongodb"
             ? { omitRawWriteDiagnostics: true }
@@ -3334,7 +3042,6 @@ export class McpToolService {
         );
       }
     }
-    // Whether a refresh was requested, not whether the reload completed.
     const schema = changesSchema
       ? { schemaRefreshed, ...(schemaNote ? { schemaNote } : {}) }
       : {};
@@ -3376,8 +3083,6 @@ export class McpToolService {
       if (reported && driver.isConnected() !== false) {
         const noEffect =
           queryNoEffectReason(error) ??
-          // SQLite runs a script without transaction control of its own
-          // in a savepoint, and rolls back to it on any error.
           (connection.type === "sqlite" && isMutationNotExecutedError(error)
             ? SQLITE_ROLLED_BACK
             : undefined);
@@ -3425,9 +3130,6 @@ export class McpToolService {
       ) {
         return unknown("script stopped part-way");
       }
-      // The database's own text for the statement that failed, where it may
-      // be shown (see describeDatabaseReportedError). SQLite's process only
-      // reports a script's error when SQLite itself raised it.
       const databaseError =
         result.error === undefined
           ? undefined
@@ -3445,7 +3147,6 @@ export class McpToolService {
               ),
             };
       if (result.error !== undefined && result.batchRolledBack === true) {
-        // What the script did before the error was rolled back with it.
         return this.encodeWriteResult({
           payload: {
             outcome: "failed",
@@ -3460,7 +3161,6 @@ export class McpToolService {
       }
       const report = result.writeReport;
       const formatted = formatQueryResult(result, rowLimit);
-      // As in run_query: a failed Redis reply carries its error text.
       const sources =
         formatted.error !== undefined && connection.type === "redis"
           ? []
@@ -3472,8 +3172,6 @@ export class McpToolService {
       const budget = new McpByteBudget(this.limits);
       const reportPayload: ReturnType<McpToolService["shapeWriteReport"]> =
         report ? this.shapeWriteReport(report, budget) : { fields: {} };
-      // The driver's remarks about the run, as written; a report already
-      // says what they say about its transactions.
       const notes = [
         ...(report
           ? []
@@ -3482,8 +3180,6 @@ export class McpToolService {
             )),
         ...(reportPayload.notes ?? []),
       ];
-      // A script that controls its own transactions can count rows its own
-      // ROLLBACK undid: the count is left out, never reported as applied.
       const dialect = SQL_DIALECTS[connection.type];
       const countWithheld =
         result.affectedRowsWithheld === "transaction-control" ||
@@ -3497,7 +3193,6 @@ export class McpToolService {
         !countWithheld
           ? result.affectedRows
           : undefined;
-      // A count the database did not report is not 0: say so.
       if (
         count === undefined &&
         !countWithheld &&
@@ -3508,8 +3203,6 @@ export class McpToolService {
       }
       for (const note of notes) budget.take(note);
       const failedPartWay = formatted.error !== undefined;
-      // Without the driver's report nothing shows that work committed: a
-      // script that stopped part-way has an outcome RapiDB cannot tell.
       const outcome = report?.status ?? (failedPartWay ? "unknown" : "applied");
       const checkFirst = WRITE_CHECK_BEFORE_RETRY;
       const errorHint =
@@ -3522,7 +3215,6 @@ export class McpToolService {
       const shapedSets = this.shapeResultSets(sources, rowLimit, connection, {
         driverOmittedSets: formatted.resultSetsTruncated,
         writeBudget: budget,
-        // The texts beside the rows, at the size they are returned.
         reserve: [
           ...(error !== undefined
             ? [
@@ -3533,8 +3225,6 @@ export class McpToolService {
           ...(schemaNote !== undefined ? [schemaNote] : []),
         ],
       });
-      // For DynamoDB batches and transactions, the count is processed
-      // requests. Single-item requests count confirmed changes only.
       const counted =
         count === undefined
           ? {}
@@ -3572,14 +3262,10 @@ export class McpToolService {
         errorHint,
       );
     } catch (error) {
-      // The statement ran; only its answer could not be described.
       return unknown(`result not readable: ${errorKind(error)}`);
     }
   }
 
-  // What the engine reported about the write beyond its outcome, within the
-  // response budget: its counts, and as many failed items and unprocessed
-  // requests as fit.
   private shapeWriteReport(
     report: QueryWriteReport,
     budget: McpByteBudget,
@@ -3639,8 +3325,6 @@ export class McpToolService {
     return { fields, ...(notes.length > 0 ? { notes } : {}) };
   }
 
-  // Encoded here, so that a result too large to return still reports the
-  // outcome of a write that was sent.
   private encodeWriteResult(
     result: McpCallResult,
     errorHint = "",
@@ -3710,19 +3394,11 @@ export class McpToolService {
     }
   }
 
-  // A statement that only reads goes to run_query or read_table: the user is
-  // not asked to confirm a "write" that writes nothing. A statement counts as
-  // a read only where run_query's own pre-flight accepts it, and, for SQL,
-  // where it calls no routine other than common built-ins (a function can
-  // write); scripts that mix reads and writes stay writes.
   private pureReadRefusal(
     connection: ConnectionConfig,
     statement: string,
   ): string | undefined {
     const dialect = PURE_READ_SQL_DIALECTS[connection.type];
-    // The SQL Server and Oracle SELECT grammar itself only accepts common
-    // built-ins. A separate call heuristic would mistake CTE column lists
-    // for function calls.
     if (
       dialect &&
       dialect !== "transactsql" &&
@@ -3731,7 +3407,6 @@ export class McpToolService {
     ) {
       return undefined;
     }
-    // What execute_write sends: a bare TableName + Key is a DeleteItem here.
     if (
       connection.type === "dynamodb" &&
       !DYNAMODB_READ_OPERATIONS.has(
@@ -3741,7 +3416,6 @@ export class McpToolService {
     ) {
       return undefined;
     }
-    // Before a connection, a driver's own guard is known from its type.
     if (
       dialect === undefined &&
       !this.connectionManager.getDriverCapabilities(connection.id)
@@ -3749,7 +3423,6 @@ export class McpToolService {
     ) {
       return undefined;
     }
-    // A read run_query refuses all the same (Redis KEYS) is still a read.
     const readOnly = preflightQuery(
       this.connectionManager,
       connection.id,
@@ -3758,9 +3431,6 @@ export class McpToolService {
       { ...RUN_QUERY_PREFLIGHT, refuseRedisKeys: false },
     );
     if (!readOnly.ok) return undefined;
-    // Don't tell the user this only reads before Oracle's column check:
-    // the same syntax can mean an argumentless routine. Keep it off the
-    // write path; callers intending a routine can write its call explicitly.
     if (connection.type === "oracle") {
       const read = singleReadOnlySelect(statement, "oracle");
       if (
@@ -3798,8 +3468,6 @@ export class McpToolService {
     return undefined;
   }
 
-  // The identity of the session the confirmation is for. Only a target that
-  // has not been observed yet (DynamoDB) has to be connected to have one.
   private async writeSessionKey(
     connection: ConnectionConfig,
     signal: AbortSignal,
@@ -3826,8 +3494,6 @@ export class McpToolService {
     return key;
   }
 
-  // The user's session is opened for the write if it is not open: never
-  // where that would need the user, or where RapiDB keeps it closed.
   private assertCanOpenForWrite(connection: ConnectionConfig): void {
     const manager = this.connectionManager;
     const reconnectBlock = manager.getAutomaticReconnectBlockReason(
@@ -3890,9 +3556,6 @@ export class McpToolService {
     };
     assertValid();
     this.assertCanOpenForWrite(connection);
-    // Confirmed writes on one connection run one after the other. A write
-    // that stops waiting (time limit, cancellation) sends nothing, and the
-    // next one still waits for the one before it.
     const previous = this.writesInProgress.get(connectionId);
     let endTurn = () => {};
     const ownTurn = new Promise<void>((resolve) => {
@@ -3978,8 +3641,6 @@ export class McpToolService {
         call.signal.throwIfAborted();
         assertValid();
         if (own.revoked) throw stale(WRITE_SESSION_CHANGED);
-        // A fresh worker has no editor TEMP objects, attachments or PRAGMAs.
-        // Check the reviewed file again after the worker has opened it.
         await call.wait(driver.connect());
         call.signal.throwIfAborted();
         assertValid();
@@ -4008,8 +3669,6 @@ export class McpToolService {
     }
     let driver: IDBDriver | undefined;
     try {
-      // The connection the query editor uses; the statement gets a session
-      // of its own there (see sendWrite).
       driver = await call.wait(
         manager.getDriverForQuery(connectionId, sessionKey),
       );
@@ -4029,7 +3688,6 @@ export class McpToolService {
     if (database !== undefined) {
       await this.assertKnownDatabase(session, database, call);
     }
-    // Decided again against the live driver, as the editor does.
     const blocked = this.writePreflight(connectionId, statement);
     if (blocked) {
       throw new McpToolError(blocked, "refused by the pre-flight");
@@ -4053,7 +3711,6 @@ export class McpToolService {
       FormattedQueryResultSet,
       "columns" | "rows" | "truncated" | "truncatedBySize"
     > & {
-      /** Columns of names returned whole when all of the set's rows fit so. */
       wholeColumns?: readonly number[];
     })[],
     rowLimit: number,
@@ -4063,11 +3720,6 @@ export class McpToolService {
       writeBudget?: McpByteBudget;
       nativeMetadata?: readonly Record<string, unknown>[];
       nativePageRows?: number;
-      /**
-       * Texts the response adds after the rows (an error, its database
-       * text): charged at their actual size first, since a long one can
-       * exceed what the envelope reserve leaves for it.
-       */
       reserve?: readonly unknown[];
     } = {},
   ): ShapedResultSets {
@@ -4082,18 +3734,13 @@ export class McpToolService {
         : queryPagingAdvice(connection, rowCount);
     const droppedReason = (dropped: number, kept: number) =>
       `${dropped} more result set(s) were left out after the ${kept} returned, to keep the response under the size budget of ${formatBytes(this.limits.responseBytes)}. For reads, request fewer columns or narrow the query. Do not replay writes to retrieve their output.`;
-    // The reason for sets left out, in its longest form, is kept free.
     if (sources.length > 1) {
       budget.take(droppedReason(sources.length, sources.length));
     }
     let returnedRows = 0;
-    // A result can be cut short before the row limit is reached, at a
-    // limit of the driver's own; the reason given names the one it was.
     const rowLimitReached =
       sources.reduce((count, source) => count + source.rows.length, 0) >=
       rowLimit;
-    // Count the formatter's retained rows, not the rows that fit in the
-    // response. The byte budget does not give an exhausted maxRows back.
     let retainedRows = 0;
     const resultSets: ShapedResultSet[] = [];
     for (const source of sources) {
@@ -4139,16 +3786,12 @@ export class McpToolService {
           ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
         };
       };
-      // The set without its rows, with every reason it can get and the
-      // largest counts they can name: its rows are charged on top.
       const count = source.rows.length;
       const longest: ShapedRows = {
         rows: new Array(count),
         droppedRows: count,
         truncatedCells: count * source.columns.length,
       };
-      // The first set is never left out: one whose envelope does not fit
-      // is too large to return at all.
       const envelope = describe(longest, []);
       const charge = (set: ShapedResultSet) => [
         set,
@@ -4165,16 +3808,12 @@ export class McpToolService {
           [],
         );
         if (!fits(empty)) {
-          // The final encoder checks the actual empty response (which can
-          // still fit inside the budget's conservative outer reserve).
           omittedMetadata = (options.nativeMetadata?.length ?? 0) > 0;
           resultSets.push(empty);
           break;
         }
         resultSets.push(empty);
       }
-      // Keep the first result's envelope, then fill the remaining budget with
-      // whole native metadata records before spending any of it on rows.
       if (resultSets.length === 0 || !canFitRows) {
         for (const entry of options.nativeMetadata ?? []) {
           if (budget.take(entry)) responseMetadata.push(entry);
@@ -4196,8 +3835,6 @@ export class McpToolService {
               ),
             )
           : undefined;
-      // A name cut is no use, and one left out is worse: names are whole
-      // only when no row is left out for it.
       const shaped = shapeRows(
         whole && shapeRows(whole, this.limits, budget.fork()).droppedRows === 0
           ? whole
@@ -4207,16 +3844,10 @@ export class McpToolService {
       );
       returnedRows += shaped.rows.length;
       resultSets.push(describe(shaped, shaped.rows));
-      // The sets after it get what its own reasons leave of the envelope.
       budget.refund(charge(envelope), charge(describe(shaped, [])));
-      // Once rows were left out, the sets after them would be cut too.
       if (shaped.droppedRows > 0) break;
     }
     const droppedSets = sources.length - resultSets.length;
-    // DynamoDB's cursor points past the native page, not the rows we kept.
-    // The driver flattens the requests' rows into one set, in order: each
-    // row request's count says how many of them are its own. A COUNT
-    // returns no rows, so its key never depends on the rows kept.
     if (
       options.nativePageRows !== undefined &&
       returnedRows < options.nativePageRows
@@ -4285,7 +3916,6 @@ export class McpToolService {
       RUN_QUERY_PREFLIGHT,
     );
     if (!preflight.ok) {
-      // Text the guard could not read at all is not a write: say why.
       const dialect = PURE_READ_SQL_DIALECTS[connection.type];
       const unreadable =
         dialect !== undefined
@@ -4318,7 +3948,6 @@ export class McpToolService {
         redisCommand !== undefined && !/^KEYS$/i.test(redisCommand)
           ? `${refusal} ${JSON.stringify(truncateText(redisCommand, ECHO_CHARS))} is not a Redis read command RapiDB knows: a write, or a command name it does not know.`
           : refusal,
-        // A refusal can quote the query, for example a parser's complaint.
         "query refused by the read-only pre-flight",
       );
     }
@@ -4342,8 +3971,6 @@ export class McpToolService {
     return connection;
   }
 
-  // The opt-in can be withdrawn and the session replaced while a call waits.
-  // Checked before anything is returned, so neither leaks a result.
   private assertCurrent(session: McpSession): void {
     this.requireConnection(session.connection.id);
     if (!session.isCurrent()) {
@@ -4359,8 +3986,6 @@ export class McpToolService {
       : this.acquireSharedSession(connection, call);
   }
 
-  // A SQLite file is read through MCP's own read-only process, so that
-  // nothing an MCP call does can end the process the user works in.
   private async acquireSqliteSession(
     connection: ConnectionConfig,
     call: McpCall,
@@ -4377,14 +4002,11 @@ export class McpToolService {
     try {
       lease = await call.wait(pending);
     } catch (error) {
-      // An open that outlives the call must not keep its lease.
       pending.then(
         (late) => late.release(),
         () => undefined,
       );
       if (call.signal.aborted) throw error;
-      // Closed under the call, or kept closed while the user's own handle
-      // on the file is being closed.
       if (error instanceof McpSqliteSessionEndedError) {
         throw new McpToolError(SESSION_CHANGED_MESSAGE);
       }
@@ -4427,7 +4049,6 @@ export class McpToolService {
     let sessionKey = manager.getQueryTargetSessionKey(connectionId);
     try {
       if (!sessionKey) {
-        // A destination that has not been observed yet has no key to verify.
         if (!manager.isConnected(connectionId)) {
           await call.wait(manager.connectTo(connectionId, "automatic"));
         }
@@ -4455,7 +4076,6 @@ export class McpToolService {
     return session;
   }
 
-  // The driver's full diagnostic stays in the local log.
   private connectFailure(
     connection: ConnectionConfig,
     error: unknown,
@@ -4490,8 +4110,6 @@ export class McpToolService {
     return { names, truncated: catalog.databasesTruncated === true };
   }
 
-  // A driver may open and keep a pool per database name it is given, so a
-  // name is only passed on when the connection itself lists it.
   private async assertKnownDatabase(
     session: McpSession,
     database: string,
@@ -4515,7 +4133,6 @@ export class McpToolService {
     call: McpCall,
   ): Promise<string[]> {
     const schemas = await call.metadata(() => driver.listSchemas(database));
-    // Engines without schema namespaces address objects by database name.
     return schemas.length === 0 &&
       driver.getCapabilities?.().schemaNamespaces === "none"
       ? [database]
@@ -4527,7 +4144,6 @@ export class McpToolService {
     { database, schema }: Pick<McpTableTarget, "database" | "schema">,
     call: McpCall,
   ): Promise<void> {
-    // SQL engines with real namespaces resolve those names themselves.
     if (!SYNTHETIC_SCHEMA_ENGINES.has(session.connection.type)) return;
     const names = await this.schemaNames(session, database, call);
     this.assertCurrent(session);
@@ -4539,8 +4155,6 @@ export class McpToolService {
     }
   }
 
-  // The collections a MongoDB script reads in the connection's database that
-  // do not exist there. Best effort: an error or a cut list reports none.
   private async missingMongoCollections(
     session: McpSession,
     queryText: string,
@@ -4552,7 +4166,6 @@ export class McpToolService {
       names = [
         ...new Set(
           parseMongoQueryOperations(queryText).flatMap((operation) =>
-            // getSiblingDB() naming the connection's own database counts too.
             operation.collName !== undefined &&
             (operation.dbName === undefined || operation.dbName === database)
               ? [operation.collName]
@@ -4578,8 +4191,6 @@ export class McpToolService {
     }
   }
 
-  // Engines with real schemas answer a schema that does not exist with no
-  // objects: asked only then, so a found object costs no extra round trip.
   private async assertRealSchemaListed(
     session: McpSession,
     { database, schema }: Pick<McpTableTarget, "database" | "schema">,
@@ -4590,7 +4201,6 @@ export class McpToolService {
     try {
       names = await this.schemaNames(session, database, call);
     } catch {
-      // If the catalog could not be read, keep the original answer.
       return;
     }
     this.assertCurrent(session);
@@ -4613,8 +4223,6 @@ export class McpToolService {
     { database, schema, table }: McpTableTarget,
     call: McpCall,
   ): Promise<void> {
-    // A Redis prefix is an address, not a catalog object: it can be empty
-    // or missing from bounded discovery and still be a valid read target.
     if (session.connection.type === "redis") return;
     const { driver } = session;
     const exists = await call.metadata(async () => {
@@ -4635,7 +4243,6 @@ export class McpToolService {
     this.assertCurrent(session);
     if (!exists) {
       await this.assertRealSchemaListed(session, { database, schema }, call);
-      // list_objects also lists routines and other objects by name.
       const other = await call
         .metadata(() => driver.listObjects(database, schema))
         .then(
@@ -4680,7 +4287,6 @@ export class McpToolService {
         try {
           await this.assertTableExists(session, input, call);
         } catch (catalogError) {
-          // If the catalog could not be read, keep the original error.
           if (catalogError instanceof McpToolError) throw catalogError;
         }
       }
@@ -4700,7 +4306,6 @@ export class McpToolService {
     );
   }
 
-  /** For the local log only: text sent to a client is never value-redacted. */
   private secretContext(session: McpSession): unknown {
     return (
       this.connectionManager.getConnectionDiagnosticContext(
@@ -4760,12 +4365,8 @@ export class McpToolService {
     clientSignal: AbortSignal | undefined,
     operation: (call: McpCall) => Promise<McpCallResult>,
     options: {
-      // A call that touches no database takes no slot: it must still answer
-      // while every slot is held by work a driver cannot cancel.
       usesDatabase?: boolean;
-      /** Used instead of looking the connection up again. */
       label?: string;
-      /** Told what the client is told when the call fails. */
       onFailure?: (message: string) => void;
     } = {},
   ): Promise<McpToolOutcome> {
@@ -4781,7 +4382,6 @@ export class McpToolService {
       : timeout.signal;
     let timeoutMessage = `The operation exceeded the MCP time limit of ${formatSeconds(this.limits.operationTimeoutMs)} and was cancelled. Narrow the request.`;
     const expire = () => timeout.abort(new McpToolError(timeoutMessage));
-    // Running from here on, so that waiting for a free slot is bounded too.
     let timer = setTimeout(expire, this.limits.operationTimeoutMs);
     const started: Promise<unknown>[] = [];
     let release: (() => void) | undefined;
@@ -4816,8 +4416,6 @@ export class McpToolService {
     this.runningCalls += 1;
     try {
       if (connectionId !== undefined && options.label === undefined) {
-        // Resolved before anything else: a connection that is not exposed
-        // must not show in the log under its name either.
         label = `${tool} on "${this.requireConnection(connectionId).name}"`;
       }
       if (options.usesDatabase !== false) {
@@ -4825,8 +4423,6 @@ export class McpToolService {
       }
       const result = await operation(call);
       const text = result.text ?? encodeResponse(result.payload, this.limits);
-      // A sent write is not stopped when its client goes (see sendWrite):
-      // this line is then the only record of its outcome.
       const clientGone =
         call.writeSent && clientSignal?.aborted === true
           ? ", the client cancelled or disconnected after the write was sent: it ran to completion and the client may not receive this outcome"
@@ -4837,8 +4433,6 @@ export class McpToolService {
       return { isError: result.isError === true, text };
     } catch (error) {
       if (call.writeSent) {
-        // Sent: the outcome is `unknown`, never a time limit or cancellation.
-        // A driver or database time limit can still stop the statement.
         logger.warn(
           `MCP ${label}: failed after ${Date.now() - startedAt} ms, after the write was sent: ${errorKind(error)}`,
         );
@@ -4856,10 +4450,6 @@ export class McpToolService {
       }
       const failure = this.describeFailure(
         error,
-        // A driver can report its own expired deadline a moment before the
-        // timer here fires; it is the same time limit. MCP's own SQLite
-        // process has no other: its timeout error is this one even when
-        // its timer ran a millisecond ahead of the clock read here.
         timeout.signal.aborted ||
           Date.now() >= call.deadline ||
           (call.leases.length > 0 && error instanceof DriverTimeoutError)
@@ -4880,9 +4470,6 @@ export class McpToolService {
       };
     } finally {
       clearTimeout(timer);
-      // The slot and the sessions stay taken until everything the call
-      // started has ended, whether or not the driver honoured the abort:
-      // otherwise abandoned work would pile up on what the UI also uses.
       const leases = call.leases;
       const free = release;
       void Promise.all(started).then(() => {
@@ -4896,9 +4483,6 @@ export class McpToolService {
     }
   }
 
-  // What the client is told, and what the local log records. The two differ:
-  // a database's own error is for the client and echoes its query, so the
-  // log keeps the code only; a driver or transport error is the reverse.
   private describeFailure(
     error: unknown,
     timeoutMessage: string | undefined,
@@ -4944,8 +4528,6 @@ export class McpToolService {
         : (this.connectionManager.getConnectionDiagnosticContext(
             connectionId,
           ) ?? this.connectionManager.getConnection(connectionId));
-    // Written by RapiDB from the request and the table's columns only, such
-    // as a filter value a column cannot take: what the client has to change.
     if (isRequestRefusal(error)) {
       const message = requestRefusalMessage(error);
       return {
@@ -4973,8 +4555,6 @@ export class McpToolService {
     };
   }
 
-  // For the local log only, where the existing redaction applies. Bounded,
-  // because such an error can still repeat what a client sent.
   private logDetail(error: unknown, secretContext: unknown): string {
     return boundErrorText(
       redactDiagnosticText(
@@ -4984,7 +4564,6 @@ export class McpToolService {
     );
   }
 
-  // Error text obeys the same size limit as a result.
   private encodeError(
     message: string,
     hint = "",
@@ -5000,9 +4579,7 @@ export class McpToolService {
           { ...details, error: errorWithHint(message, hint, chars) },
           this.limits,
         );
-      } catch {
-        // Retry from the original text so its marker reports the right length.
-      }
+      } catch {}
     }
     return JSON.stringify({ error: "" });
   }

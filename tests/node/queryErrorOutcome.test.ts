@@ -278,8 +278,6 @@ describe("Elasticsearch query error outcomes", () => {
 describe("MongoDB query error outcomes", () => {
   const serverError = (code: unknown, codeName: string) =>
     new MongoServerError({ errmsg: codeName, code, codeName });
-  // An interruption, a time limit, a shutdown or a step-down: the operation
-  // may or may not have finished.
   const unknownOutcome: Array<[number, string]> = [
     [50, "MaxTimeMSExpired"],
     [262, "ExceededTimeLimit"],
@@ -298,10 +296,6 @@ describe("MongoDB query error outcomes", () => {
     expect(isServerReportedQueryError(serverError(code, codeName))).toBe(false);
   });
 
-  // find, aggregate and runCommand read with BSON options that keep every
-  // value as the server sent it, and the error reply with them: the code of
-  // such an error is an Int32 object, as observed against a live server for
-  // db.runCommand({ find: …, maxTimeMS: … }).
   it.each(
     unknownOutcome,
   )("leaves it open as well when code %i (%s) arrives undecoded", (code, codeName) => {

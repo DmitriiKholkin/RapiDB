@@ -1,11 +1,5 @@
 import { MutationNotExecutedError } from "./mutationExecutionState";
 
-/**
- * Thrown before any DML when RapiDB cannot prove from the grants that
- * information_schema.TRIGGERS shows every trigger of the target tables.
- * Nothing was written. The user can explicitly accept the missing proof
- * for these tables and retry; visible triggers still block the write.
- */
 export class UnverifiedTriggerVisibilityError extends MutationNotExecutedError {
   readonly code = "RAPIDB_UNVERIFIED_TRIGGER_VISIBILITY";
 
@@ -17,7 +11,6 @@ export class UnverifiedTriggerVisibilityError extends MutationNotExecutedError {
   }
 }
 
-// Drivers wrap it as a "not executed" error; look through the cause chain.
 export function findUnverifiedTriggerVisibilityError(
   error: unknown,
 ): UnverifiedTriggerVisibilityError | undefined {
@@ -40,8 +33,6 @@ interface ParsedIdentifier {
   quoted: boolean;
 }
 
-// Parses one identifier as printed by SHOW GRANTS: `name`, "name" (ANSI
-// quotes), a bare name, or *. Returns the rest of the input.
 function readIdentifier(
   input: string,
 ): { identifier: ParsedIdentifier | "*"; rest: string } | undefined {
@@ -75,8 +66,6 @@ function readIdentifier(
     : undefined;
 }
 
-// LIKE-style matching used by MySQL/MariaDB database-level grants: unescaped
-// '_' and '%' are wildcards, '\' escapes the next character.
 function grantPatternMatches(
   pattern: string,
   name: string,
@@ -101,26 +90,10 @@ function grantPatternMatches(
   return new RegExp(`^${source}$`, "u").test(fold(name));
 }
 
-// With MySQL 8 partial_revokes enabled, wildcards in schema grants are
-// literal characters (escapes are still removed).
 function grantPatternLiteral(pattern: string): string {
   return pattern.replace(/\\([\s\S])/g, "$1");
 }
 
-/**
- * Recognize positive TRIGGER grants (global, table, or database level).
- * The rows can include the expansion of the active roles (SHOW GRANTS ...
- * USING, or the grants of a MariaDB role); role membership lines themselves
- * carry no privileges and are ignored. An unrecognized grant is not evidence
- * of visibility. SHOW GRANTS can include partial revokes in MySQL; don't
- * infer effective grants from a listing with restrictions.
- *
- * Database-level grants: the first matching row of an account applies, so
- * every database-level grant that may match (as a LIKE pattern or, with
- * partial_revokes, as a literal; case-insensitively, to cover
- * lower_case_table_names) must include TRIGGER, and at least one must name
- * the database under both interpretations (e.g. `sales_eu` or `my\_app`).
- */
 export function mysqlGrantsShowTriggerAccess(
   grants: unknown,
   database: string,
@@ -137,8 +110,6 @@ export function mysqlGrantsShowTriggerAccess(
   if (statements.some((statement) => statement.startsWith("REVOKE "))) {
     return false;
   }
-  // Both servers list the static global grant (including USAGE) before any
-  // dynamic global grants. Only the static TRIGGER privilege is relevant.
   let sawGlobalGrant = false;
   let tableGrant = false;
   let globalGrant = false;
@@ -167,7 +138,6 @@ export function mysqlGrantsShowTriggerAccess(
       databaseGrants.push({ pattern: first.identifier.text, trigger });
       continue;
     }
-    // Table-level grants name the database literally.
     if (
       trigger &&
       first.identifier.text === database &&
@@ -193,12 +163,6 @@ export function mysqlGrantsShowTriggerAccess(
   );
 }
 
-/**
- * Parses CURRENT_ROLE() output: MySQL returns NONE or a comma-separated list
- * of `name`@`host`; MariaDB returns a bare role name or NULL. Returns quoted
- * role specifications safe to splice into SHOW GRANTS, or undefined if the
- * value cannot be parsed (fail closed: roles are then not expanded).
- */
 export function parseMysqlCurrentRoles(
   value: unknown,
   mariaDb: boolean,
@@ -226,7 +190,6 @@ export function parseMysqlCurrentRoles(
   return roles;
 }
 
-/** Roles granted to a role (MariaDB lists them as GRANT `role` TO `grantee`). */
 export function mariaDbGrantedRoles(grants: unknown): string[] {
   if (!Array.isArray(grants)) return [];
   const roles: string[] = [];

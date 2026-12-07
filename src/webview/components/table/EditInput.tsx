@@ -50,7 +50,6 @@ export function EditInput({
   commitEmptyTextOnEnter?: boolean;
   nullable: boolean;
   category?: TypeCategory;
-  /** A PostgreSQL enum label may contain a line break. */
   postgresEnum?: boolean;
   suppressPlaceholder?: boolean;
   showDefaultButton?: boolean;

@@ -9,7 +9,6 @@ export interface OracleReadReference extends SqlRange {
   names: string[];
   quoted?: true;
   star?: true;
-  // Oracle permits an unqualified output alias as a whole ORDER BY item.
   orderLabel?: true;
 }
 
@@ -47,7 +46,6 @@ export function oracleReadBlock(): OracleReadBlock {
   return { items: [], sources: [], references: [], subqueries: [] };
 }
 
-/** These SELECTs may need live metadata to distinguish a column from a call. */
 export function oracleReadHasReferences(query: OracleReadQuery): boolean {
   return (
     query.ctes.some((cte) => oracleReadHasReferences(cte.query)) ||
@@ -92,7 +90,6 @@ type Shape = {
 type Source = {
   name: readonly string[];
   shape: Shape;
-  /** Use a fresh correlation name, not an identifier supplied by the caller. */
   qualify(): string;
 };
 type Scope = {
@@ -129,9 +126,6 @@ function once<T>(fn: () => Promise<T>): () => Promise<T> {
 }
 
 function countColumn(columns: Columns, name: string, quoted?: true): number {
-  // A computed projection without AS may have a database-generated label.
-  // Only a delimited identifier can refer to such an expression's spelling.
-  // If one could match, do not silently bind to another column or scope.
   if (quoted && columns.includes(undefined)) failBinding();
   return columns.filter((column) => column === name).length;
 }
@@ -143,11 +137,6 @@ function projectedShape(wildcard: () => Promise<Columns>): Shape {
   };
 }
 
-/**
- * Resolve against the sources of each SELECT, not against a global list of
- * names or by asking Oracle to parse the user's expressions. Oracle can
- * interpret a bare name, or even a dotted name, as a call without parentheses.
- */
 export async function bindOracleRead(
   sql: string,
   range: SqlRange,
@@ -157,9 +146,6 @@ export async function bindOracleRead(
 ): Promise<{ sql: string; displayNames?: (string | undefined)[] }> {
   const patches: (SqlRange & { text: string })[] = [];
   const catalog = new Map<string, Shape>();
-  // Aliases can't be mistaken for an existing package/schema chosen by the
-  // caller. If a column disappears between describe and parse, it cannot
-  // fall back to the original (bare or qualified) function name.
   const nonce = randomBytes(12).toString("hex");
   let nextAlias = 0;
   const freshAlias = () => `R${nonce}${(nextAlias++).toString(36)}`;
@@ -187,9 +173,6 @@ export async function bindOracleRead(
             matches.forEach(assertSafeScalar);
             return matches.length;
           }
-          // SELECT * omits invisible columns. Confirm absence with an
-          // explicit, locally qualified column describe before falling back
-          // to another source or to an enclosing scope.
           let check = checks.get(column);
           if (!check) {
             check = checkColumn(name, column, freshAlias());
@@ -253,12 +236,11 @@ export async function bindOracleRead(
     for (const source of block.sources) {
       let shape: Shape;
       if (source.query) {
-        // FROM subqueries are not lateral in the supported grammar.
         shape = (await bindQuery(source.query, ctes, outer)).shape;
       } else if (source.name) {
         const cte =
           source.name.length === 1 ? ctes.get(source.name[0]) : undefined;
-        if (cte === null) failBinding(); // recursive or forward CTE reference
+        if (cte === null) failBinding();
         shape = cte ?? catalogShape(source.name);
       } else {
         return failBinding();
@@ -284,9 +266,6 @@ export async function bindOracleRead(
     for (const subquery of block.subqueries)
       await bindQuery(subquery, ctes, scope);
 
-    // Validate every wildcard even when nobody asks for its output labels.
-    // DISTINCT, set operations and positional ORDER BY can consume these
-    // values without any named reference reaching findSource().
     for (const item of block.items) {
       if (item.star) {
         for (const source of scope.sources) await source.shape.wildcard();
@@ -300,8 +279,6 @@ export async function bindOracleRead(
     return {
       scope,
       async displayNames(): Promise<(string | undefined)[] | undefined> {
-        // Restore the user's projection text only for affected computed
-        // columns, by position. Never add a label to the SQL itself.
         const labels = block.items.map((item) =>
           item.alias === undefined &&
           !item.direct &&
@@ -330,8 +307,6 @@ export async function bindOracleRead(
         }
         return result;
       },
-      // Only labels guaranteed by the projection text may stay unqualified
-      // in ORDER BY. A column supplied by * could disappear after describe.
       namedOutputs: new Set(
         block.items.flatMap((item) => {
           const name =
@@ -352,8 +327,6 @@ export async function bindOracleRead(
               if (!resolved) failBinding();
               names.push(...(await resolved.shape.wildcard()));
             } else {
-              // Unknown labels are never invented in the SQL itself: doing so
-              // could shadow an input column in ORDER BY or an enclosing SELECT.
               names.push(item.alias ?? item.direct?.names.at(-1));
             }
           }

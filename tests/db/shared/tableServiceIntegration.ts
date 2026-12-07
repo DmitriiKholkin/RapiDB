@@ -403,7 +403,6 @@ export function registerTableServiceIntegrationTests(
             await expect(
               queryPage([filter("label", list(2101))]),
             ).rejects.toSatisfy(refusal(/SQL Server.*2,100/));
-            // Individually valid lists; combined binds plus paging exceed the RPC budget.
             await expect(
               queryPage([
                 filter("label", list(1049)),
@@ -557,7 +556,6 @@ export function registerTableServiceIntegrationTests(
         expect(await ids("c", "eq", "100")).toEqual([1]);
         expect(await ids("c", "eq", " 100")).toEqual([4]);
         expect(await ids("c", "in", "100, 2100")).toEqual([1, 3]);
-        // Case and trailing spaces follow the column's collation.
         const ignoresCase = engineId === "mysql" || engineId === "mssql";
         expect(await ids("w", "eq", "Привет")).toEqual(
           ignoresCase ? [1, 2] : [1],
@@ -568,14 +566,11 @@ export function registerTableServiceIntegrationTests(
         expect(await ids("v", "eq", "100 ")).toEqual(
           engineId === "mssql" ? [1] : [],
         );
-        // A stored empty value (NULL on Oracle, which keeps no empty string):
-        // an empty entry of an in list is dropped, it does not select it.
         await driver.query(
           `INSERT INTO ${target} (${q("id")}, ${q("v")}, ${q("w")}, ${q("c")}) VALUES (7, '', ${n}'z', 'z')`,
         );
         expect(await ids("v", "in", "100,,2100,")).toEqual([1, 3]);
         expect(await ids("v", "in", ",100, ,")).toEqual([1]);
-        // Named on purpose (MCP), an empty Equals selects the empty value.
         expect(await ids("v", "eq", "")).toEqual(
           engineId === "oracle" ? [] : [7],
         );
@@ -630,7 +625,6 @@ export function registerTableServiceIntegrationTests(
               params,
             );
             if (engineId === "mysql") {
-              // The index MySQL chose, not one it only considered.
               const [row] = rowsFromQuery(plan);
               expect(row?.key, filter.operator).toBe(`${table}_v`);
               expect(["ref", "range", "const"], filter.operator).toContain(
@@ -716,7 +710,6 @@ export function registerTableServiceIntegrationTests(
                   request.input(`p${i}`, mssql.NVarChar, param);
                 });
                 let i = 0;
-                // STATISTICS XML is set and cleared in this batch only.
                 const result = await request.query(
                   `SET STATISTICS XML ON; SELECT * FROM ${target} ${clause.replace(/\?/g, () => `@p${i++}`)}; SET STATISTICS XML OFF;`,
                 );
@@ -732,7 +725,6 @@ export function registerTableServiceIntegrationTests(
                 expect(result.recordset, filter.operator).toHaveLength(
                   params.length,
                 );
-                // A seek on this index, not a scan that merely names it.
                 expect(plan, filter.operator).toMatch(
                   new RegExp(
                     `PhysicalOp="Index Seek"[^]*?Index="\\[${index}\\]"`,
@@ -763,7 +755,6 @@ export function registerTableServiceIntegrationTests(
                 expect(result.rows, filter.operator).toHaveLength(
                   params.length,
                 );
-                // PLAN_TABLE is a session-private temporary table.
                 const statementId = `${table}_${filter.operator}`;
                 await client.execute(
                   `EXPLAIN PLAN SET STATEMENT_ID = '${statementId}' INTO PLAN_TABLE FOR SELECT * FROM ${target} ${clause}`,
@@ -806,8 +797,6 @@ export function registerTableServiceIntegrationTests(
       const q = (name: string) => driver.quoteIdentifier(name);
       const u1 = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
       const u2 = "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12";
-      // Each object registers its cleanup as soon as it exists; cleanup runs
-      // newest first, and every statement runs even if an earlier one fails.
       const cleanup: string[] = [];
       const cleanupFailures: unknown[] = [];
       const create = async (statement: string, drop: string) => {
@@ -854,7 +843,6 @@ export function registerTableServiceIntegrationTests(
           const enumType = `${q(harness.schemaName)}.${q(`${table}_mood`)}`;
           const citextDomain = `${q(harness.schemaName)}.${q(`${table}_ci`)}`;
           const citextSchema = `${table.toLowerCase()}_ext`;
-          // Only install, move and remove an extension this test owns.
           const installed = await driver.query(
             "SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'citext'",
           );
@@ -893,7 +881,6 @@ export function registerTableServiceIntegrationTests(
           expect(ci?.nativeType).toBe(`${citextSchema}.citext`);
           expect(ci?.postgresCitextSchema).toBe(citextSchema);
           expect(ci?.filterOperators).toEqual(exact);
-          // A domain over citext is citext to the catalog as well.
           const cd = described.find((column) => column.name === "cd");
           expect(cd).toMatchObject({
             category: "text",
@@ -903,7 +890,6 @@ export function registerTableServiceIntegrationTests(
           await driver.query(
             `INSERT INTO ${target} (${q("id")}, ${q("ci")}, ${q("cd")}) VALUES (100, 'Abc', 'Abc'), (101, 'x', 'x')`,
           );
-          // Its = is not on search_path; citext's own = still ignores case.
           for (const column of ["ci", "cd"]) {
             expect(await ids(column, "eq", "ABC"), column).toEqual([100]);
             expect(await ids(column, "neq", "aBC"), column).toEqual([101]);
@@ -913,8 +899,6 @@ export function registerTableServiceIntegrationTests(
           }
           await driver.query(`DELETE FROM ${target}`);
           await driver.query("ALTER EXTENSION citext SET SCHEMA public");
-          // Its operators moved with it: read the columns again, as a
-          // metadata refresh does after a schema change.
           readService.clearForConnection(connectionId);
           await driver.query(
             `INSERT INTO ${target} (${q("id")}, ${q("u")}, ${q("m")}, ${q("ci")}) VALUES (1, '${u1}', 'happy', 'Abc'), (2, '${u2}', 'sad', 'abc '), (3, NULL, 'Happy', 'x'), (4, '${u1.toUpperCase()}', NULL, NULL)`,
@@ -985,8 +969,6 @@ export function registerTableServiceIntegrationTests(
           expect(await ids("u", "eq", ` {${u2}} `)).toEqual([2]);
           expect(await ids("u", "neq", u1)).toEqual([2]);
           expect(await ids("u", "in", `${u1}, ${u2}`)).toEqual([1, 2]);
-          // SQL Server would convert the first 36 characters of a longer
-          // string: the whole value is checked before the query runs.
           for (const operator of ["eq", "neq", "in"] as const) {
             for (const value of ["not-a-uuid", `${u1}x`, `{${u1}`]) {
               await expect(ids("u", operator, value)).rejects.toThrow(
@@ -1006,8 +988,6 @@ export function registerTableServiceIntegrationTests(
           expect(await operatorsOf("e")).toEqual(exact);
           expect(await operatorsOf("s")).toEqual(exact);
           expect(await ids("e", "eq", "ab")).toEqual([1]);
-          // As entered: a leading space is part of a member; a PAD SPACE
-          // collation ignores trailing ones, and _ci ignores case.
           expect(await ids("e", "eq", "AB ")).toEqual([1]);
           expect(await ids("e", "eq", " AB ")).toEqual([5]);
           expect(await ids("e", "eq", "x y")).toEqual([3]);
@@ -1017,9 +997,7 @@ export function registerTableServiceIntegrationTests(
           expect(await ids("s", "eq", "a,b")).toEqual([2]);
           expect(await ids("s", "eq", " a")).toEqual([5]);
           expect(await ids("s", "neq", "a")).toEqual([2, 3, 5]);
-          // An empty entry is dropped, so the empty set is not selected.
           expect(await ids("s", "in", "a, , b")).toEqual([1]);
-          // A value latin1 cannot hold matches nothing, without an error.
           expect(await ids("l", "eq", "é")).toEqual([2]);
           expect(await ids("l", "eq", "ж")).toEqual([]);
           expect(await ids("l", "in", "ж, a")).toEqual([1, 5]);
@@ -1055,12 +1033,10 @@ export function registerTableServiceIntegrationTests(
             }
             expect(await ids(column, "eq", "00000001.0000.0001")).toEqual([]);
           }
-          // Shaped like a rowid but not one Oracle can decode.
           await expect(ids("RID", "eq", "/".repeat(18))).rejects.toSatisfy(
             (error: unknown) =>
               isFilterError(error) && /ORA-01410/.test(String(error)),
           );
-          // An object type whose name reads like a scalar type (CHAR).
           const label = `${table}_CHAR_LABEL`;
           const lobs = `${table}_L`;
           const lobTarget = driver.qualifiedTableName(
@@ -1097,12 +1073,10 @@ export function registerTableServiceIntegrationTests(
               )
             ).rows.map((row) => Number(caseInsensitiveValue(row, "id")));
           for (const column of ["C", "N"]) {
-            // Not equal leaves NULL out; an empty LOB is not NULL.
             expect(await lobIds(column, "neq", "x"), column).toEqual([2, 4]);
             expect(await lobIds(column, "eq", ""), column).toEqual([2]);
             expect(await lobIds(column, "neq", ""), column).toEqual([1, 4]);
           }
-          // Oracle keeps no empty string: an empty Equals matches nothing.
           expect(await lobIds("V", "eq", "")).toEqual([]);
           expect(await lobIds("V", "neq", "")).toEqual([1, 4]);
           expect(await lobIds("V", "eq", "  ")).toEqual([4]);
@@ -1132,13 +1106,11 @@ export function registerTableServiceIntegrationTests(
           expect(await operatorsOf("un")).toEqual(exact);
           expect(await operatorsOf("u")).toEqual(exact);
           expect(await ids("un", "eq", "5")).toEqual([1, 2, 3]);
-          // The text "5" is not the text "5.0", and text never equals a number.
           expect(await ids("un", "eq", "5.0")).toEqual([1, 3]);
           expect(await ids("un", "eq", " 5")).toEqual([]);
           expect(await ids("un", "neq", "5")).toEqual([4, 6]);
           expect(await ids("un", "in", "x, 5")).toEqual([1, 2, 3, 4]);
           expect(await ids("un", "eq", "9007199254740993")).toEqual([6]);
-          // The next double would be 9007199254740992: only the exact value.
           expect(await ids("un", "eq", "9007199254740993.0")).toEqual([6]);
           expect(await ids("un", "eq", "9007199254740992.5")).toEqual([]);
           expect(await ids("tx", "eq", "5")).toEqual([1, 2]);
@@ -1170,7 +1142,6 @@ export function registerTableServiceIntegrationTests(
           await driver.query(
             `INSERT INTO ${target} (${q("id")}, ${q("un")}, ${q("tx")}) VALUES (7, '', '')`,
           );
-          // Empty entries are dropped, typed column or not.
           expect(await ids("un", "in", "x,,5,")).toEqual([1, 2, 3, 4]);
           expect(await ids("tx", "in", "x,,5,")).toEqual([1, 2, 4]);
           expect(await ids("tx", "eq", "")).toEqual([7]);

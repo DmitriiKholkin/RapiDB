@@ -21,7 +21,6 @@ export interface McpToolReply {
   isError: boolean;
   data: Record<string, unknown>;
   text: string;
-  /** Wall time of the call as the client saw it, in milliseconds. */
   elapsedMs: number;
 }
 
@@ -36,7 +35,6 @@ export interface McpStack {
   tools: McpToolService;
   server: McpHttpServer;
   client: Client;
-  /** Every log record written while the stack was started. */
   logs: LogRecord[];
   store: FakeConnectionManagerStore;
   call(name: string, args?: Record<string, unknown>): Promise<McpToolReply>;
@@ -50,12 +48,6 @@ export interface McpStack {
   dispose(): Promise<void>;
 }
 
-/**
- * The same wiring as tests/extension/mcpEndToEnd.test.ts: a real
- * ConnectionManager on the fake store, MCP's own tool service, the HTTP
- * server on 127.0.0.1 with a random port, and an MCP client that reaches
- * every tool over HTTP with the bearer token.
- */
 export async function startMcpStack(
   connections: StoredConnectionConfig[],
 ): Promise<McpStack> {
@@ -110,7 +102,6 @@ export async function startMcpStack(
       };
       const elapsedMs = Date.now() - startedAt;
       const text = result.content.map((part) => part.text ?? "").join("");
-      // The SDK answers an argument it cannot validate with plain text.
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(text) as Record<string, unknown>;
@@ -161,8 +152,6 @@ export async function startMcpStack(
           },
         );
         outgoing.on("error", (error) => {
-          // A server that closes the socket on an oversized body ends the
-          // request here; that is an answer, reported as status 0.
           resolve({ status: 0, body: String(error.message) });
         });
         outgoing.end(payload);

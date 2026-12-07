@@ -74,8 +74,6 @@ describe.each([
     const sqlite = await driver.query(
       "SELECT TIME('24:30'), TIME('24:30+01:00'), TIME('25:00'), datetime(julianday('24:30'))",
     );
-    // SQLite >= 3.54 (better-sqlite3 13.x) accepts hour 24 only as exactly
-    // 24:00:00. RapiDB's own TIME keys still normalize 24:MM modulo the day.
     expect(sqlite.rows[0]).toEqual({
       __col_0: null,
       __col_1: null,
@@ -162,8 +160,6 @@ describe.each([
     const sqlite = await driver.query(
       "SELECT DATE('2024-01-01 24:30'), DATE('2024-01-01 24:59:59'), DATE('2024-01-01 24:00')",
     );
-    // SQLite 3.54's DATE() rejects hour 24 except 24:00:00; RapiDB does not
-    // use it for filters.
     expect(sqlite.rows[0].__col_0).toBeNull();
     expect(sqlite.rows[0].__col_1).toBeNull();
 
@@ -180,18 +176,15 @@ describe.each([
     expect(await ids("stamp", "eq", "2024-01-01 24:30")).toEqual([1, 12]);
     expect(await ids("stamp", "eq", "2024-01-02 00:59:59")).toEqual([4]);
 
-    // Year, leap-day and month boundaries.
     expect(await ids("day", "eq", "2025-01-01")).toEqual([6]);
     expect(await ids("stamp", "eq", "2025-01-01 00:00")).toEqual([6]);
     expect(await ids("day", "eq", "2024-02-29")).toEqual([7]);
     expect(await ids("day", "eq", "2024-03-01")).toEqual([14]);
     expect(await ids("day", "eq", "2023-03-01")).toEqual([8]);
     expect(await ids("day", "eq", "2024-01-01")).toEqual([9]);
-    // Negative (astronomical) years: -0001-12-31 24:00 is 0000-01-01.
     expect(await ids("day", "eq", "0000-01-01")).toEqual([10]);
     expect(await ids("stamp", "eq", "0000-01-01 00:00")).toEqual([10]);
 
-    // Invalid values (24:60, 25:00) and NULL never match, also not for neq.
     expect(await ids("day", "neq", "2024-01-02")).toEqual([6, 7, 8, 9, 10, 14]);
     expect(await ids("day", "lt", "2024-01-02")).toEqual([8, 9, 10]);
     expect(await ids("day", "gte", "2024-01-02")).toEqual([
@@ -251,8 +244,6 @@ describe.each([
     expect(() =>
       driver.buildFilterCondition(column, "in", "12:30, 12:30+0200", 1),
     ).toThrow(/valid time/);
-    // A value that is not a time at all is compared with the stored text:
-    // a TIME column is never STRICT.
     expect(
       driver.buildFilterCondition(column, "in", "12:30, invalid", 1),
     ).toEqual({
@@ -589,8 +580,6 @@ describe.each([
       mode,
       "CREATE TABLE items (id INTEGER PRIMARY KEY, amount DECIMAL); INSERT INTO items VALUES (1, 1), (2, 'NaN'), (3, '1 OR 1=1')",
     );
-    // NUMERIC affinity keeps such text as text: eq, neq and in compare it
-    // with what is stored, as on INTEGER and REAL columns.
     for (const value of [
       "NaN",
       "Infinity",

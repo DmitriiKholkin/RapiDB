@@ -5,7 +5,6 @@ export interface QueryDatabaseFields {
   mssqlDatabase?: string;
 }
 
-// Preserve the existing PostgreSQL string argument and persisted field.
 export type QueryDatabaseScope = string | Readonly<{ mssqlDatabase: string }>;
 
 export function isMssqlQueryDatabase(value: unknown): value is string {

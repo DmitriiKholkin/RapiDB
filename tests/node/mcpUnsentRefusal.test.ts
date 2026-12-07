@@ -14,9 +14,6 @@ const config = (type: ConnectionConfig["type"]): ConnectionConfig => ({
   awsRegion: "eu-west-1",
 });
 
-// A request a driver could not parse never reached the database: its error
-// is RapiDB's own words about the request, shown to an MCP client, while a
-// connection failure before sending (also unsent) is not.
 describe("requests a NoSQL driver refuses before sending", () => {
   it.each([
     [

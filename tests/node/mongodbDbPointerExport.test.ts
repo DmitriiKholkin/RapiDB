@@ -213,7 +213,6 @@ describe("MongoDB deprecated DBPointer JSON export from wire replies", () => {
   ])("exports BSON pointers and ordinary DBRefs from %s", async (helper) => {
     const result = await driver.query(`db.items.${helper}`);
     expect(queryJsonRow(result)).toEqual(expected);
-    // The display/CSV path remains distinct from the BSON JSON serializer.
     const { rows, columns } = result;
     expect(rows[0][colKey(columns.indexOf("pointer"))]).toBe(
       rows[0][colKey(columns.indexOf("ref"))],

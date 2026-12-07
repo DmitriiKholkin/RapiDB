@@ -1,4 +1,3 @@
-/** MySQL's stored TIMESTAMP instant, not its session-local display text. */
 export interface MySQLTimestampPrimaryKeyValue {
   $rapidbMySqlTimestampKey: string;
 }

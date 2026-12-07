@@ -15,14 +15,6 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-/**
- * A $merge into a collection with a validator, of valid and invalid
- * documents, against the compose server (RAPIDB_LIVE_NOSQL=1). MongoDB keeps
- * the valid documents it wrote before the validation error, and its error
- * has no counts: execute_write says the outcome is unknown, not failed.
- * A $out stopped the same way leaves its target as it was, and no temporary
- * collection behind: there the outcome is failed, nothing taking effect.
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
 
@@ -51,8 +43,6 @@ describe.runIf(LIVE)("MongoDB $merge stopped by validation (live)", () => {
       validator: { $jsonSchema: { required: ["ok"] } },
       validationAction: "error",
     });
-    // Only _id 3 fails validation. MongoDB 7.0 writes the others despite it
-    // ($merge writes its batches unordered).
     await db
       .collection<{ _id: number; ok?: number }>("source")
       .insertMany(
@@ -92,15 +82,12 @@ describe.runIf(LIVE)("MongoDB $merge stopped by validation (live)", () => {
       outcome: "unknown",
       databaseError: expect.stringMatching(/Document failed validation/),
     });
-    // What the server kept: valid documents, though the reply had no count.
     const kept = (await target().find().toArray()).map(({ _id }) => _id);
     console.info(`$merge kept ${JSON.stringify(kept)}`);
     expect(kept).toEqual(expect.arrayContaining([1, 2]));
     expect(kept).not.toContain(3);
   });
 
-  // $out writes a temporary collection and renames it over the target at
-  // the end: a validation or runtime error leaves the target as it was.
   it.each([
     ["a validation error", "", "validated", /Document failed validation/],
     [

@@ -572,7 +572,6 @@ export function restoreCredentialBearingUri(
     previous.trim(),
   );
   if (hasSignedParameters) {
-    // Keep a signed URL intact, never merge its signature into an edited URL.
     return submitted === sanitized ? previous : submitted;
   }
 
@@ -631,7 +630,6 @@ export function restoreMongoUriCredentials(
     try {
       assertMongoUriOptionNameEncoding(submitted);
     } catch {
-      // Credential merging can reserialize the query and mask bad escapes.
       return submitted;
     }
   }

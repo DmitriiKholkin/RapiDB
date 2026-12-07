@@ -332,7 +332,6 @@ function expectSeparatedTables(first: string, second: string) {
   expect(a).toBeDefined();
   expect(b).toBeDefined();
   if (!a || !b) return;
-  // Same two-column cards; use the ERD layout footprint.
   expect(Math.abs(a.x - b.x) >= 320 || Math.abs(a.y - b.y) >= 130).toBe(true);
 }
 
@@ -414,7 +413,6 @@ describe("ErdView", () => {
   });
 
   it("does not discard ambiguous legacy coordinates to make room for a new table", async () => {
-    // This could be either the first automatic slot or an intentional placement.
     const oldPosition = { x: 36, y: 36 };
     vscodeStateMock().getState.mockReturnValue({
       nodePositions: { [USERS]: oldPosition },

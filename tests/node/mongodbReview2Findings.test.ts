@@ -12,8 +12,6 @@ import { toMongoTypedJson } from "../../src/extension/dbDrivers/mongodbTypedJson
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
-// Second code review of the MongoDB driver and its MCP write review.
-
 async function withDriver<T>(
   respond: (command: Document) => Document | Uint8Array | undefined,
   uriOptions: string,
@@ -42,8 +40,6 @@ async function withDriver<T>(
 
 describe("MongoDB undefined values (review 2, finding 1)", () => {
   it("is a value BSON writes as null or leaves out, by the ignoreUndefined option", () => {
-    // Why the review cannot show it: the same parsed filter goes out as two
-    // different filters, and the second matches every document.
     const filter = { status: undefined };
     expect(
       BSON.deserialize(BSON.serialize(filter, { ignoreUndefined: false })),
@@ -74,7 +70,6 @@ describe("MongoDB undefined values (review 2, finding 1)", () => {
     expect(() =>
       parseMongoQueryOperations("db.c.find({}, undefined)"),
     ).not.toThrow();
-    // A missing filter of deleteMany was refused before, and still is.
     expect(() =>
       parseNonSqlWrite("mongodb", "db.c.deleteMany(undefined)"),
     ).toThrow();
@@ -116,7 +111,6 @@ describe("MongoDB undefined values (review 2, finding 1)", () => {
             readOnly: true,
           }),
         ).rejects.toThrow(/undefined/);
-        // null is shown and sent as null with either option.
         const deleted = await driver.query("db.c.deleteMany({status: null})");
         expect(deleted.error).toBeUndefined();
       },
@@ -145,7 +139,6 @@ describe("MongoDB write outcome after a write error (review 2, finding 2)", () =
       { ok: 1, n: 0, writeErrors: [validation] },
     ],
   ])("reports %s stopped at its first candidate as unknown, not partial", async (_label, statement, reply) => {
-    // The SDK throws only writeErrors[0], whose index is the request's.
     const result = await withDriver(
       () => reply,
       "",
@@ -203,7 +196,6 @@ describe("MongoDB write outcome after a write error (review 2, finding 2)", () =
 
   it.each([
     ["every change counter is 0", zero, "failed"],
-    // Matched is not changed.
     ["only nMatched is above 0", { ...zero, nMatched: 3 }, "failed"],
     ["nInserted is 1", { ...zero, nInserted: 1 }, "partial"],
     ["nModified is 2", { ...zero, nModified: 2 }, "partial"],
@@ -281,7 +273,6 @@ describe("MongoDB Code scope that reads as a DBRef (review 2, finding 4)", () =>
   const id = new ObjectId("507f1f77bcf86cd799439011");
   const oid = { $oid: "507f1f77bcf86cd799439011" };
 
-  // Both MCP readers: run_query's export cursor and read_table's cursor.
   async function bothReaders(bytes: Uint8Array): Promise<unknown[]> {
     const cursor = {
       map: (fn: (value: Document) => Document) => ({
@@ -364,7 +355,6 @@ describe("MongoDB Code scope that reads as a DBRef (review 2, finding 4)", () =>
         v: new Code("a", { $ref: "c", $id: Long.MAX_VALUE }),
       }),
     );
-    // Retype the int64 element $id as a date.
     const element = Buffer.concat([
       Buffer.from([0x12]),
       Buffer.from("$id"),

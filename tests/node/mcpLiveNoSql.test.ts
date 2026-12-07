@@ -46,24 +46,10 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-/**
- * The NoSQL engines through MCP, each answer compared with the engine's own
- * client. Runs with the other NoSQL live checks: RAPIDB_LIVE_NOSQL=1, with
- * the compose services up.
- *
- * Every engine gets fixtures of this run's own, written with the native
- * client into a namespace nothing else uses (a MongoDB database, a Redis
- * logical database, Elasticsearch indices, a DynamoDB table) and removed
- * afterwards. A killed run may leave fixtures; never sweep another run's
- * namespace. Redis's read matrix needs an empty, reserved DB 11 and sole
- * access to this test server (it measures wire traffic and changes CONFIG).
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
-// Connections that fail take the driver's own connect timeout to say so.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
 
-// Part of every fixture name of this run.
 const RUN = randomUUID().replaceAll("-", "");
 const WRONG = "wrong_pw_zq";
 
@@ -83,14 +69,12 @@ function rowsOf(reply: { data: Record<string, unknown> }): unknown[][] {
   return (dataOf(reply).rows as unknown[][]) ?? [];
 }
 
-// run_query names its columns as strings; read_table as { name, type } objects.
 function columnNames(reply: { data: Record<string, unknown> }): string[] {
   return (
     (dataOf(reply).columns as Array<string | { name: string }>) ?? []
   ).map((column) => (typeof column === "string" ? column : column.name));
 }
 
-/** Keys of one MCP read_table pass over every page, in the page order. */
 async function allPagesOf(
   stack: McpStack,
   args: Record<string, unknown>,
@@ -111,7 +95,6 @@ async function allPagesOf(
     totals.push(dataOf(reply).totalCount);
     const index = columnNames(reply).indexOf(keyColumn);
     expect(index, `column ${keyColumn} on page ${page}`).toBeGreaterThan(-1);
-    // A MongoDB ObjectId is {"$oid": …}: keys that are not text as JSON.
     byPage.push(
       rowsOf(reply).map((row) =>
         row[index] !== null && typeof row[index] === "object"
@@ -124,7 +107,6 @@ async function allPagesOf(
   return { keys: byPage.flat(), byPage, totals };
 }
 
-/** The named columns of each row of a reply, as text, in the reply's order. */
 function cellsOf(
   reply: { data: Record<string, unknown> },
   columns: string[],
@@ -144,7 +126,6 @@ interface ValuePart {
   ended: boolean;
 }
 
-/** One value of one row read whole with read_table and valueOffset. */
 async function readWhole(
   stack: McpStack,
   args: Record<string, unknown>,
@@ -173,10 +154,6 @@ function notFound(connectionId: string) {
   return `Connection "${connectionId}" was not found or is not enabled for MCP.`;
 }
 
-// ---------------------------------------------------------------------------
-// MongoDB
-// ---------------------------------------------------------------------------
-
 liveDescribe("MCP live matrix on MongoDB", () => {
   const databasePrefix = "mcp_matrix_";
   const database = `${databasePrefix}${RUN}`;
@@ -200,7 +177,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
     id: "live-mongodb-wrong-port",
     connectionUri: uri.replace(":27017/", ":27099/"),
   };
-  // More documents than one default page, and than two pages of 100.
   const peopleCount = 250;
   const categories = ["tools", "toys", "books", "garden"];
   let stack: McpStack;
@@ -209,7 +185,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
   const db = () => native.db(database);
 
   async function checksum(): Promise<string> {
-    // system.* namespaces are not user data.
     const collections = (
       await db().listCollections({}, { nameOnly: false }).toArray()
     ).filter((c) => !/^system\./i.test(c.name));
@@ -402,7 +377,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
       "products/table",
       "verified_people/view",
     ]);
-    // The same names the server's own catalog has, without system.*.
     const truth = (
       await db().listCollections({}, { nameOnly: false }).toArray()
     )
@@ -491,7 +465,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
     );
     expect(await skus("eq", "sku-%")).toEqual([]);
 
-    // Numeric-looking strings stay strings: 100 is not 1000 or 2100.
     await db()
       .collection("client_ids")
       .insertMany(
@@ -721,7 +694,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
   it("names the limit that was reached when a result is cut, and no other", async () => {
     const reasonsOf = (reply: { data: Record<string, unknown> }) =>
       ((dataOf(reply).truncationReasons as string[]) ?? []).join(" ");
-    // The row limit of the call.
     const capped = await stack.call("run_query", {
       connectionId: exposed.id,
       query: "db.people.find({}).limit(200)",
@@ -730,7 +702,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
     expect(rowsOf(capped).length).toBe(50);
     expect(dataOf(capped).truncated).toBe(true);
     expect(reasonsOf(capped)).toContain("row limit of 50");
-    // A limit of 1000 that 250 documents never reach is not named.
     const wide = await stack.call("run_query", {
       connectionId: exposed.id,
       query: "db.people.find({})",
@@ -738,7 +709,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
     });
     expect(wide.isError).toBe(false);
     expect(reasonsOf(wide)).not.toContain("row limit of 1000");
-    // With an explicit limit every document comes back, and nothing is cut.
     const explicit = await stack.call("run_query", {
       connectionId: exposed.id,
       query: "db.people.find({}).limit(1000)",
@@ -766,7 +736,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
       ((dataOf(reply).truncationReasons as string[]) ?? []).join(" "),
     ).toContain("$substrCP");
 
-    // The part the advice points to, read as it says.
     const part = await stack.call("run_query", {
       connectionId: exposed.id,
       query:
@@ -808,7 +777,6 @@ liveDescribe("MCP live matrix on MongoDB", () => {
         Math.ceil(body.length / MCP_LIMITS.cellChars),
       );
 
-      // The cut and the parts count the same text.
       const cut = await stack.call("read_table", {
         ...base,
         columns: ["nested"],
@@ -935,12 +903,7 @@ liveDescribe("MCP live matrix on MongoDB", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Redis
-// ---------------------------------------------------------------------------
-
 liveDescribe("MCP live matrix on Redis", () => {
-  // A logical database of this suite's own: the others use 0 and 15.
   const dbIndex = 11;
   const dbName = `db${dbIndex}`;
   const exposed: StoredConnectionConfig = {
@@ -963,7 +926,6 @@ liveDescribe("MCP live matrix on Redis", () => {
     id: "live-redis-wrong-port",
     port: 6399,
   };
-  // A user whose ACL denies the read-only scripts.
   const noScripts: StoredConnectionConfig = {
     ...exposed,
     id: "live-redis-no-eval-ro",
@@ -983,7 +945,6 @@ liveDescribe("MCP live matrix on Redis", () => {
     expect(page.isError, page.text).toBe(false);
     expect(rowsOf(page)).toEqual([]);
   });
-  // More keys than one page of 25, of every data type.
   const stringKeys = Array.from(
     { length: 30 },
     (_, n) => `str:${RUN}:${String(n).padStart(2, "0")}`,
@@ -1101,14 +1062,11 @@ liveDescribe("MCP live matrix on Redis", () => {
     }
   });
 
-  // Bytes the server has sent to all its clients.
   async function bytesSent(): Promise<number> {
     const info = String(await native.sendCommand(["INFO", "stats"]));
     return Number(/total_net_output_bytes:(\d+)/.exec(info)?.[1]);
   }
 
-  // A list created while list-compress-depth was 1, whose compressed nodes
-  // stay compressed after the setting is back at its value.
   async function compressedList(key: string, members: number): Promise<void> {
     await native.sendCommand(["CONFIG", "SET", "list-compress-depth", "1"]);
     try {
@@ -1144,7 +1102,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       connectionId: exposed.id,
     });
     expect(reply.isError).toBe(false);
-    // The same databases, with the connection's own one named first.
     const listed = dataOf(reply).databases as string[];
     expect(listed[0]).toBe(dbName);
     expect([...listed].sort()).toEqual([...truth].sort());
@@ -1183,7 +1140,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       schema: dbName,
     });
     expect(reply.isError).toBe(false);
-    // The text before the first ":" of each key, as the explorer groups them.
     const prefixes = [
       ...new Set((await keys()).map((key) => key.split(":")[0])),
     ];
@@ -1262,7 +1218,6 @@ liveDescribe("MCP live matrix on Redis", () => {
         expect(dataOf(page).notes).toEqual([note]);
         if (read.includeTotalCount) expect(dataOf(page).totalCount).toBe(1);
       }
-      // The way the note gives reaches the key.
       const got = await stack.call("run_query", {
         connectionId: exposed.id,
         query: `GET "${prefix}:bad\\xff"`,
@@ -1472,7 +1427,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       expect(rest.isError, JSON.stringify(dataOf(rest))).toBe(false);
       expect(rowsOf(rest)).toEqual([["0123456789"]]);
 
-      // Two bytes per character: a range that ends inside one is binary.
       const split = await stack.call("run_query", {
         connectionId: exposed.id,
         query: `GETRANGE ${multibyte} 0 4`,
@@ -1492,7 +1446,6 @@ liveDescribe("MCP live matrix on Redis", () => {
     const stringKey = `longvo:${RUN}`;
     const listKey2 = `longlist:${RUN}`;
     const body = `x${"abc😀".repeat(1500)}`;
-    // Small enough for the compact encoding the driver reads whole.
     const items = Array.from(
       { length: 5 },
       (_, n) => `item ${n} ${"é".repeat(150)}`,
@@ -1530,7 +1483,6 @@ liveDescribe("MCP live matrix on Redis", () => {
 
   it("reads a list outside the compact encoding whole through MCP and the Table Viewer", async () => {
     const key = `quicklist:${RUN}`;
-    // 200 items of about 100 bytes: more than one listpack node holds.
     const items = Array.from(
       { length: 200 },
       (_, n) => `item ${String(n).padStart(3, "0")} ${"q".repeat(91)}`,
@@ -1554,7 +1506,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       });
       expect(cut.isError, JSON.stringify(dataOf(cut))).toBe(false);
       const cell = rowsOf(cut)[0]?.[0];
-      // The value itself, cut, and not a RedisValueUnavailable marker.
       expect(JSON.stringify(cell)).not.toContain("RedisValue");
       expect(typeof cell).toBe("string");
       expect(cell).toMatch(/…\[truncated: \d+ UTF-16 code units in total\]$/);
@@ -1569,7 +1520,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       expect(whole.calls).toBeGreaterThan(1);
       expect(JSON.parse(whole.text)).toEqual(truth);
 
-      // The Table Viewer reads the same value through the same driver.
       if (!stack.manager.getDriver(exposed.id)) {
         await stack.manager.connectTo(exposed.id);
       }
@@ -1603,9 +1553,6 @@ liveDescribe("MCP live matrix on Redis", () => {
         Number(
           await native.sendCommand(["MEMORY", "USAGE", name, "SAMPLES", "0"]),
         );
-      // MEMORY USAGE far below the members: 50 MiB are refused by the
-      // quicklist preflight, 20 MiB pass it, and the script stops at the
-      // first member past "head", which crosses 256 KiB.
       const keyUsage = await usage(key);
       expect(keyUsage).toBeGreaterThan(REDIS_QUICKLIST_PREFLIGHT_BYTES);
       expect(keyUsage).toBeLessThanOrEqual(1024 * 1024);
@@ -1638,7 +1585,6 @@ liveDescribe("MCP live matrix on Redis", () => {
           { column: "key", direction: "asc" },
         );
 
-      // One key, filtered on its name, in the Table Viewer and through MCP.
       const one = (await bounded(() =>
         viewerPage([{ column: "key", operator: "like", value: key }]),
       )) as Awaited<ReturnType<typeof viewerPage>>;
@@ -1655,8 +1601,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       )) as Awaited<ReturnType<typeof stack.call>>;
       expect(JSON.stringify(rowsOf(mcp)[0]?.[0])).toContain(crossed);
 
-      // A page that holds all four, and a filter on the value, which reads
-      // every value of the keyspace to compare it.
       const all = (await bounded(() =>
         viewerPage([
           { column: "key", operator: "like", value: `hidden:${RUN}:` },
@@ -1667,7 +1611,6 @@ liveDescribe("MCP live matrix on Redis", () => {
           JSON.stringify({ __rapidbRedisOversized: 1, displayValue }),
         ),
       );
-      // It is refused, as for any value the driver does not read whole.
       const byValue = await bounded(() =>
         viewerPage([
           { column: "value", operator: "like", value: "no such value" },
@@ -1721,7 +1664,6 @@ liveDescribe("MCP live matrix on Redis", () => {
       expect(byKey[at]).toBe(
         JSON.stringify(await native.sendCommand(["LRANGE", at, "0", "-1"])),
       );
-      // The read stopped at the limit: the marker gives it as a lower bound.
       expect(byKey[over]).toEqual({
         __rapidbRedisOversized: 1,
         displayValue: `RedisValueTooLarge(list, more than ${256 * 1024} bytes)`,
@@ -1768,7 +1710,6 @@ liveDescribe("MCP live matrix on Redis", () => {
           String(await native.sendCommand(["OBJECT", "ENCODING", key])),
         ).toBe("quicklist");
       }
-      // The length is checked inside the script, before any member is read.
       expect(await script(overEntries)).toEqual([1001]);
       expect(await script(atEntries)).toEqual([
         1000,
@@ -1809,7 +1750,6 @@ liveDescribe("MCP live matrix on Redis", () => {
         filters: [{ column: "key", operator: "like", value: key }],
       });
       expect(reply.isError, JSON.stringify(dataOf(reply))).toBe(false);
-      // The value is longer than the cut, so it comes back cut.
       const cell = String(rowsOf(reply)[0]?.[0]);
       expect(cell.startsWith(JSON.stringify(members).slice(0, 400))).toBe(true);
       expect(cell).toContain("[truncated:");
@@ -1838,7 +1778,6 @@ liveDescribe("MCP live matrix on Redis", () => {
         query: `GET ${key}`,
       });
       expect(rowsOf(query)).toEqual([[text]]);
-      // Byte 3 (0xde) starts at 14 + 2 * 3.
       const part = await stack.call("read_table", {
         ...args,
         valueOffset: 14 + 2 * 3,
@@ -1889,7 +1828,6 @@ liveDescribe("MCP live matrix on Redis", () => {
         [JSON.stringify([literal, literalLabel])],
       ]);
       expect(await read(text)).toEqual([[literalLabel]]);
-      // The same labels as run_query's.
       const query = await stack.call("run_query", {
         connectionId: exposed.id,
         query: `LRANGE ${list} 0 -1`,
@@ -2084,7 +2022,6 @@ liveDescribe("MCP live matrix on Redis", () => {
     const found = new Set<string>();
     let cursor = "0";
     do {
-      // Even with an exact MATCH, an intermediate SCAN page can be empty.
       const scan = await stack.call("run_query", {
         connectionId: exposed.id,
         query: `SCAN ${cursor} MATCH ${stringKeys[0]} COUNT 100`,
@@ -2213,10 +2150,6 @@ liveDescribe("MCP live matrix on Redis", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Elasticsearch
-// ---------------------------------------------------------------------------
-
 liveDescribe("MCP live matrix on Elasticsearch", () => {
   const exposed: StoredConnectionConfig = {
     id: "live-elasticsearch",
@@ -2235,7 +2168,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
   const people = `${indexPrefix}${RUN}-people`;
   const products = `${indexPrefix}${RUN}-products`;
   const indices = [people, products];
-  // Enough documents for four pages of two.
   const peopleDocs = Array.from({ length: 7 }, (_, n) => ({
     id: `person-${n}`,
     source: {
@@ -2440,7 +2372,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
   });
 
   it("pages an index two documents at a time, in the order the server reads it", async () => {
-    // What a table read is on the server: a point in time, in shard order.
     const pit = await native.openPointInTime({
       index: people,
       keep_alive: "1m",
@@ -2546,7 +2477,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
     expect(columnNames(read)).toEqual(["_id", "_source"]);
     expect(read.text).not.toContain("_identity");
 
-    // An offset inside a page also reads the next page and merges its columns.
     const inside = await stack.call("read_table", {
       ...args,
       pageSize: 2,
@@ -2589,8 +2519,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       query: `POST /${people}/_search\n${JSON.stringify(body)}`,
     });
     expect(reply.isError, JSON.stringify(dataOf(reply))).toBe(false);
-    // Each hit is its id, its source document and, for search_after, the
-    // sort values of a sorted search.
     const names = columnNames(reply);
     expect(names).toEqual(["_id", "_source", "sort"]);
     const json = (value: unknown) =>
@@ -2647,12 +2575,10 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
     expect(closed.isError, closed.text).toBe(false);
     expect(columnNames(closed)).toEqual(["succeeded", "num_freed"]);
     expect(rowsOf(closed)).toEqual([[true, 1]]);
-    // Closed, so no longer one run_query opened: a second close is refused.
     const again = await run(close);
     expect(again.isError).toBe(true);
     expect(dataOf(again).error).toMatch(/opened on this connection/);
 
-    // Any other DELETE stays a write.
     const index = await run(`DELETE /${people}\n${JSON.stringify({ id })}`);
     expect(index.isError).toBe(true);
     expect(await native.indices.exists({ index: people })).toBe(true);
@@ -2661,7 +2587,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
   it("closes only a point in time run_query opened, kept alive at most 10 minutes", async () => {
     const run = (query: string) =>
       stack.call("run_query", { connectionId: exposed.id, query });
-    // Someone else's point in time: run_query neither closes nor ends it.
     const foreign = await native.openPointInTime({
       index: people,
       keep_alive: "1m",
@@ -2687,7 +2612,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
     expect(tooLong.isError).toBe(true);
     expect(dataOf(tooLong).error).toMatch(/at most 10 minutes/);
 
-    // Without keep_alive, run_query keeps it alive for a minute.
     const opened = await run(`POST /${people}/_pit`);
     expect(opened.isError, opened.text).toBe(false);
     const [[pitId]] = rowsOf(opened) as string[][];
@@ -2735,7 +2659,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       },
     });
     try {
-      // The client would round these numbers; the server gets their text.
       const docs = [
         '{"k":"a","l":9223372036854775807,"u":18446744073709551615,"d":-0.0,"t":"2024-01-01T00:00:00.000000001Z"}',
         '{"k":"b","l":9223372036854775806,"u":18446744073709551614,"d":-0.0,"t":"2024-01-01T00:00:00.000000002Z"}',
@@ -2763,7 +2686,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
         });
         const expected = truth.hits.hits.map((hit) => hit._source?.k);
         const keys: string[] = [];
-        // A cell that is not an array is the sort values' JSON text.
         let after: string | undefined;
         for (let page = 0; page < docs.length + 1; page++) {
           const body = `{"size":1,"_source":["k"],"sort":${JSON.stringify(sort)}${
@@ -2826,7 +2748,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       expect(number._source).toBe(docs.number);
       expect(number).not.toHaveProperty("serial");
       expect(text).toMatchObject({ serial: "9007199254740993", name: "t" });
-      // A search hit gives the same exact source.
       const hit = await read(
         `POST /${index}/_search\n{"query":{"ids":{"values":["number"]}}}`,
       );
@@ -2892,7 +2813,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       mappings: { properties: { serial: { type: "long" } } },
     });
     try {
-      // The client would round the number; the server gets its exact text.
       const stored = await fetch(
         `http://127.0.0.1:9200/${index}/_doc/e0?refresh=true`,
         {
@@ -2914,15 +2834,12 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       ]);
       const got = await run(`GET /${index}/_doc/e0`);
       expect(got.isError, got.text).toBe(false);
-      // As in a search: a serial column would show the number as a string.
       expect(columnNames(got).at(-1)).toBe("_source");
       expect(rowsOf(got)[0].at(-1)).toBe('{"serial":9007199254740993}');
       const sorted = await run(
         `POST /${index}/_search\n{"_source":false,"sort":["serial"]}`,
       );
-      // "_source": false: no _source column, rather than a made-up "{}".
       expect(columnNames(sorted)).toEqual(["_id", "sort"]);
-      // The exact number, as JSON text: search_after takes it back as it is.
       expect(rowsOf(sorted)).toEqual([["e0", "[9007199254740993]"]]);
       const read = await stack.call("read_table", {
         connectionId: exposed.id,
@@ -2951,7 +2868,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
         },
       );
       expect(stored.ok).toBe(true);
-      // A source field named like a column of a GET: found.
       await native.index({
         index,
         id: "f0",
@@ -3131,8 +3047,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
     expect(await checksum()).toBe(before);
   });
 
-  // GET /<index>/_doc/<id>?realtime=false&refresh=true refreshes the shard:
-  // searches would see a write they did not see before.
   it("refuses a document GET that asks for a refresh, and refreshes nothing", async () => {
     const index = `${indexPrefix}${RUN}-no-refresh`;
     await native.indices.create({
@@ -3183,10 +3097,6 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// DynamoDB
-// ---------------------------------------------------------------------------
-
 liveDescribe("MCP live matrix on DynamoDB", () => {
   const region = "us-east-1";
   const endpoint = "http://127.0.0.1:8000";
@@ -3231,7 +3141,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
       expect(reply.data.error).toMatch(/not found.*list_objects/i);
     }
   });
-  // Enough items for four pages of two, under a partition and a sort key.
   const items = Array.from({ length: 7 }, (_, n) => ({
     pk: `tenant-${n % 3}`,
     sk: n,
@@ -3259,7 +3168,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
     return names.sort();
   }
 
-  /** Every item of the fixture table, in the order a Scan returns them. */
   async function scanned(
     filter: Record<string, unknown> = {},
   ): Promise<Array<Record<string, unknown>>> {
@@ -3482,8 +3390,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
         error:
           'Invalid DynamoDB table filter: column "sk" requires a numeric value; received "12abc".',
       });
-      // DescribeTable and the Scan that samples the attributes for the
-      // column metadata; no read with the filter.
       const sent = send.mock.calls.map(
         ([command]) =>
           command as {
@@ -3510,7 +3416,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
       schema: region,
       table,
     };
-    // sk is a number attribute; the others take any text.
     const list = (count: number, extra: string, numeric = false) =>
       [
         ...Array.from({ length: count - 1 }, (_, n) =>
@@ -3657,7 +3562,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
 
   it("refuses every write to an existing item and leaves the table unchanged", async () => {
     const before = await checksum();
-    // The key of an item that is there: each of these would change it.
     const key = { pk: { S: items[0].pk }, sk: { N: String(items[0].sk) } };
     const read = await stack.call("run_query", {
       connectionId: exposed.id,
@@ -3785,7 +3689,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
     expect(reply.text).not.toMatch(/8099|127\.0\.0\.1|localhost/);
   });
 
-  // Last in this block: the driver keeps the count it makes here.
   it("reads past a count the driver kept from before items were added", async () => {
     const args = {
       connectionId: exposed.id,
@@ -3794,7 +3697,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
       table,
       includeTotalCount: true,
     };
-    // Counted now, and kept for the table whatever the page size.
     const counted = await stack.call("read_table", { ...args, pageSize: 3 });
     expect(dataOf(counted).totalCount).toBe(items.length);
 
@@ -3838,7 +3740,6 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
         if (dataOf(reply).hasMore !== true) break;
         offset = Number(dataOf(reply).nextOffset);
       }
-      // The first page still reports the kept count, and the walk goes on.
       expect(totals[0]).toBe(items.length);
       expect(seen).toEqual(truth);
     } finally {
@@ -3855,39 +3756,23 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// execute_write
-// ---------------------------------------------------------------------------
-
-/**
- * One engine's execute_write checks: fixtures of their own in a namespace
- * nothing else uses, each outcome checked with the engine's own client.
- */
 interface NoSqlWriteCase {
   engine: string;
   connection: StoredConnectionConfig;
   setUp(): Promise<void>;
   tearDown(): Promise<void>;
-  /** Everything the writes could touch, as one comparable text. */
   state(): Promise<string>;
   approved: { statement: string; applied(): Promise<boolean> };
-  /** A statement that would change the state if it ran. */
   destructive: string;
-  /** A write that makes the explorer reload, and how to see it natively. */
   ddl?: { statement: string; exists(): Promise<boolean> };
-  /** A write that is still running after `seconds`, if the engine can wait. */
   slow?: (seconds: number) => string;
-  /** A statement of several operations, and how its driver splits it. */
   split?: { statement: string; items: string[] };
-  /** What execute_write reports where the engine's reply says more. */
   outcomes?: Array<{
     title: string;
     run(
       execute: (statement: string) => Promise<McpToolReply>,
       context: {
-        /** run_query on the same (writable) connection. */
         query(query: string): Promise<McpToolReply>;
-        /** The confirmations asked for so far in this case. */
         asked: McpWriteConfirmationRequest[];
       },
     ): Promise<void>;
@@ -3949,7 +3834,6 @@ function registerNoSqlWriteCase(build: () => NoSqlWriteCase): void {
       expect(asked.map((request) => request.statement)).toEqual([
         spec.approved.statement,
       ]);
-      // As the driver parses it, shown in the dialog.
       expect(asked[0].operations?.items).toHaveLength(1);
       expect(await spec.approved.applied()).toBe(true);
       expect(stack.manager.getHistory()).toContainEqual(
@@ -4185,8 +4069,6 @@ registerNoSqlWriteCase(() => {
               `db.probe_unique.updateMany({ _id: { $in: [2, 3] } }, { $set: { code: "U9" } })`,
             );
             expect(many.isError).toBe(true);
-            // The SDK throws only writeErrors[0] and drops the reply's counts,
-            // so nothing proves a change: the outcome is unknown, not partial.
             expect(many.data).toMatchObject({
               outcome: "unknown",
               error: expect.stringMatching(
@@ -4196,7 +4078,6 @@ registerNoSqlWriteCase(() => {
               databaseError: expect.stringMatching(/^E11000 duplicate key/),
             });
             expect(many.data).not.toHaveProperty("affectedRows");
-            // The first document matched did change.
             expect(
               (await unique.find({ code: "U9" }).toArray()).map(
                 ({ _id }) => _id,
@@ -4268,7 +4149,6 @@ registerNoSqlWriteCase(() => {
               `Collection "probe_never_created" does not exist in database "${database}". MongoDB answers a read of a missing collection with no documents (and countDocuments with 0), as the shell does. Check the name with list_objects.`,
             ]),
           );
-          // Naming the connection's own database changes nothing.
           const sibling = await query(
             `db.getSiblingDB(${JSON.stringify(database)}).probe_never_created.countDocuments({})`,
           );
@@ -4321,8 +4201,6 @@ registerNoSqlWriteCase(() => {
 });
 
 registerNoSqlWriteCase(() => {
-  // A logical database of this suite's own: the read matrix uses 11, the
-  // other live checks 0 and 15.
   const dbIndex = 12;
   const native = createRedisClient({
     url: `redis://:redis_pass123@127.0.0.1:6379/${dbIndex}`,
@@ -4353,8 +4231,6 @@ registerNoSqlWriteCase(() => {
     async tearDown() {
       if (native.isOpen) {
         try {
-          // The timeout case returns before Redis finishes its script.
-          // Don't clean up until the server accepts commands again.
           await vi.waitFor(() => native.ping(), { timeout: 6000 });
           await native.del(await ownedKeys());
         } finally {
@@ -4472,8 +4348,6 @@ registerNoSqlWriteCase(() => {
           "reports an EXEC with a failed command and a WATCH-aborted EXEC by what ran",
         async run(execute) {
           await native.sendCommand(["SET", key("text"), "abc"]);
-          // The sibling INCR changed data, as its element of the EXEC reply
-          // shows.
           const execErrors = await execute(
             `MULTI; INCR ${key("text")}; INCR ${key("sibling")}; EXEC`,
           );
@@ -4486,7 +4360,6 @@ registerNoSqlWriteCase(() => {
           expect(
             String(await native.sendCommand(["GET", key("sibling")])),
           ).toBe("1");
-          // A SET answers OK whether or not the value changed.
           const execSet = await execute(
             `MULTI; INCR ${key("text")}; SET ${key("sibling")} 1; EXEC`,
           );
@@ -4536,7 +4409,6 @@ registerNoSqlWriteCase(() => {
             outcome: "failed",
             failedStatement: { number: 1, of: 3 },
           });
-          // A SET answers OK whether or not the value changed.
           const afterWrite = await execute(
             `SET ${key("written")} y; LPUSH ${key("plain")} x`,
           );
@@ -4544,7 +4416,6 @@ registerNoSqlWriteCase(() => {
             outcome: "unknown",
             error: expect.stringMatching(/Earlier statements may have written/),
           });
-          // DEL says how many keys it removed: none, or one.
           const deletedNothing = await execute(
             `DEL ${key("absent")}; LPUSH ${key("plain")} x`,
           );
@@ -4564,8 +4435,6 @@ registerNoSqlWriteCase(() => {
             ),
           });
           expect(await native.sendCommand(["EXISTS", key("written")])).toBe(0);
-          // PEXPIREAT answers 1 also when it sets the deadline the key had;
-          // with GT it answers 1 only for a later one.
           const deadline = Date.now() + 3_600_000;
           await native.sendCommand(["SET", key("expiring"), "v"]);
           await native.sendCommand([
@@ -4585,12 +4454,10 @@ registerNoSqlWriteCase(() => {
             `PERSIST ${key("expiring")}; LPUSH ${key("plain")} x`,
           );
           expect(persisted.data).toMatchObject({ outcome: "partial" });
-          // A discarded transaction after a DEL that removed nothing: failed.
           const discardedAfterNoop = await execute(
             `DEL ${key("absent")}; MULTI; SET ${key("absent")} x; DISCARD`,
           );
           expect(discardedAfterNoop.data).toMatchObject({ outcome: "failed" });
-          // A script can write before its error, and its reply cannot say.
           const script = await execute(
             `EVAL "redis.call('SET', KEYS[1], 'by script') return redis.error_reply('stopped')" 1 ${key("scripted")}`,
           );
@@ -4625,7 +4492,6 @@ registerNoSqlWriteCase(() => {
           expect(write.data.error).toBe(
             '[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only read commands on Redis. "SET" is not a Redis read command RapiDB knows: a write, or a command name it does not know.',
           );
-          // A later wrong-type read keeps the earlier reply.
           await native.sendCommand(["RPUSH", key("list"), "x"]);
           const partWay = await query(
             `GET ${key("bits")}; GET ${key("list")}; GET ${key("bits")}`,
@@ -4642,7 +4508,6 @@ registerNoSqlWriteCase(() => {
         },
       },
     ],
-    // A script that has written its key and then keeps the server busy.
     slow: (seconds) =>
       `EVAL "redis.call('SET', KEYS[1], 'slow') local started = redis.call('TIME')[1] while redis.call('TIME')[1] - started < ${seconds} do end return 1" 1 ${key("slow")}`,
   };
@@ -4734,8 +4599,6 @@ registerNoSqlWriteCase(() => {
               ?.refresh_interval,
           ).toBe("5s");
 
-          // Re-applying the same setting is acknowledged without a change, so
-          // a later rejection leaves the script unknown, not partial.
           const again = await execute(
             [
               `PUT /${index}/_settings\n{"index":{"refresh_interval":"5s"}}`,
@@ -4770,8 +4633,6 @@ registerNoSqlWriteCase(() => {
             await native.indices.existsAlias({ name: `${index}-alias` }),
           ).toBe(true);
 
-          // Re-adding the same alias is acknowledged just the same, changing
-          // nothing: a later failure leaves what the script did unknown.
           const again = await execute(
             [
               `POST /_aliases\n{"actions":[{"add":{"index":"${index}","alias":"${index}-alias"}}]}`,
@@ -4874,7 +4735,6 @@ registerNoSqlWriteCase(() => {
         title:
           "answers a GET of a missing document, a size 0 search and a script of searches as reads can use them (findings 2 and 11)",
         async run(execute, { query }) {
-          // A top-level -0.0 keeps its sign: the source is one exact _source.
           const signed = await execute(
             `PUT /${index}/_doc/negative-zero?refresh=true\n{"reading":-0.0}`,
           );
@@ -4924,7 +4784,6 @@ registerNoSqlWriteCase(() => {
               ),
             ]),
           );
-          // maxRows is shared across the sets of the script.
           const limited = await query(
             [
               `POST /${index}/_search\n{"size":5,"query":{"match_all":{}}}`,
@@ -5137,9 +4996,6 @@ registerNoSqlWriteCase(() => {
               batch(table, "third-e2"),
             ].join("\n"),
           );
-          // DynamoDB rejected batch 2 on its first attempt (no such table):
-          // it did nothing. Batch 1's processed put stays, but a batch reply
-          // does not say whether it replaced an identical item.
           expect(reply.data).toMatchObject({
             outcome: "unknown",
             processedWriteRequests: 1,
@@ -5189,7 +5045,6 @@ registerNoSqlWriteCase(() => {
           const created = await execute(put(table, "x"));
           expect(created.data.outcome, created.text).toBe("applied");
 
-          // The same item again (DynamoDB stores 1.50 as 1.5): no change.
           const identical = await execute(
             [put(table, "x"), put(missing, "x")].join("\n"),
           );
@@ -5225,13 +5080,10 @@ registerNoSqlWriteCase(() => {
           });
           expect(mixed.data).not.toHaveProperty("affectedRows");
 
-          // Setting the value the item already has succeeds with the same
-          // reply as a change.
           const sameValue = await execute(
             [update(table, "same-e2"), update(missing, "same-e2")].join("\n"),
           );
           expect(sameValue.data).toMatchObject({ outcome: "unknown" });
-          // No old item: the update created it.
           const upsert = await execute(
             [
               update(table, "upsert-e2", "ALL_OLD"),
@@ -5324,7 +5176,6 @@ registerNoSqlWriteCase(() => {
               scannedCount: (await items()).length,
             },
           ]);
-          // A page of rows that ends with a key is not a partial count.
           const rowsPage = await query(
             JSON.stringify({ TableName: table, Limit: 2 }),
           );
@@ -5403,8 +5254,6 @@ registerNoSqlWriteCase(() => {
           expect(String(admin.data.error)).toMatch(
             /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/,
           );
-          // The SDK drops a member a transaction item does not take, so a
-          // misspelled condition would make the put unconditional.
           const transactPut = (Put: Record<string, unknown>) =>
             execute(JSON.stringify({ TransactItems: [{ Put }] }));
           const misspelledCondition = await transactPut({

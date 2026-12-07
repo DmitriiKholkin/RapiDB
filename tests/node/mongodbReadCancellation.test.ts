@@ -45,7 +45,7 @@ describe("MongoDB cursor read commands on cancellation", () => {
       (command, socket) => {
         if (command.find === "c" || command.aggregate === "c") {
           sent = socket;
-          return undefined; // The command runs on and on.
+          return undefined;
         }
         return { ok: 1 };
       },
@@ -63,8 +63,6 @@ describe("MongoDB cursor read commands on cancellation", () => {
         });
         cancel.abort(new DOMException("Cancelled.", "AbortError"));
         await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-        // The SDK gives up the command's connection, as for any other
-        // cancelled command, instead of waiting for its reply.
         expect(await closed).toBe("closed");
       },
     );
@@ -94,8 +92,6 @@ describe("MongoDB read scripts that fail after a completed read", () => {
         expect(result.statementRows).toEqual([1]);
         expect(result.rows).toHaveLength(1);
         expect(result.rows[0]?.[colKey(result.columns.indexOf("ok"))]).toBe(1);
-        // The native error stays with the result, for MCP to withhold its
-        // text.
         expect(reportedQueryErrorOf(result)).toBeInstanceOf(MongoNetworkError);
       },
     );

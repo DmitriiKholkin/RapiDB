@@ -91,7 +91,6 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     expect(
       await ids("t", { column: "m", operator: "neq", value: " happy " }),
     ).toEqual([1, 3]);
-    // In list entries are still trimmed.
     expect(
       await ids("t", { column: "m", operator: "in", value: " happy ,, " }),
     ).toEqual([1]);
@@ -273,7 +272,6 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     expect(await update("happy", "two\nlines")).toMatchObject({
       success: true,
     });
-    // A stale original is a conflict, not an operator error.
     const stale = await update("happy", "");
     expect(stale.success).toBe(false);
     expect(stale.error).toMatch(/modified or deleted/);
@@ -291,13 +289,11 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
         () => undefined,
         (error: unknown) => error,
       );
-    // The backend ends itself: 57P01, which leaves the batch's fate unknown.
     const fatal = await failure(
       `INSERT INTO ${q("t")} (id) VALUES (90); SELECT pg_terminate_backend(pg_backend_pid())`,
     );
     expect(fatal).toMatchObject({ code: "57P01" });
     expect(isQueryBatchRolledBack(fatal)).toBe(false);
-    // A server-reported error in the same batch shape is still claimed.
     const duplicate = await failure(
       `INSERT INTO ${q("t")} (id) VALUES (91); INSERT INTO ${q("t")} (id) VALUES (1)`,
     );

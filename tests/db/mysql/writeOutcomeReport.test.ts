@@ -15,13 +15,9 @@ import {
 } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// What an MCP write reports MySQL committed when a script fails, checked
-// against what the table holds afterwards. A result with a "partial" report
-// says committed work stays; a thrown database error is reported as "failed".
 describe("MySQL write outcome after a failing script (live)", () => {
   let driver: IDBDriver;
   let external: IDBDriver;
-  // Account management needs an account allowed to manage accounts.
   let admin: IDBDriver;
   const table = `qa_wr_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
   let database = "";
@@ -160,8 +156,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     const { result, error } = await outcome(
       "START TRANSACTION; INSERT INTO <t> (id) VALUES (840); LOCK TABLES <t>_missing WRITE; INSERT INTO <t> (id) VALUES (841);",
     );
-    // MySQL 8.0 commits before it opens the tables; RapiDB does not rely
-    // on that order for statements other than DDL.
     expect(await ids()).toEqual([840]);
     expect(error).toBeUndefined();
     expect(result?.writeReport?.status).toBe("unknown");
@@ -178,8 +172,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     expect(result?.affectedRows).toBeUndefined();
   });
 
-  // MySQL's RELEASE SAVEPOINT also drops the savepoints set after the named
-  // one (8.0: ROLLBACK TO the later one fails with ER_SP_DOES_NOT_EXIST).
   it.each([
     "START TRANSACTION; SAVEPOINT a; INSERT INTO <t> (id) VALUES (860); SAVEPOINT b; RELEASE SAVEPOINT a; ROLLBACK TO b; COMMIT; INSERT INTO <t> (id) VALUES (1);",
     "START TRANSACTION; INSERT INTO <t> (id) VALUES (863); SAVEPOINT a; SAVEPOINT b; INSERT INTO <t> (id) VALUES (864); RELEASE SAVEPOINT a; ROLLBACK TO b; COMMIT; INSERT INTO <t> (id) VALUES (1);",
@@ -223,7 +215,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     );
   });
 
-  // MySQL notes (1050, 1051) that IF [NOT] EXISTS found nothing to do.
   it.each([
     ["CREATE TABLE IF NOT EXISTS", "CREATE TABLE IF NOT EXISTS <t> (id INT)"],
     ["DROP TABLE IF EXISTS", "DROP TABLE IF EXISTS <t>_missing"],
@@ -272,9 +263,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // MySQL 8 has no IF [NOT] EXISTS on ALTER TABLE clauses (MariaDB's are
-  // covered with mocked replies in mysqlConditionalDdlOutcome.test.ts); its
-  // ALTER USER IF EXISTS notes (3162) an account it does not find.
   it.each([
     ["one missing account", "ALTER USER IF EXISTS '<t>_nx'@'%' ACCOUNT LOCK"],
     [
@@ -322,12 +310,10 @@ describe("MySQL write outcome after a failing script (live)", () => {
       expect(error).toBeUndefined();
       expect(result?.writeReport?.status).toBe("partial");
     } finally {
-      // Not checked: the column is not there if the ALTER failed.
       await external.query(`ALTER TABLE ${table} DROP COLUMN qa_extra`);
     }
   });
 
-  // With sql_notes = 0 MySQL neither stores nor counts the note.
   it("does not report failed when notes were off for a CREATE TABLE IF NOT EXISTS", async () => {
     await reset();
     const { result, error } = await outcome(
@@ -436,8 +422,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     expect(openTransactionRollbackOf(error)?.earlierWork).toBe("none");
   });
 
-  // A script that returned rows before its error comes back as a result: its
-  // report, not the result sets, says what took effect.
   it("reports failed when only a SELECT ran before the failing statement", async () => {
     await reset();
     const { result } = await outcome(
@@ -492,7 +476,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
       const { result, error } = await outcome(
         "INSERT INTO <t>_n (id) VALUES (900), (901), (900)",
       );
-      // MyISAM keeps the rows written before the duplicate.
       expect(await kept()).toEqual([900, 901]);
       expect(error).toBeUndefined();
       expect(result?.writeReport?.status).toBe("unknown");
@@ -510,8 +493,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
       expect(result?.writeReport?.status).toBe("unknown");
     });
 
-    // Only the tables a statement names decide: one elsewhere in the
-    // schema does not make an InnoDB statement's outcome unknown.
     it("reports failed for a duplicate key in an InnoDB table beside it", async () => {
       await reset();
       const { result, error } = await outcome(
@@ -535,7 +516,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     it("reports unknown when a trigger of an InnoDB table writes to it", async () => {
       await sql("DELETE FROM <t>_n");
       await sql("CREATE TABLE <t>_g (id INT PRIMARY KEY) ENGINE=InnoDB");
-      // Binary logging: creating a trigger takes SUPER.
       expect(
         (
           await admin.query(
@@ -550,7 +530,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
         const { result, error } = await outcome(
           "INSERT INTO <t>_g (id) VALUES (912), (912)",
         );
-        // The statement was rolled back; what its trigger wrote was not.
         expect(await kept()).toEqual([912]);
         expect(error).toBeUndefined();
         expect(result?.writeReport?.status).toBe("unknown");
@@ -602,7 +581,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
       expect(queryNoEffectReason(error)).toBeDefined();
     });
 
-    // MySQL warns (1196) that the ROLLBACK did not undo the MyISAM row.
     it.each([
       [
         "ROLLBACK",
@@ -626,14 +604,11 @@ describe("MySQL write outcome after a failing script (live)", () => {
       expect(result?.writeReport?.summary).toMatch(/did not undo/);
     });
 
-    // max_error_count = 0 stores no warning text, though the ROLLBACK still
-    // counts its warning (1196): an empty SHOW WARNINGS proves nothing.
     it("reports unknown when the warnings of a script's ROLLBACK were not stored", async () => {
       await sql("DELETE FROM <t>_n");
       await reset();
       const { result, error } = await outcome(
         "SET max_error_count = 0; START TRANSACTION; INSERT INTO <t>_n (id) VALUES (931); ROLLBACK; INSERT INTO <t> (id) VALUES (1);",
-        // Setting max_error_count takes SESSION_VARIABLES_ADMIN.
         () => admin,
       );
       expect(await kept()).toEqual([931]);
@@ -657,8 +632,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
         await admin.query(`DROP DATABASE IF EXISTS \`${other}\``);
       });
 
-      // <t>_n is named before the USE: it is looked up in the database
-      // the script started in, not in the one current at the error.
       it("reports unknown when a table of the starting database kept a change", async () => {
         await sql("DELETE FROM <t>_n");
         const { result, error } = await outcome(
@@ -688,13 +661,10 @@ describe("MySQL write outcome after a failing script (live)", () => {
       ],
       [
         "DELETE",
-        // The subquery returns two rows (an error) only for the last row;
-        // without ORDER BY, MySQL deletes each row as it scans.
         "WITH c AS (SELECT 1 AS x) DELETE FROM <t>_n WHERE (SELECT 1 UNION ALL SELECT 2 FROM DUAL WHERE <t>_n.id = 942) = 1",
         [942],
       ],
     ])("reports unknown when a WITH ... %s on it fails part-way", async (_, statement, expected) => {
-      // MyISAM scans rows in file order: TRUNCATE frees no slots to reuse.
       await sql("TRUNCATE TABLE <t>_n");
       await sql("INSERT INTO <t>_n (id) VALUES (940), (941), (942)");
       const { result, error } = await outcome(statement);
@@ -705,7 +675,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
 
     describe("seen by an account without the TRIGGER privilege", () => {
       const restricted = `'${table}_r'@'%'`;
-      // A role, not active by default, that grants TRIGGER on the database.
       const role = `'${table}_role'`;
       let limited: IDBDriver;
       const limitedDriver = async () =>
@@ -739,8 +708,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
         }
       });
 
-      // Each script runs in a session of its own: the grants a role gave an
-      // earlier one say nothing of the next.
       it("does not reuse the trigger access an earlier script had through a role", async () => {
         const fresh = await limitedDriver();
         await fresh.connect();
@@ -773,7 +740,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
           "INSERT INTO <t>_h (id) VALUES (960), (960)",
           () => limited,
         );
-        // The statement was rolled back; what its trigger wrote was not.
         expect(await kept()).toEqual([960]);
         expect(error).toBeUndefined();
         expect(result?.writeReport?.status).toBe("unknown");
@@ -806,8 +772,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // A TEMPORARY table, and what was written to it, ends with the MCP write's
-  // session: work on it is not work that stays.
   describe("with TEMPORARY tables the script made", () => {
     it("reports failed when only temporary staging ran before the error", async () => {
       await reset();
@@ -914,8 +878,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // MySQL reports nothing of the statements a procedure runs: one that
-  // raised at once looks the same as one that committed first.
   it("reports unknown when a CALL fails at once", async () => {
     await reset();
     await sql(
@@ -931,8 +893,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // A procedure can end, or roll back, the caller's transaction: the reply
-  // to the CALL shows only whether one is still open, not how it ended.
   describe("when a CALL ends or changes the open transaction", () => {
     const procedures = [
       "CREATE PROCEDURE <t>_rb() ROLLBACK",
@@ -997,8 +957,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     expect(queryNoEffectReason(error)).toBeDefined();
   });
 
-  // mysql2 connects with CLIENT_FOUND_ROWS: affectedRows counts the rows an
-  // UPDATE matched, also those it left as they were.
   it("does not report partial when an earlier UPDATE matched a row but changed nothing", async () => {
     await reset();
     const { result } = await outcome(
@@ -1006,7 +964,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     );
     expect(await ids()).toEqual([]);
     expect(result?.writeReport?.status).not.toBe("partial");
-    // Its UPDATE triggers still ran, so what they did is not known.
     expect(result?.writeReport?.status).toBe("unknown");
   });
 
@@ -1039,7 +996,6 @@ describe("MySQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.status).toBe("partial");
   });
 
-  // Errors RapiDB takes as raised after the implicit commit of DDL.
   it.each([
     ["a missing column to rename", "ALTER TABLE <t> RENAME COLUMN nope TO x"],
     [

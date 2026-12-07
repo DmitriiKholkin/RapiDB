@@ -2,10 +2,6 @@ import { describe, expect, it } from "vitest";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// MySQL sends each statement of a script as a request of its own, so a
-// result that carries an error names the statement that failed: a single
-// statement that fails after its columns came is that statement, not the
-// one after it.
 describe("mysql failed statement position", () => {
   it("names the statement that failed after returning results", async () => {
     const config = await resolveConnectionSeed("mysql");
@@ -34,9 +30,6 @@ describe("mysql failed statement position", () => {
     }
   });
 
-  // The Query Editor's path: earlier statements wrote (no result sets) and
-  // then one failed. Their work stays in autocommit mode, so the result must
-  // say which statement failed instead of reporting the error alone.
   it("names the failed statement after earlier writes", async () => {
     const config = await resolveConnectionSeed("mysql");
     const driver = createDriver("mysql", config);
@@ -44,7 +37,6 @@ describe("mysql failed statement position", () => {
     await driver.connect();
     try {
       await driver.query(`CREATE TABLE ${table} (id INT PRIMARY KEY)`);
-      // The editor passes hardCap (bounded results); other callers do not.
       for (const [id, options] of [
         [1, { hardCap: 50 }],
         [2, {}],

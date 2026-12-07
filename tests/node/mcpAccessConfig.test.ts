@@ -63,7 +63,6 @@ describe("mcpAccess connection field", () => {
   it.each([
     ["folder", { defaultValue: [], workspaceFolderValue: [] }, [base]],
     ["policy", { defaultValue: [], policyValue: [] }, []],
-    // VS Code can fold policy into the inspected default value.
     ["effective override", { defaultValue: [] }, []],
   ] as const)("does not trust a user list shadowed by a %s", (_label, scopes, effective) => {
     getConfiguration.mockReturnValue({
@@ -163,7 +162,6 @@ describe("mcpAccess connection field", () => {
     expect(writable("pg-1")).toBe(true);
     expect(writable("pg-2")).toBe(false);
     expect(writable("pg-3")).toBe(false);
-    // A read-only connection that asks for writes is still readable.
     expect(
       manager.isConnectionExposedToMcp(manager.getConnection("pg-3")),
     ).toBe(true);
@@ -199,7 +197,6 @@ describe("mcpAccess connection field", () => {
     ).toBe(false);
     expect(manager.isConnectionExposedToMcp(undefined)).toBe(false);
 
-    // The same list, now delivered by a workspace.
     store.setConnectionsSource("workspace");
     store.fireConfigurationChange("rapidb.connections");
 
@@ -224,7 +221,6 @@ describe("mcpAccess connection field", () => {
     const store = new FakeConnectionManagerStore();
     store.setConnections([{ ...base, mcpAccess: "readOnly" }]);
     const readConnections = store.getConnections.bind(store);
-    // A workspace value appears between the two reads the manager makes.
     vi.spyOn(store, "getConnections").mockImplementation(() => {
       const connections = readConnections();
       store.setConnectionsSource("workspace");
@@ -262,7 +258,6 @@ describe("mcpAccess connection field", () => {
     expect(
       connectionSessionKey({ ...base, mcpAccess: "readWrite" }, "nonce"),
     ).toBe(key);
-    // Sanity check: a real session setting still changes the key.
     expect(
       connectionSessionKey(
         { ...base, host: "other.internal.example" },
@@ -348,7 +343,6 @@ describe("mcpAccess connection field", () => {
     expect(loaded.id).toBe(base.id);
     expect(connectionRequestsMcpAccess(loaded)).toBe(false);
     expect(manager.isConnectionExposedToMcp(loaded)).toBe(false);
-    // Saving the profile again, as Edit Connection does, is not refused.
     await expect(
       manager.saveConnection({ ...loaded, name: "Renamed" }),
     ).resolves.toMatchObject({ name: "Renamed" });
@@ -409,7 +403,6 @@ describe("mcpAccess connection field", () => {
     expect(properties["rapidb.mcp.enabled"]).toMatchObject({
       type: "boolean",
       default: false,
-      // Application scope: a workspace cannot switch the server on.
       scope: "application",
       description: expect.stringContaining(
         "read the full statement in its review tab and choose Run Once",
@@ -446,7 +439,6 @@ describe("mcpAccess connection field", () => {
         category: "RapiDB",
       }),
     );
-    // Offered in the palette only while there is a server to act on.
     expect(manifest.contributes.menus.commandPalette).toContainEqual({
       command: RAPIDB_COMMANDS.showMcpActions,
       when: "config.rapidb.mcp.enabled",
@@ -482,7 +474,6 @@ describe("connection form initial state", () => {
         mcpAccessUnavailable: true,
       })?.mcpAccessUnavailable,
     ).toBe(true);
-    // Only the exact flag switches the toggle off.
     for (const value of [undefined, false, "true", 1]) {
       expect(
         parseConnectionFormInitialState({

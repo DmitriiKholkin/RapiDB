@@ -31,9 +31,6 @@ export class MongoTableReadBudget {
   };
 
   acceptDisplay(row: Record<string, unknown>): void {
-    // All large display representations (including nested JSON, binary and
-    // DBRef editor text) are strings. Check their UTF-8 size without another
-    // serialization. BSON has a separate budget for the source documents.
     let bytes = 0;
     for (const [name, value] of Object.entries(row)) {
       bytes += Buffer.byteLength(name);
@@ -70,7 +67,6 @@ export class MongoTableReadBudget {
             : this.scope === "client-side filter or sort"
               ? " Try a server-side filter and sort."
               : "";
-      // RapiDB's own limits, no value of the data: shown to MCP clients.
       throw markRequestRefusal(
         new Error(
           `MongoDB Table Viewer stopped reading the ${this.scope}: ${reason}. No partial result was returned.${advice} Use a projected query or a database-native export for larger documents or results.`,

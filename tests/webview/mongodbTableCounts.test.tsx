@@ -90,7 +90,6 @@ it.each([
         skipCount: false,
       });
       const reply = { fetchId: fetch.fetchId, ...page };
-      // Assert the host-side number before JSON can unwrap an Int32.
       expect(reply.totalCount).toBe(26);
       act(() =>
         dispatchIncomingMessage("tableData", JSON.parse(JSON.stringify(reply))),

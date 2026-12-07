@@ -410,8 +410,6 @@ export function prepareApplyChangesPlan(
         cols: columns,
         updates: coercedUpdates,
         operations: [],
-        // The panel awaits async builders before presenting a preview. Do not
-        // produce a fallback command that bypasses an async preflight.
         previewStatements:
           driver.buildMutationPreviewStatements &&
           !driver.buildMutationPreviewStatement
@@ -515,8 +513,6 @@ export function prepareApplyChangesPlan(
       skippedRows.add(rowIndex);
       continue;
     }
-    // Capture the stored key instead of guessing it from SET. Triggers can
-    // change the key, and a temporal display value does not carry Oracle's era.
     const captureSQLiteRowid = sqliteNullKeyColumns.length > 0;
     const captureColumns =
       !captureSQLiteRowid &&
@@ -1176,8 +1172,6 @@ function buildMySQLUpdatedKeyGuard(
     oldKey,
     params,
   ).join(" AND ");
-  // A trigger could redirect the UPDATE. Don't let verification then succeed
-  // by reading a different row that was already at the expected instant.
   return {
     sql: `SELECT 1 FROM ${qualified} WHERE ${destination} AND NOT (${source}) LIMIT 1 FOR UPDATE`,
     params,

@@ -36,7 +36,6 @@ export type PendingRestoreEntry = BasePendingRestoreEntry & {
   originalTypes?: Map<string, MongoValueTypeHint>;
   baselinePresenceVersion?: 1;
   baselineMissing?: boolean;
-  /** The backend rejected this row. A matching key on a new read is not consent to retarget it. */
   applyConflict?: true;
 };
 export { TOOLBAR_H };
@@ -200,8 +199,6 @@ export function parsePersistedTableDraft(
   )
     return null;
   const migrateLegacyDefault = value.draftVersion === undefined;
-  // Past insert drafts used a string to represent explicit NULL. Pending
-  // updates already stored real null, and baseline data must stay untouched.
   const migrateInsertNull = value.draftVersion !== TABLE_DRAFT_VERSION;
   const state = value.restoreState;
   const newRows = value.newRows;
@@ -614,8 +611,6 @@ export function stablePrimaryKeyPart(value: unknown): unknown {
   return value;
 }
 
-// The committed row object owns its identity. Keeping it off the object avoids
-// exposing it as a database column and keeps old/new pages distinct in recovery.
 const sqlDeleteObservations = new WeakMap<Row, SqlDeleteObservation>();
 const noSqlDeleteObservationIds = new WeakMap<Row, string>();
 
@@ -939,8 +934,6 @@ function rowValueTypeHint(
   );
 }
 
-// In conflict review, don't collapse different wire values (in particular,
-// BSON document field order, missing properties, or distinct number types).
 function exactObservedValueEqual(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object")

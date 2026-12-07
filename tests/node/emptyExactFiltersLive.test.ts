@@ -20,8 +20,6 @@ import type {
 } from "../../src/extension/dbDrivers/types";
 import { logger } from "../../src/extension/utils/logger";
 
-// MCP read_table sends an empty or all-space eq or neq on text as given. Each
-// engine matches the empty or all-space text exactly where it can store it.
 const live = process.env.RAPIDB_LIVE_NOSQL === "1";
 const id = randomUUID().replaceAll("-", "");
 const exact = [
@@ -43,7 +41,6 @@ async function read(
 
 describe.runIf(live)("Empty and all-space exact filters (live)", () => {
   beforeAll(() => {
-    // Disconnecting logs the cancelled connection attempts.
     vi.spyOn(logger, "error").mockReturnValue(new Error("teardown"));
   });
 
@@ -226,7 +223,6 @@ describe.runIf(live)("Empty and all-space exact filters (live)", () => {
         { column: "_id", operator, value },
         (row) => String(row._id),
       );
-      // No document has an empty _id.
       const match = value === "" ? [] : ["  "];
       expect(ids).toEqual(
         operator === "eq"
@@ -303,7 +299,6 @@ describe.runIf(live)("Empty and all-space exact filters (live)", () => {
       );
     const all = ["  |2", "a|1", "b|  "];
 
-    // A key cannot be empty: eq "" matches no item, neq "" every item.
     it.each([
       ["pk", "eq", "", []],
       ["pk", "eq", "  ", ["  |2"]],

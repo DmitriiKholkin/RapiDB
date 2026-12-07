@@ -119,8 +119,6 @@ export class QueryPanel {
         getInitialConnectionId: () => this.initialConnectionId,
         getLastQueryResult: () => this.lastQueryResult,
         postMessage: (message) => {
-          // Transport success is not receipt by the document. The controller
-          // records the run outcome independently for status reconciliation.
           try {
             const result = this.panel.webview.postMessage(message);
             void Promise.resolve(result).then(

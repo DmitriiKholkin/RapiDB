@@ -24,7 +24,6 @@ function backslashEscapesInQuote(
     case "mssql":
       return false;
     case "mysql":
-      // Backticks quote identifiers, not strings, in both MySQL modes.
       return quote !== "`" && (options.backslashEscapes ?? true);
     default:
       return options.backslashEscapes ?? true;

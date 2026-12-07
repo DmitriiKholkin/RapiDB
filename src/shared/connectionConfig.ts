@@ -92,7 +92,6 @@ export interface ConnectionConfig {
   name: string;
   type: ConnectionType;
   readOnly?: boolean;
-  /** Exposure to MCP clients. Absent means "none". */
   mcpAccess?: ConnectionMcpAccess;
   host?: string;
   port?: number;
@@ -124,30 +123,21 @@ export interface ConnectionConfig {
   awsSessionToken?: string;
   awsSessionTokenRequired?: boolean;
   awsEndpoint?: string;
-  /** Explicit HTTPS STS endpoint for AWS account verification (DynamoDB). */
   awsStsEndpoint?: string;
   ssh?: ConnectionSshConfig;
   useSecretStorage?: boolean;
-  /** Internal link to the Secret Storage document for this saved profile. */
   secretStorageProfile?: string;
   color?: string;
 }
 
-/** Where the list of saved connections is read from. */
 export type ConnectionsSource = "user" | "workspace" | "unknown";
 
-// Only the exact opt-in values ask for exposure; anything else, including a
-// hand-written value this version does not know, keeps a connection hidden.
-// Whether the request is honoured also depends on where the connection is
-// stored: see ConnectionManager.isConnectionExposedToMcp.
 export function connectionRequestsMcpAccess(
   config: Pick<ConnectionConfig, "mcpAccess"> | undefined,
 ): boolean {
   return config?.mcpAccess === "readOnly" || config?.mcpAccess === "readWrite";
 }
 
-// A connection opened read-only in RapiDB never takes writes from MCP,
-// whatever its MCP access says.
 export function connectionRequestsMcpWrites(
   config: Pick<ConnectionConfig, "mcpAccess" | "readOnly"> | undefined,
 ): boolean {
@@ -172,9 +162,6 @@ export function resolveAwsCredentialMode(
 ): AwsCredentialMode | undefined {
   if (config.awsCredentialMode !== undefined) return config.awsCredentialMode;
   if (hasAwsCredentialMaterial(config)) return "static";
-  // Older versions could store a static pair alongside a profile name, or
-  // leave no credential fields at all in settings. Only a known plaintext
-  // profile without any key material is unambiguous.
   if (config.useSecretStorage === false) {
     return typeof config.awsProfile === "string" && config.awsProfile.trim()
       ? "profile"

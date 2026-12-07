@@ -1,16 +1,9 @@
-// Node.js versions embedded in VS Code releases that RapiDB supports, oldest
-// first. Source: the VS Code release notes ("Engineering" / Electron update)
-// and https://releases.electronjs.org for the Electron → Node.js mapping.
-// Add a row when engines.vscode in package.json is raised.
 export const VSCODE_NODE_VERSIONS: readonly {
   vscode: string;
   electron: string;
   node: string;
 }[] = [{ vscode: "1.101.0", electron: "35.5.1", node: "22.15.1" }];
 
-// First Node.js release of each major line that provides a Node-API version
-// (that version and all later releases of the line provide it). Source:
-// https://nodejs.org/api/n-api.html#node-api-version-matrix
 export const NODE_API_VERSION_MATRIX: readonly {
   nodeApi: number;
   firstReleases: readonly string[];
@@ -42,8 +35,6 @@ function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-// Highest Node-API version a Node.js release provides according to the
-// matrix above (0 if it predates the matrix).
 export function nodeApiVersionOfNode(nodeVersion: string): number {
   const [major] = versionParts(nodeVersion);
   let supported = 0;

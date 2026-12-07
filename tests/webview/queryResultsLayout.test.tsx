@@ -3,10 +3,6 @@ import { describe, expect, it } from "vitest";
 import { QueryModeTableGrid } from "../../src/webview/components/table/grid/QueryModeTableGrid";
 import { QUERY_RESULTS_MIN_HEIGHT } from "../../src/webview/utils/layout";
 
-// In a short results panel (the editor above, VS Code's bottom panel open)
-// the response metadata of Elasticsearch or DynamoDB took all the height and
-// the grid got none, so no row was shown. The grid keeps a minimum height and
-// everything above it shrinks (and scrolls) first.
 describe("query results layout in a short panel", () => {
   it.each([
     undefined,

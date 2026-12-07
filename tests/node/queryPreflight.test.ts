@@ -56,7 +56,6 @@ describe("query pre-flight", () => {
           "SELECT 1 /*!50000 , SLEEP(1) */",
         ),
       ).toBe(MYSQL_EXECUTABLE_COMMENT_MESSAGE);
-      // The comment form only executes on MySQL and MariaDB.
       expect(
         getQueryExecutionBlockReason(
           manager({ type: "pg" }),
@@ -150,7 +149,6 @@ describe("query pre-flight", () => {
       expect(
         getQueryExecutionBlockReason(redis, "c", 'PING; "kEyS" "*"', options),
       ).toContain("Use SCAN <cursor> MATCH <pattern> COUNT <n> instead");
-      // Redis itself keeps EVAL_RO from writing: a read command.
       expect(
         getQueryExecutionBlockReason(
           redis,
@@ -164,7 +162,6 @@ describe("query pre-flight", () => {
 
   describe("server file access", () => {
     const strict = { forceReadOnly: true, refuseServerFileAccess: true };
-    // The guard each SQL driver publishes for its own dialect.
     const sql = (type: "pg" | "mysql" | "sqlite") =>
       manager(
         { type },
@@ -181,7 +178,6 @@ describe("query pre-flight", () => {
       const pg = manager({ type: "pg", readOnly: true });
       const query = "SELECT pg_read_file('/etc/passwd')";
 
-      // A read-only connection in the query editor keeps what it had.
       expect(getQueryExecutionBlockReason(pg, "c", query)).toBeUndefined();
       expect(
         getQueryExecutionBlockReason(pg, "c", query, { forceReadOnly: true }),
@@ -241,7 +237,6 @@ describe("query pre-flight", () => {
       );
 
     it("is refused only when the caller asks for it", () => {
-      // The query editor, on a read-only connection and on a regular one.
       expect(
         getQueryExecutionBlockReason(pg(true), "c", query),
       ).toBeUndefined();

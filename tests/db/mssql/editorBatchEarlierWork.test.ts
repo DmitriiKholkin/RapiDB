@@ -2,9 +2,6 @@ import { describe, expect, it } from "vitest";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// The Query Editor's runs (no own session, so no write tracking): a batch
-// whose statement fails after an earlier one changed rows must say so, as
-// that change can stay; the error alone reads as if nothing happened.
 describe("mssql editor batch that fails after earlier writes", () => {
   it("warns about an autocommitted TRUNCATE before a later error", async () => {
     const config = await resolveConnectionSeed("mssql");
@@ -99,7 +96,6 @@ describe("mssql editor batch that fails after earlier writes", () => {
       );
       expect(rows.rows).toEqual([{ __col_0: "P1" }, { __col_0: "P9" }]);
 
-      // A failing first statement is still the plain error.
       await expect(
         driver.query(`INSERT INTO ${table} VALUES ('P1');`, undefined, {
           hardCap: 100,

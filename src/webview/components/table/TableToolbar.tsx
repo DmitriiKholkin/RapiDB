@@ -12,7 +12,6 @@ interface TableToolbarProps {
   canSelectAndDeleteRows: boolean;
   committedFilters: FilterExpression[];
   deleting: boolean;
-  /** A change preview is open: nothing runs until the user confirms it. */
   awaitingConfirmation?: boolean;
   executionTimeMs?: number;
   mutationBusy: boolean;

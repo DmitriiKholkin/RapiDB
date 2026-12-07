@@ -126,7 +126,6 @@ describe("MCP result shaping", () => {
   });
 
   it("counts the fixed part and one separator per item, to the byte", () => {
-    // '"ab"' is 4 bytes; each one-digit item is 1 byte and its separator.
     const budget = new McpByteBudget(
       { responseBytes: ENVELOPE_RESERVE_BYTES + 4 + 3 * 2 },
       "ab",
@@ -189,7 +188,6 @@ describe("MCP result shaping", () => {
       totalLength: 25,
       ended: true,
     });
-    // Exactly at the end, past it, and far past it: an empty, ended part.
     for (const valueOffset of [25, 26, Number.MAX_SAFE_INTEGER]) {
       expect(read(valueOffset)).toEqual({
         part: "",
@@ -199,9 +197,7 @@ describe("MCP result shaping", () => {
         ended: true,
       });
     }
-    // One unit short of the end is not the end.
     expect(sliceText(text, 14, 10)).toMatchObject({ end: 24, ended: false });
-    // Following "end" reads the text exactly once.
     let whole = "";
     for (let offset = 0, ended = false; !ended; ) {
       const part = sliceText(text, offset, 7);
@@ -231,7 +227,6 @@ describe("MCP result shaping", () => {
       part: json.slice(0, 10),
       totalLength: json.length,
     });
-    // An object short enough not to be cut is still returned as text.
     expect(sliceCell({ a: 1 }, 0, limits)).toEqual({
       part: '{"a":1}',
       start: 0,
@@ -244,7 +239,6 @@ describe("MCP result shaping", () => {
       ended: true,
     });
 
-    // What is never cut comes back as shapeCell returns it.
     expect(sliceCell(null, 10, limits)).toBeNull();
     expect(sliceCell(undefined, 10, limits)).toBeNull();
     expect(sliceCell(42, 10, limits)).toBe(42);
@@ -256,7 +250,6 @@ describe("MCP result shaping", () => {
   });
 
   it("never splits a character of two UTF-16 units at either edge of a part", () => {
-    // The emoji takes units 9 and 10.
     const text = `${"a".repeat(9)}😀${"b".repeat(10)}`;
 
     const first = sliceText(text, 0, 10);
@@ -270,7 +263,6 @@ describe("MCP result shaping", () => {
     const second = sliceText(text, first.end, 10);
     expect(second.part).toBe(`😀${"b".repeat(8)}`);
     expect(second.start).toBe(9);
-    // A valueOffset inside the emoji starts the part one unit earlier.
     expect(sliceText(text, 10, 10)).toMatchObject({
       part: `😀${"b".repeat(8)}`,
       start: 9,
@@ -279,7 +271,6 @@ describe("MCP result shaping", () => {
     for (const part of [first, second, sliceText(text, 10, 10)]) {
       expect(() => encodeURIComponent(part.part)).not.toThrow();
     }
-    // A part of one unit that would split it takes the whole character.
     expect(sliceText("😀😀", 0, 1)).toMatchObject({ part: "😀", end: 2 });
     expect(sliceText("😀😀", 1, 1)).toMatchObject({
       part: "😀",
@@ -300,19 +291,16 @@ describe("MCP result shaping", () => {
       start: cellChars,
       ended: true,
     });
-    // A lone surrogate at either edge of a part does not move it.
     expect(sliceText("ab\ud83dcd", 0, 3)).toMatchObject({ part: "ab\ud83d" });
     expect(sliceText("ab\ude00cd", 3, 3)).toMatchObject({ start: 3 });
   });
 
   it("reassembles any text, well-formed or not, from offset 0 and from the cut", () => {
-    // A fixed seed: the same strings on every run.
     let seed = 0x5eed;
     const random = (below: number) => {
       seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
       return (seed >>> 8) % below;
     };
-    // Well-formed pieces first, then lone high and low surrogates.
     const pieces = ["a", "é", "😀", "􏿿", "\ud83d", "\ude00"];
     const walk = (text: string, from: number, maxChars: number) => {
       let whole = "";
@@ -338,8 +326,6 @@ describe("MCP result shaping", () => {
       const cut = truncateText(text, maxChars);
       const kept = cut.slice(0, cut.indexOf("…[truncated"));
       expect(text.startsWith(kept)).toBe(true);
-      // The advice continues at maxChars; the part may start one unit
-      // earlier, exactly where the kept text ends.
       const first = sliceText(text, maxChars, maxChars);
       expect(first.start).toBe(kept.length);
       expect(kept + walk(text, first.start, maxChars)).toBe(text);

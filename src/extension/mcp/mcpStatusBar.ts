@@ -19,7 +19,6 @@ export interface McpExposureSource {
   readonly onDidChangeConnections: vscode.Event<void>;
 }
 
-/** How each state looks; `summary` is what a screen reader hears. */
 const LOOKS: Record<
   McpServiceStatus["state"],
   { icon: string; summary: string; background?: string }
@@ -65,13 +64,11 @@ function exposureSummary(manager: McpExposureSource): string {
     : `${count} open to MCP, ${writable} of them read-write.`;
 }
 
-/** The actions behind the status bar item, offered as a Quick Pick. */
 export async function showMcpActions(service: McpStatusSource): Promise<void> {
   const status = service.getStatus();
   type Action = vscode.QuickPickItem & {
     run: [command: string, ...args: unknown[]];
   };
-  // A config is only worth copying while a server answers on its URL.
   const copy: Action = {
     label: "$(copy) Copy MCP Config",
     run: [CMD.copyMcpConfig],
@@ -92,10 +89,6 @@ export async function showMcpActions(service: McpStatusSource): Promise<void> {
   await vscode.commands.executeCommand(command, ...args);
 }
 
-/**
- * Shows the state of the MCP server of this window while the server is
- * turned on; a click opens its actions.
- */
 export function createMcpStatusBarItem(
   service: McpStatusSource,
   manager: McpExposureSource,

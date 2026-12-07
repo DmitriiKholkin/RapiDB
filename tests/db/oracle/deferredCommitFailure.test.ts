@@ -4,9 +4,6 @@ import type { IDBDriver } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// A COMMIT that Oracle refuses for a deferred constraint (ORA-02091) rolls
-// back the transaction it was to commit; work an earlier COMMIT of the
-// script committed stays, so the write is "partial".
 describe("Oracle COMMIT failing on a deferred constraint (live)", () => {
   let driver: IDBDriver;
   let external: IDBDriver;

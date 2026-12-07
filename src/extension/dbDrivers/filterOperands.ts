@@ -5,9 +5,6 @@ import {
 import type { TypeCategory } from "../../shared/tableTypes";
 import { markRequestRefusal } from "./requestRefusal";
 
-// Checks of typed filter operands that every driver shares, raised before
-// anything is sent. Kept free of driver imports so NoSQL drivers can use it.
-
 function isValidDateOnly(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00Z`);
@@ -20,10 +17,6 @@ function isValidDateOnly(value: string): boolean {
   );
 }
 
-/**
- * A refusal that names the column, the operator, the value given and the
- * form the column's type needs, raised before anything is sent.
- */
 export function invalidTypedFilterValueError(
   columnName: string,
   operator: string,
@@ -44,10 +37,8 @@ export const DATETIME_FILTER_FORMAT =
 export const TIME_FILTER_FORMAT = "a time as HH:MM:SS[.fff]";
 const TEMPORAL_FILTER_TEXT_RE =
   /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
-// Hours past 23 and a leading sign or day count: MySQL TIME is a duration.
 const TIME_FILTER_TEXT_RE =
   /^-?(?:\d+ )?(\d{1,3}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(?:Z|[+-]\d{2}(?::?\d{2})?)?$/i;
-/** A date, or a date and time, in the ISO/SQL forms every SQL engine reads. */
 export function isTemporalFilterText(value: string): boolean {
   const match = TEMPORAL_FILTER_TEXT_RE.exec(value.trim());
   if (!match) return false;
@@ -68,10 +59,6 @@ export function isTimeFilterText(value: string): boolean {
     (match[3] === undefined || Number(match[3]) < 60)
   );
 }
-/**
- * Comparable instant of a temporal filter bound, or null when the two bounds
- * cannot be compared without the session's time zone.
- */
 function temporalBoundKey(value: string): { zoned: boolean; key: number } {
   const match = TEMPORAL_FILTER_TEXT_RE.exec(value.trim());
   if (!match) return { zoned: false, key: Number.NaN };
@@ -93,14 +80,9 @@ function temporalBoundKey(value: string): { zoned: boolean; key: number } {
   }
   return { zoned: zone !== undefined, key };
 }
-/**
- * Refuses a between whose lower bound is greater than its upper bound: SQL
- * BETWEEN would match nothing, which reads like an answer.
- */
 export function assertFilterBetweenOrder(
   column: { name: string; category: TypeCategory },
   bounds: readonly [string, string],
-  /** The bounds as the caller gave them, when they were rewritten. */
   shown: readonly [string, string] = bounds,
 ): void {
   const [low, high] = bounds;

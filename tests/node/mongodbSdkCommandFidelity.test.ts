@@ -5,14 +5,8 @@ import type { QueryExecutionOptions } from "../../src/extension/dbDrivers/types"
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
-// The write review shows each MongoDB operation as written. These tests
-// capture, with a mock server, the BSON MongoDB's SDK sends: where the SDK
-// would change a command's target or send more commands than the one
-// shown, RapiDB refuses the statement before review.
-
 type Respond = (command: Document) => Document | undefined;
 
-// The fields the SDK adds to each command, not part of what was written.
 function written(command: Document): Document {
   const { lsid: _lsid, $clusterTime: _clusterTime, ...rest } = command;
   return rest;
@@ -40,7 +34,6 @@ async function withServer<T>(
   }
 }
 
-// What MongoDB's SDK itself sends, without RapiDB.
 async function sdkSends(
   call: (client: MongoClient) => Promise<unknown>,
   respond?: Respond,
@@ -59,7 +52,6 @@ async function sdkSends(
   }, respond);
 }
 
-// What RapiDB sends for a statement, on a connection to database "review".
 async function rapidbSends(
   statement: string,
   respond?: Respond,
@@ -164,7 +156,6 @@ describe("MongoDB createCollection and createView options", () => {
           .createCollection("reviewed", { dbName: "elsewhere" } as never),
       ),
     ).toEqual([{ create: "reviewed", dbName: "elsewhere", $db: "elsewhere" }]);
-    // Driver settings and null values are left out of the command.
     expect(
       await sdkSends((client) =>
         client.db("review").createCollection("reviewed", {
@@ -465,8 +456,6 @@ describe("MongoDB createIndex options", () => {
 });
 
 describe("MongoDB maxTimeMS written in a statement", () => {
-  // With a timeoutMS (RapiDB's query deadline, or the connection's own), the
-  // SDK replaces a command's maxTimeMS with the time it has left.
   const cursorReply: Respond = (command) =>
     command.find || command.aggregate
       ? {
@@ -580,7 +569,6 @@ describe("MongoDB maxTimeMS written in a statement", () => {
       'db.c.aggregate([{$out: "archive"}], {maxTimeMS: 60000})',
     ]) {
       const startedAt = Date.now();
-      // The server never answers.
       const { sent, error } = await rapidbSends(statement, () => undefined, {
         uriOptions,
         queryOptions:

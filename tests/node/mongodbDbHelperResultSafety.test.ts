@@ -334,7 +334,6 @@ describe("MongoDB DB helper results fail closed before every SDK call", () => {
       {},
       { authorizedCollections: true, nameOnly: true },
     );
-    // Each runs one create command, with its options as written.
     expect(h.db.createCollection).not.toHaveBeenCalled();
     expect(h.db.command).toHaveBeenNthCalledWith(
       1,
@@ -406,7 +405,6 @@ describe("MongoDB DB helper results fail closed before every SDK call", () => {
     ["1 + 2 * (8 / 4)", 5],
     ["!!true", true],
     [`\`first\n// literal text \${1 + 2}\``, "first\n// literal text 3"],
-    // undefined in a document is refused (see mongodbReview2Findings).
     ["[null, false, -7]", [null, false, -7]],
     [
       "{['static-key']: 'text', process: 'eval', import: 'constructor'}",

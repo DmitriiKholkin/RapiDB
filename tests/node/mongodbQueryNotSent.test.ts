@@ -6,9 +6,6 @@ import {
 } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
-// MongoDB scripts are parsed and checked before the first request: an error
-// there sent nothing, so the run's outcome is known and the Query Editor
-// must not ask the user to check the database.
 describe("MongoDB query errors raised before anything is sent", () => {
   const driver = new MongoDBDriver({
     id: "mongo-not-sent",

@@ -1,7 +1,5 @@
 import { readFileSync } from "node:fs";
 
-// Targets for which better-sqlite3 13.x publishes Node-API prebuilds in its
-// npm tarball. Each has a reviewed SHA-256 pin in sqliteArtifacts.json.
 export const SQLITE_NATIVE_TARGETS = [
   "darwin-arm64",
   "darwin-x64",
@@ -20,11 +18,7 @@ export type SQLiteLinuxLibc = "glibc" | "musl";
 export interface SQLiteHostProbe {
   platform: NodeJS.Platform;
   arch: NodeJS.Architecture | string;
-  // Contents of /proc/self/maps; throws or returns null when unavailable.
   readProcessMaps?: () => string | null;
-  // process.report header.glibcVersionRuntime: a version string on glibc,
-  // null when a report is available but names no glibc, and undefined when no
-  // report is available.
   glibcVersionRuntime?: () => string | null | undefined;
 }
 
@@ -106,9 +100,6 @@ function inspectLinuxLibc(probe: SQLiteHostProbe): LinuxLibcSignals {
   return { libc, maps, glibcVersionRuntime: report };
 }
 
-// Determine the C library from independent signals and refuse to guess when
-// they are missing or disagree: loading a glibc addon into a musl process (or
-// the reverse) fails at best and is undefined behavior at worst.
 export function detectSQLiteLinuxLibc(
   probe: SQLiteHostProbe,
 ): SQLiteLinuxLibc | null {
@@ -117,12 +108,7 @@ export function detectSQLiteLinuxLibc(
 
 export interface SQLiteNativeHost {
   target: SQLiteNativeTarget;
-  // glibc hosts only: process.report header.glibcVersionRuntime as reported
-  // (null when no report was available).
   glibcVersionRuntime: string | null;
-  // GLIBCXX version of a libstdc++.so.6.0.N already mapped into this process
-  // ("3.4.N"), or null when none is mapped or its version is not encoded in
-  // the file name.
   mappedLibstdcxxVersion: string | null;
 }
 
@@ -133,7 +119,6 @@ function mappedLibstdcxxVersion(maps: string | null): string | null {
   const versions = new Set(
     [...maps.matchAll(MAPPED_LIBSTDCXX)].map((match) => Number(match[1])),
   );
-  // Several different libstdc++ builds in one process: nothing reliable.
   if (versions.size !== 1) return null;
   return `3.4.${[...versions][0]}`;
 }
@@ -199,9 +184,6 @@ function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-// Linux distributions supported by VS Code whose glibc or libstdc++ is older
-// than the better-sqlite3 13.x glibc prebuilds require (glibc 2.34,
-// GLIBCXX_3.4.29 from GCC 11).
 export const SQLITE_UNSUPPORTED_GLIBC_DISTRIBUTIONS =
   "RHEL, CentOS Stream, Rocky Linux, AlmaLinux and Oracle Linux 8 (glibc 2.28), Ubuntu 20.04 (glibc 2.31), Debian 10 and 11 (glibc 2.28 and 2.31) and SUSE Linux Enterprise / openSUSE Leap 15 releases with glibc 2.31";
 
@@ -213,11 +195,6 @@ export function sqliteLinuxRuntimeRequirementHint(
   return `The prebuilt SQLite binary for Linux (glibc) requires glibc ${glibc} or newer and libstdc++ with GLIBCXX_${glibcxx} (GCC 11 or newer). It cannot run on older distributions such as ${SQLITE_UNSUPPORTED_GLIBC_DISTRIBUTIONS}; use for example RHEL 9, Ubuntu 22.04 or Debian 12 or newer.`;
 }
 
-// Refuses, before anything is downloaded, a glibc host whose C or C++ runtime
-// is known to be older than the pinned prebuild needs. An unknown glibc
-// version fails closed; libstdc++ is only checked when this process already
-// mapped one (the dynamic loader would reuse it for the addon), otherwise the
-// load error explains the requirement.
 export function sqliteHostLibraryRequirementError(
   host: SQLiteNativeHost,
   requirements: SQLiteLinuxLibraryRequirements,

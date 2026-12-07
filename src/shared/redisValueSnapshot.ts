@@ -47,7 +47,6 @@ export function redisOversizedValueSnapshot(
   size: number,
   unit: "bytes" | "entries" = redisType === "string" ? "bytes" : "entries",
   budgetExhausted = false,
-  /** The read stopped at a limit: size is that limit, not the value's size. */
   moreThan = false,
 ): RedisOversizedValueSnapshot {
   return {

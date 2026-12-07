@@ -41,7 +41,6 @@ it.each([
           path.slice(source.length + 1).split(/[\\/]/)[0],
         ),
     });
-    // The normal JS constructor is present, but the native artifact is incomplete.
     await writeFile(installedBinaryPath, "");
     if (manifest === "wrong") {
       await writeFile(join(runtimeRoot, "runtime.json"), '{"abi":"0"}');

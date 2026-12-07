@@ -130,9 +130,6 @@ function activateOnce(context: vscode.ExtensionContext): void {
     logger.warn(`Feedback prompt failed: ${String(e)}`),
   );
 
-  // Only an extension launched for development or tests may fall back to a
-  // better-sqlite3 package resolved from node_modules; a production install
-  // loads nothing but the verified managed runtime.
   if (
     context.extensionMode === vscode.ExtensionMode.Development ||
     context.extensionMode === vscode.ExtensionMode.Test
@@ -256,11 +253,9 @@ function activateOnce(context: vscode.ExtensionContext): void {
   );
   disposables.push(bookmarksView, bookmarksProvider.disposable);
 
-  // An MCP problem must never keep the rest of the extension from loading.
   let mcpService: McpService | undefined;
   try {
     mcpService = new McpService(context, connectionManager);
-    // Without it, every MCP write is refused.
     const mcpWriteDialog = createMcpWriteDialog(context);
     disposables.push(mcpWriteDialog, {
       dispose: () => setMcpWriteConfirmation(undefined),
@@ -312,8 +307,6 @@ export async function deactivate(): Promise<void> {
     }
   }
 
-  // Stopped first: its requests are aborted and given a moment to end before
-  // the drivers they use are closed.
   if (state?.mcpService) {
     try {
       await state.mcpService.stop();

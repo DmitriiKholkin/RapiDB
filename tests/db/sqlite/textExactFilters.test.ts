@@ -214,7 +214,6 @@ describe.each([
     expect(await ids("eq", "9007199254740992")).toEqual([]);
     expect(await ids("neq", "100")).toEqual([3, 4, 5, 6]);
     expect(await ids("in", "x, 100.5")).toEqual([3, 4, 6]);
-    // Only a number that holds the entered value exactly is added.
     expect(await ids("eq", "9007199254740993.0")).toEqual([5]);
     expect(await ids("eq", "9007199254740992.5")).toEqual([]);
     expect(await ids("in", "x,, 100,")).toEqual([1, 2, 6]);
@@ -262,7 +261,6 @@ describe.each([
         name,
       ).toMatchObject({ category: "text", sqliteUntyped: true });
     }
-    // A declared BLOB keeps its type through the view.
     expect(columns.find((column) => column.name === "data")?.category).toBe(
       "binary",
     );
@@ -330,7 +328,6 @@ describe.each([
     );
 
     sent.length = 0;
-    // WITHOUT ROWID: SQLite enforces NOT NULL on the key; no rowid exists.
     const keyed = await page("w", 1);
     expect(keyed.uniqueOrder).toBe(true);
     expect(keyed.rows.map((row) => row.code)).toEqual(["a", "b"]);

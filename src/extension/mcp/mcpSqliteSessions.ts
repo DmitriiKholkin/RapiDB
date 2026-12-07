@@ -12,12 +12,7 @@ import type { McpLimits } from "./mcpLimits";
 
 export interface McpDriverLease {
   driver: IDBDriver;
-  /**
-   * Set when calls on this session get less time than usual: the database
-   * is not in WAL mode, where a read holds up whoever wants to write.
-   */
   timeLimitMs?: number;
-  /** False once the session behind the driver was closed or replaced. */
   isCurrent(): boolean;
   release(): void;
 }
@@ -33,7 +28,6 @@ export interface McpSqliteSessionsOptions {
   ) => IDBDriver;
 }
 
-/** The session asked for was closed, or may not be opened right now. */
 export class McpSqliteSessionEndedError extends Error {
   constructor() {
     super("[RapiDB] The SQLite session of MCP has ended.");
@@ -47,17 +41,14 @@ interface Session {
   filePath: string;
   file?: string;
   opened: Promise<void>;
-  /** Set once the open succeeded; a session is only "lost" after that. */
   ready: boolean;
   leases: number;
   drainWaiters?: Array<() => void>;
   idleTimer?: ReturnType<typeof setTimeout>;
   timeLimitMs?: number;
-  /** Ended on purpose, as opposed to an open that failed by itself. */
   closed?: boolean;
 }
 
-/** The names better-sqlite3 opens without a file behind them. */
 export function isAnonymousSQLiteDatabase(
   connection: Pick<ConnectionConfig, "type" | "filePath">,
 ): boolean {
@@ -67,8 +58,6 @@ export function isAnonymousSQLiteDatabase(
   );
 }
 
-// An answer that cannot be read is no answer: the caller then assumes the
-// mode in which readers are in the way of writers.
 async function readJournalMode(driver: IDBDriver): Promise<string | undefined> {
   try {
     const result = await driver.query("PRAGMA journal_mode");
@@ -88,27 +77,15 @@ function timeoutSettings(operationMs: number): DriverTimeoutSettingsSnapshot {
   };
 }
 
-/**
- * MCP's own handles on SQLite file databases: one worker process per
- * connection, with the file opened read-only, apart from the session the
- * user works in. A SQLite statement can only be stopped by ending its
- * process, so a statement that runs too long must never share the user's.
- */
 export class McpSqliteSessions {
   private readonly sessions = new Map<string, Session>();
-  // Processes that are no longer in `sessions` and have not ended yet.
   private readonly ending = new Map<
     Session,
     { connectionId: string; done: Promise<void> }
   >();
-  // Connections whose file has to stay closed for the moment, counted per
-  // request to keep it so; `undefined` stands for all of them.
   private readonly held = new Map<string | undefined, number>();
   private readonly heldFiles = new Map<string, number>();
   private readonly writes = new Map<string, Promise<void>>();
-  // Every statement in such a process is MCP's, so the MCP time limit is
-  // its operation timeout. Starting the process is not a statement: a
-  // call that gives up waiting leaves the start to finish for the next.
   private readonly settings: DriverTimeoutSettingsSnapshot;
   private readonly rollbackJournalSettings: DriverTimeoutSettingsSnapshot;
   private readonly rollbackJournalMs: number;
@@ -135,7 +112,6 @@ export class McpSqliteSessions {
     return this.sessions.size;
   }
 
-  /** Whether a call for `sessionKey` would use a process that is there. */
   isOpen(connectionId: string, sessionKey: string): boolean {
     const session = this.sessions.get(connectionId);
     return (
@@ -145,10 +121,6 @@ export class McpSqliteSessions {
     );
   }
 
-  /**
-   * A lease on the read-only session of this connection, opened when there
-   * is none for `sessionKey` or the last one lost its process.
-   */
   async acquire(
     connection: ConnectionConfig,
     sessionKey: string,
@@ -162,15 +134,11 @@ export class McpSqliteSessions {
       await write;
       return this.acquire(connection, sessionKey);
     }
-    // Until the lease nothing else waits: callers that arrive together see
-    // one session, and none of them starts a second process.
     let session = this.sessions.get(connection.id);
     if (
       session &&
       (session.sessionKey !== sessionKey ||
         session.file !== file ||
-        // Its process was stopped, by a statement over the time limit or
-        // from outside: start a new one.
         (session.ready && !session.driver.isConnected()))
     ) {
       void this.end(connection.id, session);
@@ -180,11 +148,6 @@ export class McpSqliteSessions {
     return this.lease(connection.id, session);
   }
 
-  /**
-   * Let existing reads finish and hold new ones until the writer closes.
-   * That leaves the writer as the last MCP handle, so SQLite can checkpoint
-   * WAL on close. Actual connection release still interrupts active work.
-   */
   async prepareWrite(
     connectionId: string,
     file: string | undefined,
@@ -240,7 +203,6 @@ export class McpSqliteSessions {
     );
   }
 
-  /** Ends the process of a connection, and waits until it has ended. */
   async close(connectionId: string): Promise<void> {
     const session = this.sessions.get(connectionId);
     if (session) void this.end(connectionId, session);
@@ -256,7 +218,6 @@ export class McpSqliteSessions {
     await Promise.all([...this.ending.values()].map((entry) => entry.done));
   }
 
-  /** Closes every session `keep` no longer answers for. */
   async closeUnless(
     keep: (connectionId: string, sessionKey: string) => boolean,
   ): Promise<void> {
@@ -267,10 +228,6 @@ export class McpSqliteSessions {
     );
   }
 
-  /**
-   * Ends the process of a connection (of all, without an id) and starts no
-   * new one for it until `reopen` settles.
-   */
   async closeUntil(
     connectionId: string | undefined,
     reopen: Promise<unknown>,
@@ -287,7 +244,6 @@ export class McpSqliteSessions {
       : this.close(connectionId));
   }
 
-  /** Holds both known handles and new aliases of the same file closed. */
   async closeFileUntil(
     connectionId: string,
     connection: ConnectionConfig | undefined,
@@ -341,7 +297,6 @@ export class McpSqliteSessions {
     sessionKey: string,
     file: string | undefined,
   ): Session {
-    // Short until the journal mode is known to allow more.
     const limit: { ms?: number } = { ms: this.rollbackJournalMs };
     const driver = this.createDriver(
       { ...connection, readOnly: true, expectedFileIdentity: file },
@@ -357,10 +312,6 @@ export class McpSqliteSessions {
       leases: 0,
       timeLimitMs: limit.ms,
       opened: driver.connect().then(async () => {
-        // In WAL mode readers and writers do not wait for each other. In
-        // every other mode a read of MCP makes the user's write wait, and
-        // fail once it has waited for its busy timeout: such a database
-        // gets a time limit safely below that.
         if ((await readJournalMode(driver)) === "wal") {
           limit.ms = undefined;
           session.timeLimitMs = undefined;
@@ -368,8 +319,6 @@ export class McpSqliteSessions {
         session.ready = true;
       }),
     };
-    // A failure reaches whoever awaits `opened`; this handler only keeps
-    // it from being reported as unhandled when nobody does any more.
     session.opened.catch(() => undefined);
     this.sessions.set(connection.id, session);
     return session;
@@ -405,9 +354,6 @@ export class McpSqliteSessions {
       if (!isCurrent()) throw new McpSqliteSessionEndedError();
     } catch (error) {
       release();
-      // Ended on purpose in the meantime: that is the reason to give. An
-      // open that failed by itself is the same failure for every caller
-      // that waited for it.
       const closed = session.closed === true;
       await this.end(connectionId, session, true);
       throw closed ? new McpSqliteSessionEndedError() : error;
@@ -422,8 +368,6 @@ export class McpSqliteSessions {
     };
   }
 
-  // Takes the session out of use at once and ends its process, and with it
-  // an open in progress or whatever statement is still running.
   private end(
     connectionId: string,
     session: Session,

@@ -1,8 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { MutationSnapshot } from "../../types";
 
-// Bound full snapshots in memory, not the current edits or persisted draft.
-// Undo/redo move one step between stacks, so only push needs to enforce the cap.
 const MAX_HISTORY_STEPS = 100;
 
 export interface UndoRedoHistory {

@@ -1,8 +1,5 @@
 import type * as monaco from "monaco-editor";
 
-// Mirrors Monaco's own clipboard semantics (emptySelectionClipboard: true,
-// multiCursorPaste: "spread"), which RapiDB replaces with its host clipboard bridge.
-
 export interface EditorClipboardData {
   text: string;
   multicursorText: string[] | null;
@@ -178,10 +175,6 @@ export function buildPasteEdits(
   const metadata =
     lastClipboardMetadata?.text === text ? lastClipboardMetadata : null;
   const fromWholeLine = metadata?.isFromEmptySelection === true;
-  // Monaco's PasteOperation suppresses spreading for a whole-line clipboard,
-  // even when _simplePaste later falls back to ordinary replacement. Decide
-  // that fallback for the entire batch, not separately for each cursor: moving
-  // an empty cursor to column 1 can otherwise put it inside another selection.
   const pasteOnNewLine =
     fromWholeLine &&
     text.indexOf("\n") === text.length - 1 &&

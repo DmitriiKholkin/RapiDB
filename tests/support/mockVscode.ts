@@ -78,13 +78,8 @@ export interface MockVscodeState {
   panels: MockWebviewPanel[];
   treeViews: MockTreeView[];
   quickPicks: MockQuickPick[];
-  /**
-   * Editor tabs opened through showTextDocument and not closed since. A tab
-   * with `hidden` set is open but shown in no editor group.
-   */
   tabs: { input: unknown; hidden?: boolean; isActive?: boolean }[];
   extraVisibleTextDocuments: MockUri[];
-  /** Tells listeners of tabGroups.onDidChangeTabs that the tabs changed. */
   fireTabsChanged(): void;
 }
 
@@ -129,14 +124,8 @@ export interface MockQuickPick {
   onDidChangeActive(listener: (items: readonly MockQuickPickItem[]) => void): {
     dispose(): void;
   };
-  /** As the user does: moves to an item. */
   activate(item: MockQuickPickItem): void;
-  /**
-   * As the user does: types in the filter. As in VS Code, the first item
-   * whose label contains the text becomes active.
-   */
   type(text: string): void;
-  /** As the user does: presses Enter, or clicks the active item. */
   accept(): void;
 }
 
@@ -146,8 +135,6 @@ export interface MockUri {
   toString(): string;
 }
 
-// vscode.Uri as the extension uses it: panels build their resource roots
-// with Uri.joinPath.
 export const mockVscodeUriModule = {
   Uri: {
     from: ({ scheme, path }: { scheme: string; path: string }): MockUri => ({
@@ -378,7 +365,6 @@ export function createMockVscodeModule(): {
         };
       },
     ),
-    // Documents of a registered scheme are read-only in VS Code.
     openTextDocument: vi.fn(async (uri: MockUri) => {
       const provider = contentProviders.get(uri.scheme);
       if (!provider) throw new Error(`no content provider for ${uri.scheme}`);

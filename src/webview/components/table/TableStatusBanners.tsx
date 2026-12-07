@@ -144,7 +144,6 @@ interface TableMutationStatusBarProps {
   reconciliationPending?: boolean;
   applyStatus: TableApplyStatus | null;
   applying: boolean;
-  /** A change preview is open: nothing runs until the user confirms it. */
   awaitingConfirmation?: boolean;
   loading: boolean;
   insertValueCount: number;

@@ -619,8 +619,6 @@ describe("SQLite runtime installer", () => {
     const urls = mockRegistry(() => ({ data: pkg.data }));
     await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
     expect(urls).toEqual([TARBALL_URL]);
-    // The request carries no agent/proxy/TLS options of its own: only the URL
-    // and the response callback (VS Code's own proxy support still applies).
     const calls = vi.mocked(https.get).mock.calls as unknown[][];
     expect(calls).toHaveLength(1);
     expect(calls[0]).toHaveLength(2);

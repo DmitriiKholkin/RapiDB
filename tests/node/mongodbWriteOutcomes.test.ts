@@ -30,9 +30,6 @@ describe("MongoDB interrupted bulk inserts", () => {
   ])("reports only confirmed counts, without a total, for %s", async (_label, cause) => {
     const deleteMany = vi.fn().mockResolvedValue({ deletedCount: 2 });
     const insert = "db.items.insertMany([{a: 1}, {a: 2}])";
-    // A confirmed insert is a change that stays: partial. Without one the
-    // insert's effect is unknown, unless the delete before it confirmed 2
-    // deleted documents.
     for (const confirmed of [1, 0]) {
       const result = { insertedCount: confirmed } as BulkWriteResult;
       const error = new MongoBulkWriteError(cause, result);
@@ -142,7 +139,6 @@ describe("MongoDB interrupted bulk inserts", () => {
     });
     try {
       await driver.connect();
-      // Against this wire fixture, the SDK puts 999 documents in batch one.
       const docs = Array.from({ length: 1001 }, (_, a) => ({ a }));
       const result = await driver
         .query(
@@ -153,7 +149,6 @@ describe("MongoDB interrupted bulk inserts", () => {
         .catch((error: unknown) => error);
       expect(insert).toHaveBeenCalledTimes(2);
       expect(result).not.toBeInstanceOf(Error);
-      // The confirmed inserts stay: partial, with no total.
       expect(result).toMatchObject({
         affectedRowsUnknown: true,
         writeReport: {
@@ -268,8 +263,6 @@ describe("MongoDB script totals after a partially applied write", () => {
     const result = await driver.query(
       "db.items.insertOne({_id: 1}); db.items.updateMany({}, {$set: {_id: 2}})",
     );
-    // The error does not say whether updateMany changed anything, but the
-    // acknowledged insert before it stays: the script is partial.
     expect(result.writeReport?.status).toBe("partial");
     expect(result.writeReport?.statements).toEqual([
       expect.objectContaining({ statement: 1, status: "applied" }),
@@ -348,7 +341,6 @@ describe("MongoDB script outcome by what each completed statement changed", () =
   });
 
   it.each([
-    // MongoDB 7+ answers a drop of a missing collection with a bare ok.
     ["db.missing.drop()", { ok: 1 }, "failed"],
     [
       "db.items2.drop()",
@@ -390,7 +382,6 @@ describe("MongoDB script outcome by what each completed statement changed", () =
       { ok: 1, lastErrorObject: { n: 1 }, value: { _id: 9 } },
       "partial",
     ],
-    // Matched, but whether it changed the document is not said.
     [
       "db.runCommand({findAndModify: 'items', query: {_id: 9}, update: {$set: {a: 1}}})",
       {
@@ -415,7 +406,6 @@ describe("MongoDB script outcome by what each completed statement changed", () =
       { ok: 1, n: 0, nModified: 0 },
       "failed",
     ],
-    // The SDK keeps only the index name of the reply.
     [
       "db.items.createIndex({a: 1})",
       {
@@ -426,7 +416,6 @@ describe("MongoDB script outcome by what each completed statement changed", () =
       },
       "unknown",
     ],
-    // MongoDB answers ok for a collection that already exists alike.
     ["db.createCollection('other')", { ok: 1 }, "unknown"],
     [
       "db.items.aggregate([{$out: 'other'}])",

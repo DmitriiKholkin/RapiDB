@@ -6,9 +6,6 @@ import {
 } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
-// SQL Server checks a script before it opens a session: an error there means
-// nothing reached the server, so the run's outcome is known (no effect) and
-// the Query Editor must not ask the user to check the database.
 describe("MSSQL query errors raised before anything is sent", () => {
   const driver = new MSSQLDriver({
     id: "mssql-not-sent",

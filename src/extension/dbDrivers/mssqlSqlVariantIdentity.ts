@@ -47,7 +47,6 @@ export function mssqlSqlVariantDisplayExpression(
     ELSE CONVERT(nvarchar(max), ${name}) END`;
 }
 
-/** The same server-produced token is used by reads, mutations and INSERT verification. */
 export function mssqlSqlVariantPrimaryKeyExpression(name: string): string {
   const fields = [
     "BaseType",
@@ -62,11 +61,6 @@ export function mssqlSqlVariantPrimaryKeyExpression(name: string): string {
   const [baseType] = fields;
   const quoted = (types: string[]) =>
     types.map((type) => `'${type}'`).join(", ");
-  // Keep the raw text/binary bytes (including padding). Use stable, lossless
-  // conversions for scalars rather than depending on their internal binary
-  // layouts. Style 126 keeps datetimeoffset's original offset; 127 does not.
   const bytes = `CASE WHEN ${baseType} IN (${quoted(byteTypes)}) THEN CONVERT(varbinary(8000), ${name}) ELSE CONVERT(varbinary(8000), ${mssqlSqlVariantDisplayExpression(name, 126)}) END`;
-  // Hex makes length significant even for binary values ending in zero. BIN2
-  // compares the token, not the values under a column/database collation.
   return `(CASE WHEN ${baseType} IN (${quoted([...byteTypes, ...scalarTypes])}) THEN CONCAT(N'v1:', ${fields.join(", N':', ")}, N':', CONVERT(varchar(max), ${bytes}, 2)) END COLLATE Latin1_General_100_BIN2)`;
 }

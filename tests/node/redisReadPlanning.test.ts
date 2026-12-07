@@ -16,8 +16,6 @@ import { withRedisReplyMapping } from "../support/redisReplyMapping";
 
 type Stored = { type: string; value?: string; ttl?: number };
 
-// A keyspace of strings whose keys can change between commands: `later`
-// replaces an entry after its first TYPE.
 function harness(
   entries: Record<string, Stored>,
   later: Record<string, Stored | null> = {},
@@ -44,7 +42,6 @@ function harness(
     strLen: vi.fn(async (key: string) => current(key)?.value?.length ?? 0),
     xLen: vi.fn(async () => 1),
     get: vi.fn(async (key: string) => current(key)?.value ?? null),
-    // Strings are read with GETRANGE; a collection here reads as gone.
     sendCommand: vi.fn(async () => null),
   };
   const mapped = withRedisReplyMapping(client);
@@ -333,7 +330,7 @@ describe("Redis value ranges keep the comparison they were validated for", () =>
       "integer",
     );
     expect(client.scan).toHaveBeenCalledOnce();
-    expect(client.type).toHaveBeenCalledTimes(400); // 200 metadata, then 200 value reads
+    expect(client.type).toHaveBeenCalledTimes(400);
     expect(client.strLen).toHaveBeenCalledTimes(200);
   });
 
@@ -500,7 +497,6 @@ describe("Redis value ranges keep the comparison they were validated for", () =>
         { filterColumns: [integerValue] },
       ),
     );
-    // Not the text order, where "2" > "10".
     expect(keys(page.rows)).toEqual(["k:11"]);
   });
 
@@ -593,7 +589,6 @@ describe("Redis read limits are refusals an MCP client sees", () => {
       )
       .catch((caught: unknown) => caught)) as Error;
     expect(isRequestRefusal(error)).toBe(true);
-    // The Table Viewer keeps the key; MCP gets text without it.
     expect(error.message).toContain("k:secret-name");
     expect(requestRefusalMessage(error)).toBe(
       "A value in this keyspace cannot be loaded for filtering or sorting by value. Exclude its key with a key, type, or TTL filter, narrow the table, or remove value filters and sorting.",

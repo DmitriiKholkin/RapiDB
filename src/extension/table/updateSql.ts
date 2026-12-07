@@ -103,7 +103,6 @@ export function coercePrimaryKeyValues(
   return coerced;
 }
 
-/** Build a predicate from already-coerced identity values (not edit input). */
 export function appendPrimaryKeyComparison(
   driver: IDBDriver,
   column: ColumnTypeMeta | string,
@@ -165,8 +164,6 @@ export function buildUpdateRowSql(
   const coercedOriginalValues = Object.fromEntries(
     writableEntries(originalValues, colMap)
       .filter(([name]) => {
-        // The exact key already provides the old-value guard. A second
-        // predicate derived from display text can reject a valid key edit.
         const column = colMap.get(name);
         return !column?.isPrimaryKey || !drv.buildTablePrimaryKeyExpr?.(column);
       })

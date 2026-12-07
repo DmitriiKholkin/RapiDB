@@ -434,8 +434,6 @@ describe("Redis query reply fidelity", () => {
     });
   });
 
-  // Text with the form of the label is shown as the label of its own bytes:
-  // RedisBinary(0x…) always names exactly the bytes stored.
   const literalLabel = "RedisBinary(0x66ff)";
   const literalLabelBytes = `RedisBinary(0x${Buffer.from(literalLabel).toString("hex")})`;
 
@@ -477,7 +475,6 @@ describe("Redis query reply fidelity", () => {
     expect(redisStatementRepliesOf(result)?.[0].set.rows).toEqual([
       { __col_0: "RedisBinary(0x66ff)" },
       { __col_0: literalLabelBytes },
-      // Not the form of a label: shown as it is.
       { __col_0: "RedisBinary(plain)" },
     ]);
   });

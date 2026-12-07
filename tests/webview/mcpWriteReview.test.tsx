@@ -118,7 +118,6 @@ it("shows formatted SQL with the original a click away, and no close icon", () =
   expect(editor().getValue()).not.toBe(review.statement);
 
   fireEvent.click(screen.getByRole("button", { name: "Run Once" }));
-  // The decision carries nothing: the host runs the text it holds.
   expect(getPostedMessages().at(-1)).toEqual({ type: "runMcpWrite" });
   create.mockRestore();
 });
@@ -164,7 +163,6 @@ it.each([
   );
   const editor = () =>
     create.mock.results.at(-1)?.value as monaco.editor.ICodeEditor;
-  // The layout changes only how much whitespace there is.
   const shown = () => editor().getValue().replace(/\s+/g, " ");
   const dialog = screen.getByRole("dialog", { name: "Review MCP Write" });
 

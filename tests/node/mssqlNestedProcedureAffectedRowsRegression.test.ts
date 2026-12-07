@@ -19,7 +19,6 @@ import {
   mockMssqlSessionPool,
 } from "../helpers/mssqlQuerySessionHarness";
 
-// Resolve the installed SDK through THIS worktree, not the main checkout.
 const require = createRequire(new URL("../../package.json", import.meta.url));
 type Completion = "done" | "doneInProc" | "doneProc";
 const SELECT = 0xc1;
@@ -70,7 +69,6 @@ function errorToken(): Buffer {
   body[5] = 16;
   body.writeUInt16LE(message.length / 2, 6);
   message.copy(body, 8);
-  // Empty server/procedure names, then the TDS 7.4 four-byte line number.
   body.writeUInt32LE(1, 10 + message.length);
   const header = Buffer.alloc(3);
   header[0] = 0xaa;
@@ -173,7 +171,6 @@ function sdkHarness(
         bytes.push(status);
       },
       rowset: () => {
-        // Real COLMETADATA (Int column 'v') and ROW(1), not public SDK emits.
         bytes.push(
           Buffer.from([
             0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, 0x76, 0, 0xd1, 1, 0, 0, 0,
@@ -184,9 +181,6 @@ function sdkHarness(
         bytes.push(errorToken());
       },
     });
-    // Exercise the same factory -> token parser -> RequestTokenHandler path
-    // as tedious.Connection. In particular, only this factory lets the driver
-    // bridge observe raw CurCmd; native done event arguments remain untouched.
     const parser = (
       bridgeAvailable ? connection.createTokenStreamParser : originalParser
     ).call(connection, bytes, handler);
@@ -204,8 +198,6 @@ function sdkHarness(
     ),
     release: vi.fn(),
     request: () => {
-      // The catalog check is its own request, not part of the TDS mutation
-      // script or its affected-row evidence.
       const setupRequest = setupRequests.shift();
       if (setupRequest) return setupRequest;
       const request = new mssql.Request(pool as never);
@@ -272,9 +264,6 @@ describe("MSSQL nested procedure affected rows: installed SDK and TDS parser", (
     const result = await driver.query("UPDATE audited SET x=1");
     expect(counts).toEqual([7, 5]);
     expect(parsedCommands).toEqual([UPDATE, EXEC, UPDATE]);
-    // Observe the production callback, without adding arguments to native
-    // events. All metadata is present: nesting, not a missing bridge, makes
-    // the total unknown.
     expect(completions).toEqual([
       {
         event: "doneInProc",
@@ -754,8 +743,6 @@ describe("MSSQL query result consumers", () => {
       "audited",
       {},
     );
-    // DEFAULT VALUES supplies nothing to verify: this genuinely reaches the
-    // query() consumer, not the guarded runTransaction() path.
     expect(plan.verification).toBeUndefined();
     expect(plan.operation.sql).toContain("INSERT INTO [db].[dbo].[audited]");
     expect(plan.operation.sql).toContain("DEFAULT VALUES");

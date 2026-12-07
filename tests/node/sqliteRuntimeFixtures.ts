@@ -116,9 +116,6 @@ export function fixturePackageFiles(
   };
 }
 
-// Pin a synthetic better-sqlite3 tarball for FIXTURE_TARGET. Only the live
-// manifest is changed; the reviewed policy (and thus the cache directory) is
-// unchanged, as it would be for a substituted download.
 export function pinFixturePackage(
   options: {
     binary?: string | Buffer;

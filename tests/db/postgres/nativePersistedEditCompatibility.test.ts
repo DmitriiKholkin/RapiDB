@@ -44,7 +44,6 @@ describe("stage 4 review PostgreSQL native persisted-edit compatibility", () => 
     [
       "a",
       '[0:1][-1:0]={{ON,OFF},{NULL," yes "}}',
-      // Non-default bounds keep PostgreSQL's own text.
       "[0:1][-1:0]={{t,f},{NULL,t}}",
     ],
     ["a", '["on","off",null]', [true, false, null]],

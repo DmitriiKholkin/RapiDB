@@ -11,9 +11,6 @@ vi.mock("vscode", async () => {
   return createMockVscodeModule().module;
 });
 
-// Table writes run with XACT_ABORT ON: a failing statement makes SQL Server
-// roll the transaction back itself. That rollback is definitive, so the
-// write did not happen; it is no failed rollback with an unknown outcome.
 describe("mssql transaction the server rolled back at a statement error", () => {
   it.each([
     ["a duplicate key", "INSERT INTO {t} (id, v) VALUES (?, ?)", [1, 5]],
@@ -42,7 +39,6 @@ describe("mssql transaction the server rolled back at a statement error", () => 
       expect(rows.resultSets?.[0]?.rows).toEqual([{ __col_0: 1, __col_1: 0 }]);
       expect(rows.resultSets?.[1]?.rows).toEqual([{ __col_0: 0 }]);
 
-      // The session is usable for the next write.
       await driver.runTransaction([
         { sql: `UPDATE ${table} SET v = ? WHERE id = ?`, params: [9, 1] },
       ]);
@@ -124,7 +120,6 @@ describe("mssql transaction the server rolled back at a statement error", () => 
     }
   });
 
-  // The trigger's writes after ROLLBACK commit on their own.
   it.each([
     "",
     "RAISERROR('Trigger raised an error before rollback', 16, 1);",

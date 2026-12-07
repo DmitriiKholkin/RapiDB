@@ -25,7 +25,6 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-// Never ends: the reviewer's reproduction of a statement an agent can write.
 const RUNAWAY =
   "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
 const slow = (steps: number, from = "c") =>
@@ -48,7 +47,6 @@ describe("MCP's own SQLite process", () => {
   let manager: ConnectionManager;
   let user: IDBDriver;
   const services: McpToolService[] = [];
-  // Every SQLite process MCP started for itself in a test.
   const mcpDrivers: IDBDriver[] = [];
   const connection: ConnectionConfig = {
     id: "sqlite-file",
@@ -88,7 +86,6 @@ describe("MCP's own SQLite process", () => {
       .filter((file) => file.startsWith("notes.db"))
       .sort();
 
-  // What a copy, upload or commit of "the database file" contains.
   async function rowsInFileAlone(): Promise<unknown> {
     const { SQLiteDriver } = await import(
       "../../src/extension/dbDrivers/sqlite"
@@ -131,7 +128,6 @@ describe("MCP's own SQLite process", () => {
     );
     store = new FakeConnectionManagerStore();
     store.setConnections([connection]);
-    // By default the shortest operation timeout the user's session can have.
     store.setTimeoutSettings({
       dbOperationTimeoutSeconds: userOperationTimeoutSeconds,
     });
@@ -166,7 +162,6 @@ describe("MCP's own SQLite process", () => {
     await user.query("CREATE TEMP TABLE user_scratch (v TEXT)");
     await user.query("INSERT INTO user_scratch VALUES ('work in progress')");
     const tools = await createTools({ operationTimeoutMs: 400 });
-    // Start MCP's process first, so the time limit is spent on the query.
     expect(
       (await tools.listDatabases({ connectionId: connection.id })).isError,
     ).toBe(false);
@@ -179,7 +174,6 @@ describe("MCP's own SQLite process", () => {
       query: RUNAWAY,
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
-    // What the user does in the UI while the agent's statement is running.
     const userRead = settle(user.query("SELECT v FROM user_scratch"));
     const userWrite = settle(
       user.query("INSERT INTO notes VALUES (2, 'user write')"),
@@ -187,12 +181,9 @@ describe("MCP's own SQLite process", () => {
 
     expect(await userRead).toBe('ok [{"__col_0":"work in progress"}]');
     expect(await userWrite).toContain("ok");
-    // Neither waited for the agent's statement.
     expect(Date.now() - startedAt).toBeLessThan(350);
     expect(data(await runaway).error).toContain("exceeded the MCP time limit");
 
-    // Past the point where the user's own operation timeout (1 s) used to
-    // end the shared process.
     await new Promise((resolve) => setTimeout(resolve, 1_300));
     expect(manager.getDriver(connection.id)).toBe(user);
     expect(user.isConnected()).toBe(true);
@@ -207,7 +198,6 @@ describe("MCP's own SQLite process", () => {
       { __col_0: 2 },
     ]);
 
-    // MCP's process went with its statement; the next call has a new one.
     const next = await tools.runQuery({
       connectionId: connection.id,
       query: "SELECT count(*) FROM notes",
@@ -255,7 +245,6 @@ describe("MCP's own SQLite process", () => {
     const { MCP_LIMITS } = await import("../../src/extension/mcp/mcpLimits");
     const sessions = new McpSqliteSessions({ limits: MCP_LIMITS });
     try {
-      // The handle itself, without the pre-flight in front of it.
       const lease = await sessions.acquire(connection, "key");
       for (const sql of [
         "INSERT INTO notes VALUES (9, 'agent')",
@@ -293,8 +282,6 @@ describe("MCP's own SQLite process", () => {
       query: "PRAGMA database_list",
     });
 
-    // A script that stopped part-way keeps the first statement's result and
-    // names the one that failed, without SQLite's text.
     const script = await tools.runQuery({
       connectionId: connection.id,
       query: "SELECT 1 AS one; SELECT * FROM password_letmein_missing_table",
@@ -322,7 +309,6 @@ describe("MCP's own SQLite process", () => {
     await rm(connection.filePath as string);
     const tools = await createTools();
 
-    // Calls that arrive together wait for one attempt and get one answer.
     const outcomes = await Promise.all(
       Array.from({ length: 3 }, () =>
         tools.listDatabases({ connectionId: connection.id }),
@@ -337,7 +323,6 @@ describe("MCP's own SQLite process", () => {
     );
     expect(mcpDrivers).toHaveLength(1);
     expect(tools.sqliteSessionCount).toBe(0);
-    // A read-only handle does not create the file either.
     expect(existsSync(connection.filePath as string)).toBe(false);
   });
 
@@ -369,8 +354,6 @@ describe("MCP's own SQLite process", () => {
         }),
       ).rows;
 
-    // Nobody else has the file open: also true for a WAL database that was
-    // closed cleanly and has no -wal or -shm file left.
     expect(await count()).toEqual([[1]]);
 
     await connectUser();
@@ -380,7 +363,6 @@ describe("MCP's own SQLite process", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 60));
 
-    // The last committed state, without waiting for the transaction.
     expect(await count()).toEqual([[1]]);
     expect(Date.now() - startedAt).toBeLessThan(250);
 
@@ -425,7 +407,6 @@ describe("MCP's own SQLite process", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     const written = await user.query("INSERT INTO notes VALUES (3, 'after')");
 
-    // SQLite's file lock: the write went through once the read was done.
     expect(written.affectedRows).toBe(1);
     expect((await read).isError).toBe(false);
     expect(user.isConnected()).toBe(true);
@@ -445,15 +426,11 @@ describe("MCP's own SQLite process", () => {
 
     expect(tools.sqliteSessionCount).toBe(0);
     expect((await running).isError).toBe(true);
-    // The file is free again: nothing holds a handle on it.
     await rm(connection.filePath as string);
     expect(existsSync(connection.filePath as string)).toBe(false);
   });
 
   describe("a WAL database the user also has open", () => {
-    // SQLite folds the write-ahead log into the database file when the last
-    // handle closes, if that handle can write. MCP's cannot, so it has to
-    // be gone before the user's is closed, on every way that happens.
     const closings: Array<[string, () => Promise<unknown>]> = [
       ["disconnects", () => manager.disconnectFrom(connection.id)],
       ["disconnects all connections", () => manager.disconnectAll()],
@@ -478,7 +455,6 @@ describe("MCP's own SQLite process", () => {
       await open("wal");
       await connectUser();
       const tools = await createTools();
-      // The user works in RapiDB; an agent reads through MCP now and then.
       await tools.listDatabases({ connectionId: connection.id });
       await user.query(
         "INSERT INTO notes VALUES (2, 'committed by the user'), (3, 'also committed')",
@@ -494,7 +470,6 @@ describe("MCP's own SQLite process", () => {
       expect(liveMcpProcesses()).toBe(1);
 
       await close();
-      // Whatever a reconnect opened is closed like any other session.
       if (label === "connects again") {
         await manager.disconnectFrom(connection.id);
       }
@@ -519,9 +494,7 @@ describe("MCP's own SQLite process", () => {
 
       await manager.disconnectFrom(connection.id);
 
-      // MCP's process was ended, not waited for.
       expect(Date.now() - startedAt).toBeLessThan(1_500);
-      // The agent's call is told that a retry will do.
       expect(data(await running)).toEqual({
         error:
           "The connection changed while the request was running. Retry the request.",
@@ -538,7 +511,6 @@ describe("MCP's own SQLite process", () => {
       await user.query("INSERT INTO notes VALUES (2, 'committed')");
 
       const disconnecting = manager.disconnectFrom(connection.id);
-      // Calls that arrive at every stage of the disconnect.
       const during: Promise<McpToolOutcome>[] = [];
       for (let tick = 0; tick < 20; tick += 1) {
         during.push(tools.listDatabases({ connectionId: connection.id }));
@@ -547,8 +519,6 @@ describe("MCP's own SQLite process", () => {
       await disconnecting;
       await Promise.all(during);
 
-      // Each was refused, or ran before MCP's process was ended; none
-      // started a process that outlived the user's handle.
       await Promise.all(services.map((service) => service.closeSessions()));
       expect(databaseFiles()).toEqual(["notes.db"]);
       expect(await rowsInFileAlone()).toBe(2);
@@ -565,7 +535,6 @@ describe("MCP's own SQLite process", () => {
         isConnected: () => true,
         query: async () => ({ columns: ["m"], rows: [{ __col_0: "wal" }] }),
         listDatabases: async () => [{ name: "main", schemas: [] }],
-        // Never finishes, and would fail if it did.
         disconnect: () =>
           new Promise<void>((_resolve, reject) =>
             setTimeout(() => reject(new Error("cannot stop")), 60_000).unref(),
@@ -580,7 +549,6 @@ describe("MCP's own SQLite process", () => {
 
       await manager.disconnectFrom(connection.id);
 
-      // Bounded by the manager's cleanup budget, and the user is disconnected.
       expect(Date.now() - startedAt).toBeLessThan(3_000);
       expect(user.isConnected()).toBe(false);
       expect(manager.isConnected(connection.id)).toBe(false);
@@ -593,7 +561,6 @@ describe("MCP's own SQLite process", () => {
     const tools = await createTools();
 
     await tools.listDatabases({ connectionId: connection.id });
-    // A read-only handle on a WAL database needs these two files.
     expect(databaseFiles()).toEqual([
       "notes.db",
       "notes.db-shm",
@@ -601,8 +568,6 @@ describe("MCP's own SQLite process", () => {
     ]);
     await tools.closeSessions();
 
-    // It cannot remove them either; nothing is in them, and the database
-    // file alone is complete.
     expect(databaseFiles()).toEqual([
       "notes.db",
       "notes.db-shm",
@@ -622,8 +587,6 @@ describe("MCP's own SQLite process", () => {
       query: RUNAWAY,
     });
     await new Promise((resolve) => setTimeout(resolve, 300));
-    // Waits behind the first statement, with time of its own left when the
-    // process is ended.
     const behind = tools.runQuery({
       connectionId: connection.id,
       query: "SELECT count(*) FROM notes",
@@ -634,7 +597,6 @@ describe("MCP's own SQLite process", () => {
       error:
         "The connection changed while the request was running. Retry the request.",
     });
-    // And the retry works.
     expect(
       data(
         await tools.runQuery({
@@ -655,7 +617,6 @@ describe("MCP's own SQLite process", () => {
 
     expect(tools.sqliteSessionCount).toBe(0);
     expect(liveMcpProcesses()).toBe(0);
-    // And opens one again when it is asked to.
     expect(
       (await tools.listDatabases({ connectionId: connection.id })).isError,
     ).toBe(false);
@@ -665,7 +626,6 @@ describe("MCP's own SQLite process", () => {
     await open();
     const tools = await createTools();
     await tools.listDatabases({ connectionId: connection.id });
-    // The process dies from outside, as after a crash.
     const worker = (
       mcpDrivers[0] as unknown as {
         worker: { child?: { kill(signal: string): void } };
@@ -698,15 +658,12 @@ describe("MCP's own SQLite process", () => {
   });
 
   it("does not make the user's write fail during a long read of a rollback-journal database", async () => {
-    // The user's handle waits 5 seconds for a lock. Their own operation
-    // timeout is left at a value that plays no part here.
     await open("delete", 60);
     await connectUser();
     const tools = await createTools();
     await tools.listDatabases({ connectionId: connection.id });
 
     const startedAt = Date.now();
-    // Would run for about ten seconds, holding its read lock throughout.
     const read = tools.runQuery({
       connectionId: connection.id,
       query: slow(110_000_000, "c, notes"),
@@ -721,7 +678,6 @@ describe("MCP's own SQLite process", () => {
     const writeDoneAfter = Date.now() - startedAt;
 
     expect(written).toBe("ok 1");
-    // It waited for MCP's statement, which was ended at its shorter limit.
     expect(writeDoneAfter).toBeLessThan(4_500);
     expect(data(await read)).toEqual({
       error:
@@ -742,7 +698,6 @@ describe("MCP's own SQLite process", () => {
       query: slow(4_000_000),
     });
 
-    // Longer than the limit that applies outside WAL mode.
     expect(outcome.isError).toBe(false);
     expect(Number(data(outcome).executionTimeMs)).toBeGreaterThan(150);
   });

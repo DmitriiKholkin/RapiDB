@@ -41,8 +41,6 @@ export function formatQueryResult(
     remainingRows = Math.max(0, remainingRows - formatted.rows.length);
     return formatted;
   });
-  // PostgreSQL exposes its first set as top-level aliases for driver callers.
-  // Both views have the same row limit, so reuse the already formatted set.
   const first = result.resultSets?.[0];
   const primary =
     first?.rows === result.rows &&
@@ -324,7 +322,6 @@ function normalizeQueryRows(
         }
 
         if (Array.isArray(value)) {
-          // Some numeric array parsers return strings to avoid precision loss.
           normalized[normalizedKey] = serializeArrayPreservingRawTokens(
             value,
             isNumericArrayNativeType(columnMeta[index]?.nativeType),

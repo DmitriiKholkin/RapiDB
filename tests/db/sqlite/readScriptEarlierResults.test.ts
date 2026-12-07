@@ -2,8 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
 import type { SQLiteDatabase } from "../../../src/extension/dbDrivers/sqliteRuntime";
 
-// A read (run_query, a read-only connection) keeps the result sets of the
-// statements before the one that failed, and names that statement.
 describe("SQLite read script that fails part-way", () => {
   const driver = new SQLiteCoreDriver({
     id: "read-script-earlier-results",
@@ -45,7 +43,6 @@ describe("SQLite read script that fails part-way", () => {
       serverReportedError: true,
       failedStatement: { number: 3, of: 4 },
     });
-    // A read reports no write outcome.
     expect(result.writeReport).toBeUndefined();
     expect(db.inTransaction).toBe(false);
   });

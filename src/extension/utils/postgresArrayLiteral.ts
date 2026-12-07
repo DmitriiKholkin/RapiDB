@@ -88,7 +88,6 @@ class JsonArrayConverter {
   }
 }
 
-/** `delimiter` is the element type's `pg_type.typdelim` (";" for box). */
 export function jsonArrayLiteralToPgArrayLiteral(
   input: string,
   delimiter = ",",

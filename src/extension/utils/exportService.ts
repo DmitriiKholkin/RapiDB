@@ -260,7 +260,6 @@ async function runExport(request: ExportRequest): Promise<void> {
           "Cannot safely replace an existing export on Windows. Choose a new file name instead.",
         );
       }
-      // The save dialog returns only a URI, not whether replacement was confirmed.
       const replace = "Replace File";
       const selected = await vscode.window.showWarningMessage(
         `Replace the existing export file "${path.basename(filePath)}"?`,
@@ -530,7 +529,6 @@ async function writeQueryResultsJson(
         throwIfAborted(signal);
         const row = result.rows[index];
         const exportRow = result.exportRows?.[index];
-        // The serializer writes bigint values as exact, unquoted JSON numbers.
         const jsonOverrides = result.jsonExportCellOverrides?.[index];
         const entries = exportColumns.map((column, columnIndex) => ({
           ...column,
@@ -801,10 +799,8 @@ async function writeStreamChunk(
 
 function exportSiblingPath(filePath: string, suffix: "tmp" | "probe"): string {
   const fileName = path.basename(filePath);
-  // Keep the original directory prefix (including any symlink/.. traversal).
   const directoryPrefix = filePath.slice(0, filePath.lastIndexOf(fileName));
   const siblingName = `.rapidb-${randomUUID()}.${suffix}`;
-  // Do not use the destination itself, even on a case-insensitive filesystem.
   if (siblingName === fileName.replace(/[. ]+$/, "").toLowerCase()) {
     throw new Error("Could not choose a distinct temporary export file name.");
   }
@@ -887,7 +883,6 @@ function publishExportFile(
   }
   assertExportDestinationUnchanged(destination);
   preserveDestinationMode(temporaryPath, existing);
-  // Node has no conditional rename; recheck as close to replacement as possible.
   assertExportDestinationUnchanged(destination);
   fs.renameSync(temporaryPath, filePath);
 }
@@ -920,8 +915,6 @@ function copyNewExportFile(temporaryPath: string, filePath: string): void {
   try {
     fs.copyFileSync(temporaryPath, filePath, fs.constants.COPYFILE_EXCL);
   } catch (error) {
-    // Node attempts to clean up a failed partial copy. We do not own whatever
-    // entry is now at filePath, so do not perform a second cleanup by name.
     throw new Error(
       `Cannot publish a new export: ${normalizeUnknownError(error).message}. The destination may already exist. Choose a new name and retry.`,
       { cause: error },
@@ -1007,7 +1000,6 @@ function lstatDestinationIfPresent(
   filePath: string,
 ): fs.BigIntStats | undefined {
   try {
-    // Observe the directory entry, not the target of a symbolic link.
     return fs.lstatSync(filePath, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {

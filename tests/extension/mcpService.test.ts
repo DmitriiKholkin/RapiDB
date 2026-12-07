@@ -29,12 +29,9 @@ const host = vi.hoisted(() => {
     trustListeners: new Set<Listener<void>>(),
     secretListeners: new Set<Listener<{ key: string }>>(),
     secrets: new Map<string, string>(),
-    // Each read of Secret Storage takes the value of the moment it was
-    // asked for, and answers once the next gate here (if any) opens.
     secretReadGates: [] as Promise<void>[],
     secretReads: 0,
     failSecretRead: false,
-    // A store takes effect at once, and answers once its gate opens.
     secretStoreGates: [] as Promise<void>[],
     failSecretStore: false,
     providers: [] as Array<{
@@ -190,10 +187,8 @@ function post(url: string, token: string | undefined): Promise<Response> {
   });
 }
 
-// How often a test service tries a taken port again.
 const RETRY_MS = 20;
 
-// That nothing happened can only be waited for: long enough for ten retries.
 function afterRetries(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, RETRY_MS * 10));
 }
@@ -395,12 +390,9 @@ describe("McpService", () => {
       const { state } = service.getStatus();
       if (seen.at(-1) !== state) seen.push(state);
     });
-    // A taken port is asked who holds it, which a silent holder answers
-    // only by the question's time limit.
     const settle = (state: string) =>
       vi.waitFor(() => expect(seen.at(-1)).toBe(state), { timeout: 5_000 });
 
-    // Only the editor's own events; nothing here calls refresh().
     host.state.settings.enabled = true;
     fireConfigurationChange("rapidb.mcp.enabled");
     await settle("untrusted");
@@ -418,7 +410,6 @@ describe("McpService", () => {
       "untrusted",
       "starting",
       "running",
-      // The old server is closed before the new port is tried.
       "starting",
       "portInUse",
       "disabled",
@@ -443,7 +434,6 @@ describe("McpService", () => {
   ])("stops saying it runs as soon as it is %s, not once the old server closed", async (_label, next, change) => {
     host.state.settings = { enabled: true, port: 0 };
     const service = await createService();
-    // A fixed port, so that setting 0 again is a move.
     host.state.settings.port = Number(new URL(runningUrl(service)).port);
     fireConfigurationChange("rapidb.mcp.port");
     await service.refresh();
@@ -584,7 +574,6 @@ describe("McpService", () => {
           ),
       ),
     ).toBe(true);
-    // Said where the user sees it, naming the setting.
     expect(host.state.errors).toEqual([
       expect.stringContaining(
         `port ${taken}, set in rapidb.mcp.port, is already in use`,
@@ -598,7 +587,6 @@ describe("McpService", () => {
       expect.stringContaining(`port ${taken}, set in rapidb.mcp.port`),
     ]);
 
-    // Once per port, however often the server tries again.
     host.state.settings.enabled = false;
     fireConfigurationChange("rapidb.mcp.enabled");
     await service.refresh();
@@ -609,7 +597,6 @@ describe("McpService", () => {
     expect(host.state.errors).toHaveLength(1);
     expect(changes).toBe(0);
 
-    // Starts once the port is free and the setting is applied again.
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
     blockers.splice(blockers.indexOf(blocker), 1);
     fireConfigurationChange("rapidb.mcp.port");
@@ -618,7 +605,6 @@ describe("McpService", () => {
   });
 
   describe("a fixed port held by something else", () => {
-    // Takes the port; `answer` decides what each connection gets.
     async function holdPort(
       answer: (socket: Socket, nth: number) => void,
     ): Promise<{ port: number; connections: () => number }> {
@@ -690,8 +676,6 @@ describe("McpService", () => {
       const asking = new Promise<void>((resolve) => {
         asked = resolve;
       });
-      // Answers the first question at once; the retry's question then
-      // waits for its time limit, long enough to turn MCP off meanwhile.
       const { port } = await holdPort((socket, nth) => {
         if (nth === 1) return socket.destroy();
         socket.resume();
@@ -708,7 +692,6 @@ describe("McpService", () => {
       fireConfigurationChange("rapidb.mcp.enabled");
       await service.refresh();
       await release(port);
-      // Turned on again behind its back: only a stray retry would see it.
       host.state.settings.enabled = true;
       await afterRetries();
 
@@ -742,7 +725,6 @@ describe("McpService", () => {
         url: `http://127.0.0.1:${port}/mcp`,
       });
       expect(host.state.errors).toEqual([]);
-      // This window announces no server of its own to the editor.
       expect(
         host.state.providers[1].provider.provideMcpServerDefinitions(),
       ).toEqual([]);
@@ -789,7 +771,6 @@ describe("McpService", () => {
       const port = await freePort();
       host.state.settings = { enabled: true, port };
       const first = await createService();
-      // Stored by a third window; the first has not heard of it yet.
       host.state.secrets.set(
         "rapidb.mcp.token",
         Buffer.alloc(32, 7).toString("base64url"),
@@ -820,7 +801,6 @@ describe("McpService", () => {
       host.state.settings.enabled = true;
       await afterRetries();
 
-      // Nothing applied the settings again, so nothing listened.
       await expect(
         post(`http://127.0.0.1:${port}/mcp`, undefined),
       ).rejects.toThrow();
@@ -828,7 +808,6 @@ describe("McpService", () => {
   });
 
   it("says the configured port is not allowed when the system refuses it", async () => {
-    // As macOS answers for a port below 1024 without administrator rights.
     const listen = vi.spyOn(Server.prototype, "listen");
     onTestFinished(() => listen.mockRestore());
     listen.mockImplementationOnce(function (this: Server) {
@@ -1014,7 +993,6 @@ describe("McpService", () => {
       const openFirst = gate();
       const openSecond = gate();
       const starting = [createService(), createService()];
-      // Both read an empty Secret Storage before either stores a token.
       await vi.waitFor(() => expect(host.state.secretReads).toBe(2));
       openFirst();
       openSecond();
@@ -1051,7 +1029,6 @@ describe("McpService", () => {
       const starting = [createService(), createService()];
       await vi.waitFor(() => expect(host.state.secretReads).toBe(2));
       for (const open of openReads) open();
-      // Both stores took effect; the events about them came first.
       await vi.waitFor(() => expect(host.state.secretReads).toBe(6));
       const stored = host.state.secrets.get(TOKEN_KEY);
       for (const open of storeGates) open();
@@ -1077,7 +1054,6 @@ describe("McpService", () => {
       host.state.warningChoice = "Reset Token";
       await running.resetToken();
       const newToken = host.state.secrets.get(TOKEN_KEY);
-      // The read that began before the reset answers last, with the old one.
       openLoad();
       const late = await starting;
 
@@ -1156,7 +1132,6 @@ describe("McpService", () => {
       expect(options.detail).toContain("a request already accepted finishes");
       expect(options.detail).toContain("Copy MCP Config");
       expect(action).toBe("Reset Token");
-      // Dismissed: nothing changed.
       expect(host.state.secrets.get(TOKEN_KEY)).toBe(token);
       expect((await post(url, token)).status).toBe(200);
       expect(host.state.information).toEqual([]);
@@ -1316,7 +1291,6 @@ describe("McpService", () => {
     let seen: AbortSignal | undefined;
     let ended = false;
     const driver = {
-      // Reacts to the abort a moment later, as real work does.
       query: (
         _sql: string,
         _params: unknown,
@@ -1381,7 +1355,6 @@ describe("McpService", () => {
 
     expect(seen?.aborted).toBe(true);
     expect(await reply).toBe("connection closed");
-    // The slot of the call is only given back when its work has ended.
     await vi.waitFor(() => expect(ended).toBe(true));
   });
 

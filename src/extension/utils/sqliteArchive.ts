@@ -51,8 +51,6 @@ export function sqliteSha256Matches(data: Buffer, sha256: string): boolean {
   return timingSafeEqual(expected, actual);
 }
 
-// Windows device names, with or without an extension and in any case,
-// including COM/LPT with superscript digits and the console devices.
 const WINDOWS_RESERVED_NAME =
   /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:[ .]|$)/i;
 
@@ -108,10 +106,6 @@ export interface SQLitePackageExtraction {
   limits?: SQLiteArchiveLimits;
 }
 
-// Extract only the reviewed files of the integrity-pinned npm tarball. Every
-// entry is validated (type, path, size, uniqueness) even when it is skipped,
-// and each extracted file must match its own SHA-256 pin before anything is
-// written. Destination paths come from the pins, never from the archive.
 export async function extractSQLitePackage({
   archivePath,
   destination,

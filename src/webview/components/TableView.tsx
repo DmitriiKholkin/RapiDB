@@ -206,8 +206,6 @@ export function TableView({
   const { setEditCell } = mutation;
   const cancelCellEdit = useCallback(() => setEditCell(null), [setEditCell]);
 
-  // Remember an explicit sort reset while its replacement read is pending,
-  // so a reload won't reissue the old sort.
   const canPersistTableView =
     data.hasCommittedData || (data.initialSortCleared && data.loading);
   const reviewingConflict =

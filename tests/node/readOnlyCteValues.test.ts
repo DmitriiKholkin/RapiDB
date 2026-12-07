@@ -3,8 +3,6 @@ import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
-// Final QA finding 10: a CTE whose body is VALUES only reads, as does the
-// same CTE with SELECT … UNION ALL.
 describe("read-only CTEs with a VALUES body", () => {
   const sqlite = new SQLiteDriver({
     id: "sqlite-cte-values",

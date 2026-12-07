@@ -6,17 +6,11 @@ import { queryNoEffectReason } from "../../../src/extension/dbDrivers/queryError
 import type { QueryResult } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// How an MCP write classifies the statements of a failing MySQL script
-// whose text the session's settings bear on: backslashes in string literals
-// (NO_BACKSLASH_ESCAPES), localized OK packets (lc_messages), and SET
-// statements that read global settings. Mocked counterparts:
-// tests/node/mysqlScriptOutcomeClassification.test.ts.
 describe("MySQL script outcome classification (live)", () => {
   const table = `qa_oc_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
   const drivers: MySQLDriver[] = [];
   let external: MySQLDriver;
 
-  /** A driver whose sessions all run `init` first. */
   const sessionDriver = async (init: string) => {
     const driver = new MySQLDriver(await resolveConnectionSeed("mysql"));
     await driver.connect();
@@ -78,8 +72,6 @@ describe("MySQL script outcome classification (live)", () => {
   const LITERAL_MODE =
     "SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES'";
 
-  // The first literal reads the same way in both modes (a Windows path);
-  // the second only in its own mode, so the script is split on that mode.
   it.each([
     ["the default mode", ESCAPE_MODE, String.raw`'C:\temp\x'`],
     ["the default mode", ESCAPE_MODE, String.raw`'it\'s'`],
@@ -141,7 +133,6 @@ describe("MySQL script outcome classification (live)", () => {
     expect(queryNoEffectReason(error)).toBeDefined();
   });
 
-  // lc_messages localizes the OK packet's "Rows matched: 1  Changed: 0".
   describe("with lc_messages = fr_FR", () => {
     const FRENCH = "SET SESSION lc_messages = 'fr_FR'";
 

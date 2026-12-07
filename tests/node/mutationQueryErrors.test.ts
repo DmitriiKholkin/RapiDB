@@ -59,9 +59,6 @@ function harness(error?: Error, diagnosticRows = true) {
     currentDatabase = config.database;
     callback();
   });
-  // Install the real parser factory before the query session hooks it. The
-  // diagnostic rowset count is not evidence of a successful INSERT: supply
-  // a distinct, classified parent count to keep the positive-count/error test.
   const wire = mssqlCompletionTokenHarness(connection, request);
   request.execute.mockImplementation(async (sql, physical) => {
     expect(physical).toBe(connection);

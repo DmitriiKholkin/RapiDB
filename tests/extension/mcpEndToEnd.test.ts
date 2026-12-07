@@ -269,7 +269,6 @@ describe("MCP server end to end against SQLite", () => {
       }),
     ]);
     expect(String(described.data.ddl)).toContain("CREATE TABLE");
-    // All of it through MCP's own handle: the user's session was not opened.
     expect(manager.isConnected(exposed.id)).toBe(false);
     expect(tools.sqliteSessionCount).toBe(1);
   });
@@ -477,7 +476,6 @@ describe("MCP server end to end against SQLite", () => {
       query: "SELECT count(*) AS n FROM orders",
     });
     expect(count.data.rows).toEqual([[4]]);
-    // What lives only in the user's session is not there for MCP.
     const scratch = await call("run_query", {
       connectionId: exposed.id,
       query: "SELECT * FROM user_scratch",
@@ -559,7 +557,6 @@ describe("MCP server end to end against SQLite", () => {
       expect(hiddenNow.data.error).toBe(
         'Connection "sqlite-exposed" was not found or is not enabled for MCP.',
       );
-      // MCP's own process is gone with the opt-in; the user's stays.
       await vi.waitFor(() => expect(tools.sqliteSessionCount).toBe(0));
       expect(manager.getDriver(exposed.id)).toBe(driver);
       expect(driver?.isConnected()).toBe(true);
@@ -636,7 +633,6 @@ describe("MCP server end to end against SQLite", () => {
           ),
         { timeout: 5_000 },
       );
-      // Long before the statement would have finished or timed out.
       expect(Date.now() - startedAt).toBeLessThan(1_500);
     } finally {
       restore();
@@ -686,9 +682,7 @@ describe("MCP writes end to end against a SQLite file", () => {
     };
   }
 
-  // Read with a handle of its own, outside RapiDB.
   async function rows(sql: string): Promise<unknown[]> {
-    // better-sqlite3 has no type declarations in this repo.
     const Database = createRequire(import.meta.url)("better-sqlite3") as new (
       filePath: string,
       options?: { readonly?: boolean; fileMustExist?: boolean },
@@ -768,7 +762,6 @@ describe("MCP writes end to end against a SQLite file", () => {
   });
 
   it("runs an approved write once in its own session, after MCP's reader lets go", async () => {
-    // MCP's own read-only process has the file open.
     const before = await call("run_query", {
       connectionId: writable.id,
       query: "SELECT count(*) FROM ledger",
@@ -804,7 +797,6 @@ describe("MCP writes end to end against a SQLite file", () => {
     expect(manager.getHistory()).toEqual([
       expect.objectContaining({ connectionId: writable.id, sql: statement }),
     ]);
-    // MCP reads again without a lock error.
     const after = await call("run_query", {
       connectionId: writable.id,
       query: "SELECT count(*) FROM ledger",
@@ -922,7 +914,6 @@ describe("MCP writes end to end against a SQLite file", () => {
   });
 
   it("folds the WAL into the file when the user disconnects", async () => {
-    // The isolated writer does not open the user's session for them.
     await manager.connectTo(writable.id, "explicit");
     await manager.disconnectFrom(writable.id);
 

@@ -33,7 +33,6 @@ window.addEventListener("message", (event) => {
     try {
       fn(msg.payload);
     } catch {
-      // The payload and thrown error can contain query text or connection data.
       console.error("RapiDB: a webview message listener failed.");
     }
   });

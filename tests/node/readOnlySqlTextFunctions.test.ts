@@ -14,10 +14,6 @@ describe("read-only guard: functions that run SQL given as text", () => {
   const unchecked = (query: string) =>
     findUncheckedSqlTextCall(query, "postgresql");
 
-  // They run that SQL in the calling transaction, so the READ ONLY
-  // transaction of a read-only connection holds for it: the query editor
-  // allows them there, as it does pgRouting. A caller that must not run SQL
-  // it cannot check (MCP run_query) finds them with findUncheckedSqlTextCall.
   it.each([
     [
       "SELECT query_to_xml('select pg_terminate_backend(pid) from pg_stat_activity', true, false, '')",
@@ -68,7 +64,6 @@ describe("read-only guard: functions that run SQL given as text", () => {
       "SELECT * FROM connectby('tree', 'id', 'parent', '1', 0) AS t(id int, parent int, level int)",
       "connectby()",
     ],
-    // Schema-qualified, quoted, spaced and commented spellings.
     [
       "SELECT pg_catalog.query_to_xml('select 1', true, false, '')",
       "query_to_xml()",
@@ -107,8 +102,6 @@ describe("read-only guard: functions that run SQL given as text", () => {
     expect(unchecked(query)).toBe(call);
   });
 
-  // These run the SQL outside the read-only transaction (another session,
-  // another server): refused for every read-only connection.
   it.each([
     "SELECT * FROM dblink('dbname=app', 'delete from users') AS t(a int)",
     "SELECT dblink_exec('dbname=app', 'drop table users')",
@@ -128,10 +121,8 @@ describe("read-only guard: functions that run SQL given as text", () => {
   });
 
   it.each([
-    // The three-argument form substitutes values and runs nothing.
     "SELECT ts_rewrite('a & b'::tsquery, 'a'::tsquery, 'c'::tsquery)",
     "SELECT ts_rewrite(q, (SELECT target FROM aliases LIMIT 1), f(a, b)) FROM queries",
-    // The names as data, columns and tables.
     "SELECT name FROM functions WHERE name = 'query_to_xml('",
     "SELECT ts_stat, crosstab, connectby FROM report_columns",
     "SELECT * FROM crosstab",
@@ -144,16 +135,12 @@ describe("read-only guard: functions that run SQL given as text", () => {
     expect(unchecked(query)).toBeUndefined();
   });
 
-  // A comma between "[" and "]" must not pass for the separator of a
-  // third argument: the count keeps the brackets.
   it.each([
     "SELECT ts_rewrite('a'::tsquery, 'select ''a''::tsquery, ''b''::tsquery from (select pg_terminate_backend(pid) from pg_stat_activity) s --' || ARRAY[1,2]::text)",
     "SELECT ts_rewrite('a'::tsquery, 'select 1' || (ARRAY['x','y'])[1])",
     "SELECT ts_rewrite('a'::tsquery, $q$select pg_reload_conf()$q$ || arr[1:2]::text) FROM t",
     "SELECT ts_rewrite(q, 'select 1' || (SELECT ARRAY[a, b]::text FROM t)) FROM queries",
     "SELECT ts_rewrite('a'::tsquery, 'select 1' || '{a,b}'::text[]::text || ARRAY[ARRAY[1,2],ARRAY[3,4]]::text)",
-    // An empty argument, brackets that do not match, braces: none of them
-    // is the safe form for certain.
     "SELECT ts_rewrite[]('a'::tsquery, 'select 1' || ARRAY[1,2]::text)",
     "SELECT ts_rewrite('a'::tsquery, , 'select 1')",
     "SELECT ts_rewrite('a'::tsquery, 'select 1', )",
@@ -165,7 +152,6 @@ describe("read-only guard: functions that run SQL given as text", () => {
     "SELECT pg_catalog.ts_rewrite('a'::tsquery, 'select 1' || ARRAY[1,2]::text)",
     "WITH x AS (SELECT ts_rewrite('a'::tsquery, 'select 1' || ARRAY[1,2]::text) AS r) SELECT r FROM x",
     "SELECT 1; SELECT ts_rewrite('a'::tsquery, 'select 1' || ARRAY[1,2]::text)",
-    // Arguments that cannot be counted.
     "SELECT ts_rewrite(q, a, b",
     "SELECT ts_rewrite()",
     "SELECT ts_rewrite(q)",
@@ -186,10 +172,8 @@ describe("read-only guard: functions that run SQL given as text", () => {
     "SELECT ts_rewrite(q, f(a, b), g(c, (d), e)) FROM queries",
     "SELECT ts_rewrite(query => q, target => t, substitute => s) FROM queries",
     "SELECT ts_rewrite(q, t, s), ts_rewrite(q, t, s) FROM queries",
-    // An array argument: its comma is no separator, in either count.
     "SELECT ts_rewrite(q, (ARRAY['a'::tsquery, 'b'::tsquery])[1], 'c'::tsquery) FROM queries",
     "SELECT ts_rewrite(q, t, (ARRAY[s, s])[2]) FROM queries",
-    // No call at all.
     "SELECT ts_rewrite[1] FROM t",
   ])("PostgreSQL allows the three-argument form, and MCP too: %s", (query) => {
     expect(allowed(query, "postgresql")).toBe(true);
@@ -197,7 +181,6 @@ describe("read-only guard: functions that run SQL given as text", () => {
   });
 
   it("has no such function-level indirection to refuse in MySQL and SQLite", () => {
-    // Prepared statements are statements there, and refused as such.
     expect(allowed("PREPARE s FROM 'DELETE FROM t'; EXECUTE s", "mysql")).toBe(
       false,
     );
@@ -219,7 +202,6 @@ describe("server file access finder", () => {
     ],
     ["postgresql", "SELECT * FROM pg_ls_dir('/')", "pg_ls_dir()"],
     ["postgresql", "SELECT * FROM pg_ls_waldir()", "pg_ls_waldir()"],
-    // Added in PostgreSQL 17, and whatever a later release adds.
     [
       "postgresql",
       "SELECT * FROM pg_ls_summariesdir()",
@@ -274,14 +256,12 @@ describe("server file access finder", () => {
     ["postgresql", "SELECT pg_relation_filepath('users')"],
     ["mysql", "SELECT 'load_file(x)'"],
     ["sqlite", "PRAGMA table_info(database_list_copy)"],
-    // A table that happens to have the pragma's name.
     ["sqlite", "PRAGMA table_info(database_list)"],
     ["sqlite", "PRAGMA main.table_info(database_list)"],
     ["sqlite", "PRAGMA index_list('database_list')"],
     ["sqlite", "SELECT database_list FROM notes"],
     ["postgresql", "SELECT pg_ls_dir FROM audit"],
     ["sqlite", "SELECT name FROM pragma_table_info('users')"],
-    // Only SQLite has the table-valued pragma.
     ["postgresql", "SELECT * FROM pragma_database_list"],
   ] as const)("%s: finds nothing in %s", (dialect, query) => {
     expect(findServerFileAccess(query, dialect)).toBeUndefined();
@@ -325,12 +305,10 @@ describe("read-only guard: adminpack functions that change server files", () => 
   });
 
   it.each([
-    // Reading server files is left to the database account, as before.
     "SELECT pg_file_read('postgresql.conf', 0, 100)",
     "SELECT pg_file_length('postgresql.conf')",
     "SELECT * FROM pg_logdir_ls()",
     "SELECT pg_read_file('postgresql.conf')",
-    // The names as columns.
     "SELECT pg_file_write, pg_file_unlink FROM audit_columns",
   ])("PostgreSQL still allows %s", (query) => {
     expect(allowed(query, "postgresql")).toBe(true);
@@ -348,7 +326,6 @@ describe("pgRouting functions, which run SQL passed as text", () => {
     "SELECT 1; SELECT * FROM pgr_bfs('select * from edges', 1)",
   ];
 
-  // A routing query on a read-only connection in the query editor.
   it.each(routing)("the read-only guard still allows %s", (query) => {
     expect(allowed(query, "postgresql")).toBe(true);
   });
@@ -359,8 +336,6 @@ describe("pgRouting functions, which run SQL passed as text", () => {
     );
   });
 
-  // The internal functions the public ones call take the same SQL text
-  // (signature list of pgRouting 3.6: _pgr_…, _trsp and _v4trsp).
   const internal: Array<[string, string]> = [
     [
       "SELECT * FROM _pgr_dijkstra('select pg_terminate_backend(1)::bigint as id, 1 as source, 2 as target, 1 as cost', ARRAY[1]::bigint[], ARRAY[2]::bigint[], true, false, true, 0)",

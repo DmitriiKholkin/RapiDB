@@ -171,8 +171,6 @@ const DYNAMODB_CREATE_TABLE_REQUEST_FIELDS = [
   "WarmThroughput",
 ] as const;
 
-// The members of each request in the DynamoDB API. The SDK sends only
-// these and drops any other without a word: RapiDB refuses them instead.
 const DYNAMODB_REQUEST_MEMBERS: Record<
   DynamoDbNativeOperationName,
   readonly string[]
@@ -279,7 +277,6 @@ const DYNAMODB_REQUEST_MEMBERS: Record<
   ],
 };
 
-// The input shape of each action, as the installed SDK serializes it.
 const DYNAMODB_REQUEST_SHAPES: Record<
   DynamoDbNativeOperationName,
   typeof PutItemInput$
@@ -303,17 +300,10 @@ function describeJsonKind(value: unknown): string {
   return `a ${typeof value}`;
 }
 
-/**
- * Checks a request against its action's input shape at every depth. The SDK
- * serializes only the members of each structure and drops a null member, map
- * value or list entry without a word, so the request it sends would differ
- * from the one shown: RapiDB refuses it instead, naming where.
- */
 function assertDynamoRequestShape(
   operation: DynamoDbNativeOperationName,
   input: Record<string, unknown>,
 ): void {
-  // `owner` is the structure the value is in, as the AWS API names it.
   function refuse(path: string, owner: string, problem: string): never {
     throw new Error(
       `"${path}" (in ${owner}) in this ${operation} request ${problem} RapiDB sends nothing.`,
@@ -392,8 +382,6 @@ function assertDynamoRequestShape(
         );
       }
       for (const [key, entry] of Object.entries(value)) {
-        // The SDK builds a map by assignment: this key would set the map's
-        // prototype, so the entry would not be sent.
         if (key === "__proto__") {
           refuse(
             `${path}[${JSON.stringify(key)}]`,
@@ -410,7 +398,6 @@ function assertDynamoRequestShape(
       }
       return;
     }
-    // A blob is a base64 string in the request text; decoding checks it.
     const expected = shape.isBlobSchema()
       ? typeof value === "string" || "a base64 string"
       : shape.isStringSchema()
@@ -468,9 +455,7 @@ function isBareDynamoKeyRequest(input: Record<string, unknown>): boolean {
     keys.length === 2 && keys.includes("TableName") && keys.includes("Key")
   );
 }
-// The IN comparator of a condition expression takes at most 100 operands.
 const DYNAMODB_MAX_IN_OPERANDS = 100;
-// No expression string may be longer than 4 KB.
 const DYNAMODB_MAX_EXPRESSION_BYTES = 4096;
 const DYNAMODB_READ_MAX_ATTEMPTS = 8;
 const DYNAMODB_READ_RETRY_BASE_DELAY_MS = 50;
@@ -658,27 +643,13 @@ type QueryDispatchResult = {
   rows: Record<string, unknown>[];
   responseMetadata?: Record<string, unknown>;
   affectedRows?: number;
-  /**
-   * What a write request's reply shows about the data: it changed an item,
-   * it changed none, or it does not say. A successful request is not proof
-   * of a change: a PutItem of an identical item or an UpdateItem that sets
-   * the values an item already has changes nothing, with the same reply.
-   */
   writeEffect?: "changed" | "unchanged" | "unknown";
-  /**
-   * BatchWriteItem: the requests sent and those DynamoDB left unprocessed.
-   */
   batchWrites?: {
     requested: number;
     unprocessed: unknown[];
   };
 };
 
-/**
- * One AttributeValue (as the SDK takes or returns it) in a form where values
- * DynamoDB stores alike compare equal: numbers normalized, sets and map keys
- * sorted, binary as hex. undefined for a shape it does not know.
- */
 function canonicalDynamoAttribute(value: unknown): unknown {
   if (!isRecord(value)) return undefined;
   const keys = Object.keys(value).filter((key) => value[key] !== undefined);
@@ -738,7 +709,6 @@ function canonicalDynamoAttribute(value: unknown): unknown {
   return canonical === undefined ? undefined : [type, canonical];
 }
 
-/** An item's attributes in canonical form, as a string; see above. */
 function canonicalDynamoItem(item: unknown): string | undefined {
   if (!isRecord(item)) return undefined;
   const entries: [string, unknown][] = [];
@@ -750,14 +720,8 @@ function canonicalDynamoItem(item: unknown): string | undefined {
   return JSON.stringify(entries);
 }
 
-/**
- * Whether an UpdateItem creates the item when none exists: a SET or ADD
- * does (an update of only REMOVE or DELETE leaves no item), as does a
- * legacy AttributeUpdates PUT or ADD.
- */
 function dynamoUpdateCreatesItem(input: Record<string, unknown>): boolean {
   if (typeof input.UpdateExpression === "string") {
-    // SET and ADD are reserved words: no attribute is named that bare.
     return /(?:^|[^\w#:])(?:SET|ADD)\s/i.test(input.UpdateExpression);
   }
   return (
@@ -771,8 +735,6 @@ function dynamoUpdateCreatesItem(input: Record<string, unknown>): boolean {
   );
 }
 
-// Keys of unprocessed BatchWriteItem requests listed in a write report; the
-// count covers all of them.
 const DYNAMODB_REPORTED_UNPROCESSED_KEYS = 20;
 
 type DynamoReadContext = Pick<DriverTablePageRequest, "signal" | "deadline">;
@@ -1395,7 +1357,6 @@ export class DynamoDBDriver implements IDBDriver {
           : undefined,
       ],
       ["--table-class", description.TableClassSummary?.TableClass ?? undefined],
-      // AWS CLI booleans are bare flags; "--flag false" is an unknown option.
       ...(description.DeletionProtectionEnabled === undefined
         ? []
         : [
@@ -1428,7 +1389,6 @@ export class DynamoDBDriver implements IDBDriver {
       );
       preparedInputs = inputs.map((input) => this.requireInputRecord(input));
     } catch (error: unknown) {
-      // RapiDB's own words about the request text.
       throw markQueryNotSent(
         error instanceof Error ? markRequestRefusal(error) : error,
       );
@@ -1439,11 +1399,7 @@ export class DynamoDBDriver implements IDBDriver {
     let affectedRows = 0;
     let sawMutation = false;
     let affectedRowsUnknown = false;
-    // Whether a completed request reported no count, so even the count of
-    // the completed requests is unknown (not only the failing request's).
     let completedCountUnknown = false;
-    // What the requests that returned are known to have done: at least one
-    // changed an item, or some may have (their responses do not say).
     let appliedRequests = 0;
     let effectUnknown = false;
     const requestReports: NonNullable<
@@ -1471,9 +1427,7 @@ export class DynamoDBDriver implements IDBDriver {
       operation === "BatchWriteItem"
         ? `${count} of ${total} batch request${total === 1 ? "" : "s"} returned a response`
         : isMutation
-          ? // "succeeded", not "applied": a write can succeed without
-            // changing an item, which the write report then tells.
-            `${count} of ${total} request${total === 1 ? "" : "s"} succeeded`
+          ? `${count} of ${total} request${total === 1 ? "" : "s"} succeeded`
           : `${count} of ${total} request${total === 1 ? "" : "s"} returned a response`;
     for (const [index, input] of preparedInputs.entries()) {
       try {
@@ -1503,8 +1457,6 @@ export class DynamoDBDriver implements IDBDriver {
           );
         }
         if (index === 0 || (!isMutation && aborted)) {
-          // DynamoDB applies each request whole or rejects it, and nothing
-          // before it wrote.
           if (!aborted && isServerReportedQueryError(error)) {
             markQueryNoEffect(
               error,
@@ -1518,9 +1470,7 @@ export class DynamoDBDriver implements IDBDriver {
         const request = `request ${index + 1} of ${total}`;
         serverReportedError = !aborted && isServerReportedQueryError(error);
         failedRequest = index + 1;
-        // A write whose outcome is unknown may have changed an item.
         if (isMutation && !serverReportedError) affectedRowsUnknown = true;
-        // A read script keeps the results of the requests before it.
         const remaining = index + 1 < total;
         partialError = !isMutation
           ? `DynamoDB ${operation} ${request} failed after ${completedText(index)}${remaining ? "; the remaining requests were not sent" : ""}. ${message}`
@@ -1544,9 +1494,6 @@ export class DynamoDBDriver implements IDBDriver {
         );
         batchReports.push({
           statement: index + 1,
-          // Same evidence as the script's status below: a processed request
-          // does not say whether it changed an item (a DeleteRequest may
-          // find none, a PutRequest an identical item).
           status:
             pending.length === 0
               ? "processed"
@@ -1566,8 +1513,6 @@ export class DynamoDBDriver implements IDBDriver {
           ...(!isMutation && total > 1 ? { request: index + 1 } : {}),
         });
       }
-      // MCP's total is of confirmed item changes. Batch and transaction
-      // requests keep their separate processed-write count.
       const count = countItemChanges
         ? result.writeEffect === "changed"
           ? 1
@@ -1583,7 +1528,6 @@ export class DynamoDBDriver implements IDBDriver {
         completedCountUnknown = true;
       }
       if (isMutation) {
-        // A successful request is not proof of a change; see writeEffect.
         if (result.writeEffect === "changed") {
           appliedRequests++;
           requestReports.push({ statement: index + 1, status: "applied" });
@@ -1618,8 +1562,6 @@ export class DynamoDBDriver implements IDBDriver {
       batchReports.length > 0 &&
       (partialError !== undefined || unprocessed.length > 0)
         ? {
-            // A request that failed without a server rejection (first
-            // attempt) may have been applied; a rejected one was not.
             status:
               failedRequest !== undefined && !serverReportedError
                 ? "unknown"
@@ -1682,12 +1624,7 @@ export class DynamoDBDriver implements IDBDriver {
                 ],
               }
             : failedRequest !== undefined && serverReportedError
-              ? // DynamoDB applies each request whole and reported that the one
-                // that failed was not applied. Those before it succeeded, which
-                // for a write says it changed an item only when the response
-                // shows it (a DeleteItem of an absent key, or an UpdateItem
-                // that sets the values an item has, changes nothing).
-                isMutation
+              ? isMutation
                 ? effectUnknown
                   ? {
                       status: "unknown",
@@ -1732,9 +1669,6 @@ export class DynamoDBDriver implements IDBDriver {
       rowCount: rawRows.length,
       rowCountKind: "returned",
       ...(affectedRowsUnknown ? { affectedRowsUnknown: true } : {}),
-      // The completed requests' count stays exact when only the failing
-      // request's outcome is unknown: the Query Editor shows it as the count
-      // "in completed requests"; MCP leaves the total out (affectedRowsUnknown).
       ...(sawMutation &&
       (!affectedRowsUnknown ||
         (partialError !== undefined && !completedCountUnknown))
@@ -1895,7 +1829,6 @@ export class DynamoDBDriver implements IDBDriver {
           if (error instanceof Error && error.name === "AbortError")
             throw error;
           return {
-            // A cached cursor is a position, not proof that earlier rows still exist.
             totalCount: formattedRows.length,
             totalCountIsLowerBound: true,
           };
@@ -2595,7 +2528,6 @@ export class DynamoDBDriver implements IDBDriver {
 
   private buildAwsCliCommand(
     baseCommand: string,
-    // A one-element entry is a bare boolean flag.
     args: Array<readonly [string, string | undefined] | readonly [string]>,
   ): string {
     const definedArgs = args.filter(
@@ -3665,8 +3597,6 @@ export class DynamoDBDriver implements IDBDriver {
     plan: DynamoReadPlan,
     maxRows: number,
     context: DynamoReadContext = {},
-    // Call it truncated only once a matching item past maxRows turns up: a
-    // read can end with an empty page after exactly maxRows.
     confirmTruncation = false,
     sort: DriverSortConfig | null = null,
   ): Promise<MaterializedReadResult> {
@@ -4228,11 +4158,6 @@ export class DynamoDBDriver implements IDBDriver {
     }
   }
 
-  /**
-   * The action and the requests query() sends for this text, parsed and
-   * checked as query() does. Throws what query() throws for a text it
-   * refuses before sending.
-   */
   static describeQueryRequests(
     queryText: string,
     options: { writeIntent?: boolean } = {},
@@ -4240,7 +4165,6 @@ export class DynamoDBDriver implements IDBDriver {
     operation: DynamoDbNativeOperationName;
     inputs: Record<string, unknown>[];
   } {
-    // Parsing uses no connection state.
     const parser = Object.create(DynamoDBDriver.prototype) as DynamoDBDriver;
     const inputs = parseDynamoDbNativeQueryInputs(queryText);
     const operation = parser.resolveNativeOperation(
@@ -4289,8 +4213,6 @@ export class DynamoDBDriver implements IDBDriver {
     let inferredOperation = inferredOperations.values().next().value as
       | DynamoDbNativeOperationName
       | undefined;
-    // TableName and Key alone fit both GetItem and DeleteItem. Text sent to
-    // be written (execute_write) means DeleteItem; anywhere else GetItem.
     if (
       writeIntent &&
       inferredOperation === "GetItem" &&
@@ -4519,8 +4441,6 @@ export class DynamoDBDriver implements IDBDriver {
       lastEvaluatedKey !== undefined &&
       Object.keys(lastEvaluatedKey).length > 0;
     return {
-      // Count is a result only for a COUNT request; elsewhere it counts the
-      // items of this page, so each request says which one it was.
       ...(input?.Select === "COUNT" ? { Select: "COUNT" } : {}),
       ...(output.Count !== undefined ? { Count: output.Count } : {}),
       ...(output.ScannedCount !== undefined
@@ -4624,8 +4544,6 @@ export class DynamoDBDriver implements IDBDriver {
             ? [this.unmarshallItem(attributes)]
             : [];
         const askedOldItem = input?.ReturnValues === "ALL_OLD";
-        // The count is of requests applied (an UpdateItem counts 1 even when
-        // it changed nothing); writeEffect says what the reply shows.
         const affectedRows =
           operation !== "DeleteItem" || returnedRows.length > 0
             ? 1
@@ -4641,14 +4559,11 @@ export class DynamoDBDriver implements IDBDriver {
                 ? "unchanged"
                 : "unknown";
         } else if (askedOldItem && returnedRows.length === 0) {
-          // No old item: a PutItem created one, and so did an UpdateItem
-          // that sets or adds a value.
           writeEffect =
             operation === "PutItem" || dynamoUpdateCreatesItem(input ?? {})
               ? "changed"
               : "unknown";
         } else if (askedOldItem && operation === "PutItem") {
-          // The old item against the one that replaced it.
           const before = canonicalDynamoItem(attributes);
           const after = canonicalDynamoItem(input?.Item);
           writeEffect =
@@ -4658,7 +4573,6 @@ export class DynamoDBDriver implements IDBDriver {
                 ? "unchanged"
                 : "changed";
         }
-        // An UpdateItem's old or new values alone do not show what changed.
         return {
           rows: returnedRows,
           ...(affectedRows !== undefined ? { affectedRows } : {}),
@@ -4677,8 +4591,6 @@ export class DynamoDBDriver implements IDBDriver {
         return {
           rows: [],
           affectedRows: processedCount,
-          // A processed request does not say whether it changed an item (a
-          // DeleteRequest may find none, a PutRequest an identical one).
           writeEffect: processedCount > 0 ? "unknown" : "unchanged",
           batchWrites: {
             requested: requestedCount,
@@ -4701,7 +4613,6 @@ export class DynamoDBDriver implements IDBDriver {
         return {
           rows: [],
           affectedRows: writes,
-          // Its reply never says whether a write changed an item.
           writeEffect: writes > 0 ? "unknown" : "unchanged",
         };
       }
@@ -4789,9 +4700,6 @@ export class DynamoDBDriver implements IDBDriver {
     };
   }
 
-  // Each unprocessed request as its table, kind and key: a PutRequest names
-  // the item's key attributes only, which DynamoDB does not say, so its
-  // whole item is given there.
   private unprocessedWriteKeys(unprocessed: unknown): unknown[] {
     if (!isRecord(unprocessed)) return [];
     return Object.entries(unprocessed).flatMap(([table, requests]) =>
@@ -5072,7 +4980,6 @@ export class DynamoDBDriver implements IDBDriver {
           ),
         );
       }
-      // DynamoDB rejects BETWEEN with the bounds reversed, in its own words.
       if (filter.operator === "between") {
         assertFilterBetweenOrder({ name: filter.column, category: "decimal" }, [
           values[0].trim(),

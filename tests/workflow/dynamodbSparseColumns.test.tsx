@@ -279,8 +279,6 @@ it("dynamodb shows attributes outside the schema sample on the page that contain
       });
     }
 
-    // A non-key sort materializes the whole matching partition, but should
-    // still only discover attributes from the visible page.
     await session.user.click(screen.getByText("label"));
     await screen.findByText("sparse-0000");
     expect(header("profile.name")).toBeUndefined();

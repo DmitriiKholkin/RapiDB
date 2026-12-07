@@ -1,4 +1,3 @@
-/** Oracle's Gregorian, era-qualified key; not the text shown in the grid. */
 export interface OracleTemporalPrimaryKeyValue {
   $rapidbOracleTemporalKey: string;
 }
@@ -9,7 +8,6 @@ export type OracleTemporalRowIdentity = Record<
 >;
 
 export function isOracleSignedTemporalText(value: unknown): value is string {
-  // SYYYY emits a leading space for AD and a minus for BC; there is no year 0.
   return (
     typeof value === "string" &&
     (value.length === 20 || value.length === 30) &&

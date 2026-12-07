@@ -21,10 +21,6 @@ export function isSqlDeleteBackend(type: ConnectionType | undefined): boolean {
   );
 }
 
-/** Build the same server-side expression for the page read and the DELETE.
- * Never reconstruct evidence from the formatted grid, a second read, or a
- * subset of columns. Non-version snapshots include the key and NULLs.
- */
 export function buildSqlDeleteSnapshot(
   backend: ConnectionType | undefined,
   driver: Pick<IDBDriver, "quoteIdentifier" | "buildTablePrimaryKeyExpr">,
@@ -35,8 +31,6 @@ export function buildSqlDeleteSnapshot(
     .update(JSON.stringify([backend, columns]))
     .digest("hex");
   if (backend === "pg") {
-    // xmin alone is not unique, e.g. a replacement written in the same
-    // transaction. tableoid scopes ctid for partitions and inheritance.
     return {
       shape,
       expressions: [
@@ -50,8 +44,6 @@ export function buildSqlDeleteSnapshot(
       ["rowversion", "timestamp"].includes(typeName(column)),
     );
     if (version && !version.nullable) {
-      // Legacy WRITETEXT/UPDATETEXT do not advance rowversion. Guard the
-      // contents of those columns as well, rather than trusting the version.
       const legacyLobs = columns.filter((column) =>
         ["text", "ntext", "image"].includes(typeName(column)),
       );
@@ -91,8 +83,6 @@ export function buildSqlDeleteSnapshot(
   }
   return {
     shape,
-    // Oracle and older SQL Server can treat NULL as empty when concatenating
-    // strings. Never turn a missing column digest into a valid row digest.
     expressions:
       backend === "oracle" || backend === "mssql"
         ? leaves
@@ -146,8 +136,6 @@ function mysqlLeaf(
   } else if (column.category === "spatial") {
     bytes = `CONCAT(ST_SRID(${name}), ':', ST_AsWKB(${name}))`;
   } else if (["float", "double", "double precision", "real"].includes(type)) {
-    // Widen FLOAT before server-side rendering, without the display precision
-    // of a FLOAT field or a JS float round trip.
     bytes = `CAST((${name} * 1e0) AS BINARY)`;
   } else if (["enum", "set"].includes(type)) {
     bytes = `CAST((${name} + 0) AS BINARY)`;
@@ -160,11 +148,8 @@ function mysqlLeaf(
     ) ||
     ["date", "datetime", "time"].includes(type)
   ) {
-    // CHAR padding is fixed by the declared type; BINARY preserves case,
-    // accents, spaces, and trailing zero bytes for variable-width values.
     bytes = `CAST(${name} AS BINARY)`;
   } else {
-    // In particular, MySQL's textual JSON can erase native JSON scalar types.
     return nullOnly(name);
   }
   return `CASE WHEN ${name} IS NULL THEN ${NULL_DIGEST} ELSE SHA2(${bytes}, 256) END`;
@@ -215,8 +200,6 @@ function oracleLeaf(name: string, type: string): string | undefined {
   const onNull = `CASE WHEN ${name} IS NULL THEN ${NULL_DIGEST}`;
   let value: string;
   if (isOracleLob(type)) {
-    // STANDARD_HASH cannot hash a LOB and DBMS_CRYPTO may require grants.
-    // Only use SQL SUBSTR where the whole value fits even with multibyte LOBs.
     const length = `DBMS_LOB.GETLENGTH(${name})`;
     const limit = type === "blob" ? 2000 : 500;
     return `${onNull} WHEN ${length} = 0 THEN '${"1".repeat(64)}' WHEN ${length} <= ${limit} THEN ${oracleHash(`DBMS_LOB.SUBSTR(${name}, ${limit}, 1)`)} END`;
@@ -228,8 +211,6 @@ function oracleLeaf(name: string, type: string): string | undefined {
       type,
     )
   ) {
-    // DUMP preserves native bytes: no loss of BC era, fractional precision,
-    // timezone attributes, or exact numerics via node-oracledb conversion.
     value = `DUMP(${name}, 16)`;
   } else {
     return type === "long" || type === "long raw" ? undefined : nullOnly(name);

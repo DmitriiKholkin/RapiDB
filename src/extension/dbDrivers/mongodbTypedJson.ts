@@ -21,8 +21,6 @@ import {
   mongoWireIsDbPointer,
 } from "./mongodbExportBson";
 
-// Keys by which an Extended JSON reader takes a document for a typed value,
-// and the $literal this representation wraps such a document in.
 export const MONGO_TYPED_VALUE_KEYS: ReadonlySet<string> = new Set([
   "$oid",
   "$binary",
@@ -45,7 +43,6 @@ export const MONGO_TYPED_VALUE_KEYS: ReadonlySet<string> = new Set([
   "$literal",
 ]);
 
-// MongoDB stores text as UTF-8: a lone surrogate becomes U+FFFD.
 const LONE_SURROGATE_RE =
   /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 
@@ -75,45 +72,18 @@ function setOwn(record: Record<string, unknown>, key: string, value: unknown) {
   });
 }
 
-/**
- * Called for every value before it is converted: a result other than
- * undefined is used as it is, in place of the value.
- */
 export type MongoTypedJsonReplacer = (value: unknown) => unknown;
 
-/**
- * Called for every document once its fields are converted (`source` is the
- * value it was converted from): what it returns stands for the document.
- */
 export type MongoTypedJsonDocumentMarker = (
   document: Record<string, unknown>,
   source: object,
 ) => unknown;
 
-// A document with a key an Extended JSON wrapper uses, in {"$literal": …}.
 const literalTypedLike: MongoTypedJsonDocumentMarker = (document) =>
   Object.keys(document).some((key) => MONGO_TYPED_VALUE_KEYS.has(key))
     ? { $literal: document }
     : document;
 
-/**
- * A BSON value as JSON that keeps its type, so that two different stored
- * values never read the same. It is Extended JSON v2: relaxed where a JSON
- * value can stand for one BSON type only, canonical where it could stand for
- * two; read with an Extended JSON parser in canonical mode, it gives the
- * stored types back.
- * - Strings, booleans and null are themselves. A JSON number is an Int32
- *   when whole, a Double otherwise.
- * - A whole Double, -0, NaN and ±Infinity are {"$numberDouble": "4.0"}; every
- *   Int64 is {"$numberLong"} and every Decimal128 {"$numberDecimal"}.
- * - Dates, ObjectIds, binary, regexes, timestamps, code, symbols, MinKey,
- *   MaxKey and DBRefs (with their extra fields) are their Extended JSON
- *   wrappers; values in them, a code scope included, are converted the same
- *   way.
- * - A document with a key such a wrapper uses ($numberLong, $date, $ref…)
- *   is put in {"$literal": …}, so that it never reads as a typed value
- *   (`markDocument` replaces this rule).
- */
 export function toMongoTypedJson(
   value: unknown,
   replace?: MongoTypedJsonReplacer,
@@ -126,7 +96,6 @@ export function toMongoTypedJson(
     if (entry === null || typeof entry === "boolean") return entry;
     if (typeof entry === "string") return storedText(entry);
     if (typeof entry === "number") {
-      // A JS number is written as an Int32 when it fits one, else a Double.
       return isInt32(entry) ||
         (Number.isFinite(entry) && !Number.isInteger(entry))
         ? entry
@@ -190,9 +159,6 @@ export function toMongoTypedJson(
       }
       const layout = mongoWireDbRefLayout(entry);
       if (layout) {
-        // The document as stored. Only $ref, $id, then $db (if any) first
-        // is a DBRef to an Extended JSON reader; any other order is a
-        // document, put in $literal like any document with a $ref key.
         const values: Record<string, unknown> = {
           ...entry.fields,
           $ref: layout.ref,

@@ -2,18 +2,6 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { request } from "node:http";
 import { MCP_LOOPBACK_ADDRESS } from "./mcpEndpoint";
 
-/**
- * Lets a window whose fixed MCP port is taken learn whether another RapiDB
- * window of this editor holds it, without sending the token anywhere.
- *
- * The asking window sends a random nonce. A RapiDB server answers with an
- * HMAC of the nonce under the token that every window of this editor shares
- * through Secret Storage. Whatever else holds the port cannot compute it,
- * and learns nothing it could use: neither the token nor a bearer header
- * ever goes out. The proof is bound to the port that answers, so a process
- * holding the port cannot pass the question on to a RapiDB server listening
- * on another port and return that server's answer.
- */
 export const MCP_IDENTIFY_PATH = "/rapidb/identify";
 
 const PURPOSE = "rapidb-mcp-identify-v1";
@@ -27,10 +15,6 @@ function proof(port: number, token: string, nonce: string): Buffer {
     .digest();
 }
 
-/**
- * The server's answer to a parsed question: 400 when it is not one, 503
- * without a token to prove with, else the proof.
- */
 export function answerMcpIdentityQuestion(
   question: unknown,
   port: number,
@@ -49,11 +33,6 @@ export function answerMcpIdentityQuestion(
   };
 }
 
-/**
- * Whether the server listening on 127.0.0.1 at `port` is a RapiDB MCP server
- * that holds `token`. Anything else, including no answer within
- * `timeoutMs`, counts as no.
- */
 export function isRapiDbMcpServerOn(
   port: number,
   token: string,

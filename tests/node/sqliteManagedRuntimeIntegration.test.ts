@@ -45,10 +45,6 @@ afterEach(async () => {
   restoreSQLiteArtifacts();
 });
 
-// Re-pack the lockfile-verified local better-sqlite3 13.x package as an npm
-// tarball. Only the tarball digest is re-pinned; every JavaScript file and the
-// host prebuild keep their reviewed SHA-256 pins, so this exercises the real
-// verification and loading path without network access.
 async function localRegistryTarball(): Promise<Buffer> {
   const paths = [
     ...Object.keys(SQLITE_ARTIFACTS.files),
@@ -83,8 +79,6 @@ async function fixture(
     return { data: tarball };
   });
   if (options.fallback === false) {
-    // Run the real bundled worker but model a VSIX, which contains no
-    // better-sqlite3 at all, even though this checkout has one installed.
     const worker = process.env.RAPIDB_SQLITE_WORKER_PATH;
     const wrapper = join(directory, "no-development-runtime.cjs");
     if (!worker) throw new Error("The SQLite worker bundle was not built");
@@ -152,8 +146,6 @@ it.skipIf(!supported)(
     expect(await readFile(f.installedBinaryPath)).toEqual(
       await readFile(join(localPackage, `prebuilds/${hostTarget}.node`)),
     );
-    // The managed JavaScript and the exact managed binary were loaded, not the
-    // development copy in node_modules.
     const managed = realpathSync(f.installedPackagePath);
     expect(require.cache[join(managed, "lib", "index.js")]).toBeDefined();
     expect(require.cache[sqliteNativeBindingPath(managed)]).toBeDefined();

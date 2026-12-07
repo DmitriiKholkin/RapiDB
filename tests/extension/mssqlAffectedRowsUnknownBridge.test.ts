@@ -67,7 +67,6 @@ describe("MSSQL affected-row uncertainty through the query panel", () => {
       type: "executeQuery",
       payload: { queryText, connectionId: "mssql-nested" },
     });
-    // Real webview transport drops undefined properties via JSON serialization.
     const messages = JSON.parse(JSON.stringify(view.postMessage.mock.calls));
     expect(messages).toContainEqual([
       expect.objectContaining({

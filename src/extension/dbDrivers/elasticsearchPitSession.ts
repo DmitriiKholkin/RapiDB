@@ -85,7 +85,6 @@ export class ElasticsearchPitSession {
     if (this.signal.aborted) throw cancellation(this.signal);
   }
 
-  /** Serialize use of the latest PIT ID, but give each page its own deadline. */
   async runPage<T>(
     deadline: number,
     signal: AbortSignal | undefined,
@@ -207,8 +206,6 @@ export class ElasticsearchPitSession {
       this.check();
       return result;
     } finally {
-      // Leave a still-pending request for close() to drain after cancellation;
-      // do not retain completed search responses between browsing pages.
       if (!this.signal.aborted) this.pending = undefined;
     }
   }

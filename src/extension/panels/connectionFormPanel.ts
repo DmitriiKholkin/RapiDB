@@ -370,8 +370,6 @@ function formCredentialTarget(
   }
   if (config.type === "mongodb") {
     const mode = resolveMongoConnectionMode(config);
-    // Compare the form's canonical URI/field representations, not legacy
-    // alias placement. The database override is not an auth DB in URI mode.
     const uri =
       mode === "uri"
         ? fromSettings
@@ -420,7 +418,6 @@ function formCredentialTarget(
       ...config,
       endpoint: config.endpoint ?? config.awsEndpoint,
       awsEndpoint: undefined,
-      // Legacy static profiles could also carry an inactive profile name.
       awsProfile:
         config.awsCredentialMode === "static" ? undefined : config.awsProfile,
     });
@@ -509,9 +506,7 @@ export class ConnectionFormPanel {
             ? await readConnectionSecret(context.secrets, existing.id)
             : undefined;
         ({ state, storedSecrets } = inspectConnectionEditState(existing, raw));
-      } catch {
-        // Save must reopen the form if the original credentials could not be read.
-      }
+      } catch {}
 
       precondition = {
         kind: "edit",
@@ -982,8 +977,6 @@ export class ConnectionFormPanel {
       resolved.type === "dynamodb" &&
       resolved.awsCredentialMode === undefined
     ) {
-      // Older form messages can still make an explicit switch via the former
-      // removal control or by entering a different profile name.
       resolved.awsCredentialMode =
         (ignoreStaticAwsCredentials && hasChangedAwsProfile
           ? "profile"

@@ -29,7 +29,6 @@ export interface UseCellSelectionOptions {
     y: number,
   ) => { row: number; col: number } | null;
   onCopy?: (text: string) => void;
-  /** When set, copying DEFAULT/missing (undefined) cells is refused. */
   onAbsentCopy?: () => void;
   onPaste?: () => void;
   isColumnCollapsed?: (colIndex: number) => boolean;

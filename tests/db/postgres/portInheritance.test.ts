@@ -16,9 +16,6 @@ vi.mock(
     (await import("../../support/mockVscode")).createMockVscodeModule().module,
 );
 
-// Opt-in fixture: PostgreSQL listening on 55432 with a TLS cert for db.internal,
-// available at db.internal from the test bastion and published on loopback.
-// Published ports and the isolated server's CA must be supplied explicitly.
 const remotePort = 55432;
 const directPort = Number(process.env.RAPIDB_PG_PORT_FIXTURE);
 const sshPort = Number(process.env.RAPIDB_PG_PORT_FIXTURE_SSH);

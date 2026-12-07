@@ -41,7 +41,6 @@ const columns = [
   column("tags", "array", "list"),
 ];
 
-// Reads answer from `pages`, one per Scan; DescribeTable names pk as the key.
 function harness(pages: Array<Record<string, unknown>[]>, countError?: Error) {
   const driver = new DynamoDBDriver({
     id: "ddb",

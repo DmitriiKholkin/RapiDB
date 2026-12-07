@@ -156,7 +156,6 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
         .slice(0, 2),
     );
     expect(result.totalCount).toBe(count);
-    // Every page reads its own point in time: the order is not confirmed.
     expect(result.uniqueOrder).toBe(false);
     expect(snapshots.size).toBe(0);
   });
@@ -178,7 +177,6 @@ describe("Elasticsearch filtered/sorted full-index PIT materialization", () => {
       })
       .catch((caught: unknown) => caught);
     expect(String(error)).toContain("10000-row safety limit");
-    // A filtered export reads the same way: the text does not offer one.
     expect(String(error)).toContain(
       "Read or export without filters and sorting, or filter with eq or in on _id",
     );

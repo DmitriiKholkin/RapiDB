@@ -130,7 +130,6 @@ describe("SQLite artifact manifest coverage", () => {
     const oldest = VSCODE_NODE_VERSIONS.find(
       (entry) => entry.vscode === range[1],
     );
-    // A raised engines.vscode needs its Node.js version in vscodeNodeApi.ts.
     expect(oldest).toBeDefined();
     const nodeApi = nodeApiVersionOfNode(oldest?.node ?? "0.0.0");
     expect(SQLITE_ARTIFACTS.nodeApiVersion).toBeLessThanOrEqual(nodeApi);

@@ -67,7 +67,6 @@ it.skipIf(!uri)(
         filters: [],
         skipCount: false,
       });
-      // Only the JSON-safe table text and hints survive the webview boundary.
       const { rows, mongoValueTypes } = JSON.parse(
         JSON.stringify(page),
       ) as typeof page;
@@ -95,8 +94,6 @@ it.skipIf(!uri)(
 
       const updateCollection = ($id: unknown) =>
         JSON.stringify({ ...referenceDocument($id), $ref: "updated" });
-      // The old baseline coerced this stored string's ID to ObjectId, so a
-      // legitimate update to the reference could never match the row.
       expect.soft(await apply(1, updateCollection("different"))).toMatchObject({
         success: true,
         rowOutcomes: [{ status: "applied" }],
@@ -108,7 +105,6 @@ it.skipIf(!uri)(
           JSON.stringify(referenceDocument({ $string: hex })),
         ]);
 
-      // Change a regular ObjectId reference to the identically spelled string.
       expect(
         await apply(0, JSON.stringify(referenceDocument({ $string: hex }))),
       ).toMatchObject({ success: true, rowOutcomes: [{ status: "applied" }] });
@@ -116,7 +112,6 @@ it.skipIf(!uri)(
       expect(await storedId("string")).toBe("different");
       expect((await table.findOne({ _id: "oid" }))?.ref).toEqual(makeRef(hex));
 
-      // Reusing the pre-edit ObjectId baseline is now a real conflict.
       expect(
         await apply(0, JSON.stringify(referenceDocument({ $oid: hex }))),
       ).toMatchObject({

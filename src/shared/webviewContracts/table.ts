@@ -41,7 +41,6 @@ export interface ApplyResultPayload {
   warning?: string;
   failedRows?: number[];
   rowOutcomes?: ApplyRowOutcome[];
-  /** Update request indexes with a confirmed stale-row conflict, and no writes in this Apply. */
   conflictRows?: number[];
   insertApplied?: boolean;
   insertRowOutcomes?: ApplyRowOutcome[];

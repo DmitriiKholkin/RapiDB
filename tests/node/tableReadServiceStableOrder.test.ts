@@ -406,7 +406,6 @@ describe("driver row identity order expressions", () => {
 });
 
 describe("whether a page order is unique, and whether its count is exact", () => {
-  // As a driver answers when its COUNT query fails: the data query still runs.
   function withRows(
     fake: ReturnType<typeof fakeDriver>,
     rows: number,
@@ -483,7 +482,6 @@ describe("whether a page order is unique, and whether its count is exact", () =>
     const lower = await readPage(failed.driver, false);
     const exact = await readPage(counted.driver, false);
 
-    // One row past the page says that more follow.
     expect(lower.rows).toHaveLength(3);
     expect(lower).toMatchObject({
       totalCount: 7,
@@ -504,7 +502,6 @@ describe("whether a page order is unique, and whether its count is exact", () =>
   });
 
   it("is not unique with a nullable primary key, unless a row id follows it", async () => {
-    // SQLite keeps NULL in a nullable primary key of a rowid table.
     const nullableKey = () =>
       column("k", { isPrimaryKey: true, primaryKeyOrdinal: 1 });
     const withoutRowId = withRows(fakeDriver([nullableKey()]), 3);
@@ -527,7 +524,6 @@ describe("whether a page order is unique, and whether its count is exact", () =>
     expect(dataSql(withRowId.query)).toEqual([
       'SELECT * FROM "s"."t"  ORDER BY "k", rowid ASC LIMIT ? OFFSET ?',
     ]);
-    // A rowid alias (INTEGER PRIMARY KEY) is never NULL.
     const alias = withRows(
       fakeDriver([{ ...nullableKey(), sqliteRowidAlias: true }], {
         rowIdentity: ["rowid"],

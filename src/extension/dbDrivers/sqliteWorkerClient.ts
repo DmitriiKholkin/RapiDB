@@ -104,8 +104,6 @@ function watchConnectionDeadline(
   return () => clearTimeout(timer);
 }
 
-// A cancelled connection stops waiting, but a shared installation that the
-// user already authorized still completes for other waiters and windows.
 async function waitForRuntime<T>(
   start: () => Promise<T>,
   signal: AbortSignal,
@@ -163,7 +161,6 @@ export class SQLiteWorkerClient {
         opening.signal,
       );
       checkAttempt();
-      // Keep the existing cold-install authorization outside this budget.
       const deadline =
         timeoutMs > 0 ? sqliteConnectionNow() + timeoutMs : Infinity;
       await this.connectWorker(
@@ -197,9 +194,6 @@ export class SQLiteWorkerClient {
     targets: readonly string[],
     managedPackage: string | null,
   ): Promise<unknown> {
-    // The managed target is an absolute, verified package directory. Only
-    // development and tests pass the bare package name, which is resolved
-    // here because the worker has no node_modules of its own.
     const runtimeTargets = targets.map((target) => {
       if (target === managedPackage || !sqliteDevelopmentRuntimeAllowed())
         return target;

@@ -69,9 +69,7 @@ export function useQueryRunRecovery(panelId: string) {
   const applyMarker = useCallback((next: RunMarker | null) => {
     try {
       writeMarker(next);
-    } catch {
-      // An uncleared durable marker is conservative on the next reload.
-    }
+    } catch {}
     pendingProbe.current = null;
     markerRef.current = next;
     setMarker(next);
@@ -98,7 +96,6 @@ export function useQueryRunRecovery(panelId: string) {
       if (markerRef.current) return false;
       const next: RunMarker = { run, phase: "pending", target };
       try {
-        // Persist before executeQuery is posted. Never send if this fails.
         if (!parseQueryRunIdentity(run))
           throw new Error("Invalid query identity");
         writeMarker(next);
@@ -132,16 +129,13 @@ export function useQueryRunRecovery(panelId: string) {
         markUnknown();
         return;
       }
-      // A probe can be repeated; only its first matching reply is consumed.
       pendingProbe.current ??= crypto.randomUUID();
       try {
         postMessage("getQueryRunStatus", {
           run: pendingRun,
           requestId: pendingProbe.current,
         });
-      } catch {
-        // Missing transport/ACK is covered by the same deadline.
-      }
+      } catch {}
     };
     const unsubscribe = onMessage<unknown>("queryRunStatus", (input) => {
       const current = markerRef.current;

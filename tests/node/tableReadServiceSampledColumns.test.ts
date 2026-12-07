@@ -25,7 +25,6 @@ function column(
   };
 }
 
-// Redis-like: the value column's operators come from the sampled values.
 const fixed = [
   column("key"),
   column("ttl", { category: "integer", filterOperators: ["eq", "gt"] }),

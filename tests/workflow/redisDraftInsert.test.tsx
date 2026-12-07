@@ -112,7 +112,6 @@ class InsertRespServer {
       case "LLEN":
         return `:${Array.isArray(row?.value) ? row.value.length : 0}\r\n`;
       case "EVAL_RO":
-        // The fixture supports the bounded listpack fallback, not Lua reads.
         return "-NOPERM this user has no permissions to run the 'eval_ro' command\r\n";
       case "OBJECT":
         return Array.isArray(this.rows.get(args[2])?.value)

@@ -99,7 +99,6 @@ it.each([
   expect(firstGroup?.sql.match(/:\d+/g)).toEqual(
     entries.map((_, index) => `:${index + 3}`),
   );
-  // A standalone numeric argument can use equality internally.
   const expression = firstGroup?.sql.split(" IN (")[0];
   expect(
     driver.buildFilterCondition(meta, "in", `${limit},${last}`, 3),

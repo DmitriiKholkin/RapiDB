@@ -1,6 +1,3 @@
-// Builds a minimal 64-bit little-endian ELF shared object with a dynamic
-// section (DT_NEEDED entries) and a .gnu.version_r section, enough for
-// scripts/sqlite-elf-requirements.mjs.
 export const ELF_MACHINE = { x64: 62, arm64: 183 } as const;
 
 export function buildElfSharedObject({

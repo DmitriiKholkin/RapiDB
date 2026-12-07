@@ -12,7 +12,6 @@ import { MySQLDriver } from "../../../src/extension/dbDrivers/mysql";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// Runs in test:db:mysql against its seeded server; set to 0 to leave out.
 describe.runIf(process.env.RAPIDB_LIVE_MYSQL_CONTAINS !== "0")(
   "H1 live MySQL literal Contains across SESSION sql_mode",
   () => {

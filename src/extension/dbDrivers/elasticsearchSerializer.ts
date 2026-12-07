@@ -26,12 +26,6 @@ export function stringifyElasticsearchJson(
   return hasNegativeZero ? json.replaceAll(`"${marker}"`, "-0.0") : json;
 }
 
-/**
- * A request body. Its numbers must round-trip, except the integers of a
- * search's top-level search_after: sort values Elasticsearch returned beyond
- * 2^53 (a long, or a date_nanos it reads only as a number), sent back as the
- * same JSON number.
- */
 export function parseElasticsearchRequestBody(
   text: string,
   search: boolean,
@@ -102,7 +96,6 @@ export class ElasticsearchSerializer extends Serializer {
 
   override deserialize<T = unknown>(json: string): T {
     const parsed = super.deserialize<T>(json);
-    // A document GET (or the not-found reply to one) has a boolean found.
     const documentGet =
       parsed !== null &&
       typeof parsed === "object" &&
@@ -111,8 +104,6 @@ export class ElasticsearchSerializer extends Serializer {
     const tokens =
       /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\]:,]|[^"{}[\]:,\d-]+/y;
     const frames: Frame[] = [];
-    // Unsafe numbers of document data keep their text: marked as strings
-    // here, then made raw JSON again, which JSON.stringify writes verbatim.
     const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
     const rawMarker = `rapidb-raw-number-${randomUUID()}:`;
     let rawTokens = false;
@@ -190,9 +181,6 @@ export class ElasticsearchSerializer extends Serializer {
   }
 }
 
-// strict: refused; source: the exact number (document data); lenient: the
-// exact text as a string; exact: the exact number where the runtime has
-// JSON.rawJSON, else its text as a string.
 type NumericMode = "strict" | "source" | "lenient" | "exact";
 
 type Frame = {
@@ -215,7 +203,6 @@ function childNumericMode(
     frames[depth - 1]?.object === false &&
     frames[depth - 1]?.slot === "hits" &&
     frames[depth - 2]?.slot === "hits";
-  // Document data: the stored source, and fields of a hit or document GET.
   if (
     parent.mode === "source" ||
     key === "_source" ||
@@ -223,11 +210,7 @@ function childNumericMode(
   )
     return "source";
   if (key === "aggregations" && depth === 0) return "lenient";
-  // The values search_after takes back: a date_nanos sort value is a number
-  // beyond 2^53, which Elasticsearch reads as a date when sent as a string.
-  // Aggregations (top_hits included) keep the exact text as strings.
   if (inHit && key === "sort" && parent.mode !== "lenient") return "exact";
-  // The concurrency tokens of a hit or a document GET.
   const token =
     key === "_version" || key === "_seq_no" || key === "_primary_term";
   if ((inHit || (documentGet && depth === 0)) && token) return "lenient";

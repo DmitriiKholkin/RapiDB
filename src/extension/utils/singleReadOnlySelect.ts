@@ -52,8 +52,6 @@ const CAST_TYPES: Record<Dialect, ReadonlySet<string>> = {
   ),
 };
 
-// Clause boundaries cannot be consumed as implicit aliases or expressions.
-// Quoted identifiers are kept separate by the lexer.
 const RESERVED = new Set(
   `all alter and any apply as asc backup begin between break browse bulk by call case
    checkpoint close commit connect continue create cross dbcc deallocate declare delete
@@ -69,8 +67,6 @@ const RESERVED = new Set(
    window with within writetext`.split(/\s+/),
 );
 
-// Additional reserved T-SQL words, per Microsoft's reserved keyword list.
-// In particular SETUSER must never be swallowed as a trailing implicit alias.
 const MSSQL_RESERVED = new Set(
   `add authorization cascade check clustered coalesce collate column compute constraint
    contains containstable convert current current_date current_time current_timestamp current_user
@@ -120,7 +116,6 @@ const NUMBER: Record<Dialect, RegExp> = {
 const PAIRED_OPERATORS = new Set(["<>", "!=", "<=", ">=", "||"]);
 const ASCII_TOKEN = /^[\x20-\x7e]+$/;
 
-/** Scan once and keep the original text/offsets; only combine adjacent tokens. */
 function selectTokens(sql: string, dialect: Dialect): SqlCapToken[] {
   const tokens = scanSqlForCap(sql, dialect);
   const result: SqlCapToken[] = [];
@@ -135,8 +130,6 @@ function selectTokens(sql: string, dialect: Dialect): SqlCapToken[] {
       const end = numericLiteral.lastIndex;
       while (tokens[index].end < end) index++;
       if (tokens[index].end !== end) throw new Error();
-      // Oracle's D/F suffix belongs to the literal, not to its output name.
-      // Don't infer an alias from any unrecognized adjoining word either.
       const following = tokens[index + 1];
       if (
         dialect === "oracle" &&
@@ -164,8 +157,6 @@ function selectTokens(sql: string, dialect: Dialect): SqlCapToken[] {
   return result;
 }
 
-// This is a positive grammar for common SELECTs, not an interpreter for either
-// dialect. In particular it never treats a prefix of a batch as a whole query.
 class SelectParser {
   private index = 0;
   private oracleBlock?: OracleReadBlock;
@@ -199,8 +190,6 @@ class SelectParser {
 
   private word(offset = 0): string | undefined {
     const token = this.tokens[this.index + offset];
-    // SQL keywords and trusted routine names must actually be ASCII in
-    // the text sent to the database, not just after JS Unicode folding.
     return token &&
       (token.kind === "word" || token.kind === "symbol") &&
       ASCII_TOKEN.test(token.text)
@@ -245,8 +234,6 @@ class SelectParser {
       if (name === "" || name.includes('"')) throw new Error();
       return name;
     }
-    // Only fold ASCII here. Other letters that can change case need quoting;
-    // their name resolution depends on the database character set.
     if (
       [...token.text].some(
         (c) => c > "\u007f" && c.toLowerCase() !== c.toUpperCase(),
@@ -576,8 +563,6 @@ class SelectParser {
             wildcard = true;
             break;
           }
-          // NEXTVAL is not an ordinary Oracle field lookup. Treat quoted
-          // spellings conservatively too.
           if (
             this.dialect === "oracle" &&
             /^"?nextval"?$/i.test(this.tokens[this.index]?.text ?? "")
@@ -666,7 +651,6 @@ export function singleReadOnlySelect(
     }
   | { reason: string } {
   const reason = `[RapiDB] Read-only ${dialect === "mssql" ? "SQL Server" : "Oracle"} connections allow only one supported SELECT (including CTEs, joins and common built-in functions).`;
-  // Refuse unusual control characters and ambiguous line-comment boundaries.
   if (Array.from(sql).some((char) => char < " " && !"\t\n\r".includes(char)))
     return { reason };
   if (/\r(?!\n)/.test(sql)) return { reason };
@@ -675,8 +659,6 @@ export function singleReadOnlySelect(
       selectTokens(sql, dialect),
       dialect,
     ).parse();
-    // Do not pass client batch separators or a trailing SQL*Plus semicolon to
-    // the driver, and do not split/reinterpret the validated statement later.
     return {
       sql: sql.slice(start, end),
       ...(oracle ? { oracle: { range: { start, end }, query: oracle } } : {}),

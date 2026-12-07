@@ -652,7 +652,6 @@ describe("signed Elasticsearch endpoint", () => {
       payload: { ...payload, requestId: "r1" },
     });
     expect(testConnection.mock.calls[0]?.[0].endpoint).toBe(endpoint);
-    // The form hides the keep-endpoint-credentials toggle in Cloud mode.
     const cloudId = "deployment:ZXhhbXBsZS50ZXN0JGVz";
     await edit.panel.webview.dispatchMessage({
       type: "testConnection",

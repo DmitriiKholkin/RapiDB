@@ -2,8 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// Which statement of a script failed, where it streamed rows before its
-// error: the driver counts the statements PostgreSQL completed.
 describe("PostgreSQL failed statement position (live)", () => {
   let driver: PostgresDriver;
 
@@ -44,7 +42,6 @@ describe("PostgreSQL failed statement position (live)", () => {
   });
 
   it("names no statement where RapiDB cannot count the script's statements", async () => {
-    // A SQL-standard function body holds semicolons of its own.
     const result = await run(
       "SELECT 1 AS one; CREATE FUNCTION pg_temp.rapidb_atomic_zz() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 1/(n-3) AS v FROM generate_series(1,5) n",
     );

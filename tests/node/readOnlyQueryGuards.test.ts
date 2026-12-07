@@ -330,8 +330,6 @@ describe("readonly query guards", () => {
     });
   });
 
-  // GET /<index>/_doc/<id>?realtime=false&refresh=true refreshes the shards
-  // (checked live on 8.13): searches then see writes they did not before.
   it.each([
     "GET /users/_doc/1?refresh=true",
     "GET /users/_doc/1?refresh",

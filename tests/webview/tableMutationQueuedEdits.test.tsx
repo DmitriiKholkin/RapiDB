@@ -154,7 +154,6 @@ describe("queued table edits", () => {
         outcomeUnknown: unknown,
       });
       if (unknown) {
-        // A verification read does not make the unknown insert draft editable.
         result.current.handleRowsCommitted(
           [{ id: 1, value: "A" }],
           ["id"],

@@ -31,8 +31,6 @@ const FILTER_OPERATORS = [
   "is_not_null",
 ] as const satisfies readonly FilterOperator[];
 
-// Every tool but execute_write only reads from databases the user already
-// saved in RapiDB.
 const READ_ONLY_TOOL = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -52,8 +50,6 @@ const SERVER_INSTRUCTIONS = `Access to database connections the user enabled for
 const KIB = (bytes: number) => formatBytes(bytes);
 const CELL = MCP_LIMITS.cellChars;
 
-// read_table: what holds for every engine, then one line per engine with
-// only what differs there.
 const READ_TABLE_DESCRIPTION = `Read one page of rows from a table, view or collection, with optional columns, filters and sort; prefer it to run_query for paging a known table. Ask only for the columns you need, with a small pageSize first.
 Answer: "columns" (name and type), "rows" (arrays aligned with columns), offset, pageSize, rowCount, hasMore, nextOffset (when hasMore), truncated with truncationReasons and "notes". If includeTotalCount is true and a count is available, totalCount counts all rows matching the filters before pagination. For example, out of 48 rows, 12 match the filters and 2 are returned on this page: totalCount is 12 and rowCount is 2.
 Paging: pass nextOffset as offset with the same pageSize, filters and sort; after a page cut for size, never the next page number. Rows are read once each only while the data is unchanged and the order unique (SQL reads add primary-key tie-breakers; a note says when uniqueness is not confirmed). Without includeTotalCount a full page reports hasMore true, so the last page can too; with it the count decides hasMore (a failed count is left out, with a note).
@@ -99,8 +95,6 @@ Per engine (a transaction left open at the end of a script):
 - Elasticsearch: index create and delete, _mapping and _settings, _doc, _update and _aliases requests, one or several in a row (no _bulk, _refresh or *_by_query; add ?refresh=wait_for to a write to make it searchable at once).
 - DynamoDB: a bare AWS request body, not an operation wrapper; a member the request does not take is refused. PutItem: {"TableName":"People","Item":{"id":{"S":"123"}}}; UpdateItem: Key with UpdateExpression; DeleteItem: Key with ReturnValues or a condition, or TableName and Key alone, such as {"TableName":"People","Key":{"id":{"S":"123"}}} (in run_query that body is a GetItem); BatchWriteItem: RequestItems; TransactWriteItems: TransactItems. "processedWriteRequests" counts requests, not item changes. A fully processed batch is "processed" in statements. DeleteItem counts need "ReturnValues": "ALL_OLD".`;
 
-// Parameter names agents guess, each with the names it may have meant: a
-// refusal names the first of them the object takes.
 const PARAMETER_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["limit", ["pageSize", "maxRows"]],
   ["top", ["pageSize", "maxRows"]],
@@ -144,7 +138,6 @@ const PARAMETER_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["id", ["connectionId"]],
   ["connection_id", ["connectionId"]],
 ]);
-// How a refusal shows the names whose form is easy to get wrong.
 const PARAMETER_FORMS: ReadonlyMap<string, string> = new Map([
   ["filters", '"filters" [{column, operator, value}]'],
   ["sort", '"sort" {column, direction}'],
@@ -212,8 +205,6 @@ function unknownParametersMessage(
   return `Unknown parameter${keys.length > 1 ? "s" : ""} ${named.join(", ")}${more}, refused rather than ignored. ${accepts}`;
 }
 
-// An object that refuses keys it does not have, instead of dropping them,
-// and says so in the schema clients list (additionalProperties: false).
 function strictInput<Shape extends z.ZodRawShape>(shape: Shape) {
   const accepted = Object.keys(shape);
   return aliasExplainsMissing(
@@ -239,7 +230,6 @@ function issuePath(issue: InputIssue): PropertyKey[] {
   );
 }
 
-// The keys of the object the schema takes at `path`.
 function objectKeysAt(schema: z.ZodType, path: readonly PropertyKey[]) {
   const unwrap = (type: unknown): unknown =>
     type instanceof z.ZodOptional ? unwrap(type.unwrap()) : type;
@@ -267,9 +257,6 @@ function valueAt(value: unknown, path: readonly PropertyKey[]): unknown {
   return current;
 }
 
-// An agent that writes "sql" for "query" is told first that "sql" is
-// refused and what to use, and not also that "query" is missing: the
-// missing key the refusal names is left out. Bound what the SDK formats.
 function aliasExplainsMissing<T extends z.ZodType>(schema: T): T {
   const standard = schema["~standard"];
   const explain = <R extends { issues?: ReadonlyArray<InputIssue> }>(
@@ -331,7 +318,6 @@ function aliasExplainsMissing<T extends z.ZodType>(schema: T): T {
       ...result,
       issues: [
         {
-          // Leave room for the SDK's fixed validation prefix and tool name.
           message: shown.join(", "),
         },
       ],
@@ -379,8 +365,6 @@ const nameContains = z
   .describe(
     `Keep only the names that contain this text, ignoring case (also outside ASCII). Literal characters: %, _ and * are not wildcards. At most ${MCP_LIMITS.nameFilterChars} UTF-16 code units (an emoji is two).`,
   );
-// A whole-number parameter whose refusal names the range it takes, not only
-// its type.
 function wholeNumber(name: string, min: number, max?: number, range?: string) {
   const allowed = range ?? `from ${min} to ${max ?? Number.MAX_SAFE_INTEGER}`;
   const number = z
@@ -401,7 +385,6 @@ const listOffset = wholeNumber("offset", 0)
     "Entries to skip before the first one returned. Default 0. Pass nextOffset with the same filters to continue if the list has not changed.",
   );
 
-// What a list tool says about its paging, in the words read_table uses.
 function listPaging(entries: string, filters: string): string {
   return `The answer has totalCount (the ${entries} that match), offset, hasMore, and nextOffset when hasMore. Each answer stays under ${formatBytes(MCP_LIMITS.responseBytes)}: a list that does not fit returns the leading ${entries}, says so in truncationReasons, and continues at nextOffset; pass it as offset with the same ${filters} to read the rest if the list has not changed.`;
 }
@@ -413,20 +396,9 @@ function toCallToolResult(outcome: McpToolOutcome) {
   };
 }
 
-// Every HTTP request is served by a server instance of its own, so the
-// notifications/cancelled that a 2025-era client sends in a later request
-// reaches an instance that never saw the call. The calls in flight are kept
-// here instead, by request id, for all instances that share a tool service,
-// with the ids of calls that ended recently: a cancellation can arrive after
-// its call ended, when another client's call has the same id.
 interface McpCallsById {
   live: Map<RequestId, Set<AbortController>>;
-  /** When the last call with each id ended, oldest first. */
   ended: Map<RequestId, number>;
-  /**
-   * When the youngest id dropped from `ended` to make room had ended: until
-   * that is ENDED_CALL_MEMORY.ms ago, any id may have ended recently.
-   */
   forgotEarly: number;
 }
 const callsById = new WeakMap<McpToolService, McpCallsById>();
@@ -466,9 +438,6 @@ interface McpCallContext {
   mcpReq: { id: RequestId; signal: AbortSignal };
 }
 
-// The signal a tool runs with ends when the HTTP request of the call closes
-// (the SDK's own signal, and the exchange's: see McpRequestAuthority) or when
-// the client cancels the call by notification.
 async function runCancellable(
   tools: McpToolService,
   context: McpCallContext,
@@ -503,11 +472,6 @@ async function runCancellable(
   }
 }
 
-// Request ids are unique only per client, and this stateless server cannot
-// tell clients apart: an id that more than one call used recently, in flight
-// or ended, cancels nothing; so does every id while the memory of ended calls
-// has had to drop one that ended recently. Closing the call's connection still
-// ends it.
 function cancelCall(tools: McpToolService, id: RequestId | undefined): void {
   if (id === undefined) return;
   const calls = callsById.get(tools);
@@ -532,9 +496,7 @@ function cancelCall(tools: McpToolService, id: RequestId | undefined): void {
 export function createRapiDbMcpServer(
   tools: McpToolService,
   version: string,
-  // Without it, every write is refused.
   authority?: McpWriteAuthority,
-  /** Ends when the HTTP exchange that carries the request closes. */
   exchange?: AbortSignal,
 ): McpServer {
   const cancellable = (

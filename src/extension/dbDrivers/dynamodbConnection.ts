@@ -99,7 +99,6 @@ export interface DynamoDBSshEndpoint extends ResolvedDynamoDBEndpoint {
 }
 
 function validateEndpoint(endpoint: string): void {
-  // Validate SDK overrides too, before Smithy normalizes away fragments.
   try {
     const url = new URL(endpoint);
     if (
@@ -148,7 +147,6 @@ export async function resolveDynamoDBEndpoint(
   ) => {
     const endpoint = await getEndpointFromInstructions(
       { Limit: 1 },
-      // The generated Command type exposes the SDK's own instructions as unknown.
       ListTablesCommand as EndpointParameterInstructionsSupplier,
       {
         ...probe.config,
@@ -187,8 +185,6 @@ export async function resolveDynamoDBEndpoint(
       ]);
     signal.throwIfAborted();
 
-    // Freeze only the routing metadata, not the original access keys. The
-    // verifier proves the account of refreshed keys independently of metadata.
     const routingMetadata = {
       accountId: initialCredentials.accountId,
       credentialScope: initialCredentials.credentialScope,
@@ -201,8 +197,6 @@ export async function resolveDynamoDBEndpoint(
         initialCredentials,
         async () => {
           const credentials = await loadCredentials(true);
-          // Resolve SDK settings again on explicit verification/refresh. Never
-          // use credentials for a newly resolved endpoint on the old connection.
           const probe = new DynamoDBClient(configInput);
           try {
             const next = await resolve(probe, routingMetadata);
@@ -248,7 +242,6 @@ export async function resolveDynamoDBSshEndpoint(
       kind: "tcpForward",
       remoteHost: target.host,
       remotePort: target.port,
-      // AWS account verification must use the same network path as DynamoDB.
       ...(stsHostname
         ? { extraForwards: [{ remoteHost: stsHostname, remotePort: 443 }] }
         : {}),
@@ -256,7 +249,6 @@ export async function resolveDynamoDBSshEndpoint(
   };
 }
 
-// Binds account verification of an AWS target to the SSH forward to STS.
 export function routeDynamoDBStsThroughSsh(
   endpoint: DynamoDBSshEndpoint,
   transport: TcpForward,
@@ -311,8 +303,6 @@ export class DynamoDBSshRequestHandler extends NodeHttpHandler {
       );
     }
 
-    // Only replace the socket address, after signing. Keep the HTTP Host,
-    // request path, and other signed fields unchanged.
     const localRequest = request.clone();
     localRequest.hostname = this.transport.localHost;
     localRequest.port = this.transport.localPort;

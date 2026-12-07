@@ -89,8 +89,6 @@ describe("webview crash recovery", () => {
       rowCount: 1,
       executionTimeMs: 2,
     };
-    // The existing reply checks accept this shape, but the formatter can't
-    // display the truncation count. It lives in the store across React retries.
     act(() =>
       dispatchIncomingMessage("queryResult", {
         ...result,
@@ -135,8 +133,6 @@ describe("webview crash recovery", () => {
     expect(vscode.setState).not.toHaveBeenCalled();
     expect(useQueryStore.getState()).toBe(crashedState);
 
-    // Only the user's explicit Run starts a new operation. It can receive a
-    // result normally, and a late reply for the old operation is still ignored.
     const next = run();
     expect(next.operationId).not.toBe(operation.operationId);
     act(() =>

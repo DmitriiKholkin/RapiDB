@@ -14,10 +14,6 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-/**
- * Final QA findings on MongoDB through MCP, with the server of the compose
- * stack (RAPIDB_LIVE_NOSQL=1), in a database of this run's own.
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -35,8 +31,6 @@ const connection: StoredConnectionConfig = {
 };
 const OID = new ObjectId("507f1f77bcf86cd799439011");
 
-// The BSON serializer writes Long.fromNumber(getTime()): 2^63 saturates at
-// the largest int64, a date no JavaScript Date can hold.
 class LargestDate extends Date {
   override getTime(): number {
     return 2 ** 63;

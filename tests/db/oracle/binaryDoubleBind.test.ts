@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// BINARY_DOUBLE holds values far outside NUMBER's range (about 1e126). A
-// grid edit binds them as the column's type, not as NUMBER (NJS-115).
 describe("oracle BINARY_DOUBLE edits inside and outside NUMBER's range", () => {
   it.each([
     ["1e300", "-2.5e-300", 1e300, -2.5e-300],
@@ -43,7 +41,6 @@ describe("oracle BINARY_DOUBLE edits inside and outside NUMBER's range", () => {
       expect(Number(row.__col_0)).toBe(first);
       expect(Number(row.__col_1)).toBe(second);
 
-      // A NUMBER column cannot hold such a value: Oracle says so.
       if (first > 1e126) {
         await expect(
           driver.runTransaction([

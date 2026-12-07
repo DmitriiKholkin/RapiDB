@@ -23,11 +23,6 @@ function data(outcome: McpToolOutcome): Record<string, unknown> {
   return JSON.parse(outcome.text) as Record<string, unknown>;
 }
 
-/**
- * The forced read-only path of MCP against a live server: what the
- * pre-flight refuses, what the engine itself refuses once a statement is
- * past it, and what comes back as error text.
- */
 export function registerMcpForcedReadOnly(engine: Engine) {
   const table = `mcp_ro_${process.pid}_${Date.now().toString(36)}`;
   const writes = {
@@ -61,20 +56,14 @@ export function registerMcpForcedReadOnly(engine: Engine) {
       `SELECT 1 /*!50000 ; DELETE FROM ${table} */`,
     ],
   }[engine];
-  // Statements the server would run inside a read-only transaction, which is
-  // why they have to be stopped before they are sent.
   const refusedBeforeSending = {
     postgres: [
       "SELECT query_to_xml('select pg_advisory_xact_lock(424242)', true, false, '')",
       "SELECT query_to_xml($q$select pg_notify('mcp', 'x')$q$, true, false, '')",
       "SELECT * FROM ts_stat('select to_tsvector(''a'')')",
-      // Two arguments, with a comma inside ARRAY[…] that is no third one.
       "SELECT ts_rewrite('a'::tsquery, 'select ''a''::tsquery, ''b''::tsquery' || ARRAY[1,2]::text)",
       "SELECT * FROM pg_ls_waldir()",
-      // pgRouting runs its first argument as SQL; refused whether or not
-      // the extension is installed.
       "SELECT * FROM pgr_dijkstra('select pg_advisory_xact_lock(424242)::bigint as id, 1 as source, 2 as target, 1 as cost', 1, 2)",
-      // adminpack.
       "SELECT pg_file_write('mcp_probe.txt', 'x', false)",
       "SELECT pg_file_unlink('mcp_probe.txt')",
       "SELECT pg_read_file('postgresql.conf', 0, 10)",
@@ -128,15 +117,11 @@ export function registerMcpForcedReadOnly(engine: Engine) {
     }
 
     beforeAll(async () => {
-      // A regular connection: nothing but MCP's own rules makes it read-only.
       config = {
         ...(await resolveConnectionSeed(engine)),
         readOnly: false,
         mcpAccess: "readOnly",
       };
-      // Records what reaches the driver as a forced read-only query. Replaced
-      // on the driver itself, before it is wrapped: the wrapper keeps the
-      // function it first saw.
       sent = [];
       const raw = createDriver(engine, config);
       const query = raw.query.bind(raw);
@@ -144,7 +129,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
         if (options?.readOnly) sent.push(sql);
         return query(sql, params, options);
       };
-      // As the connection manager hands drivers out: behind the timeouts.
       driver = createTimeoutAwareDriver(raw, getDefaultDriverTimeoutSettings);
       await driver.connect();
       await driver.query(
@@ -178,7 +162,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
         ],
         truncated: false,
       });
-      // The statement went out with the driver's read-only transaction.
       expect(sent).toContain(`SELECT id, note FROM ${table} ORDER BY id`);
 
       const databases = data(
@@ -237,8 +220,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
 
     if (engine === "postgres") {
       it("needs the pre-flight for SQL passed as text: a read-only transaction runs it", async () => {
-        // Sent past the pre-flight on purpose, with the same options MCP
-        // uses. The lock is transaction-scoped and released by the rollback.
         const result = await driver.query(
           "SELECT query_to_xml('select pg_advisory_xact_lock(424242)', true, false, '')",
           undefined,
@@ -251,7 +232,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
     }
 
     it("has the engine refuse a write that gets past the pre-flight", async () => {
-      // What the driver does with readOnly: true, without MCP in front.
       for (const query of [
         `INSERT INTO ${table} VALUES (9, 'agent')`,
         `DELETE FROM ${table}`,
@@ -287,7 +267,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
 
       const outcome = await run(`SELECT * FROM ${quote}${name}${quote}`);
 
-      // Nothing was cut out of what the server echoed back.
       expect(String(data(outcome).error)).toContain(name);
       expect(outcome.text).not.toContain("[REDACTED]");
     });
@@ -298,21 +277,15 @@ export function registerMcpForcedReadOnly(engine: Engine) {
       const quote = engine === "postgres" ? '"' : "`";
       const name = guesses.join("_").replace(/[^\w]/g, "_").slice(0, 60);
 
-      // The first statement returns a row, so the driver hands the failure
-      // of the second back as a string that went through its redaction.
       const outcome = await run(
         `SELECT 1 AS one; SELECT * FROM ${quote}${name}${quote}`,
       );
 
       const reply = data(outcome);
-      // The driver returns BIGINT as a string (supportBigNumbers and
-      // bigNumberStrings, src/extension/dbDrivers/mysql.ts), so SELECT 1 is "1".
       expect(reply.rows).toEqual([[engine === "postgres" ? 1 : "1"]]);
       expect(String(reply.error)).toMatch(
         /^The script stopped part-way: statement 2 of 2 failed; the 1 result set\(s\) shown came before the error\./,
       );
-      // Nothing of the echo comes back, replaced or not: a client cannot
-      // learn from it which of its guesses is the password.
       expect(outcome.text).not.toContain("[REDACTED]");
       expect(outcome.text).not.toContain("letmein");
       expect(outcome.text).not.toContain("qwerty");
@@ -321,7 +294,6 @@ export function registerMcpForcedReadOnly(engine: Engine) {
     it("stops a statement at the time limit and leaves the connection to others", async () => {
       const impatient = createTools({ operationTimeoutMs: 1_000 });
       const startedAt = Date.now();
-      // Work of the UI on the same connection, started alongside.
       const beside = driver.query(`SELECT count(*) FROM ${table}`);
 
       const outcome = await run(sleep, impatient);

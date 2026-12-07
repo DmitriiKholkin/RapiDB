@@ -543,10 +543,7 @@ describe("MySQL/MariaDB trigger grant proof", () => {
   });
 
   it.each([
-    // SHOW GRANTS prints an escaped literal for GRANT ... ON `my\_app`.*
     ["GRANT ALL PRIVILEGES ON `sales\\_eu`.* TO `editor`@`%`"],
-    // An unescaped '_' is a wildcard that also names this database exactly,
-    // and the only database-level grant that can apply.
     ["GRANT TRIGGER ON `sales_eu`.* TO `editor`@`localhost`"],
     [
       "GRANT USAGE ON *.* TO `editor`@`%`",
@@ -564,8 +561,6 @@ describe("MySQL/MariaDB trigger grant proof", () => {
   });
 
   it.each([
-    // Another matching database-level row without TRIGGER may be the one the
-    // server applies (first match), whichever is listed first.
     [
       "GRANT TRIGGER ON `sales_eu`.* TO `editor`@`%`",
       "GRANT SELECT ON `sales\\_eu`.* TO `editor`@`%`",
@@ -574,15 +569,12 @@ describe("MySQL/MariaDB trigger grant proof", () => {
       "GRANT ALL PRIVILEGES ON `sales\\_eu`.* TO `editor`@`%`",
       "GRANT SELECT ON `sales%`.* TO `editor`@`%`",
     ],
-    // Case variants may apply with lower_case_table_names.
     [
       "GRANT TRIGGER ON `sales\\_eu`.* TO `editor`@`%`",
       "GRANT SELECT ON `SALES\\_EU`.* TO `editor`@`%`",
     ],
-    // A pure wildcard is literal with partial_revokes; not proof by itself.
     ["GRANT TRIGGER ON `sales%`.* TO `editor`@`%`"],
     ["GRANT TRIGGER ON `sales\\_e%`.* TO `editor`@`%`"],
-    // An escaped literal for a different name.
     ["GRANT TRIGGER ON `salesXeu`.* TO `editor`@`%`"],
   ])("rejects ambiguous database-level grants: %s", (...grants) => {
     expect(
@@ -671,7 +663,6 @@ describe("MySQL trigger visibility through roles and explicit confirmation", () 
       success: true,
     });
     expect(confirm).toHaveBeenCalledExactlyOnceWith(["`sales`.`items`"]);
-    // First attempt rolled back before any DML; the second one wrote.
     expect(h.events.filter((event) => event === "UPDATE")).toHaveLength(1);
     expect(h.events.indexOf("ROLLBACK")).toBeLessThan(
       h.events.indexOf("UPDATE"),

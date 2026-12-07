@@ -8,8 +8,6 @@ import type { FilterExpression } from "../../../src/shared/tableTypes";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// What an MCP write's report says Oracle committed, checked against what the
-// table holds afterwards.
 describe("Oracle write report after a failing script", () => {
   let config: ConnectionConfig;
   let driver: IDBDriver;
@@ -116,16 +114,12 @@ describe("Oracle write report after a failing script", () => {
     );
     expect(await ids()).toEqual([60]);
     expect(result.writeReport?.status).toBe("unknown");
-    // What the block did is not known: its COMMIT is not named as one that
-    // committed work.
     expect(result.writeReport?.summary).not.toMatch(/was the last to commit/i);
     expect(result.writeReport?.summary).toMatch(
       /statement 2 \(COMMIT\) may have committed/i,
     );
   });
 
-  // A block can end the caller's transaction: the INSERT before it may be
-  // gone, and a COMMIT after it may have had nothing to commit.
   it("does not name a COMMIT after a block that rolled back the work before it", async () => {
     await reset();
     const result = await write(
@@ -193,8 +187,6 @@ describe("Oracle write report after a failing script", () => {
     );
   });
 
-  // Dynamic PL/SQL is compiled when the block runs it: its ORA-06550 comes
-  // after the block's own work.
   it.each([
     [
       "dynamic PL/SQL",
@@ -243,7 +235,6 @@ describe("Oracle write report after a failing script", () => {
     expect(summary).toMatch(/statement 4 \(COMMIT\) may also have committed/i);
   });
 
-  // Oracle commits the open transaction once it has parsed a DDL statement.
   it.each([
     ["ORA-01408", "CREATE INDEX QA_WR_NO_SUCH_INDEX ON <t> (ID)"],
     ["ORA-01418", "DROP INDEX QA_WR_NO_SUCH_INDEX"],
@@ -266,7 +257,6 @@ describe("Oracle write report after a failing script", () => {
     ["ORA-00906", "CREATE INDEX QA_WR_NO_SUCH_INDEX ON <t> ID"],
     ["ORA-00907", "CREATE INDEX QA_WR_NO_SUCH_INDEX ON <t> (ID ID)"],
     ["ORA-00911", "CREATE TABLE <t>_X (ID INT)"],
-    // Oracle 23ai: a keyword out of place (ORA-00933 before it).
     ["ORA-03049", "DROP TABLE <t> QA_BOGUS"],
     ["ORA-03050", "ALTER TABLE <t> ADD CONSTRAINT QA_WR_C UNIQUE ID"],
     ["ORA-00940", "ALTER QA_BOGUS <t>"],
@@ -287,7 +277,6 @@ describe("Oracle write report after a failing script", () => {
       `DROP TABLE QA_WR_MISSING_${randomUUID().replaceAll("-", "").slice(0, 8)}`,
     ],
     ["an existing column (ORA-01430)", "ALTER TABLE <t> ADD (TAG INT)"],
-    // The test user has no CREATE USER privilege.
     [
       "a missing privilege (ORA-01031)",
       'CREATE USER QA_WR_NOPE IDENTIFIED BY "x1"',
@@ -342,7 +331,6 @@ describe("Oracle write report after a failing script", () => {
 
   it("reports unknown when a DDL error can come before or after the commit", async () => {
     await reset();
-    // ORA-00904 comes from parsing or, as here, from running the statement.
     const result = await write(
       "INSERT INTO <t> (ID) VALUES (35); ALTER TABLE <t> DROP COLUMN QA_NOPE;",
     );
@@ -363,8 +351,6 @@ describe("Oracle write report after a failing script", () => {
     expect(result.writeReport?.summary).not.toMatch(/committed/);
   });
 
-  // Oracle 23ai: CREATE … IF NOT EXISTS and DROP … IF EXISTS succeed
-  // without doing anything where the object is already as asked.
   it.each([
     ["CREATE TABLE IF NOT EXISTS <t> (ID INT)"],
     [
@@ -385,8 +371,6 @@ describe("Oracle write report after a failing script", () => {
     }
   });
 
-  // The answer is the same as for one that found the table: the change is
-  // possible work, never reported as missing.
   it("reports unknown when a conditional DDL statement did create its object", async () => {
     await reset();
     const created = qualified.replace(/"$/, '_N"');
@@ -456,7 +440,6 @@ describe("Oracle zero-length binary filters", () => {
       `INSERT INTO ${qualified} (ID, R, B) VALUES (1, HEXTORAW('00FE'), EMPTY_BLOB())`,
       `INSERT INTO ${qualified} (ID, R, B) VALUES (2, NULL, HEXTORAW('01'))`,
       `INSERT INTO ${qualified} (ID, R, B) VALUES (3, NULL, NULL)`,
-      // 3,000 bytes: more than a RAW bind holds.
       `DECLARE b BLOB; BEGIN DBMS_LOB.CREATETEMPORARY(b, TRUE); DBMS_LOB.WRITEAPPEND(b, 1500, HEXTORAW(RPAD('AB', 3000, 'AB'))); DBMS_LOB.WRITEAPPEND(b, 1500, HEXTORAW(RPAD('AB', 3000, 'AB'))); INSERT INTO ${qualified} (ID, R, B) VALUES (4, NULL, b); END;`,
     ]) {
       const result = await driver.query(text);
@@ -492,14 +475,12 @@ describe("Oracle zero-length binary filters", () => {
       [1, "0x"],
       [2, "0x01"],
     ]);
-    // An empty BLOB reads as 0x under any filter, never as NULL.
     expect(
       await read([{ column: "B", operator: "neq", value: "0x01" }]),
     ).toEqual([[1, "0x"]]);
     expect(await read([{ column: "ID", operator: "eq", value: "1" }])).toEqual([
       [1, "0x"],
     ]);
-    // A value too long for a RAW bind is bound as a BLOB.
     const long = `0x${"ab".repeat(3000)}`;
     expect(await read([{ column: "B", operator: "eq", value: long }])).toEqual(
       [],

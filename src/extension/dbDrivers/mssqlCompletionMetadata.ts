@@ -1,7 +1,5 @@
 export type MssqlCompletionEvent = "done" | "doneInProc" | "doneProc";
 
-/** Raw TDS metadata, available only while the matching native event is emitted.
- * Missing metadata means unknown command, never proof of DML. */
 export interface MssqlStatementCompletionMetadata {
   curCmd: number;
   more: boolean;
@@ -12,16 +10,12 @@ export interface MssqlStatementCompletionMetadata {
 export function isMssqlDmlCompletion(
   metadata: MssqlStatementCompletionMetadata | undefined,
 ): boolean {
-  // Microsoft SqlClient Parser/TdsEnums.cs: INSERT, DELETE, UPDATE, BULKINSERT,
-  // MERGE. https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsEnums.cs
-  // CurCmd is server-specific; do not guess unknown values or parse SQL text.
   return [0xc3, 0xc4, 0xc5, 0xf0, 0x117].includes(metadata?.curCmd ?? -1);
 }
 
 export function isMssqlNonDmlCompletion(
   metadata: MssqlStatementCompletionMetadata | undefined,
 ): boolean {
-  // SELECT, ABORT, BEGINXACT, ENDXACT, OPENCURSOR (same SqlClient constants).
   return [0xc1, 0xd2, 0xd4, 0xd5, 0x20].includes(metadata?.curCmd ?? -1);
 }
 
@@ -38,9 +32,6 @@ interface ParserConnection {
   ) => unknown;
 }
 
-/** Per-connection/per-request bridge for tedious 20: its parser retains CurCmd
- * but RequestTokenHandler drops it before request.emit('done*'). No prototypes
- * or dependency files are patched. An incompatible SDK yields no metadata. */
 export function bridgeMssqlCompletionMetadata(connection: object | undefined) {
   const natives = new WeakSet<object>();
   const active = new WeakMap<

@@ -339,7 +339,6 @@ export class ErdGraphService {
         objects.length === 0 ? undefined : unloadedSchemas,
         signal,
       );
-      // Only an exhaustive listing can establish that a known table is gone.
       const retained = objects.filter(
         (object) => !discovered.fullyListedSchemas.has(object.schema),
       );
@@ -402,8 +401,6 @@ export class ErdGraphService {
 
           return {
             object,
-            // A SQLite rowid alias may accept NULL as an INSERT input, but
-            // the ERD describes values that can actually be stored.
             columns: columns.map((column) =>
               column.sqliteRowidAlias ? { ...column, nullable: false } : column,
             ),
@@ -864,7 +861,6 @@ export class ErdGraphService {
     database: string,
   ): Promise<string[]> {
     const schemas = await driver.listSchemas(database);
-    // Match the Explorer snapshot's synthetic schema for schema-less drivers.
     if (
       schemas.length === 0 &&
       driver.getCapabilities?.().schemaNamespaces === "none"
@@ -1105,7 +1101,6 @@ export class ErdGraphService {
       );
       const uniqueColumnSets = this.collectUniqueColumnSets(detail.indexes);
       for (const column of detail.columns) {
-        // A SQLite rowid alias enforces uniqueness without a separate index.
         if (column.sqliteRowidAlias) uniqueColumnSets.push([column.name]);
       }
       const columnsByConstraint = new Map<string, Set<string>>();

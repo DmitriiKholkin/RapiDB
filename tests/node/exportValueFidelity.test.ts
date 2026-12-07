@@ -159,11 +159,9 @@ describe("export value fidelity", () => {
   });
 
   it("preserves SQL Server temporal sql_variant values in a selected query result set", async () => {
-    // Vitest's forked worker isolates this from the host and other test files.
     vi.stubEnv("TZ", "Europe/Berlin");
     expect(new Date(Date.UTC(2024, 0, 2)).getTimezoneOffset()).toBe(-60);
 
-    // The property bytes include one scale byte for the newer clock types.
     const fixtures = [
       ["d", 0x28, "", "46460b", "2024-01-02"],
       ["t", 0x29, "07", "87f0831802", "00:15:00.1234567"],
@@ -195,7 +193,6 @@ describe("export value fidelity", () => {
       value[4] = type;
       value[5] = properties.length / 2;
       data.copy(value, 6);
-      // Use a nonzero offset and a following value to catch read overruns.
       const parsed = tediousParser.readValue(
         Buffer.concat([Buffer.from([0xaa]), value, Buffer.from([0xbb])]),
         1,

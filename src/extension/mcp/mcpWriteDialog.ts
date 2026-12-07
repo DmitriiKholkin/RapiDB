@@ -60,10 +60,6 @@ const REVIEW_SQL_DIALECTS: Partial<
   oracle: "plsql",
 };
 
-// Keep characters that can hide, disguise or reorder a statement out of its
-// visual review, including inside quoted data and reasons. Preserve ordinary
-// line breaks and indentation in the editor. The marker brackets ⟨ ⟩ are
-// shown as markers too, so text spelling a marker never looks like one.
 const HIDDEN_CHARACTER =
   /\p{Default_Ignorable_Code_Point}|\p{Cc}|\p{Cf}|\p{Cs}|\p{Co}|\p{Cn}|\p{Zl}|\p{Zp}|[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]|[\u115F\u1160\u1CBB\u1CBC\u2800\u3164\uFFA0\uFFFC\u{133FC}\u{1D159}]|[⟨⟩]/u;
 
@@ -77,8 +73,6 @@ export function revealHiddenCharacters(text: string): {
   hidden: number;
 } {
   let hidden = 0;
-  // The editor shows CRLF and LF alike. When a text mixes them, the CR can be
-  // data (inside a literal), so it is shown before its line break.
   const mixedLineBreaks = /\r\n/.test(text) && /(?<!\r)\n/.test(text);
   const shown = text.replace(/\r\n|[\s\S]/gu, (character) => {
     if (character === "\r\n" && mixedLineBreaks) {
@@ -123,7 +117,6 @@ export function buildMcpWriteReview(
     }),
     statement: statement.text,
     hiddenStatementCharacters: statement.hidden,
-    // Mixed line breaks mark each CR instead (revealHiddenCharacters).
     ...(/\r\n/.test(request.statement) &&
       !/(?<!\r)\n/.test(request.statement) && { crlfLineBreaks: true }),
     mayChangeSchema: request.mayChangeSchema,
@@ -150,8 +143,6 @@ export function createMcpWriteDialog(context: vscode.ExtensionContext): {
   let disposed = false;
   let closeReview: (() => void) | undefined;
   const notRun: McpWriteNotRunNotice = (reason) => {
-    // The reason continues the sentence: "…did not run: the request was…",
-    // keeping acronyms such as "MCP" as they are.
     const text = reason
       .replace(/\.+$/, "")
       .replace(/^([A-Z])(?=[a-z])/, (letter) => letter.toLowerCase());
@@ -182,7 +173,6 @@ export function createMcpWriteDialog(context: vscode.ExtensionContext): {
       "rapidb.mcpWriteReview",
       REVIEW_TITLE,
       vscode.ViewColumn.Active,
-      // The options the webview shell sets: see webviewContentOptions.
       webviewContentOptions({ extensionUri: context.extensionUri }),
     );
 
@@ -226,7 +216,6 @@ export function createMcpWriteDialog(context: vscode.ExtensionContext): {
             if (clipboard) await writeClipboardText(clipboard.text);
             return;
           }
-          // Approval carries no SQL, target, or other data from the panel.
           if (envelope.payload !== undefined) return;
           switch (envelope.type) {
             case "mcpWriteReviewReady":

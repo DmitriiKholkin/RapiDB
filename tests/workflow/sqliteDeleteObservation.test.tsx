@@ -56,8 +56,6 @@ it.each([
     );
 
     if (change === "unchanged") {
-      // The host must enforce the requirement as well as the webview,
-      // including when the user has disabled preview.
       context.store.setSkipTableMutationPreview(true);
       const page = viewer
         .hostMessages()

@@ -11,7 +11,6 @@ describe("PostgreSQL array grammar in registered parsers", () => {
   const text = parser(1009);
 
   it("keeps a dimension prefix as PostgreSQL's text, so the bounds are not lost", () => {
-    // [7,7] would read the same as '{7,7}'.
     expect(parser(1007)("[0:1]={7,7}")).toBe("[0:1]={7,7}");
     expect(parser(1007)("{7,7}")).toEqual(["7", "7"]);
     expect(text('[0:1][-2:-1]={{"}",ok},{x,"{"}}')).toBe(

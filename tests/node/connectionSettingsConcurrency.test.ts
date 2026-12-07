@@ -40,7 +40,7 @@ async function host(
     profileState?: Map<string, unknown>;
   } = {},
 ) {
-  vi.resetModules(); // separate class statics, as in independent extension hosts
+  vi.resetModules();
   let cached = initial;
   const root = uri(directory, options.resourceScheme);
   const write = vi.fn(
@@ -146,7 +146,7 @@ describe("coordination between extension hosts", () => {
     await rejected;
     expect(second.write).not.toHaveBeenCalled();
     expect(saved.map(({ id }) => id)).toEqual(["initial", "a"]);
-    second.publish(saved); // delayed onDidChangeConfiguration delivery
+    second.publish(saved);
     await expect(second.store.mutateConnections(appendB)).resolves.toBe(true);
     expect(saved.map(({ id }) => id)).toEqual(["initial", "a", "b"]);
   });
@@ -254,8 +254,6 @@ describe("coordination between extension hosts", () => {
         [],
       ),
     ).rejects.toThrow("stale");
-    // The writer can deliberately restore an earlier setting. Without a
-    // stable profile identity, an identical digest is still ambiguous.
     await update("initial");
     await expect(
       cold.store.saveConnectionsIfRevision(
@@ -272,7 +270,6 @@ describe("coordination between extension hosts", () => {
   ] as const)("allows restoring an earlier digest (ABA) across restarts in the same %s file", async (scope, options) => {
     const directory = await createProjectTempDir("unit-node", "aba-");
     const profileState = new Map<string, unknown>();
-    // A profile that has its own identity in its own profile state.
     const otherProfile = new Map<string, unknown>([
       [OWNER_STATE_KEY, "00000000-0000-4000-8000-000000000001"],
     ]);
@@ -303,20 +300,16 @@ describe("coordination between extension hosts", () => {
         window.store.getConnectionsRevision(),
         [{ ...profile("initial"), readOnly }],
       );
-    // On: A -> B, then off: B -> A (a digest that is already fenced).
     await toggle(first, true);
     await toggle(first, false);
     await toggle(first, true);
     await toggle(first, false);
-    // Another window and a restarted window of the same profile/file are not
-    // blocked forever.
     await expect(toggle(peer, true)).resolves.toBe(true);
     await expect(toggle(peer, false)).resolves.toBe(true);
     windows.length = 0;
     const restarted = await open(profileState);
     await expect(toggle(restarted, true)).resolves.toBe(true);
     await expect(toggle(restarted, false)).resolves.toBe(true);
-    // A stale cache of an intermediate value is still rejected.
     const lagging = await host(
       directory,
       scope,
@@ -327,8 +320,6 @@ describe("coordination between extension hosts", () => {
     await expect(toggle(lagging, false)).rejects.toThrow("stale");
     expect(lagging.write).not.toHaveBeenCalled();
     if (scope === "globalValue") {
-      // A different VS Code profile sharing the global storage cannot prove
-      // that its identical-looking value is the restored one.
       const foreign = await host(directory, scope, saved, vi.fn(), {
         ...options,
         profileState: otherProfile,
@@ -366,8 +357,6 @@ describe("coordination between extension hosts", () => {
         window.store.getConnectionsRevision(),
         [{ ...profile("initial"), readOnly }],
       );
-    // Each window has its own globalState cache; neither has seen the other's
-    // first update yet.
     const stateA = new Map<string, unknown>();
     const stateB = new Map<string, unknown>();
     const a = await open(stateA);
@@ -375,7 +364,6 @@ describe("coordination between extension hosts", () => {
     await toggle(b, true);
     await toggle(a, false);
     await toggle(b, true);
-    // A restores an earlier digest, so the fence records A's owner.
     await toggle(a, false);
     expect(stateA.get(OWNER_STATE_KEY)).toBe(stateB.get(OWNER_STATE_KEY));
     const stored = JSON.parse(
@@ -385,8 +373,6 @@ describe("coordination between extension hosts", () => {
       ),
     );
     expect(stored.token).toBe(stateB.get(OWNER_STATE_KEY));
-    // globalState then converges on one window's value (last writer wins),
-    // and every window is reloaded.
     const converged = new Map(stateB);
     windows.length = 0;
     const restarted = await open(new Map(converged));
@@ -394,8 +380,6 @@ describe("coordination between extension hosts", () => {
     await expect(toggle(restarted, true)).resolves.toBe(true);
     await expect(toggle(peer, false)).resolves.toBe(true);
     await expect(toggle(restarted, true)).resolves.toBe(true);
-    // A profile with its own identity and the same restored content is not
-    // trusted for the other profile's restored value.
     await toggle(restarted, false);
     const foreign = await host(directory, "globalValue", saved, vi.fn(), {
       ...options,

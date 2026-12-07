@@ -31,10 +31,6 @@ import {
 } from "../../src/extension/utils/readOnlyGuards";
 import type { TypeCategory } from "../../src/shared/tableTypes";
 
-// Round M: findings of the fourth MCP field test, at the level of the
-// drivers and the shared helpers. The MCP answers are covered by the live
-// matrices (tests/db/shared/mcpFieldWave4.ts, tests/node/mcpLiveNoSql.test.ts).
-
 function column(
   name: string,
   nativeType: string,
@@ -81,15 +77,12 @@ describe("Oracle: an empty LOB is not null (finding 1)", () => {
         [2, { flagIndex: 4, binary: true }],
       ]),
     };
-    // An empty CLOB and an empty BLOB: the indicator says not null.
     expect(applyOracleEmptyLobFlags([1, null, null, 1, 1], projection)).toEqual(
       [1, "", Buffer.alloc(0)],
     );
-    // A real NULL has no indicator.
     expect(
       applyOracleEmptyLobFlags([2, null, null, null, null], projection),
     ).toEqual([2, null, null]);
-    // A LOB with content is left alone.
     expect(
       applyOracleEmptyLobFlags(
         [3, "text", Buffer.from("ab"), null, null],
@@ -145,7 +138,6 @@ describe("typed filter operands are refused before sending (findings 2 and 6)", 
         ),
       ),
     ).toContain('cannot compare "nope" with in');
-    // Valid forms pass unchanged.
     for (const value of [
       "2025-01-25",
       "2025-01-25 10:00",
@@ -188,7 +180,6 @@ describe("typed filter operands are refused before sending (findings 2 and 6)", 
         ),
       ),
     ).toContain('cannot compare "25/01/2025" with gt');
-    // SQLite columns that are not STRICT keep any type: eq compares text.
     expect(
       sqlite.normalizeFilterValue(
         column("d", "DATE", "date"),
@@ -235,7 +226,6 @@ describe("typed filter operands are refused before sending (findings 2 and 6)", 
         ),
       ),
     ).toContain('"2025-02-01" is greater than "2025-01-01"');
-    // Equal bounds and bounds in different time zones are not refused.
     expect(
       mssql.normalizeFilterValue(column("id", "int", "integer"), "between", [
         "10",
@@ -395,7 +385,6 @@ describe("typed filter operands are refused before sending (findings 2 and 6)", 
         ),
       ),
     ).toContain("between needs the lower bound first");
-    // A quoted string, and a number, are still compared.
     expect(
       criteria(
         { column: "customerNo", operator: "eq", value: '"abc"' },
@@ -408,7 +397,6 @@ describe("typed filter operands are refused before sending (findings 2 and 6)", 
         customerNo,
       ),
     ).toBeDefined();
-    // A field that mixes numbers and strings keeps its rule.
     expect(
       criteria(
         { column: "customerNo", operator: "eq", value: "abc" },
@@ -429,7 +417,6 @@ describe("DynamoDB TableName and Key alone (finding 3)", () => {
       DynamoDBDriver.describeQueryRequests(body, { writeIntent: true })
         .operation,
     ).toBe("DeleteItem");
-    // Any GetItem member makes it a GetItem everywhere.
     expect(
       DynamoDBDriver.describeQueryRequests(
         '{"TableName":"People","Key":{"id":{"S":"1"}},"ProjectionExpression":"id"}',
@@ -458,7 +445,6 @@ describe("execute_write's read refusal and run_query's wording (findings 4 and 5
     ] as const) {
       expect(callsSqlRoutine(text, dialect), text).toBe(false);
     }
-    // A user function or a qualified call can still write.
     expect(callsSqlRoutine("SELECT dbo.f()", "transactsql")).toBe(true);
     expect(callsSqlRoutine("SELECT bump_counter()", "postgresql")).toBe(true);
   });
@@ -482,7 +468,6 @@ describe("execute_write's read refusal and run_query's wording (findings 4 and 5
         "postgresql",
       ),
     ).toBe(false);
-    // Calls inside or after the CTEs still count.
     for (const [text, dialect] of [
       ["WITH a(x) AS (SELECT bump()) SELECT x FROM a", "postgresql"],
       ["WITH a(x) AS (SELECT 1) SELECT bump(x) FROM a", "postgresql"],

@@ -529,7 +529,6 @@ describe("Redis binary key identity: real node-redis transport", () => {
   });
 
   it("looks up eq and in on key by their exact bytes, never through a surrogate alias", async () => {
-    // The keyspace holds a binary key: a scan would refuse the whole read.
     const read = (filters: DriverTablePageRequest["filters"]) =>
       driver.readTablePage({ ...pageRequest, filters });
     server.commands.length = 0;

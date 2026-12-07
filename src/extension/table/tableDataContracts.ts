@@ -40,16 +40,9 @@ export interface TablePage {
   sqlDeleteObservations?: Array<SqlDeleteObservation | null>;
   noSqlDeleteObservations?: Array<NoSqlDeleteObservation | null>;
   totalCount: number;
-  /** The count query failed: totalCount only says how many rows at least. */
   totalCountIsLowerBound?: boolean;
-  /** The count was reused from an earlier call. */
   totalCountFromCache?: boolean;
-  /**
-   * Whether the ORDER BY tells every row apart, so that consecutive pages
-   * neither repeat nor skip rows. Absent where the reader does not know.
-   */
   uniqueOrder?: boolean;
-  /** Redis: keys whose names are not valid UTF-8 were left out. */
   omittedBinaryKeys?: boolean;
   executionTimeMs?: number;
 }

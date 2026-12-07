@@ -1153,7 +1153,6 @@ export abstract class BaseDBDriver implements IDBDriver {
   protected isFilterable(_nativeType: string, category: TypeCategory): boolean {
     return !["lob", "spatial", "interval"].includes(category);
   }
-  /** Whether a text column's native type compares whole values with `=`. */
   protected supportsExactTextFilter(_nativeType: string): boolean {
     return true;
   }
@@ -1644,10 +1643,6 @@ export abstract class BaseDBDriver implements IDBDriver {
     }
     return this.normalizeScalarFilterValue(column, value, operator);
   }
-  /**
-   * Engine words a temporal column reads besides the ISO/SQL forms (for
-   * example PostgreSQL's infinity), accepted as entered.
-   */
   protected acceptsTemporalFilterKeyword(
     _column: ColumnTypeMeta,
     _value: string,
@@ -1655,7 +1650,6 @@ export abstract class BaseDBDriver implements IDBDriver {
   ): boolean {
     return false;
   }
-  /** Refuses, before sending, a temporal value the column cannot read. */
   protected assertTemporalFilterText(
     column: ColumnTypeMeta,
     operator: FilterOperator,
@@ -1691,8 +1685,6 @@ export abstract class BaseDBDriver implements IDBDriver {
     operator: FilterOperator,
   ): string {
     const keepAsEntered = keepsFilterValueAsEntered(column.category, operator);
-    // An exact text or enum value may be empty or all spaces: a request that
-    // names it (MCP) selects such stored values; the Table Viewer never sends one.
     if (rawValue.trim() === "" && !keepAsEntered) {
       throw invalidFilterInputError(column.name, "a filter value");
     }

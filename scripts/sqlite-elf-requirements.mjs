@@ -1,8 +1,3 @@
-// Reads the shared-library and symbol-version requirements of a Linux ELF
-// shared object (a better-sqlite3 prebuild) without running it or any
-// external tool. Only well-formed 64-bit little-endian ELF files are accepted;
-// anything unexpected throws so that pin maintenance fails closed.
-
 const SHT_STRTAB = 3;
 const SHT_DYNAMIC = 6;
 const SHT_GNU_VERNEED = 0x6ffffffe;
@@ -80,7 +75,7 @@ function readSections(bytes) {
       link: u32(bytes, base + 0x28, "sh_link"),
       info: u32(bytes, base + 0x2c, "sh_info"),
     };
-    if (section.type !== 8 /* SHT_NOBITS */)
+    if (section.type !== 8)
       checkedRange(bytes, section.offset, section.size, `section ${index}`);
     sections.push(section);
   }
@@ -110,9 +105,6 @@ function highest(versions) {
     : [...versions].sort(compareVersions).at(-1);
 }
 
-// Returns the DT_NEEDED libraries, every versioned dependency from
-// .gnu.version_r, and the highest GLIBC_x.y / GLIBCXX_x.y.z / CXXABI_x.y
-// versions required.
 export function readElfRequirements(bytes) {
   const { machine, sections } = readSections(bytes);
   const dynamic = sections.filter((section) => section.type === SHT_DYNAMIC);

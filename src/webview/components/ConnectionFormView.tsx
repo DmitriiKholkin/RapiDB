@@ -550,7 +550,6 @@ export function ConnectionFormView({
   const [connectionId] = useState(() => existing?.id ?? crypto.randomUUID());
 
   const [name, setName] = useState(existing?.name ?? "");
-  // Empty means the tree icon follows the theme's icon color.
   const [color, setColor] = useState(existing?.color ?? "");
   const [type, setType] = useState<ConnectionType>(existing?.type ?? "pg");
   const [host, setHost] = useState(
@@ -1594,7 +1593,6 @@ export function ConnectionFormView({
         >
           <FocusSelect
             aria-label="MCP access"
-            // The stored value has no effect here, so it is not shown.
             value={mcpAccessUnavailable ? "none" : (mcpAccess ?? "none")}
             disabled={saving || mcpAccessUnavailable}
             onChange={(e) =>

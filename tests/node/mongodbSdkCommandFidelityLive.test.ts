@@ -3,12 +3,6 @@ import { MongoClient } from "mongodb";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 
-/**
- * createCollection, createView and createIndex against the MongoDB server of
- * the compose stack (RAPIDB_LIVE_NOSQL=1), in a database of this run's own:
- * each sends the one command the write review shows (see
- * mongodbSdkCommandFidelity.test.ts for the BSON sent).
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -126,8 +120,6 @@ liveDescribe("MongoDB helpers send the command reviewed (live)", () => {
         () => undefined,
         (failure: unknown) => failure,
       );
-      // The server's MaxTimeMSExpired (which the driver wraps in its timeout
-      // error): the server had 50 ms, not the time left of the deadline.
       const serverError =
         (error as { cause?: unknown } | undefined)?.cause ?? error;
       expect(serverError, statement).toMatchObject({

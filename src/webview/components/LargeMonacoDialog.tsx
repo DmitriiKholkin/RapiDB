@@ -26,7 +26,6 @@ interface LargeMonacoDialogProps {
   hideCancelAction?: boolean;
   fullWindow?: boolean;
   fillPanel?: boolean;
-  /** Show an explanation instead of a copyable editor when no value exists. */
   unavailableMessage?: string;
 }
 
@@ -101,7 +100,6 @@ export function LargeMonacoDialog({
           {description}
         </div>
       </div>
-      {/* In a tab, Cancel and the tab's own close button are enough. */}
       {!fillPanel && (
         <button
           type="button"
@@ -173,7 +171,6 @@ export function LargeMonacoDialog({
           fullWindow || fillPanel ? "100%" : "min(920px, calc(100vw - 48px))",
         minWidth: 0,
         height: fillPanel ? "100%" : undefined,
-        // The tab itself holds focus here; the container is not a control.
         outline: fillPanel ? "none" : undefined,
         maxHeight: fillPanel ? undefined : "calc(100vh - 48px)",
         display: "flex",

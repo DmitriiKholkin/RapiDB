@@ -201,7 +201,6 @@ export function QueryResultsGrid({
   });
 
   useEffect(() => {
-    // The notice describes the selection used by the last copy attempt.
     void selection.range;
     setCopyBlocked(false);
   }, [selection.range]);
@@ -377,8 +376,6 @@ export function QueryResultsGrid({
   return (
     <div
       ref={containerRef}
-      // Keep the header and a few rows visible: banners and response
-      // metadata above the grid shrink first in a short results panel.
       style={{
         flex: 1,
         minHeight: QUERY_RESULTS_MIN_HEIGHT,

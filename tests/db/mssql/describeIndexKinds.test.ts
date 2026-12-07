@@ -24,8 +24,6 @@ interface Described {
   errors?: unknown;
 }
 
-// describe_table names every index SQL Server has, with its kind where it is
-// not an ordinary one, and only real constraints as constraints.
 describe("describe_table on SQL Server index kinds (live)", () => {
   const exposed: StoredConnectionConfig = {
     ...(TEST_CONNECTION_SEEDS.mssql.connection as StoredConnectionConfig),
@@ -33,8 +31,6 @@ describe("describe_table on SQL Server index kinds (live)", () => {
     name: "Live mssql index kinds",
     mcpAccess: "readOnly",
   };
-  // Spatial indexes need CLR on this server: XML indexes stand in for the
-  // kinds an ordinary index definition cannot describe.
   const xmlTable = `qa_xml_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   let stack: McpStack;
   let external: IDBDriver;

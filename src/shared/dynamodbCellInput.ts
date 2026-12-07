@@ -38,7 +38,6 @@ export function hasDuplicateDynamoDbNumbers(
 }
 
 export function parseDynamoDbNumberSetJson(text: string): string[] {
-  // Quote bare JSON numbers before parsing so even large values stay exact.
   const quoted = text.replace(
     /"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
     (token) => (token.startsWith('"') ? token : `"${token}"`),
@@ -58,7 +57,6 @@ export function parseDynamoDbNumberSetInput(text: string): string[] {
     return parseDynamoDbSetLiteral(trimmed, "number");
   if (trimmed.startsWith("[")) return parseDynamoDbNumberSetJson(trimmed);
 
-  // Preserve the existing plain comma-separated form.
   const entries = trimmed
     .replace(/>>$/, "")
     .replace(/\]$/, "")
@@ -87,8 +85,6 @@ export function parseDynamoDbNumberSetEntries(values: unknown): string[] {
     const firstNonzero = digits.search(/[1-9]/);
     if (firstNonzero === -1) return "0";
 
-    // The bound allows the coefficient's decimal position to cancel even a
-    // large exponent. Only convert the small, exact integer needed for this.
     const decimalOffset = integer.length - firstNonzero - 1;
     const exponentDigits = rawExponent?.replace(/^[+-]?0*/, "") ?? "";
     const exponentMagnitude =
@@ -119,7 +115,6 @@ export function parseDynamoDbNumberSetEntries(values: unknown): string[] {
     if (precision > MAX_NUMBER_PRECISION)
       throw new DynamoDbSetInputError(NUMBER_PRECISION_ERROR);
 
-    // Compare bounded, exact tokens; keep the original spelling for writes.
     return `${sign}${digits.slice(firstNonzero, lastNonzero + 1)}e${order - precision + 1}`;
   });
   if (hasDuplicateDynamoDbNumbers(comparisonTokens))
@@ -163,7 +158,6 @@ export function parseDynamoDbBinarySetEntries(
         ),
       );
     }
-    // An explicit empty string is empty binary; whitespace alone is not.
     if ((!entry && value) || !isCanonicalBase64(entry)) return fail();
     return entry;
   });

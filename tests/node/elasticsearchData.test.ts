@@ -29,7 +29,6 @@ const elasticDatetimeColumn: ColumnTypeMeta = {
   valueSemantics: "plain",
 };
 
-// A rejection the server reported for one document: nothing of it applied.
 function rejectedUpdate() {
   return new errors.ResponseError({
     body: { error: { type: "document_missing_exception", reason: "missing" } },
@@ -602,8 +601,6 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     expect(result.error).toMatch(
       /^Elasticsearch statement 2 of 3 failed after 1 of 3 statements returned results; the remaining statements were not sent\. illegal_argument_exception$/,
     );
-    // Only reads ran: an explicit "failed" (nothing was written), never the
-    // generic outcome of a script that stopped part-way.
     expect(result.writeReport).toMatchObject({
       status: "failed",
       statements: [{ statement: 2, status: "failed" }],
@@ -907,8 +904,6 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     });
     const partial = await driver.query(body);
     expect(partial.affectedRows).toBeUndefined();
-    // Re-adding an alias that is already there is acknowledged as well (seen
-    // live): the actions that did not fail need not have changed anything.
     expect(partial.writeReport).toEqual({
       status: "unknown",
       summary:
@@ -1063,7 +1058,6 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         { statement: 2, status: "unknown" },
       ],
     });
-    // The interrupted request may have changed rows: no verified total.
     expect(script.affectedRowsUnknown).toBe(true);
   });
 

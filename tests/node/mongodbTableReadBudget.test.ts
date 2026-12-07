@@ -81,7 +81,6 @@ function harness(replies: readonly (readonly Uint8Array[])[]) {
   return { driver, reads, find, stats, countDocuments };
 }
 
-// A valid BSON document with the requested length, without a large source fixture.
 function documentOfSize(size: number, binary = false) {
   if (!binary) {
     const base = { _id: "id", data: "" };
@@ -114,8 +113,6 @@ describe("MongoDB Table Viewer read budgets", () => {
       async *[Symbol.asyncIterator]() {
         try {
           yield view;
-          // A sentinel, not BSON: if the iterator decodes it before charging
-          // the budget, it will raise a decoder error instead of the limit.
           yield Buffer.alloc(raw.byteLength + 1);
         } finally {
           close();
@@ -207,14 +204,12 @@ describe("MongoDB Table Viewer read budgets", () => {
     expect(String(error)).toMatch(
       /page.*8 MiB BSON.*No partial result.*Use a smaller page size\./,
     );
-    // RapiDB's own limit, without data: MCP shows it as written.
     expect(isRequestRefusal(error)).toBe(true);
     expect(h.stats[1]).toMatchObject({ pulled: 8, closed: true });
   });
 
   it("checks expanded display text before requesting another document", async () => {
     const item = BSON.serialize({ data: { text: "\n".repeat(MiB + 1024) } });
-    // Nested JSON materializes escapes; some control characters take six bytes.
     const expanded = BSON.serialize({ data: { text: "\x01".repeat(MiB) } });
     const h = harness([[sample], [item, expanded, sample]]);
     await expect(

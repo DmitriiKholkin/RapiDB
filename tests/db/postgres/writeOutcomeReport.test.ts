@@ -5,9 +5,6 @@ import { openTransactionRollbackOf } from "../../../src/extension/dbDrivers/quer
 import type { QueryResult } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// What an MCP write reports PostgreSQL committed when a script fails, checked
-// against what the table holds afterwards. A returned result with an error is
-// reported as "partial"; a thrown database error as "failed".
 describe("PostgreSQL write outcome after a failing script (live)", () => {
   let driver: PostgresDriver;
   let external: PostgresDriver;
@@ -48,8 +45,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     await driver.connect();
     await external.connect();
     await sql("CREATE TABLE <t> (id integer PRIMARY KEY)");
-    // A procedure that commits its insert and then raises, and one that
-    // raises at once.
     await sql(
       "CREATE PROCEDURE <t>_commit_raise(v integer) LANGUAGE plpgsql AS $$BEGIN INSERT INTO <t> (id) VALUES (v); COMMIT; RAISE EXCEPTION 'boom after commit'; END$$",
     );
@@ -122,8 +117,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.status).toBe("partial");
   });
 
-  // A script that returned rows before its error comes back as a result: its
-  // report, not the result sets, says what took effect.
   it("reports failed when rows came back from work the error rolled back after a COMMIT", async () => {
     await reset();
     const { result } = await outcome(
@@ -175,7 +168,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
 
   it("reports an unknown outcome when it cannot follow the savepoint a ROLLBACK went back to", async () => {
     await reset();
-    // PostgreSQL cuts names to 63 bytes; RapiDB does not follow that.
     const long = `s${"x".repeat(70)}`;
     const { result } = await outcome(
       `BEGIN; INSERT INTO <t> (id) VALUES (60); SAVEPOINT ${long}; INSERT INTO <t> (id) VALUES (61); ROLLBACK TO ${long}; COMMIT; INSERT INTO <t> (id) VALUES (1);`,
@@ -184,8 +176,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.status).toBe("unknown");
   });
 
-  // A data-modifying WITH under a SELECT, EXPLAIN ANALYZE and DO report tags
-  // without a row count: what they wrote and a later COMMIT kept is unknown.
   it.each([
     [
       "a data-modifying WITH under a SELECT",
@@ -222,8 +212,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.status).toBe("failed");
   });
 
-  // A CALL or DO sent on its own can COMMIT inside: RapiDB cannot see
-  // whether it did before its error.
   it.each([
     ["a CALL", "CALL <t>_commit_raise(120)", [120]],
     [
@@ -244,8 +232,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.summary).toMatch(/may have committed/);
   });
 
-  // In a script of several statements PostgreSQL runs each statement in a
-  // transaction block, where a procedure or DO block cannot COMMIT.
   it.each([
     ["inside the script's BEGIN", "BEGIN; CALL <t>_commit_raise(122);"],
     ["after another statement", "SELECT 1; CALL <t>_commit_raise(123);"],
@@ -267,9 +253,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.status).toBe("partial");
   });
 
-  // CONCURRENTLY statements commit in steps, so a lone one that fails can
-  // leave a step done; an error raised before it started (SQLSTATE class 42,
-  // such as an unknown column) leaves nothing.
   const indexValid = async (name: string) =>
     (
       await sql(
@@ -332,8 +315,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(await indexValid(`${table}_cic_script`)).toEqual([]);
   });
 
-  // DDL with IF [NOT] EXISTS reports its tag also when it found nothing to
-  // do; the NOTICE "…, skipping" tells that it did nothing.
   const relationExists = async (name: string) =>
     (
       await sql(`SELECT to_regclass('${name}') IS NOT NULL AS present`)
@@ -395,9 +376,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // A notice of code the statement ran (here an event trigger) is not the
-  // statement's own: only PostgreSQL's notice for the statement says it
-  // skipped.
   it("reports partial after a CREATE TABLE IF NOT EXISTS whose event trigger raised a '…, skipping' notice", async () => {
     await reset();
     await sql(
@@ -419,7 +397,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     }
   });
 
-  // A REINDEX of one index runs in the transaction; a COMMIT keeps it.
   it("reports partial after a REINDEX INDEX that a COMMIT committed", async () => {
     await reset();
     const node = async () =>
@@ -473,8 +450,6 @@ describe("PostgreSQL write outcome after a failing script (live)", () => {
     expect(result?.writeReport?.summary).toMatch(/IF \[NOT\] EXISTS/);
   });
 
-  // VACUUM, ANALYZE, CLUSTER and REINDEX sent on their own process tables
-  // one transaction at a time: what they finished before an error stays.
   describe("maintenance statements that fail part-way", () => {
     const schema = `${table}_m`;
     beforeAll(async () => {

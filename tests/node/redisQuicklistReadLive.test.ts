@@ -9,10 +9,6 @@ import {
 } from "../../src/extension/dbDrivers/redis";
 import { logger } from "../../src/extension/utils/logger";
 
-// Lists in the quicklist encoding are read whole by one read-only script:
-// with EVAL_RO, or with EVAL where EVAL_RO is unknown or denied. A list the
-// script accepts (1,000 members, 256 KiB of member bytes) passes the
-// MEMORY USAGE bound before it, whatever the node size.
 const live = process.env.RAPIDB_LIVE_NOSQL === "1";
 const url =
   process.env.RAPIDB_DATA_SAFETY_REDIS_URI ??
@@ -131,7 +127,6 @@ describe.runIf(live)("Redis quicklist reads (live)", () => {
   });
 
   it("reads the largest lists the script accepts, and refuses one byte more", async () => {
-    // One member per node: the most MEMORY USAGE for 256 KiB of members.
     await admin.configSet({
       "list-max-listpack-size": "1",
       "list-compress-depth": "0",
@@ -139,7 +134,6 @@ describe.runIf(live)("Redis quicklist reads (live)", () => {
     const driver = await connect();
     const size = Math.floor(REDIS_PAGED_COLLECTION_BYTES / 1000);
     const at = `${prefix}:at`;
-    // 1,000 members of exactly 256 KiB together.
     const atMembers = Array.from({ length: 1000 }, (_, n) =>
       `${n}`.padEnd(
         n === 999 ? REDIS_PAGED_COLLECTION_BYTES - 999 * size : size,

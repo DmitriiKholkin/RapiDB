@@ -34,7 +34,6 @@ type DriverProbe = ReturnType<DriverUnderTest["make"]> & {
   enrichColumn: (column: ColumnMeta) => ColumnTypeMeta;
 };
 
-// The driver's own enrichColumn, so the coverage follows what it builds.
 function buildColumn(
   driver: DriverProbe,
   nativeType: string,
@@ -935,7 +934,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
       1,
     );
 
-    // SQL TO_BLOB takes RAW: a BLOB bind is not passed through it.
     expect(result?.sql).toBe(
       '("probe_col" IS NOT NULL AND NVL(DBMS_LOB.COMPARE("probe_col", NVL(:1, EMPTY_BLOB())), 1) != 0)',
     );
@@ -968,7 +966,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
       sql: 'DBMS_LOB.GETLENGTH("probe_col") > 0',
       params: [],
     });
-    // Oracle stores an empty RAW as NULL.
     expect(filter("RAW(10)", "eq")).toEqual({ sql: "1 = 0", params: [] });
     expect(filter("RAW(10)", "neq")).toEqual({
       sql: '"probe_col" IS NOT NULL',

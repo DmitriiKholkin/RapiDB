@@ -50,8 +50,6 @@ describe("MongoDB write review shows what runs (QA w2-mongodb)", () => {
   });
 
   it.each([
-    // Only top-level fields other than _id of an inserted or replacing
-    // document are set by the server.
     [
       "db.t.insertMany([{_id:Timestamp(0,0),t:Timestamp(0,0),n:{t:Timestamp(0,0)},a:[Timestamp(0,0)]}])",
       'db.t.insertMany([{"_id":{"$timestamp":{"t":0,"i":0}},"t":<server timestamp at execution>,"n":{"t":{"$timestamp":{"t":0,"i":0}}},"a":[{"$timestamp":{"t":0,"i":0}}]}])',
@@ -76,8 +74,6 @@ describe("MongoDB write review shows what runs (QA w2-mongodb)", () => {
       "db.runCommand({findAndModify:'t',query:{},update:{t:Timestamp(0,0)}})",
       'db.runCommand({"findAndModify":"t","query":{},"update":{"t":<server timestamp at execution>}})',
     ],
-    // A replacement upsert is stored with the replacement's timestamps set;
-    // an operator or pipeline upsert stores the value as it is.
     [
       "db.runCommand({update:'t',updates:[{q:{k:Timestamp(0,0)},u:{t:Timestamp(0,0)},upsert:true},{q:{k:Timestamp(0,0)},u:{$set:{t:Timestamp(0,0)}},upsert:true},{q:{},u:[{$set:{t:{$literal:Timestamp(0,0)}}}],upsert:true}]})",
       'db.runCommand({"update":"t","updates":[{"q":{"k":{"$timestamp":{"t":0,"i":0}}},"u":{"t":<server timestamp at execution>},"upsert":true},{"q":{"k":{"$timestamp":{"t":0,"i":0}}},"u":{"$set":{"t":{"$timestamp":{"t":0,"i":0}}}},"upsert":true},{"q":{},"u":[{"$set":{"t":{"$literal":{"$timestamp":{"t":0,"i":0}}}}}],"upsert":true}]})',
@@ -86,8 +82,6 @@ describe("MongoDB write review shows what runs (QA w2-mongodb)", () => {
       "db.runCommand({findandmodify:'t',query:{},update:{_id:Timestamp(0,0),t:Timestamp(0,0)},upsert:true})",
       'db.runCommand({"findandmodify":"t","query":{},"update":{"_id":{"$timestamp":{"t":0,"i":0}},"t":<server timestamp at execution>},"upsert":true})',
     ],
-    // bypassEmptyTsReplacement: true keeps every empty timestamp of the
-    // command as it is; false, like leaving it out, does not.
     [
       "db.runCommand({insert:'t',documents:[{t:Timestamp(0,0)}],bypassEmptyTsReplacement:true})",
       'db.runCommand({"insert":"t","documents":[{"t":{"$timestamp":{"t":0,"i":0}}}],"bypassEmptyTsReplacement":true})',
@@ -104,7 +98,6 @@ describe("MongoDB write review shows what runs (QA w2-mongodb)", () => {
       "db.runCommand({findAndModify:'t',query:{},update:{t:Timestamp(0,0)},bypassEmptyTsReplacement:true})",
       'db.runCommand({"findAndModify":"t","query":{},"update":{"t":{"$timestamp":{"t":0,"i":0}}},"bypassEmptyTsReplacement":true})',
     ],
-    // MongoDB 8's bulkWrite inserts and replaces as insert and update do.
     [
       "db.adminCommand({bulkWrite:1,ops:[{insert:0,document:{_id:Timestamp(0,0),t:Timestamp(0,0),n:{t:Timestamp(0,0)}}},{update:0,filter:{},updateMods:{t:Timestamp(0,0)},upsert:true},{update:0,filter:{},updateMods:{$set:{t:Timestamp(0,0)}}},{update:0,filter:{},updateMods:[{$set:{t:{$literal:Timestamp(0,0)}}}]}],nsInfo:[{ns:'d.t'}]})",
       'db.getSiblingDB("admin").runCommand({"bulkWrite":1,"ops":[{"insert":0,"document":{"_id":{"$timestamp":{"t":0,"i":0}},"t":<server timestamp at execution>,"n":{"t":{"$timestamp":{"t":0,"i":0}}}}},{"update":0,"filter":{},"updateMods":{"t":<server timestamp at execution>},"upsert":true},{"update":0,"filter":{},"updateMods":{"$set":{"t":{"$timestamp":{"t":0,"i":0}}}}},{"update":0,"filter":{},"updateMods":[{"$set":{"t":{"$literal":{"$timestamp":{"t":0,"i":0}}}}}]}],"nsInfo":[{"ns":"d.t"}]})',
@@ -113,8 +106,6 @@ describe("MongoDB write review shows what runs (QA w2-mongodb)", () => {
       "db.adminCommand({bulkWrite:1,ops:[{insert:0,document:{t:Timestamp(0,0)}},{update:0,filter:{},updateMods:{t:Timestamp(0,0)}}],nsInfo:[{ns:'d.t'}],bypassEmptyTsReplacement:true})",
       'db.getSiblingDB("admin").runCommand({"bulkWrite":1,"ops":[{"insert":0,"document":{"t":{"$timestamp":{"t":0,"i":0}}}},{"update":0,"filter":{},"updateMods":{"t":{"$timestamp":{"t":0,"i":0}}}}],"nsInfo":[{"ns":"d.t"}],"bypassEmptyTsReplacement":true})',
     ],
-    // $out and $merge store documents a pipeline computes: whether an empty
-    // timestamp is kept depends on the stage, its options and the server.
     [
       "db.t.aggregate([{$match:{k:Timestamp(0,0)}},{$addFields:{t:Timestamp(0,0)}},{$out:'o'}])",
       'db.t.aggregate([{"$match":{"k":<Timestamp(0, 0) or server timestamp, depending on stage and server>}},{"$addFields":{"t":<Timestamp(0, 0) or server timestamp, depending on stage and server>}},{"$out":"o"}])',
@@ -265,8 +256,6 @@ describe("MongoDB write outcomes (QA w2-mongodb)", () => {
         };
       }
       if (command.update === "dup") {
-        // The first update matched a document it left as it was; the
-        // second hit a unique index.
         return {
           ok: 1,
           n: 1,

@@ -19,21 +19,13 @@ import {
   WRITE_OPTIONS,
 } from "../helpers/sqlInterruptedWriteHarness";
 
-// A write script that loses its session (a broken connection, a cancelled
-// request, a session the server ended) after the engine confirmed that
-// earlier work committed: that work stays, so the write is "partial", and
-// what the interrupted statement did is not known. Without a confirmed
-// commit the outcome stays unknown (the driver throws).
-
 function expectInterruptedPartial(
   result: QueryResult,
   interrupted?: { number: number; of: number },
 ) {
   expect(result.writeReport?.status).toBe("partial");
-  // What the interrupted statement changed is not known: no total.
   expect(result.affectedRows).toBeUndefined();
   expect(result.affectedRowsUnknown).toBe(true);
-  // The database did not answer the interrupted statement.
   expect(result.serverReportedError).toBeUndefined();
   expect(reportedQueryErrorOf(result)).toBeUndefined();
   expect(result.writeReport?.summary).toMatch(/stays/);
@@ -170,7 +162,6 @@ describe("MySQL write interrupted after a confirmed commit", () => {
     });
     const result = await driver.query(script, undefined, WRITE_OPTIONS);
     expectInterruptedPartial(result, { number: 2, of: 2 });
-    // Settled by the lost connection itself, not by the driver's timeout.
     expect(result.error).toMatch(/Connection lost|interrupted|killed/);
   });
 
@@ -186,7 +177,6 @@ describe("MySQL write interrupted after a confirmed commit", () => {
         (failure: unknown) => failure,
       );
     expect(error).toBeInstanceOf(Error);
-    // Not "failed": what the killed statement did is not known.
     expect(isServerReportedQueryError(error)).toBe(false);
     expect(queryNoEffectReason(error)).toBeUndefined();
   });
@@ -251,7 +241,6 @@ describe("SQL Server write interrupted after a confirmed commit", () => {
     expect(next.batch).not.toHaveBeenCalled();
   });
 
-  // SQL Server's KILL: severity 21, after the batch's first result set.
   it("reports partial when the session is killed after the batch returned rows", async () => {
     const { driver } = mssqlInterruptedHarness({ killedAfterRows: true });
     const result = await driver.query(script, undefined, WRITE_OPTIONS);
@@ -304,7 +293,6 @@ describe("PostgreSQL write interrupted after a confirmed commit", () => {
     );
     const result = await driver.query(script, undefined, WRITE_OPTIONS);
     expectInterruptedPartial(result, { number: 4, of: 4 });
-    // The session is discarded, not reused after the interruption.
     expect(client.release).toHaveBeenCalledWith(true);
   });
 

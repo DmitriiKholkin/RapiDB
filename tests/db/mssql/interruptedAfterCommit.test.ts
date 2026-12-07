@@ -10,9 +10,6 @@ import {
 } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// A write script whose session an administrator ends (KILL) while a later
-// GO batch runs, after an INSERT SQL Server committed in autocommit mode:
-// the INSERT stays, so the write is "partial"; the killed batch is unknown.
 describe("SQL Server write that loses its session after a commit (live)", () => {
   let driver: IDBDriver;
   let admin: IDBDriver;

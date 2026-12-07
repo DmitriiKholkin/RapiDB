@@ -45,11 +45,9 @@ export function buildWhere(
 }
 
 export interface FilterValidationOptions {
-  /** Name the column's type and the operators it allows in a refusal. */
   listAllowedOperators?: boolean;
 }
 
-/** Refuses anything but an array of objects before a filter is read. */
 export function assertFilterExpressionShapes(
   filters: unknown,
 ): asserts filters is FilterExpression[] {

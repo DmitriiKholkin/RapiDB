@@ -1814,7 +1814,6 @@ export class ConnectionProvider
     );
     const generation = this._connectionNodeGenerations.get(config.id);
     if (generation) {
-      // A fresh id makes VS Code drop the expanded state kept for the failed node.
       node.id = `${node.id}#${generation}`;
     }
 
@@ -1822,7 +1821,6 @@ export class ConnectionProvider
 
     node.description = connected ? `${config.type} ●` : config.type;
     if (connected) {
-      // Screen readers would otherwise read the dot out by its glyph name.
       node.accessibilityInformation = {
         label: `${config.name}, ${config.type}, connected`,
       };
@@ -1850,7 +1848,6 @@ export class ConnectionProvider
     return node;
   }
 
-  // The same answer the MCP server gives, so the mark never promises more.
   private mcpAccessLabel(
     config: ConnectionConfig,
   ): "read-only" | "read-write" | undefined {

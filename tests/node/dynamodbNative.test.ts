@@ -2004,8 +2004,6 @@ describe("DynamoDBDriver native API", () => {
     expect(batchGetResult.rowCount).toBe(2);
     expect(transactGetResult.rowCount).toBe(1);
     expect(batchWriteResult.affectedRows).toBe(1);
-    // What DynamoDB left unprocessed, by key, for the write's outcome.
-    // A processed PutRequest may have rewritten an identical item.
     expect(batchWriteResult.writeReport).toEqual({
       status: "unknown",
       summary: expect.stringMatching(
@@ -4082,9 +4080,6 @@ describe("DynamoDB driver review regressions", () => {
         message: "Item size has exceeded the maximum allowed size",
       });
 
-    // A processed Put, then a first-attempt rejection: the rejected batch
-    // did nothing, and the processed Put may have rewritten an identical
-    // item (a batch reply does not say).
     clientSend
       .mockResolvedValueOnce({ UnprocessedItems: {} })
       .mockRejectedValueOnce(rejected());
@@ -4102,8 +4097,6 @@ describe("DynamoDB driver review regressions", () => {
       /DynamoDB rejected request 2 of 2 without applying it/,
     );
 
-    // Only deletes processed in a partly processed batch: each may have
-    // removed nothing, so the batch and the script are both unknown.
     clientSend.mockResolvedValueOnce({
       UnprocessedItems: { users: [put("3")] },
     });
@@ -4113,8 +4106,6 @@ describe("DynamoDB driver review regressions", () => {
       statements: [{ statement: 1, status: "unknown" }],
     });
 
-    // The same batch followed by a rejected one: still unknown, and the
-    // rejected batch is reported as not applied.
     clientSend
       .mockResolvedValueOnce({ UnprocessedItems: { users: [put("3")] } })
       .mockRejectedValueOnce(rejected());
@@ -4129,7 +4120,6 @@ describe("DynamoDB driver review regressions", () => {
       ],
     });
 
-    // A partly processed batch with a processed Put is unknown too.
     clientSend.mockResolvedValueOnce({
       UnprocessedItems: { users: [del("2")] },
     });
@@ -4139,7 +4129,6 @@ describe("DynamoDB driver review regressions", () => {
       statements: [{ statement: 1, status: "unknown" }],
     });
 
-    // Nothing processed in the batch before the rejection: failed.
     clientSend
       .mockResolvedValueOnce({ UnprocessedItems: { users: [put("6")] } })
       .mockRejectedValueOnce(rejected());
@@ -4183,7 +4172,7 @@ describe("DynamoDB driver review regressions", () => {
     expect(result.serverReportedError).toBe(true);
     expect(result.error).toMatch(
       /^DynamoDB GetItem request 2 of 3 failed after 1 of 3 requests returned a response; the remaining requests were not sent\. Cannot do operations on a non-existent table$/,
-    ); // Reads wrote nothing.
+    );
     expect(result.writeReport?.status).toBe("failed");
   });
 
@@ -4232,10 +4221,6 @@ describe("DynamoDB driver review regressions", () => {
     );
 
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(2);
-    // Request 2 may have been applied: the total is not verified
-    // (affectedRowsUnknown, so MCP leaves it out), while the completed
-    // request's count stays exact for the Query Editor's "in completed
-    // requests" line.
     expect(result.affectedRows).toBe(1);
     expect(result.affectedRowsUnknown).toBe(true);
     expect(result.error).toMatch(
@@ -4273,10 +4258,7 @@ describe("DynamoDB driver review regressions", () => {
     expect(result.error).toMatch(
       /request 2 of 2 failed after 1 of 2 requests succeeded\. It was not applied\. The conditional request failed/,
     );
-    // The completed response is a known outcome for the query run.
     expect(result.serverReportedError).toBe(true);
-    // The applied PutItem stays, but its empty reply does not say whether it
-    // replaced an identical item.
     expect(result.writeReport).toMatchObject({ status: "unknown" });
   });
 
@@ -4424,7 +4406,6 @@ describe("DynamoDB driver review regressions", () => {
       );
 
       expect(result.error).toBeDefined();
-      // The completed request's count stays exact; the total is unknown.
       expect(result.affectedRows).toBe(1);
       expect(result.affectedRowsUnknown).toBe(true);
       expect(result.writeReport).toMatchObject({
@@ -4522,8 +4503,6 @@ describe("DynamoDB driver review regressions", () => {
     };
 
     it("reports unknown after an UpdateItem whose reply cannot show a change", async () => {
-      // Setting an attribute to the value it already has succeeds with the
-      // same empty reply as a real change.
       const plain = await outcomeAfter(
         [update("SET email = :v"), update("SET email = :v", undefined, "2")],
         {},
@@ -4534,7 +4513,6 @@ describe("DynamoDB driver review regressions", () => {
         /do not say whether they changed an item/,
       );
 
-      // The old item, or new values, do not say what the update changed.
       for (const returnValues of [
         "ALL_OLD",
         "UPDATED_OLD",
@@ -4553,7 +4531,6 @@ describe("DynamoDB driver review regressions", () => {
         });
       }
 
-      // No old item and only REMOVE: DynamoDB does not create the item.
       const removeOnly = await outcomeAfter(
         [update("REMOVE email", "ALL_OLD"), update("REMOVE email", "ALL_OLD")],
         {},
@@ -4586,8 +4563,6 @@ describe("DynamoDB driver review regressions", () => {
       };
       const second = put(marshall({ tenant_id: "t", user_id: "2" }), "ALL_OLD");
 
-      // The same item as stored (DynamoDB normalizes numbers, sets have no
-      // order): the replacement changed nothing.
       const identical = await outcomeAfter([put(item, "ALL_OLD"), second], {
         Attributes: {
           user_id: { S: "1" },
@@ -4603,7 +4578,6 @@ describe("DynamoDB driver review regressions", () => {
         /succeeded without changing an item/,
       );
 
-      // A different old item, or none (the put created it), is a change.
       const replaced = await outcomeAfter([put(item, "ALL_OLD"), second], {
         Attributes: {
           tenant_id: { S: "t" },
@@ -4618,7 +4592,6 @@ describe("DynamoDB driver review regressions", () => {
         counts: { succeededRequests: 1, appliedRequests: 1 },
       });
 
-      // Without the old item the reply cannot say.
       const plain = await outcomeAfter([put(item), put(item)], {});
       expect(plain.writeReport).toMatchObject({ status: "unknown" });
     });

@@ -2,10 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { isServerReportedQueryError } from "../../../src/extension/dbDrivers/queryErrorOutcome";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 
-// The Query Editor shows "Previous query outcome is unknown" for an error the
-// database did not report. A statement SQLite refuses to prepare reaches the
-// editor from the SQLite process under another name than SqliteError: it must
-// still count as SQLite's own answer, whose outcome is known.
 describe("SQLite errors the Query Editor gets", () => {
   const drivers: SQLiteDriver[] = [];
   afterEach(async () => {
@@ -91,9 +87,6 @@ describe("SQLite errors the Query Editor gets", () => {
     ]);
   });
 
-  // SQLite runs a script of plain statements in one savepoint and rolls it
-  // back whole on an error: the box must say that statement 1's write is
-  // gone too, or the user may assume it committed.
   it("says a failed script was rolled back whole", async () => {
     const driver = new SQLiteDriver({
       id: "editor-script-rollback",

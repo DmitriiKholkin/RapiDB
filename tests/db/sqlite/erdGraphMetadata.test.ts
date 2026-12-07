@@ -49,7 +49,6 @@ describe("real SQLite ERD metadata", () => {
       CREATE TEMP TABLE shared (id INTEGER PRIMARY KEY DESC);
     `);
 
-    // The real alias accepts NULL on INSERT but stores the generated rowid.
     expect(
       (await driver.query("SELECT id, rowid FROM main.shared")).rows,
     ).toEqual([{ __col_0: 1, __col_1: 1 }]);
@@ -72,7 +71,6 @@ describe("real SQLite ERD metadata", () => {
       kind: "primary_key",
       columns: ["id"],
       source: "derived",
-      // SQLite keeps no name for it: pk_shared is RapiDB's label.
       generatedName: true,
     });
 

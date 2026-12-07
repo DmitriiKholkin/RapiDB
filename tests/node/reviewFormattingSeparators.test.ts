@@ -4,8 +4,6 @@ import { splitOracleStatements } from "../../src/extension/dbDrivers/oracle";
 import { splitMySQLScript } from "../../src/extension/utils/mysqlScriptSplit";
 import { formatStatementForReview } from "../../src/webview/utils/reviewFormatting";
 
-// The review layout must split into the same batches, with the same repeat
-// counts, as the text Run Once sends.
 const review = (statement: string, sqlDialect: string) =>
   formatStatementForReview(statement, {
     sqlDialect: sqlDialect as never,

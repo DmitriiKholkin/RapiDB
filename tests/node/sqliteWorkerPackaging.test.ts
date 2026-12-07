@@ -38,8 +38,6 @@ describe("SQLite packaged execution process", () => {
     const bundle = await readFile(workerFile, "utf8");
     expect(bundle).not.toMatch(/require\(["'](?:tsx|typescript|vscode)["']\)/);
 
-    // Lay out the managed runtime exactly as the installer does: reviewed
-    // JavaScript files plus one prebuild as build/Release/better_sqlite3.node.
     const source = dirname(require.resolve("better-sqlite3/package.json"));
     const sqlitePackage = join(
       root,

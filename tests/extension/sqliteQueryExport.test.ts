@@ -104,7 +104,6 @@ describe("SQLite query panel file export", () => {
     const result = postMessage.mock.calls.at(-1)?.[0];
     expect(result).toMatchObject({ type: "queryResult" });
     expect(result).not.toHaveProperty("payload.error");
-    // The extension-to-webview message must contain no bigint values.
     expect(() => JSON.stringify(result)).not.toThrow();
     return { controller, result, getCached: () => cached };
   }

@@ -44,8 +44,6 @@ const VALID_PAGE_SIZES = [25, 100, 500, 1000] as const;
 
 const pendingRepairIds = new WeakMap<vscode.SecretStorage, Set<string>>();
 
-// The explorer can display repaired IDs before the asynchronous write. Until
-// then a candidate may collide with a Secret Storage key not in settings.
 export function readConnectionSecret(
   storage: vscode.SecretStorage,
   id: string,
@@ -72,7 +70,6 @@ function isDefaultConnectionsValue(value: unknown): boolean {
   return Array.isArray(value) && value.length === 0;
 }
 
-/** No saved list to trust yet, but the first Save will write to user settings. */
 export function willCreateConnectionsInUserSettings(): boolean {
   const configuration = vscode.workspace?.getConfiguration?.("rapidb");
   const inspected = configuration?.inspect?.("connections");
@@ -93,7 +90,6 @@ export interface ConnectionManagerStore {
     subscriptions: vscode.Disposable[],
   ): void;
   getConnections(): StoredConnectionConfig[];
-  /** Whether that list comes from user settings or from a workspace. */
   getConnectionsSource(): ConnectionsSource;
   canMutateConnections?(): boolean;
   getConnectionsRevision(): string;
@@ -158,10 +154,7 @@ export interface ConnectionStoreMutation<TResult> {
   connections?: ConnectionConfig[];
   result: TResult;
   rollback?: (settingsWriteUnconfirmed?: boolean) => Promise<void>;
-  // A credential-only Save commits in SecretStorage, not in settings. Run
-  // this only after checking the settings snapshot, under the mutation queue.
   commitSecretOnly?: () => Promise<void>;
-  // Run under the same queue, but outside the settings rollback path.
   afterSettingsWrite?: () => Promise<void>;
 }
 
@@ -219,8 +212,6 @@ async function canonicalSettingsPath(path: string): Promise<string> {
     return await realpath(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    // The settings file or .vscode directory can be created by the first
-    // writer. Preserve its identity before and after that creation.
     const parent = dirname(path);
     if (parent === path) throw error;
     return join(await canonicalSettingsPath(parent), basename(path));
@@ -295,8 +286,6 @@ export function connectionSessionKey(
 export function sanitizeConnectionSessionConfig(
   config: ConnectionConfig,
 ): ConnectionConfig {
-  // A migration from inline static keys to Secret Storage adds only a source
-  // marker; the old and newly sanitized settings describe the same session.
   return config.type === "dynamodb" && config.useSecretStorage === true
     ? sanitizePersistedConnectionConfig(config)
     : sanitizeConnectionConfigForResponse(config);
@@ -420,7 +409,6 @@ function normalizeStoredConnections(
     idCounts.set(key, (idCounts.get(key) ?? 0) + 1);
   }
   const otherKeys = new Set(otherIds.map((id) => id.trim()));
-  // Reserve IDs from the entire array, including profiles after the repair.
   const reservedIds = new Set([...idCounts.keys(), ...otherKeys]);
   const usedIds = new Set<string>();
   const repairs: ConnectionIdRepair[] = [];
@@ -445,8 +433,6 @@ function normalizeStoredConnections(
       connection.type !== "sqlite" && connection.useSecretStorage !== false;
     const ambiguous = (idCounts.get(id) ?? 0) > 1 || otherKeys.has(id);
     if (ambiguous || typeof rawId !== "string") {
-      // A profile link is part of the old credential association, not a
-      // setting to carry over to a profile that must supply its own secrets.
       delete repaired.secretStorageProfile;
       if (ambiguous && mayUseStoredSecrets) credentialsNotCopied = true;
       repairs.push({ id: generatedId });
@@ -521,8 +507,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
               !hasFolderConnectionsOverride(inspected.workspaceFolderValue) &&
               (!("policyValue" in inspected) ||
                 inspected.policyValue === undefined) &&
-              // VS Code exposes a policy value as defaultValue, not as a
-              // separate field. The contributed default is the empty array.
               (inspected.defaultValue === undefined ||
                 isDefaultConnectionsValue(inspected.defaultValue)) &&
               computeConnectionsRevision(
@@ -543,8 +527,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
   private getWriteDomain(snapshot: ConnectionsConfigurationSnapshot) {
     const storage = this.context.globalStorageUri;
     const remote = vscode.env.remoteName !== undefined;
-    // Native VS Code exposes its file-backed User storage as vscode-userdata
-    // in the desktop host. Do not treat arbitrary providers as local paths.
     if (
       !storage ||
       !isAbsolute(storage.fsPath) ||
@@ -557,15 +539,11 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     )
       return;
     if (snapshot.target === vscode.ConfigurationTarget.Global) {
-      // Global is a merged local/remote read in Remote windows. VS Code may
-      // direct the write to either machine, without telling the extension.
       if (!remote) return { directory: storage.fsPath, resource: undefined };
       return;
     }
     const resource = snapshot.resource;
     if (!resource || !isAbsolute(resource.fsPath)) return;
-    // File URIs in the remote workspace host refer to that host's filesystem.
-    // Client-local and virtual URIs must never be keyed as paths on that host.
     if (
       resource.scheme !== "file" ||
       (remote &&
@@ -621,18 +599,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     });
   }
 
-  // Identifies the settings file behind a lock domain that may cover several
-  // files, stably across reloads. realpath() returns the on-disk letter case,
-  // so one workspace file has one owner while case variants share the lock.
-  //
-  // User settings: the token lives in the lock directory and is created under
-  // the lock (see readOrCreateStorageOwnerToken), so windows of one profile
-  // cannot diverge while globalState is still propagating between them. The
-  // lock directory is inside globalStorageUri, which VS Code scopes exactly
-  // like globalState (both live in the profile's global storage home). A
-  // globalState token that differs from the directory's token belongs to a
-  // profile that established its own identity, and is used instead: it never
-  // inherits another profile's restored value.
   private async settingsFileOwner(
     canonical: string | undefined,
     directory: string,
@@ -652,7 +618,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     try {
       await state.update(SETTINGS_OWNER_STATE_KEY, token);
     } catch (error) {
-      // The directory token stays authoritative for this profile's windows.
       logger.warn(
         `Could not record the connection settings owner in profile state: ${String(error)}`,
       );
@@ -765,7 +730,7 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     try {
       check();
     } catch (error) {
-      await finish(false); // No configuration RPC was issued.
+      await finish(false);
       throw error;
     }
     try {
@@ -790,8 +755,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     try {
       await finish(true);
     } catch (error) {
-      // Settings committed. Do not undo credentials because metadata failed;
-      // the pending fence still prevents an overwrite by a stale participant.
       logger.error("Could not confirm the connection settings revision", error);
     }
   }
@@ -805,8 +768,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     const copies: Array<{ id: string; raw: string }> = [];
     for (const { id, moveSecretFrom } of normalized.repairs) {
       if ((await this.context.secrets.get(id)) !== undefined) {
-        // Even an unreferenced Secret Storage entry isn't ours to overwrite
-        // or expose. Keep the rejected ID blocked for stale UI snapshots.
         if (this.normalizedCache === normalized)
           this.normalizedCache = undefined;
         throw new Error("The repaired connection ID is in use. Please retry.");
@@ -822,9 +783,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
         this.assertNormalizationCurrent(snapshot, normalized),
       );
     } catch (error) {
-      // Never delete the source (or a copy that may have been published).
-      // A retry must allocate fresh IDs rather than treating a staged key
-      // as evidence of ownership. Keep old candidates blocked in this host.
       if (copies.length > 0 && this.normalizedCache === normalized)
         this.normalizedCache = undefined;
       throw error;

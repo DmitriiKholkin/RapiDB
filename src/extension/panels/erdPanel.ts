@@ -267,7 +267,6 @@ export class ErdPanel {
   }
 
   private async retryAfterConnect(): Promise<void> {
-    // onDidConnect fires before the connect attempt is finalized.
     await Promise.resolve();
     if (
       this.disposed ||

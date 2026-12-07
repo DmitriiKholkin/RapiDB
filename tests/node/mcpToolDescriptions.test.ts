@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import { createRapiDbMcpServer } from "../../src/extension/mcp/mcpServer";
 import type { McpToolService } from "../../src/extension/mcp/mcpTools";
 
-// What an agent reads when it picks a tool: the descriptions as clients get them.
 async function listRegisteredTools() {
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
@@ -20,7 +19,6 @@ async function listRegisteredTools() {
   }
 }
 
-// The per-engine line of a description: "- <engine>: …".
 function engineLine(description: string, engine: string): string {
   return (
     description.split("\n").find((line) => line.startsWith(`- ${engine}: `)) ??
@@ -63,7 +61,6 @@ describe("MCP tool descriptions", () => {
     const objectsInput = listObjects?.inputSchema as {
       properties: Record<string, { description?: string; enum?: string[] }>;
     };
-    // The schema's enum is every engine's; the connection may list fewer.
     expect(objectsInput.properties.type?.description).toContain(
       "A value outside this list fails input validation; a listed type the connection does not have is refused with the connection's own types.",
     );
@@ -126,8 +123,6 @@ describe("MCP tool descriptions", () => {
     expect(engineLine(description, "DynamoDB")).toContain(
       "A cursor-backed read keeps where it ended: a page past that end is empty with hasMore false until the page before it is read again, RapiDB writes to the table, or a reconnect.",
     );
-    // The schema's page maximum alone does not say that the row offset is
-    // bounded too.
     const input = tools.get("read_table")?.inputSchema as {
       properties: Record<string, { description?: string }>;
     };
@@ -170,12 +165,9 @@ describe("MCP tool descriptions", () => {
     expect(schema).toContain(
       "text, uuid and enum take like, eq, neq and in; json, array and other take like;",
     );
-    // SQLite offers them on a rowid alias, which describe_table reports as
-    // nullable: false.
     expect(schema).toContain(
       "is_null and is_not_null need a column not declared NOT NULL (on SQLite also a rowid alias); ilike is offered only on some DynamoDB list and set columns.",
     );
-    // A refused operator names the allowed ones: said once, in the description.
     expect(description).toContain(
       "a refused operator names the operators the column allows.",
     );
@@ -369,7 +361,6 @@ describe("MCP tool descriptions", () => {
     expect(engineLine(description, "MongoDB")).toContain(
       "each statement of a script has its own result set. A read of a missing collection answers no documents (countDocuments 0), as the shell does; a note names it.",
     );
-    // Final QA findings 1, 4, 7 and 8.
     expect(engineLine(description, "PostgreSQL")).toContain(
       'an array with a lower bound other than 1, here and in read_table, is PostgreSQL\'s text, such as "[0:2]={10,20,30}"; other arrays are JSON text, such as "[10,20,30]" (a string); box[], and in run_query enum and other user-defined arrays, are PostgreSQL\'s text, such as "{a,b}".',
     );
@@ -461,8 +452,6 @@ describe("MCP tool descriptions", () => {
         ).sort(),
       );
     }
-    // Round M sizes (description plus input schema) did not grow: before,
-    // read_table had 4205 + 5927 characters and execute_write 4671 + 907.
     const size = (name: string) =>
       (tools.get(name)?.description ?? "").length +
       JSON.stringify(tools.get(name)?.inputSchema).length;
@@ -580,7 +569,6 @@ const TOOL_METHODS: Record<string, keyof McpToolService> = {
   execute_write: "executeWrite",
 };
 
-// A server whose tools record what reached them.
 async function recordingClient() {
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
@@ -589,7 +577,6 @@ async function recordingClient() {
     Object.values(TOOL_METHODS).map((method) => [
       method,
       async (input: unknown) => {
-        // list_connections passes only the signal.
         calls.push({
           method,
           input: input instanceof AbortSignal ? undefined : input,
@@ -814,7 +801,6 @@ describe("MCP tool input", () => {
         );
       }
 
-      // Inside filters and sort, with the path to the object.
       const nested: Array<[Record<string, unknown>, string]> = [
         [
           { filters: [{ column: "a", op: "eq", value: "1" }] },
@@ -860,8 +846,6 @@ describe("MCP tool input", () => {
         );
       }
 
-      // No hint for a name that is not a known guess; the list of names
-      // still says what to use.
       expect(
         await refusal("list_schemas", {
           connectionId: "c",
@@ -874,7 +858,6 @@ describe("MCP tool input", () => {
       expect(await refusal("list_connections", { connectionId: "c" })).toBe(
         'Input validation error: Invalid arguments for tool list_connections: Unknown parameter "connectionId", refused rather than ignored. No parameters are accepted here.',
       );
-      // Several at once, bounded, and quoted as JSON.
       const many = await readTable({
         limit: 1,
         where: [],
@@ -920,7 +903,6 @@ describe("MCP tool input", () => {
         /^Input validation error: Invalid arguments for tool execute_write: Unknown parameter "sql" \(use "statement"\), refused rather than ignored\. Accepted here: /,
       );
       expect(write).not.toContain("statement: ");
-      // Inside filters and sort, with the other refusals after it.
       expect(
         await refusal("read_table", {
           ...target,
@@ -930,7 +912,6 @@ describe("MCP tool input", () => {
       ).toBe(
         `${prefix("read_table")}filters.0: Unknown parameter "op" (use "operator"), refused rather than ignored. Accepted here: column, operator, value., Unknown parameter "limit" (use "pageSize"), refused rather than ignored. Accepted here: connectionId, database, schema, table, columns, page, offset, pageSize, sort, filters, includeTotalCount, valueOffset.`,
       );
-      // Before the errors it does not explain, wherever the SDK put them.
       expect(
         await refusal("read_table", {
           connectionId: "c",
@@ -947,17 +928,14 @@ describe("MCP tool input", () => {
         `${prefix("read_table")}sort: Unknown parameter "field" (use "column"), refused rather than ignored. Accepted here: column, direction.`,
       );
 
-      // Without an alias that explains it, as the SDK reports it.
       expect(await refusal("run_query", { connectionId: "c" })).toBe(
         `${prefix("run_query")}query: Invalid input: expected string, received undefined`,
       );
-      // The key is there, with a wrong value: the alias explains nothing.
       expect(
         await refusal("run_query", { connectionId: "c", query: 5, sql: "x" }),
       ).toBe(
         `${prefix("run_query")}query: Invalid input: expected string, received number, Unknown parameter "sql" (use "query"), refused rather than ignored. Accepted here: connectionId, query, database, maxRows.`,
       );
-      // An alias of an optional key, beside another missing key.
       expect(
         await refusal("read_table", {
           connectionId: "c",

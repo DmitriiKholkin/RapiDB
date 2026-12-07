@@ -371,7 +371,7 @@ describe("Redis keyspace schema", () => {
   it("describes and filters an empty keyspace, then refines its sampled value", async () => {
     const driver = driverWith();
     await driver.connect();
-    const database = "db2"; // Other logical databases have keys.
+    const database = "db2";
     const table = REDIS_ALL_KEYS_TABLE;
     const request = page(database, table);
     expect(await driver.listObjects(database)).toEqual([
@@ -489,7 +489,6 @@ describe("B09 Redis reserved default prefix", () => {
     ).rejects.toThrow(
       "Redis filtering and non-key sorting read at most 2000 keys (the 2000-key safety limit)",
     );
-    // eq and in on key read the named keys without the scan.
     for (const client of harness.clients) client.scan.mockClear();
     const direct = await driver.readTablePage({
       ...page("db0", REDIS_UNPREFIXED_KEYS_TABLE),
@@ -1413,7 +1412,6 @@ describe("B06 Redis insert preview/execution parity", () => {
     const store = harness.databases.get(1);
     if (!store) throw new Error("Missing db1 fixture");
     store.set(values.key, { ...existing });
-    // SET NX wrote nothing: a known outcome, reported as not executed.
     await expect(
       driver.insertRow({ database: "db1", schema: "", table: "typed", values }),
     ).rejects.toMatchObject({

@@ -1,5 +1,3 @@
-/** SQLite keys travel separately from display cells. The tag tells the SQL
- * builder how to bind the value without applying edit-input coercion. */
 export interface SQLitePrimaryKeyValue {
   $rapidbSqliteKey: string;
 }

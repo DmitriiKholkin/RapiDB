@@ -374,7 +374,6 @@ export function useTableDataController({
   );
   const [readOnlyTable, setReadOnlyTable] = useState(initialReadOnlyTable);
   const [colSizes, setColSizes] = useState<Record<string, number>>({});
-  // These columns describe the committed page, not the table's write schema.
   const [pageColumns, setPageColumns] = useState<ColumnMeta[]>([]);
   const visiblePageColumns = useMemo(() => {
     const schemaNames = new Set(columns.map((column) => column.name));
@@ -444,7 +443,6 @@ export function useTableDataController({
 
   const replaceFilterDrafts = useCallback(
     (nextDrafts: FilterDraftMap, debounce: boolean) => {
-      // Compose edits against the latest write, even before React commits it.
       filterDraftsRef.current = nextDrafts;
       filterDraftsToDebounceRef.current = debounce ? nextDrafts : null;
       readyFilterDraftsRef.current = null;
@@ -644,8 +642,6 @@ export function useTableDataController({
         metadata.columns,
         filterDraftsRef.current,
       );
-      // Metadata cleanup is not a filter edit, but an outstanding edit still
-      // needs to apply after the refresh read.
       const hasPendingFilterEdit =
         filterDraftsToDebounceRef.current !== null ||
         readyFilterDraftsRef.current !== null;
@@ -820,8 +816,6 @@ export function useTableDataController({
 
         pendingReadOnlyTableRef.current = nextReadOnlyTable;
 
-        // Refresh may ask the host to initialize again after the host has
-        // already cleared its invalidation flag.
         const connectionRefresh =
           intent === "connectionRefresh" || connectionInvalidatedRef.current;
         if (connectionRefresh) connectionInvalidatedRef.current = false;
@@ -937,8 +931,6 @@ export function useTableDataController({
         setRequestedPage(nextPage);
         setRequestedPageSize(nextPageSize);
         setReadOnlyTable(nextReadOnlyTable);
-        // Seed the saved sort baseline; later requests cannot change it until
-        // their rows commit (or the user explicitly clears it).
         setSort(nextSort);
         setRequestedSort(nextSort);
         setInitialSortCleared(false);
@@ -972,274 +964,268 @@ export function useTableDataController({
       },
     );
 
-    const unData = onMessage<unknown>(
-      "tableData",
-      // Only a reply with a current fetch ID can fail the read.
-      (payload) => {
-        if (
-          !isRecord(payload) ||
-          connectionInvalidatedRef.current ||
-          queuedMetadataRef.current ||
-          readIdentityFailedRef.current
-        )
-          return;
-        const { fetchId } = payload;
-        const mutationState = metadataStateRef.current();
-        if (fetchId !== undefined && typeof fetchId !== "number") return;
-        if (
-          fetchId === undefined
-            ? reconciliationFetchIdRef.current !== null ||
-              mutationState.applyConflict ||
-              mutationState.applying ||
-              fetchSnapshotsRef.current.size > 0 ||
-              !hasCommittedDataRef.current
-            : !isCurrentFetch(fetchId)
-        )
-          return;
-        if (!isTableDataReply(payload)) {
-          rejectMalformedRead(fetchId);
-          return;
+    const unData = onMessage<unknown>("tableData", (payload) => {
+      if (
+        !isRecord(payload) ||
+        connectionInvalidatedRef.current ||
+        queuedMetadataRef.current ||
+        readIdentityFailedRef.current
+      )
+        return;
+      const { fetchId } = payload;
+      const mutationState = metadataStateRef.current();
+      if (fetchId !== undefined && typeof fetchId !== "number") return;
+      if (
+        fetchId === undefined
+          ? reconciliationFetchIdRef.current !== null ||
+            mutationState.applyConflict ||
+            mutationState.applying ||
+            fetchSnapshotsRef.current.size > 0 ||
+            !hasCommittedDataRef.current
+          : !isCurrentFetch(fetchId)
+      )
+        return;
+      if (!isTableDataReply(payload)) {
+        rejectMalformedRead(fetchId);
+        return;
+      }
+      const {
+        extraColumns,
+        pageScopedExtraColumns,
+        rows: receivedRows,
+        rowUpdateBlockReasons,
+        mongoIdTypes,
+        mongoRowMutationBlockReason,
+        mongoValueTypes,
+        rowValueTypes,
+        sqliteRowIdentities,
+        postgresArrayRowIdentities,
+        postgresIntervalRowIdentities,
+        mysqlTimestampRowIdentities,
+        mssqlSqlVariantRowIdentities,
+        oracleTemporalRowIdentities,
+        sqlDeleteObservations,
+        noSqlDeleteObservationIds,
+        totalCount: nextTotalCount,
+        executionTimeMs: nextExecutionTimeMs,
+      } = payload;
+
+      const nextRowValueTypes = rowValueTypes ?? mongoValueTypes ?? [];
+      const postgresArrayKeyNames = columnsRef.current
+        .filter((column) => column.postgresArrayPrimaryKey)
+        .map((column) => column.name);
+      const postgresIntervalKeyNames = columnsRef.current
+        .filter((column) => column.postgresIntervalPrimaryKey)
+        .map((column) => column.name);
+      const mysqlTimestampKeyNames = columnsRef.current
+        .filter((column) => column.mysqlTimestampPrimaryKey)
+        .map((column) => column.name);
+      const mssqlVariantKeyNames = columnsRef.current
+        .filter((column) => column.mssqlSqlVariantPrimaryKey)
+        .map((column) => column.name);
+      const oracleTemporalKeyNames = columnsRef.current
+        .filter((column) => column.oracleTemporalPrimaryKey)
+        .map((column) => column.name);
+      const nextRows = receivedRows.map((row, index) => {
+        const hints = nextRowValueTypes[index];
+        const missingUndefined = hints
+          ? Object.keys(hints).filter(
+              (name) =>
+                hints[name]?.nativeType === "undefined" &&
+                !Object.hasOwn(row, name),
+            )
+          : [];
+        const copy = missingUndefined.length > 0 ? { ...row } : row;
+        const updateBlockReason = rowUpdateBlockReasons?.[index];
+        if (updateBlockReason)
+          registerRowUpdateBlockReason(copy, updateBlockReason);
+        for (const name of missingUndefined) {
+          Object.defineProperty(copy, name, {
+            value: undefined,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
-        const {
-          extraColumns,
-          pageScopedExtraColumns,
-          rows: receivedRows,
-          rowUpdateBlockReasons,
-          mongoIdTypes,
-          mongoRowMutationBlockReason,
-          mongoValueTypes,
-          rowValueTypes,
-          sqliteRowIdentities,
-          postgresArrayRowIdentities,
-          postgresIntervalRowIdentities,
-          mysqlTimestampRowIdentities,
-          mssqlSqlVariantRowIdentities,
-          oracleTemporalRowIdentities,
-          sqlDeleteObservations,
-          noSqlDeleteObservationIds,
-          totalCount: nextTotalCount,
-          executionTimeMs: nextExecutionTimeMs,
-        } = payload;
-
-        const nextRowValueTypes = rowValueTypes ?? mongoValueTypes ?? [];
-        const postgresArrayKeyNames = columnsRef.current
-          .filter((column) => column.postgresArrayPrimaryKey)
-          .map((column) => column.name);
-        const postgresIntervalKeyNames = columnsRef.current
-          .filter((column) => column.postgresIntervalPrimaryKey)
-          .map((column) => column.name);
-        const mysqlTimestampKeyNames = columnsRef.current
-          .filter((column) => column.mysqlTimestampPrimaryKey)
-          .map((column) => column.name);
-        const mssqlVariantKeyNames = columnsRef.current
-          .filter((column) => column.mssqlSqlVariantPrimaryKey)
-          .map((column) => column.name);
-        const oracleTemporalKeyNames = columnsRef.current
-          .filter((column) => column.oracleTemporalPrimaryKey)
-          .map((column) => column.name);
-        const nextRows = receivedRows.map((row, index) => {
-          const hints = nextRowValueTypes[index];
-          const missingUndefined = hints
-            ? Object.keys(hints).filter(
-                (name) =>
-                  hints[name]?.nativeType === "undefined" &&
-                  !Object.hasOwn(row, name),
-              )
-            : [];
-          const copy = missingUndefined.length > 0 ? { ...row } : row;
-          const updateBlockReason = rowUpdateBlockReasons?.[index];
-          if (updateBlockReason)
-            registerRowUpdateBlockReason(copy, updateBlockReason);
-          for (const name of missingUndefined) {
-            Object.defineProperty(copy, name, {
-              value: undefined,
-              enumerable: true,
-              writable: true,
-              configurable: true,
-            });
-          }
-          if (sqliteRowIdentities) {
-            registerSQLiteRowIdentity(copy, sqliteRowIdentities[index]);
-          }
-          const deleteObservation = sqlDeleteObservations?.[index];
-          if (deleteObservation) {
-            registerSqlDeleteObservation(copy, deleteObservation);
-          }
-          const noSqlObservationId = noSqlDeleteObservationIds?.[index];
-          if (noSqlObservationId) {
-            registerNoSqlDeleteObservationId(copy, noSqlObservationId);
-          }
-          if (postgresArrayKeyNames.length > 0) {
-            const identity = postgresArrayRowIdentities?.[index];
-            registerPostgresArrayRowIdentity(
-              copy,
-              Object.fromEntries(
-                postgresArrayKeyNames.map((name) => [
-                  name,
-                  identity && Object.hasOwn(identity, name)
-                    ? identity[name]
-                    : null,
-                ]),
-              ),
-            );
-          }
-          if (postgresIntervalKeyNames.length > 0) {
-            const identity = postgresIntervalRowIdentities?.[index];
-            registerPostgresIntervalRowIdentity(
-              copy,
-              Object.fromEntries(
-                postgresIntervalKeyNames.map((name) => [
-                  name,
-                  identity && Object.hasOwn(identity, name)
-                    ? identity[name]
-                    : null,
-                ]),
-              ),
-            );
-          }
-          if (mysqlTimestampKeyNames.length > 0) {
-            const identity = mysqlTimestampRowIdentities?.[index];
-            registerMySQLTimestampRowIdentity(
-              copy,
-              Object.fromEntries(
-                mysqlTimestampKeyNames.map((name) => [
-                  name,
-                  identity && Object.hasOwn(identity, name)
-                    ? identity[name]
-                    : null,
-                ]),
-              ),
-            );
-          }
-          if (mssqlVariantKeyNames.length > 0) {
-            const identity = mssqlSqlVariantRowIdentities?.[index];
-            registerMssqlSqlVariantRowIdentity(
-              copy,
-              Object.fromEntries(
-                mssqlVariantKeyNames.map((name) => [
-                  name,
-                  identity && Object.hasOwn(identity, name)
-                    ? identity[name]
-                    : null,
-                ]),
-              ),
-            );
-          }
-          if (oracleTemporalKeyNames.length > 0) {
-            const identity = oracleTemporalRowIdentities?.[index];
-            registerOracleTemporalRowIdentity(
-              copy,
-              Object.fromEntries(
-                oracleTemporalKeyNames.map((name) => [
-                  name,
-                  identity && Object.hasOwn(identity, name)
-                    ? identity[name]
-                    : null,
-                ]),
-              ),
-            );
-          }
-          return copy;
-        });
-
-        const replyEpoch = fetchId ?? fetchEpochRef.current;
-        const requestedSnapshot = fetchSnapshotsRef.current.get(replyEpoch);
-        const snapshot = requestedSnapshot ?? getRequestedSnapshot();
-        if (requestedSnapshot) committedSnapshotRef.current = requestedSnapshot;
-
-        const knownColumnNames = new Set(
-          columnsRef.current.map((column) => column.name),
-        );
-        const addedColumns = (extraColumns ?? []).filter((column) => {
-          if (knownColumnNames.has(column.name)) return false;
-          knownColumnNames.add(column.name);
-          return true;
-        });
-        if (pageScopedExtraColumns) {
-          setPageColumns(addedColumns);
-        } else if (addedColumns.length > 0) {
-          columnsRef.current = [...columnsRef.current, ...addedColumns];
-          pageDiscoveredColumnNamesRef.current = new Set([
-            ...pageDiscoveredColumnNamesRef.current,
-            ...addedColumns.map((column) => column.name),
-          ]);
+        if (sqliteRowIdentities) {
+          registerSQLiteRowIdentity(copy, sqliteRowIdentities[index]);
         }
-
-        if (!colSizesInitedRef.current && columnsRef.current.length > 0) {
-          colSizesInitedRef.current = true;
-          setColSizes(
-            calcColWidths(
-              columnsRef.current.map(
-                (column): WidthColumn => ({
-                  name: column.name,
-                  isPrimaryKey: column.isPrimaryKey,
-                  primaryKeyRole: column.primaryKeyRole,
-                  isForeignKey: column.isForeignKey,
-                }),
-              ),
-              nextRows,
+        const deleteObservation = sqlDeleteObservations?.[index];
+        if (deleteObservation) {
+          registerSqlDeleteObservation(copy, deleteObservation);
+        }
+        const noSqlObservationId = noSqlDeleteObservationIds?.[index];
+        if (noSqlObservationId) {
+          registerNoSqlDeleteObservationId(copy, noSqlObservationId);
+        }
+        if (postgresArrayKeyNames.length > 0) {
+          const identity = postgresArrayRowIdentities?.[index];
+          registerPostgresArrayRowIdentity(
+            copy,
+            Object.fromEntries(
+              postgresArrayKeyNames.map((name) => [
+                name,
+                identity && Object.hasOwn(identity, name)
+                  ? identity[name]
+                  : null,
+              ]),
             ),
           );
         }
-
-        setColumns(columnsRef.current);
-        metadataNeedsReadRef.current = false;
-        refreshRefetchRef.current = false;
-        committedColumnNamesRef.current = new Set(
-          columnsRef.current.map((column) => column.name),
-        );
-        setPkCols(pendingPrimaryKeyColumnsRef.current);
-        setReadOnlyTable(pendingReadOnlyTableRef.current);
-        const previousMongoIdTypes = mongoIdTypesRef.current;
-        const previousRowValueTypes = rowValueTypesRef.current;
-        setMongoRowMutationBlockReason(mongoRowMutationBlockReason ?? null);
-        // Missing or unrecognized ID hints stay uneditable, but don't hide rows.
-        const nextMongoIdTypes =
-          !mongoRowMutationBlockReason && Array.isArray(mongoIdTypes)
-            ? mongoIdTypes.map((type) =>
-                type === "objectId" || type === "string" ? type : null,
-              )
-            : [];
-        pasteStructureEpochRef.current++;
-        setRows(nextRows);
-        mongoIdTypesRef.current = nextMongoIdTypes;
-        rowValueTypesRef.current = nextRowValueTypes;
-        setTotalCount(nextTotalCount);
-        setTotalCountIsLowerBound(payload.totalCountIsLowerBound === true);
-        setExecutionTimeMs(nextExecutionTimeMs);
-        setPage(snapshot.page);
-        setPageSize(snapshot.pageSize);
-        // An unsolicited refresh cannot confirm a requested sort.
-        if (requestedSnapshot) setSort(requestedSnapshot.sort);
-        setInitialSortCleared(false);
-        setCommittedFilters(snapshot.filters);
-        loadingRef.current = false;
-        setLoading(false);
-        setHasCommittedData(true);
-        clearErrors(true);
-
-        onRowsCommittedRef.current(
-          nextRows,
-          pendingPrimaryKeyColumnsRef.current,
-          previousMongoIdTypes,
-          nextMongoIdTypes,
-          previousRowValueTypes,
-          nextRowValueTypes,
-          fetchId !== undefined && fetchId === conflictFetchIdRef.current,
-        );
-        fetchSnapshotsRef.current.delete(replyEpoch);
-
-        const savedScroll = scrollPreserveRef.current;
-        scrollPreserveRef.current = null;
-        if (savedScroll !== null && savedScroll > 0) {
-          requestAnimationFrame(() => {
-            scrollRef.current?.scrollTo?.({ top: savedScroll });
-          });
-        } else {
-          scrollRef.current?.scrollTo?.({ top: 0 });
+        if (postgresIntervalKeyNames.length > 0) {
+          const identity = postgresIntervalRowIdentities?.[index];
+          registerPostgresIntervalRowIdentity(
+            copy,
+            Object.fromEntries(
+              postgresIntervalKeyNames.map((name) => [
+                name,
+                identity && Object.hasOwn(identity, name)
+                  ? identity[name]
+                  : null,
+              ]),
+            ),
+          );
         }
-      },
-    );
+        if (mysqlTimestampKeyNames.length > 0) {
+          const identity = mysqlTimestampRowIdentities?.[index];
+          registerMySQLTimestampRowIdentity(
+            copy,
+            Object.fromEntries(
+              mysqlTimestampKeyNames.map((name) => [
+                name,
+                identity && Object.hasOwn(identity, name)
+                  ? identity[name]
+                  : null,
+              ]),
+            ),
+          );
+        }
+        if (mssqlVariantKeyNames.length > 0) {
+          const identity = mssqlSqlVariantRowIdentities?.[index];
+          registerMssqlSqlVariantRowIdentity(
+            copy,
+            Object.fromEntries(
+              mssqlVariantKeyNames.map((name) => [
+                name,
+                identity && Object.hasOwn(identity, name)
+                  ? identity[name]
+                  : null,
+              ]),
+            ),
+          );
+        }
+        if (oracleTemporalKeyNames.length > 0) {
+          const identity = oracleTemporalRowIdentities?.[index];
+          registerOracleTemporalRowIdentity(
+            copy,
+            Object.fromEntries(
+              oracleTemporalKeyNames.map((name) => [
+                name,
+                identity && Object.hasOwn(identity, name)
+                  ? identity[name]
+                  : null,
+              ]),
+            ),
+          );
+        }
+        return copy;
+      });
+
+      const replyEpoch = fetchId ?? fetchEpochRef.current;
+      const requestedSnapshot = fetchSnapshotsRef.current.get(replyEpoch);
+      const snapshot = requestedSnapshot ?? getRequestedSnapshot();
+      if (requestedSnapshot) committedSnapshotRef.current = requestedSnapshot;
+
+      const knownColumnNames = new Set(
+        columnsRef.current.map((column) => column.name),
+      );
+      const addedColumns = (extraColumns ?? []).filter((column) => {
+        if (knownColumnNames.has(column.name)) return false;
+        knownColumnNames.add(column.name);
+        return true;
+      });
+      if (pageScopedExtraColumns) {
+        setPageColumns(addedColumns);
+      } else if (addedColumns.length > 0) {
+        columnsRef.current = [...columnsRef.current, ...addedColumns];
+        pageDiscoveredColumnNamesRef.current = new Set([
+          ...pageDiscoveredColumnNamesRef.current,
+          ...addedColumns.map((column) => column.name),
+        ]);
+      }
+
+      if (!colSizesInitedRef.current && columnsRef.current.length > 0) {
+        colSizesInitedRef.current = true;
+        setColSizes(
+          calcColWidths(
+            columnsRef.current.map(
+              (column): WidthColumn => ({
+                name: column.name,
+                isPrimaryKey: column.isPrimaryKey,
+                primaryKeyRole: column.primaryKeyRole,
+                isForeignKey: column.isForeignKey,
+              }),
+            ),
+            nextRows,
+          ),
+        );
+      }
+
+      setColumns(columnsRef.current);
+      metadataNeedsReadRef.current = false;
+      refreshRefetchRef.current = false;
+      committedColumnNamesRef.current = new Set(
+        columnsRef.current.map((column) => column.name),
+      );
+      setPkCols(pendingPrimaryKeyColumnsRef.current);
+      setReadOnlyTable(pendingReadOnlyTableRef.current);
+      const previousMongoIdTypes = mongoIdTypesRef.current;
+      const previousRowValueTypes = rowValueTypesRef.current;
+      setMongoRowMutationBlockReason(mongoRowMutationBlockReason ?? null);
+      const nextMongoIdTypes =
+        !mongoRowMutationBlockReason && Array.isArray(mongoIdTypes)
+          ? mongoIdTypes.map((type) =>
+              type === "objectId" || type === "string" ? type : null,
+            )
+          : [];
+      pasteStructureEpochRef.current++;
+      setRows(nextRows);
+      mongoIdTypesRef.current = nextMongoIdTypes;
+      rowValueTypesRef.current = nextRowValueTypes;
+      setTotalCount(nextTotalCount);
+      setTotalCountIsLowerBound(payload.totalCountIsLowerBound === true);
+      setExecutionTimeMs(nextExecutionTimeMs);
+      setPage(snapshot.page);
+      setPageSize(snapshot.pageSize);
+      if (requestedSnapshot) setSort(requestedSnapshot.sort);
+      setInitialSortCleared(false);
+      setCommittedFilters(snapshot.filters);
+      loadingRef.current = false;
+      setLoading(false);
+      setHasCommittedData(true);
+      clearErrors(true);
+
+      onRowsCommittedRef.current(
+        nextRows,
+        pendingPrimaryKeyColumnsRef.current,
+        previousMongoIdTypes,
+        nextMongoIdTypes,
+        previousRowValueTypes,
+        nextRowValueTypes,
+        fetchId !== undefined && fetchId === conflictFetchIdRef.current,
+      );
+      fetchSnapshotsRef.current.delete(replyEpoch);
+
+      const savedScroll = scrollPreserveRef.current;
+      scrollPreserveRef.current = null;
+      if (savedScroll !== null && savedScroll > 0) {
+        requestAnimationFrame(() => {
+          scrollRef.current?.scrollTo?.({ top: savedScroll });
+        });
+      } else {
+        scrollRef.current?.scrollTo?.({ top: 0 });
+      }
+    });
 
     const unError = onMessage<unknown>("tableError", (payload) => {
       if (
@@ -1439,8 +1425,6 @@ export function useTableDataController({
       readIdentityFailedRef.current
     )
       return;
-    // This is only a page read; restored mutation recovery still requires its
-    // separate explicit verification once the table is visible.
     if (clearSort && requestedSortRef.current) {
       setRequestedPage(1);
       setRequestedSort(null);

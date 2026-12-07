@@ -163,7 +163,6 @@ export function useQueryViewController({
   const containerRef = useRef<HTMLDivElement>(null);
   const [targetBinding, setTargetBinding] = useState(initialTargetBinding);
   const targetBindingRef = useRef(targetBinding);
-  // Shortcuts and button handlers must see a selection before React renders it.
   const pendingTargetChangeRef = useRef<{
     requestId: string;
     connectionId: string;
@@ -320,8 +319,6 @@ export function useQueryViewController({
   useEffect(() => {
     const current = markerRef.current;
     if (current?.phase !== "pending") return;
-    // HTML can still name the old binding on a document-only reload. Wait
-    // for the host snapshot rather than discarding a run from a newer binding.
     if (
       current.run.postgresDatabase !== postgresDatabase ||
       current.run.mssqlDatabase !== mssqlDatabase ||
@@ -481,8 +478,6 @@ export function useQueryViewController({
     const unsubscribeTarget = onMessage<unknown>(
       "queryTargetBinding",
       (payload) => {
-        // Unsolicited snapshots also reach newly loaded documents. Once this
-        // document selects a target, only its matching reply can update it.
         if (requestedTargetChangeRef.current) return;
         const binding = parseQueryTargetBinding(payload);
         if (binding) applyTargetBinding(binding);
@@ -505,8 +500,6 @@ export function useQueryViewController({
         }
         const bindingChanged = applyTargetBinding(reply.binding);
         if (!reply.accepted && bindingChanged) {
-          // An earlier choice may have committed in the host before its reply
-          // was superseded here. Refresh the schema for that effective target.
           postMessage("getSchema", {
             connectionId: reply.binding.connectionId,
           });
@@ -516,49 +509,44 @@ export function useQueryViewController({
         setTargetChangeError(!reply.accepted);
       },
     );
-    const unsubscribeResult = onMessage<unknown>(
-      "queryResult",
-      // Check attribution before treating a malformed reply as terminal.
-      (payload) => {
-        const { activeOperation, status } = useQueryStore.getState();
-        const current = markerRef.current;
-        const operation =
-          current?.run ??
-          (status === "running" && !queryRunStatus ? activeOperation : null);
-        if (
-          !operation ||
-          current?.phase === "unknown" ||
-          !isRecord(payload) ||
-          payload.operationId !== operation.operationId ||
-          payload.connectionId !== operation.connectionId
-        ) {
-          return;
-        }
-        if (current && !matchesCurrentRunTarget(current.run)) return;
-        const receivedRun = parseQueryRunIdentity(payload.run);
-        const outcome = parseQueryRunOutcome(payload.runOutcome);
-        if (
-          queryRunStatus &&
-          current &&
-          (!receivedRun || !sameQueryRun(receivedRun, current.run) || !outcome)
-        )
-          return;
-        blankQueryValidationRef.current = false;
-        try {
-          if (!isQueryResult(payload)) throw new Error(INVALID_QUERY_RESULT);
-          if (payload.error && !hasQueryResultDetails(payload))
-            setError(payload.error, readQueryErrorOutcome(payload));
-          else setResult(payload);
-        } catch {
-          // With status support, a separate probe can still recover the summary.
-          if (queryRunStatus && current) return;
-          setError(INVALID_QUERY_RESULT);
-          markUnknown();
-          return;
-        }
-        if (current) settle(outcome ?? "completed");
-      },
-    );
+    const unsubscribeResult = onMessage<unknown>("queryResult", (payload) => {
+      const { activeOperation, status } = useQueryStore.getState();
+      const current = markerRef.current;
+      const operation =
+        current?.run ??
+        (status === "running" && !queryRunStatus ? activeOperation : null);
+      if (
+        !operation ||
+        current?.phase === "unknown" ||
+        !isRecord(payload) ||
+        payload.operationId !== operation.operationId ||
+        payload.connectionId !== operation.connectionId
+      ) {
+        return;
+      }
+      if (current && !matchesCurrentRunTarget(current.run)) return;
+      const receivedRun = parseQueryRunIdentity(payload.run);
+      const outcome = parseQueryRunOutcome(payload.runOutcome);
+      if (
+        queryRunStatus &&
+        current &&
+        (!receivedRun || !sameQueryRun(receivedRun, current.run) || !outcome)
+      )
+        return;
+      blankQueryValidationRef.current = false;
+      try {
+        if (!isQueryResult(payload)) throw new Error(INVALID_QUERY_RESULT);
+        if (payload.error && !hasQueryResultDetails(payload))
+          setError(payload.error, readQueryErrorOutcome(payload));
+        else setResult(payload);
+      } catch {
+        if (queryRunStatus && current) return;
+        setError(INVALID_QUERY_RESULT);
+        markUnknown();
+        return;
+      }
+      if (current) settle(outcome ?? "completed");
+    });
 
     const unsubscribeConnections = onMessage<ConnectionEntry[]>(
       "connections",
@@ -811,7 +799,6 @@ export function useQueryViewController({
     }
 
     blankQueryValidationRef.current = false;
-    // The host may outlive this document and still own an earlier execution.
     const operation = {
       operationId: crypto.randomUUID(),
       connectionId: queryConnectionId,
@@ -899,9 +886,7 @@ export function useQueryViewController({
         operationId,
         ...(queryRunStatus && current ? { run: current.run } : {}),
       });
-    } catch {
-      // Do not report cancellation without a terminal response; status polling continues.
-    }
+    } catch {}
   }, [markerRef, matchesCurrentRunTarget, queryRunStatus]);
 
   const clearQuery = useCallback(() => {

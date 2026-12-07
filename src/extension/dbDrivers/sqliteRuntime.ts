@@ -103,8 +103,6 @@ export interface SQLiteRuntimeOpenConfig {
   expectedFileIdentity?: string;
 }
 
-// The prebuild target RapiDB selects for this host (glibc and musl Linux
-// differ), or the raw platform when it is unsupported.
 function sqliteRuntimeTarget(
   probe: SQLiteInstalledRuntimeProbe | null,
 ): string {
@@ -143,8 +141,6 @@ function sqliteTimeSortKey(value: unknown): string | null {
   return `${String(timeOfDay).padStart(5, "0")}.${fraction}`;
 }
 
-// Calendar day (UTC, after any offset) of RAPIDB_DATETIME_KEY as a sortable
-// day number, so hour 24 is the next day exactly as for datetime filters.
 function sqliteDateKey(value: unknown): string | null {
   const key = sqliteDateTimeSortKey(value);
   if (key === null) return null;
@@ -233,8 +229,6 @@ function sqliteDateTimeSortKey(value: unknown): string | null {
   return sqliteDateTimeKeyFromSeconds(utcSeconds, match[7] ?? "");
 }
 
-// Set only by an extension running in ExtensionMode.Development/Test and by
-// the test setup. A global symbol survives module re-imports in tests.
 const DEVELOPMENT_RUNTIME_FLAG = Symbol.for(
   "rapidb.sqlite.allowDevelopmentRuntime",
 );
@@ -249,9 +243,6 @@ export function sqliteDevelopmentRuntimeAllowed(): boolean {
   );
 }
 
-// Production loads only the hash-verified managed runtime. Resolving the bare
-// "better-sqlite3" name could pick up an unverified copy from any parent
-// node_modules folder, so that fallback exists only for development and tests.
 export function resolveBetterSqlite3LoadTargets(
   validatedManagedPackage: string | null,
 ): string[] {
@@ -379,10 +370,6 @@ function loadBetterSqlite3(
         );
       }
 
-      // require() only loads the JS wrapper. Force the addon to initialize
-      // before touching a user path, and pin managed loads to the exact
-      // hash-verified binary selected by the installer rather than any
-      // ambient prebuild search path.
       let smoke: BetterSqlite3Database;
       try {
         smoke = new Database(
@@ -429,9 +416,7 @@ async function selectSQLiteRuntime(): Promise<LoadedSQLiteRuntime> {
   }
   try {
     probe = probeInstalledBetterSqlite3Runtime();
-  } catch {
-    // Probe data is diagnostic only.
-  }
+  } catch {}
   return loadBetterSqlite3(
     resolveBetterSqlite3LoadTargets(managedPackage),
     managedPackage,
@@ -524,7 +509,6 @@ function formatSqliteQueryRows(
       if (typeof value !== "bigint") return value;
       const display = normalizeSqliteIntegers(value);
       if (typeof display === "string") {
-        // safeIntegers(true) distinguishes SQLite INTEGER from identical TEXT.
         exactIntegers ??= [];
         exactIntegers.push([index, value]);
       }
@@ -707,7 +691,6 @@ export async function openSQLiteDatabase(
         const hash = createHash("sha256");
         if (typeof value === "string") return hash.update(value).digest("hex");
         if (typeof value !== "number") return null;
-        // SQLite REAL values bypass text formatting (including signed zero).
         const bytes = Buffer.alloc(8);
         bytes.writeDoubleBE(value);
         return hash.update("r:").update(bytes).digest("hex");

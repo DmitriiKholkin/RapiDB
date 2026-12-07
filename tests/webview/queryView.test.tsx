@@ -243,8 +243,6 @@ describe("QueryView", () => {
     fireEvent.mouseDown(divider, { clientY: 250 });
     fireEvent.mouseMove(window, { clientY: 700 });
     fireEvent.mouseUp(window);
-    // 600 minus the 36 px query toolbar, 5 px divider, 96 px grid,
-    // 28 px results controls, and two 36 px rows of scrollable notices.
     expect(editor.style.height).toBe("363px");
   });
 
@@ -418,14 +416,11 @@ describe("QueryView", () => {
         failedStatement: { number: 2, of: 2 },
       });
     });
-    // The results grid is mocked here; queryScriptOutcome.test.tsx covers
-    // how it presents these fields.
     expect(useQueryStore.getState()).toMatchObject({
       status: "error",
       result: { error: reply.error, failedStatement: { number: 2, of: 2 } },
     });
 
-    // Malformed outcome fields are dropped, valid ones kept.
     act(() => {
       useQueryStore.getState().setRunning(operation);
       dispatchIncomingMessage("queryResult", {
@@ -946,7 +941,6 @@ describe("QueryView", () => {
           status: "running",
         }),
       );
-      // An ACK confirms activity, not completion; continue probing after it.
       act(() => vi.advanceTimersByTime(8_000));
     }
     expect(useQueryStore.getState().status).toBe("running");
@@ -1018,7 +1012,6 @@ describe("QueryView", () => {
         ...issued.run,
         run: issued.run,
         runOutcome: "not-run",
-        // No result fields; the next probe can still resolve the marker.
       }),
     );
     expect(runButton.disabled).toBe(true);
@@ -1123,7 +1116,6 @@ describe("QueryView", () => {
     });
     first.unmount();
 
-    // A document reload resets the webview stores, unlike a React remount.
     resetDocumentState();
     render(view);
     receiveConnections();
@@ -1361,7 +1353,6 @@ describe("QueryView", () => {
       screen.getByLabelText<HTMLSelectElement>("Active connection");
     fireEvent.change(select, { target: { value: "b" } });
     if (confirmedId === "b") {
-      // The host committed B, but the user selected C before the reply arrived.
       fireEvent.change(select, { target: { value: "c" } });
     }
     const { requestId } = getLastPostedMessage()?.payload as {

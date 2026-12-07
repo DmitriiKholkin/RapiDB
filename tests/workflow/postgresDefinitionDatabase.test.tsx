@@ -181,7 +181,6 @@ it("postgres Explorer definitions, regular queries and saved entries execute onl
   ) => {
     const result = await runInUi(panel);
     expect(result.error).toBeUndefined();
-    // PostgreSQL's bounded execution uses result sets even for one SELECT.
     expect(result.resultSets).toEqual([
       expect.objectContaining({
         columns: ["db", "value"],

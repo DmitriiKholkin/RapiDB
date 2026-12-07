@@ -159,8 +159,6 @@ describe("SQLite lost session recovery through controller/manager/worker", () =>
     await test.manager.connectTo(id);
     expect(test.manager.isConnected(id)).toBe(true);
 
-    // An automatic replacement can already be pending when the old driver
-    // reports session loss. It must still refuse to open a new session.
     connected = false;
     const replacing = test.manager.connectTo(id);
     lost = true;

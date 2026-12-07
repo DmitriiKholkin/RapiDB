@@ -18,11 +18,6 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-/**
- * The write review of a MongoDB statement against what the server of the
- * compose stack stores for Timestamp(0, 0) (RAPIDB_LIVE_NOSQL=1): it shows
- * the server's timestamp exactly where the server sets one.
- */
 const LIVE = process.env.RAPIDB_LIVE_NOSQL === "1";
 const liveDescribe = LIVE ? describe : describe.skip;
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -45,7 +40,6 @@ const UNCERTAIN =
 const LITERAL = '{"$timestamp":{"t":0,"i":0}}';
 const Z = "Timestamp(0,0)";
 
-// What the review shows for the field t: the first one in the operation.
 function shownForT(item: string): string | undefined {
   for (const shown of [SERVER, UNCERTAIN, LITERAL]) {
     if (item.includes(`"t":${shown}`)) return shown;
@@ -196,7 +190,6 @@ liveDescribe("MongoDB write review of empty timestamps (live)", () => {
     expect(item).toContain(`"document":{"tag":"bulk_insert","t":${SERVER}}`);
     expect(item).toContain(`"updateMods":{"tag":"bulk_repl","t":${SERVER}}`);
     if (major < 8) {
-      // Before MongoDB 8 the server refuses the command: nothing is stored.
       expect(reply.isError).toBe(true);
       expect(
         await native
@@ -219,7 +212,6 @@ liveDescribe("MongoDB write review of empty timestamps (live)", () => {
     );
     expect(reply.isError, reply.text).toBe(false);
     expect(item).toContain(`"t":${UNCERTAIN}`);
-    // Stored either way; MongoDB 7 sets it.
     expect((await stored("o", "out")).t).toBeInstanceOf(Timestamp);
   });
 });

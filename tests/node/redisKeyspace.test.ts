@@ -142,7 +142,6 @@ describe("Redis keys read directly for eq and in on key", () => {
         10,
       ),
     ).toEqual([]);
-    // Only keys every exact filter allows, counted after duplicates go.
     expect(
       redisKeyLookupCandidates(
         "users",

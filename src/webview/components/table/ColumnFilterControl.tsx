@@ -239,8 +239,6 @@ export function ColumnFilterControl({
   useLayoutEffect(() => {
     if (!focusExactValueRef.current || scalarOperator === null) return;
     focusExactValueRef.current = false;
-    // If selecting the operator starts a read, the loading overlay can then
-    // return focus to the new editor after the result arrives.
     exactValueRef.current?.focus({ preventScroll: true });
   }, [scalarOperator]);
 
@@ -437,7 +435,6 @@ export function ColumnFilterControl({
           wrap="off"
           value={scalarValue}
           onKeyDown={(event) => {
-            // Preserve Enter-to-apply; Shift+Enter inserts a line break.
             if (event.key !== "Enter" || isImeComposing(event)) return;
             event.stopPropagation();
             if (event.shiftKey) return;

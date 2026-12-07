@@ -102,8 +102,6 @@ describe("VSIX contents", () => {
       "node_modules/ssh2/install.js",
       "node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.node",
       "node_modules/ssh2/lib/protocol/crypto/src/binding.cc",
-      // The SQLite runtime is downloaded on demand; neither the former
-      // packaged scaffold nor any native better-sqlite3 binary is shipped.
       ".rapidb-runtime/node_modules/better-sqlite3/package.json",
       ".rapidb-runtime/node_modules/better-sqlite3/lib/index.js",
       ".rapidb-runtime/node_modules/bindings/bindings.js",

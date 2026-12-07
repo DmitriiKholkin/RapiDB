@@ -82,8 +82,6 @@ function members(entry: Entry): Buffer[] {
   return raw.map((item) => (Buffer.isBuffer(item) ? item : Buffer.from(item)));
 }
 
-// The replies of REDIS_QUICKLIST_READ: members are summed in order and
-// returned only while the sum is within the limit.
 function quicklistReply(entries: Record<string, Entry>, key: string): unknown {
   const entry = entries[key];
   if (entry?.type !== "list") return null;
@@ -97,9 +95,6 @@ function quicklistReply(entries: Record<string, Entry>, key: string): unknown {
   return [all.length, bytes, all];
 }
 
-// Emulates the commands of the paged collection fallback (Redis < 7,
-// non-compact encodings): byte preflight, encoding checks, and cursor/window
-// pages that hold at most COUNT entries per reply.
 function pagedCommand(entries: Record<string, Entry>, args: string[]): unknown {
   const [command, ...rest] = args;
   const known = ["OBJECT", "MEMORY", "LRANGE", "HSCAN", "SSCAN", "ZSCAN"];
@@ -335,8 +330,6 @@ describe("RedisDriver — oversized values", () => {
       0,
       10,
     );
-    // The paged fallback stops once the entry cap is crossed and shows a
-    // marker instead of the prefix it has read.
     expect(values).toEqual({
       "race:list": oversized(
         `RedisValueTooLarge(list, more than ${maxValueEntries} entries)`,
@@ -457,7 +450,6 @@ describe("RedisDriver — oversized values", () => {
       },
     ]);
     expect(page.noSqlDeleteObservations).toEqual([null]);
-    // The paged fallback needs a byte preflight before any member transfer.
     expect(client.sendCommand.mock.calls.map(([args]) => args)).toEqual([
       ["EVAL_RO", REDIS_OBSERVE_DELETE, "1", "mem:hash", "hash", "1", "1"],
       ["MEMORY", "USAGE", "mem:hash", "SAMPLES", "0"],
@@ -500,8 +492,6 @@ describe("RedisDriver — oversized values", () => {
         "RedisValueUnavailable(ReJSON-RL, no byte-bounded read)",
       ),
     });
-    // Only the atomic compact read yields delete evidence; the paged values
-    // and the unread module value do not.
     const observed = Object.fromEntries(
       page.rows.map((row, index) => [
         row.key,
@@ -512,7 +502,7 @@ describe("RedisDriver — oversized values", () => {
       "mem:table": false,
       "mem:list": false,
       "mem:larger": false,
-      "mem:edge": false, // the fixture's compact reply has no DUMP/expiry
+      "mem:edge": false,
       "mem:module": false,
     });
     expect(memoryUsage).not.toHaveBeenCalled();
@@ -697,7 +687,6 @@ describe("RedisDriver — oversized values", () => {
         { column: "value", operator: "like", value: "val" },
       ]),
     ).toEqual(["big:string"]);
-    // Contains ignores case and surrounding spaces as well.
     expect(
       await keys([{ column: "type", operator: "like", value: "LIST" }]),
     ).toEqual(["big:list"]);
@@ -932,7 +921,6 @@ describe("RedisDriver — oversized values", () => {
 
     expect(chunkCount).toBeGreaterThan(1);
     expect(keys).toEqual(Object.keys(entries));
-    // Validating a filter on type reads no sample of the values.
     const metadataReads = mode === "export-filtered-sorted" ? 500 : 0;
     expect(client.type).toHaveBeenCalledTimes(500 + metadataReads);
     expect(client.get).toHaveBeenCalledTimes(500);
@@ -1204,11 +1192,9 @@ describe("RedisDriver — oversized values", () => {
           throw new ErrorReply(`NOPERM ${config.deny}`);
         }
         if (config.fail && args[0] === config.fail) {
-          // A renamed or disabled command.
           throw new ErrorReply(`ERR unknown command '${config.fail}'`);
         }
         if (args[0] === "EVAL_RO" || args[0] === "EVAL") {
-          // The compact read is unavailable; the quicklist script is not.
           if (args[1] === REDIS_QUICKLIST_READ) {
             return "quicklistReply" in config
               ? config.quicklistReply
@@ -1249,7 +1235,6 @@ describe("RedisDriver — oversized values", () => {
       );
       expect(values["c:list"]).toBe(JSON.stringify(many));
       expect(JSON.parse(values["c:set"] as string)).toEqual(many);
-      // Rank order (score, then member bytes), not ZSCAN order.
       expect(values["c:zset"]).toBe(
         JSON.stringify([
           { value: "c", score: 1 },
@@ -1258,7 +1243,6 @@ describe("RedisDriver — oversized values", () => {
         ]),
       );
       expect(values["c:string"]).toBe("plain");
-      // Paged (non-atomic) values never authorize a grid delete.
       expect(page.noSqlDeleteObservations).toEqual([
         null,
         null,
@@ -1274,7 +1258,6 @@ describe("RedisDriver — oversized values", () => {
           expect(args.slice(3)).toEqual(["COUNT", String(REDIS_PAGED_COUNT)]);
         }
       }
-      // Each paged read is preceded by its byte preflight.
       const sequence = client.sendCommand.mock.calls
         .map(([args]) => args)
         .filter((args) => args[0] !== "EVAL_RO");
@@ -1390,7 +1373,6 @@ describe("RedisDriver — oversized values", () => {
       });
       const page = await readPage(driver, { observeNoSqlDelete: true });
       expect(rowsByKey(page.rows)).toEqual({ "q:list": JSON.stringify(items) });
-      // Not an atomic compact read: no delete evidence.
       expect(page.noSqlDeleteObservations).toEqual([null]);
       expect(
         client.sendCommand.mock.calls
@@ -1406,7 +1388,6 @@ describe("RedisDriver — oversized values", () => {
     });
 
     it("sums the members of a quicklist before any is sent, whatever MEMORY USAGE says", async () => {
-      // Compressed nodes: MEMORY USAGE far below the member bytes.
       const at = Array.from({ length: 4 }, () =>
         "a".repeat(REDIS_PAGED_COLLECTION_BYTES / 4),
       );
@@ -1435,18 +1416,15 @@ describe("RedisDriver — oversized values", () => {
           type: "list",
           value: Array.from({ length: tooMany }, (_, i) => `${i}`),
           encoding: "quicklist",
-          // Grew past the entry limit after the length probe.
           size: 10,
           allocation: 1,
         },
       });
       expect(rowsByKey((await readPage(driver)).rows)).toEqual({
         "q:at": JSON.stringify(at),
-        // The script stops at the limit: the value is larger than it.
         "q:over": oversized(
           `RedisValueTooLarge(list, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
         ),
-        // Stopped at the first member: nothing of it was sent.
         "q:huge": oversized(
           `RedisValueTooLarge(list, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
         ),
@@ -1523,9 +1501,6 @@ describe("RedisDriver — oversized values", () => {
       expect(quicklistCommands(client)).not.toContain("EVAL");
     });
 
-    // Lua does not run here: this pins the script's text. That #member counts
-    // bytes and that nothing past the limit leaves the server is shown by
-    // the live suite (redisQuicklistReadLive) and the review probes.
     it("has the quicklist script stop at the member byte limit before it keeps a member", () => {
       const guard = `if bytes > ${REDIS_PAGED_COLLECTION_BYTES} then return {length, bytes} end`;
       const keep = "members[#members + 1] = member";
@@ -1619,7 +1594,6 @@ describe("RedisDriver — oversized values", () => {
     });
 
     it("stops at the member byte limit with a marker instead of a partial value", async () => {
-      // MEMORY USAGE was small, but the members grew before they were paged.
       const chunk = "z".repeat(16 * 1024);
       const fields = Object.fromEntries(
         Array.from({ length: 40 }, (_, i) => [`f${i}`, chunk]),
@@ -1639,8 +1613,6 @@ describe("RedisDriver — oversized values", () => {
         },
       });
       const values = rowsByKey((await readPage(driver)).rows);
-      // The read stops at the limit, so the marker gives the limit as a
-      // lower bound, not the bytes counted up to the reply that crossed it.
       for (const key of ["g:hash", "g:list"]) {
         expect((values[key] as { displayValue: string }).displayValue).toBe(
           `RedisValueTooLarge(${key.slice(2)}, more than ${REDIS_PAGED_COLLECTION_BYTES} bytes)`,
@@ -1657,7 +1629,6 @@ describe("RedisDriver — oversized values", () => {
       const swapped = legacy({
         "t:hash": { type: "string", value: "now a string", allocation: 64 },
       });
-      // The driver still believes the key is a hash.
       const driver = swapped.driver as unknown as {
         client: unknown;
         readPagedRedisCollection: (
@@ -1678,10 +1649,6 @@ describe("RedisDriver — oversized values", () => {
   });
 });
 
-// The grid shows bytes that are not text as RedisBinary(0x…), and text as
-// written, so a literal "RedisBinary(0x66ff)" and the bytes 66 ff look the
-// same there. MCP's read_table gets the reversible labels run_query uses:
-// text of that form is labelled with its own bytes.
 describe("RedisDriver — reversible labels for MCP table rows", () => {
   const literal = "RedisBinary(0x66ff)";
   const literalLabel = `RedisBinary(0x${Buffer.from(literal).toString("hex")})`;
@@ -1701,14 +1668,12 @@ describe("RedisDriver — reversible labels for MCP table rows", () => {
       if (!found) throw new Error(`no row ${key}`);
       return found;
     };
-    // The grid's own representation is unchanged.
     expect(row("l:list").value).toEqual({
       __rapidbRedisBinaryCollection: 1,
       displayValue: JSON.stringify([literal, literal, "plain"]),
     });
     expect(row("l:set").value).toBe(JSON.stringify([literal, "plain"]));
     expect(row("l:string").value).toBe(literal);
-    // MCP's labels are reversible.
     expect(driver.tableRowLabelledValue(row("l:list"))).toBe(
       JSON.stringify([literal, literalLabel, "plain"]),
     );
@@ -1716,7 +1681,6 @@ describe("RedisDriver — reversible labels for MCP table rows", () => {
       JSON.stringify([literalLabel, "plain"]),
     );
     expect(driver.tableRowLabelledValue(row("l:string"))).toBe(literalLabel);
-    // Nothing to relabel: the grid's value is already reversible.
     expect(driver.tableRowLabelledValue(row("l:plain"))).toBeUndefined();
     expect(driver.tableRowLabelledValue(row("l:binary"))).toBeUndefined();
   });
@@ -1733,7 +1697,6 @@ describe("RedisDriver — reversible labels for MCP table rows", () => {
     );
     const page = await readPage(driver);
     const [row] = page.rows;
-    // The grid cannot show both fields under one label: unchanged.
     expect(row.value).toEqual(
       oversized(
         "RedisValueUnavailable(hash, bounded read denied or unsupported)",

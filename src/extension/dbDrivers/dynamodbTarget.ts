@@ -36,8 +36,6 @@ function classifyAwsEndpoint(
   signingRegion: string,
 ): AwsEndpoint | undefined {
   const host = endpoint.hostname.replace(/\.$/, "");
-  // Match service names and the partition's SDK DNS suffix, not arbitrary
-  // amazonaws.com hosts or custom aliases. Include account and VPC endpoints.
   const match =
     /^(?:dynamodb(?:-fips)?\.|(\d{12})\.ddb(?:-fips)?\.|vpce-[a-z0-9-]+\.dynamodb(?:-fips)?\.)([a-z0-9-]+)\.(.+)$/.exec(
       host,
@@ -76,10 +74,6 @@ function classifyAwsEndpoint(
 
 const STS_ENDPOINT_FIELD = "STS endpoint (awsStsEndpoint)";
 
-// An explicit STS endpoint replaces only the address of account verification.
-// It must be an AWS STS name for the DynamoDB region (regional, FIPS,
-// dual-stack or an interface VPC endpoint's DNS name): the signed request
-// and the account it reports must come from AWS, over verified TLS.
 function parseAwsStsEndpoint(value: string, aws: AwsEndpoint): URL {
   const trimmed = value.trim();
   let url: URL | undefined;
@@ -115,7 +109,6 @@ function parseAwsStsEndpoint(value: string, aws: AwsEndpoint): URL {
   return new URL(`https://${host}/`);
 }
 
-/** A local SSH forward to the regional STS endpoint (port 443). */
 export interface DynamoDBStsRoute {
   localHost: string;
   localPort: number;
@@ -136,13 +129,6 @@ async function getAwsAccount(
   signal: AbortSignal,
   route?: DynamoDBStsRoute,
 ): Promise<string> {
-  // Do not inherit AWS_ENDPOINT_URL[_STS] or shared AWS endpoint overrides;
-  // only the profile's explicit STS endpoint replaces regional STS. Only a
-  // classified AWS target reaches here. Use AWS Query protocol with the SDK's
-  // SigV4 signer (service sts, the DynamoDB region) and XML parser. With SSH,
-  // connect through the same SSH session (fixed forward to the STS host:443);
-  // TLS SNI, certificate verification and the signed Host header still use
-  // the STS hostname.
   const handler = new NodeHttpHandler({
     connectionTimeout: 5_000,
     requestTimeout: 10_000,
@@ -173,7 +159,6 @@ async function getAwsAccount(
     signal.throwIfAborted();
     const outgoing = new HttpRequest(request);
     if (route) {
-      // Only the socket address changes after signing.
       outgoing.hostname = route.localHost;
       outgoing.port = route.localPort;
     }
@@ -194,7 +179,6 @@ async function getAwsAccount(
       chunks.push(bytes);
     }
     const xml = Buffer.concat(chunks).toString("utf8");
-    // AWS returns neither DTDs nor entity definitions in this response.
     if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error();
     const result: { Account?: unknown; Arn?: unknown } | undefined =
       parseXML(xml)?.GetCallerIdentityResponse?.GetCallerIdentityResult;
@@ -272,18 +256,14 @@ export class DynamoDBTarget {
     return this.aws !== undefined;
   }
 
-  /** The STS host that must be reachable to verify an AWS target. */
   get stsHostname(): string | undefined {
     return this.aws && (this.stsEndpoint?.hostname ?? awsStsHostname(this.aws));
   }
 
-  /** Send account verification through a fixed SSH forward to STS. */
   routeStsThrough(route: DynamoDBStsRoute): void {
     this.stsRoute = route;
   }
 
-  // Disable the SDK's additional credential memoization for this provider.
-  // Every signing attempt must use a snapshot accepted by this target guard.
   readonly credentials = Object.assign(
     async () => {
       this.lifetime.signal.throwIfAborted();
@@ -388,13 +368,9 @@ export class DynamoDBTarget {
               "aws",
               this.aws.partition,
               account,
-              // The verifying endpoint is part of the binding when explicit.
               ...(this.stsEndpoint ? ["sts", this.stsEndpoint.href] : []),
             ]
-          : // Temporary credentials (with a session token) rotate their
-            // access key ID on every refresh; binding to it would break the
-            // session. For them the custom binding is endpoint + region only.
-            credentials.sessionToken
+          : credentials.sessionToken
             ? ["custom", "temporary-credentials"]
             : ["custom", credentials.accessKeyId],
       ]);

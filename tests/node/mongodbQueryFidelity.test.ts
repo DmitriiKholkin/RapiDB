@@ -7,8 +7,6 @@ import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
 const BYTES = "ABEiM0RVZneImaq7zN3u/w==";
 
-// BSON dates beyond ±8.64e15 ms cannot be built from a JS Date: serialize an
-// int64 and turn its element into a date.
 function withDateElements(document: Document, names: string[]): Uint8Array {
   const bytes = Buffer.from(BSON.serialize(document));
   for (const name of names) {
@@ -173,7 +171,6 @@ describe("MongoDB query results and metadata", () => {
       decimal: { $numberDecimal: "9007199254740993" },
       text: "9007199254740993",
     });
-    // A top-level value keeps its plain display form.
     expect(cell(result, "uuid")).toBe("0x00112233445566778899aabbccddeeff");
   });
 

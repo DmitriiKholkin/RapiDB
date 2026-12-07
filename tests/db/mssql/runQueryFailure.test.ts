@@ -13,8 +13,6 @@ vi.mock("../../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-// run_query sends SQL Server one SELECT: an error after its columns came
-// back is that statement's, not a later one of some script.
 describe("run_query on SQL Server when the one SELECT fails", () => {
   const exposed: StoredConnectionConfig = {
     ...(TEST_CONNECTION_SEEDS.mssql.connection as StoredConnectionConfig),

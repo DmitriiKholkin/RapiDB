@@ -4,9 +4,6 @@ import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import type { QueryResult } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 
-// A COMMIT that PostgreSQL refuses for a DEFERRABLE INITIALLY DEFERRED
-// constraint rolls back the transaction it was to commit; work an earlier
-// COMMIT of the script committed stays, so the write is "partial".
 describe("PostgreSQL COMMIT failing on a deferred constraint (live)", () => {
   let driver: PostgresDriver;
   let external: PostgresDriver;
@@ -74,8 +71,6 @@ describe("PostgreSQL COMMIT failing on a deferred constraint (live)", () => {
     );
   });
 
-  // PostgreSQL commits the string's last transaction before it reports the
-  // last statement complete: the error is that statement's.
   it("reports partial when the commit at the end of the query string fails", async () => {
     const { result, error } = await outcome(
       "BEGIN; INSERT INTO <t> VALUES (982, 2); COMMIT; INSERT INTO <t> VALUES (983, 2)",

@@ -526,7 +526,6 @@ describe("RedisDriver — query()", () => {
       new ErrorReply(
         "WRONGTYPE Operation against a key holding the wrong kind of value",
       );
-    // The replies of the commands before a final rejected one.
     it.each([
       ["DEL missing", ["0"], "failed"],
       ["UNLINK a b", ["0"], "failed"],
@@ -551,13 +550,10 @@ describe("RedisDriver — query()", () => {
       ["HSET h f v", ["1"], "partial"],
       ["ZADD z 1 m", ["1"], "partial"],
       ["RENAME a b", [ok], "partial"],
-      // OK to SET … NX: the key did not exist and was created.
       ["SET k v NX", [ok], "partial"],
       ["SET k v nx", [ok], "partial"],
       ["SET k v NX GET", [null], "partial"],
       ["SET k v NX GET", [Buffer.from("old")], "failed"],
-      // A list move replies with the moved element, whatever its text; only
-      // nil means nothing moved. SMOVE's integer 0 does.
       ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
       ["LMOVE a b LEFT RIGHT", [Buffer.from("")], "partial"],
       ["LMOVE a b LEFT RIGHT", [null], "failed"],
@@ -568,10 +564,8 @@ describe("RedisDriver — query()", () => {
       ["BRPOPLPUSH a b 1", [null], "failed"],
       ["SMOVE a b m", ["0"], "failed"],
       ["SMOVE a b m", ["1"], "partial"],
-      // Within one list a move can leave it as it was.
       ["LMOVE l l LEFT LEFT", [Buffer.from("0")], "unknown"],
       ["RPOPLPUSH l l", [Buffer.from("x")], "unknown"],
-      // An overwrite may store what the key already holds.
       ["SET k v", [ok], "unknown"],
       ["SET k v XX", [ok], "unknown"],
       ["SET k v GET", [Buffer.from("v")], "unknown"],
@@ -580,7 +574,6 @@ describe("RedisDriver — query()", () => {
       ["INCRBY c 0", ["5"], "unknown"],
       ["DECRBY c 2", ["3"], "partial"],
       ["HINCRBY h f 1", ["2"], "partial"],
-      // A float increment can round to the same value (or meet an infinity).
       ["ZINCRBY z 1 m", [Buffer.from("9007199254740992")], "unknown"],
       ["ZINCRBY z 1 m", [Buffer.from("inf")], "unknown"],
       ["INCRBYFLOAT f 1", [Buffer.from("9007199254740992")], "unknown"],
@@ -589,7 +582,6 @@ describe("RedisDriver — query()", () => {
       ["ZADD z 1 m", ["0"], "unknown"],
       ["SETBIT b 1 1", ["1"], "unknown"],
       ["SETBIT b 1 1", ["0"], "partial"],
-      // A set expiry can be the deadline the key already had.
       ["PEXPIREAT k 1900000000000", ["1"], "unknown"],
       ["EXPIREAT k 1900000000", ["1"], "unknown"],
       ["EXPIRE k 10", ["1"], "unknown"],
@@ -599,20 +591,16 @@ describe("RedisDriver — query()", () => {
       ["EXPIREAT k 1900000000 gt", ["1"], "partial"],
       ["EXPIRE k 10 XX LT", ["1"], "partial"],
       ["PEXPIREAT k 1900000000000 GT", ["0"], "failed"],
-      // A deadline not after now deletes the key.
       ["EXPIRE k 0", ["1"], "partial"],
       ["PEXPIRE k -5", ["1"], "partial"],
       ["EXPIREAT k 0", ["1"], "partial"],
       ["PERSIST k", ["1"], "partial"],
       ["PERSIST k", ["0"], "failed"],
-      // Per field: 2 deleted it, 1 set a deadline that may be the same.
       ["HPEXPIREAT h 1900000000000 FIELDS 1 f", [["1"]], "unknown"],
       ["HEXPIRE h 10 NX FIELDS 1 f", [["1"]], "partial"],
       ["HEXPIRE h 0 FIELDS 1 f", [["2"]], "partial"],
       ["HPERSIST h FIELDS 1 f", [["1"]], "partial"],
       ["HEXPIRE h 10 GT FIELDS 2 f g", [["0", "-2"]], "failed"],
-      // HSETEX answers 1 whenever it set the fields, also to the values and
-      // deadline they had: only FNX (none of them existed) proves a change.
       ["HSETEX h FIELDS 1 f v", ["1"], "unknown"],
       ["HSETEX h KEEPTTL FIELDS 1 f v", ["1"], "unknown"],
       ["HSETEX h EX 10 FIELDS 1 f v", ["1"], "unknown"],
@@ -622,14 +610,9 @@ describe("RedisDriver — query()", () => {
       ["HSETEX h FNX FIELDS 1 f v", ["1"], "partial"],
       ["HSETEX h fnx EX 10 FIELDS 2 f v g w", ["1"], "partial"],
       ["HSETEX h KEEPTTL FNX FIELDS 1 f v", ["1"], "partial"],
-      // A field named like an option is not one.
       ["HSETEX h FIELDS 1 FNX v", ["1"], "unknown"],
-      // 0: FNX or FXX was not met, and nothing was set.
       ["HSETEX h FNX FIELDS 1 f v", ["0"], "failed"],
       ["HSETEX h FXX EX 10 FIELDS 1 f v", ["0"], "failed"],
-      // HGETEX without an expiry option only reads; with one it sets or
-      // removes the deadline of the fields it found, which may be the one
-      // they had (or none). A deadline not after now deletes them.
       ["HGETEX h FIELDS 1 f", [[Buffer.from("v")]], "failed"],
       ["HGETEX h EX 10 FIELDS 1 f", [[Buffer.from("v")]], "unknown"],
       [
@@ -643,11 +626,9 @@ describe("RedisDriver — query()", () => {
       ["HGETEX h EX 10 FIELDS 2 f g", [[null, null]], "failed"],
       ["HGETEX h PERSIST FIELDS 1 f", [[null]], "failed"],
       ["HGETEX h FIELDS 1 PERSIST", [[Buffer.from("v")]], "failed"],
-      // Opaque commands: the reply does not say what they wrote.
       ['EVAL "return 1" 0', ["1"], "unknown"],
       ["FLUSHDB", [ok], "unknown"],
       ["MODULE.CMD k", [ok], "unknown"],
-      // A no-op does not hide a change beside it, nor a possible write.
       ["DEL missing; DEL k", ["0", "1"], "partial"],
       ["DEL missing; SET k v", ["0", ok], "unknown"],
     ] as const)("%s, replying %j, then a rejected command: %s", async (script, replies, status) => {
@@ -671,7 +652,6 @@ describe("RedisDriver — query()", () => {
       ["DEL k", ["1"], "partial"],
       ["SET k v NX", [ok], "partial"],
       ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
-      // Without a confirmed change the lost reply leaves the outcome unknown.
       ["DEL missing", ["0"], undefined],
       ["SET k v", [ok], undefined],
     ] as const)("%s, replying %j, then a lost connection: %s", async (script, replies, status) => {
@@ -700,7 +680,6 @@ describe("RedisDriver — query()", () => {
     });
 
     it("keeps a confirmed change as partial when the script is cancelled", async () => {
-      // During a statement: its outcome is unknown.
       {
         const { driver, sendCommand } = createDriver();
         const controller = new AbortController();
@@ -731,7 +710,6 @@ describe("RedisDriver — query()", () => {
           statements: [{ statement: 2, status: "unknown" }],
         });
       }
-      // Between statements: nothing is uncertain.
       {
         const { driver, sendCommand } = createDriver();
         sendCommand.mockImplementationOnce(async () => {
@@ -789,11 +767,8 @@ describe("RedisDriver — query()", () => {
       for (const [execReply, status] of [
         [["0", null], "failed"],
         [["1", null], "partial"],
-        // OK to SET … NX created the key.
         [["0", ok], "partial"],
-        // An atomic command that failed wrote nothing.
         [["0", wrongType()], "failed"],
-        // A reply without an element for a command does not say.
         [["0"], "unknown"],
       ] as const) {
         const { driver, sendCommand } = createDriver();
@@ -2097,7 +2072,6 @@ describe("RedisDriver — metadata and pages", () => {
       warn.mockRestore();
     }
 
-    // One extra SCAN step confirms more keys exist after reaching the cap exactly.
     const expectedCalls =
       Math.ceil(REDIS_READ_BUDGET.maxScanKeys / batchSize) + 1;
     expect(client.scan).toHaveBeenCalledTimes(expectedCalls);

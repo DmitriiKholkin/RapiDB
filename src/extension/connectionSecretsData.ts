@@ -99,8 +99,6 @@ export function parseStoredConnectionSecretDocument(
 
 const CREDENTIAL_REVISION_FIELD = "rapidbCredentialRevision";
 
-// The revision travels with the secret in the same atomic write. It is random,
-// not derived from credentials. A revision-only document records a clear.
 export function withConnectionCredentialRevision(
   value: string | undefined,
   revision: string,

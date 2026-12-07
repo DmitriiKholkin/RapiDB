@@ -13,7 +13,6 @@ import { MockEventEmitter } from "../support/mockVscode";
 
 const events: string[] = [];
 const drivers: FakeDriver[] = [];
-// How long a connection's driver takes to close, in milliseconds.
 const closeDelays = new Map<string, number>();
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -147,7 +146,6 @@ describe("ConnectionManager release participants", () => {
       }) as ConnectionReleaseParticipant,
       100,
     ],
-    // Given up on after the cleanup budget of 1.5 seconds.
     [
       "never answers",
       (() => new Promise<void>(() => {})) as ConnectionReleaseParticipant,
@@ -157,7 +155,6 @@ describe("ConnectionManager release participants", () => {
     const manager = await createManager(redis("one"));
     const registration =
       manager.registerConnectionReleaseParticipant(participant);
-    // A second, well-behaved participant is still asked.
     const other = vi.fn(async () => undefined);
     manager.registerConnectionReleaseParticipant(other);
     const disconnected = vi.fn();
@@ -175,7 +172,6 @@ describe("ConnectionManager release participants", () => {
     expect(manager.getDriver("one")).toBeUndefined();
     expect(disconnected.mock.calls).toEqual([["one"]]);
 
-    // The connection can be used again afterwards.
     registration.dispose();
     await manager.connectTo("one");
     expect(manager.isConnected("one")).toBe(true);
@@ -199,11 +195,9 @@ describe("ConnectionManager release participants", () => {
 
     await close(manager);
 
-    // Once, for every connection together: not again per connection.
     expect(asked).toEqual([undefined]);
     expect(events[0]).toBe("participant asked for all");
     expect(drivers.map((driver) => driver.disconnectCalls)).toEqual([1, 1]);
-    // Told that it may open handles again only when both drivers are closed.
     expect(driversClosed).toBe(true);
     await manager.dispose();
   });
@@ -220,7 +214,6 @@ describe("ConnectionManager release participants", () => {
 
     await close(manager);
 
-    // The cleanup budget of 1.5 seconds, spent a single time.
     const took = performance.now() - startedAt;
     expect(took).toBeGreaterThan(1_400);
     expect(took).toBeLessThan(2_500);
@@ -265,8 +258,6 @@ describe("ConnectionManager release participants", () => {
     await all;
     await late;
 
-    // Disconnect All did not ask for "late", so its own disconnect does, and
-    // holds the participant until the late driver is closed.
     expect(asked).toEqual([undefined, "late"]);
     expect(events).toEqual([
       "participant asked for all",
@@ -295,7 +286,6 @@ describe("ConnectionManager release participants", () => {
 
     const all = manager.disconnectAll();
     await wait(20);
-    // "one" is closed by now; "two" keeps Disconnect All going.
     await manager.connectTo("one");
     closeDelays.set("one", 500);
     const again = manager.disconnectFrom("one");

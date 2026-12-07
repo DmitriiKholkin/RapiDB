@@ -40,7 +40,6 @@ export type SshRuntimeRequest =
       kind: "tcpForward";
       remoteHost: string;
       remotePort: number;
-      /** Further fixed targets reached through the same SSH session. */
       extraForwards?: readonly SshForwardTarget[];
     }
   | {

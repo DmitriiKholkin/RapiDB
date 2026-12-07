@@ -49,7 +49,6 @@ function setup(
   const send = vi
     .spyOn(NodeHttpHandler.prototype, "handle")
     .mockImplementation(async function (this: NodeHttpHandler, request) {
-      // Let Smithy initialize its agents, but stop it before socket creation.
       await expect(
         handle.call(this, request, { abortSignal: AbortSignal.abort() }),
       ).rejects.toMatchObject({ name: "AbortError" });
@@ -73,8 +72,6 @@ function setup(
     async (_ssh: unknown, request: SshRuntimeRequest) => {
       if (request.kind !== "tcpForward")
         throw new Error("Expected TCP forwarding");
-      // This happens after target resolution and before the real SDK client is
-      // built. SDK config must not be able to retarget the pinned tunnel now.
       vi.stubEnv("AWS_ENDPOINT_URL_DYNAMODB", "https://changed.test");
       const { extraForwards, ...main } = request;
       return {
@@ -234,7 +231,6 @@ describe("DynamoDB SDK endpoints through the production SSH path", () => {
           remotePort: Number(
             endpoint.port || (endpoint.protocol === "https:" ? 443 : 80),
           ),
-          // STS account verification uses the same SSH session.
           ...(isAws
             ? { extraForwards: [{ remoteHost: stsHost, remotePort: 443 }] }
             : {}),
@@ -259,7 +255,6 @@ describe("DynamoDB SDK endpoints through the production SSH path", () => {
       } else {
         expect(sts).toBeUndefined();
       }
-      // Nothing is sent outside the SSH forwards.
       expect(
         send.mock.calls.every(([call]) => call.hostname === "127.0.0.1"),
       ).toBe(true);
@@ -371,8 +366,6 @@ describe("DynamoDB SDK endpoints through the production SSH path", () => {
       const key = manager.getQueryTargetSessionKey(config.id);
       if (!key) throw new Error("Expected a verified SSH target key");
       await manager.disconnectFrom(config.id);
-      // Simulate an SSH runtime presenting a different, newly trusted host
-      // key under the same configured host name and remote server address.
       fingerprint = OTHER_SSH_HOST_FINGERPRINT_SHA256;
       await expect(
         manager.getDriverForQuery(config.id, key),

@@ -13,7 +13,6 @@ describe("MSSQL ambiguous affected row total", () => {
       affectedRowsUnknown: true,
       executionTimeMs: 3,
     };
-    // Store normalization must preserve the marker received from the driver.
     useQueryStore.getState().setResult(result);
     render(
       <QueryModeTableGrid

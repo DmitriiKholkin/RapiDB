@@ -14,7 +14,6 @@ vi.mock("../../../src/extension/panels/webviewShell", () => ({
   WEBVIEW_SCROLLBAR_STYLES: "",
 }));
 
-// Final QA findings on PostgreSQL, through the real MCP stack.
 describe("MCP final QA on PostgreSQL", () => {
   let profile: Profile;
   let native: NativeSql;
@@ -95,8 +94,6 @@ describe("MCP final QA on PostgreSQL", () => {
     });
   });
 
-  // A statement that streams rows and then fails is the one that failed,
-  // not the statement after its result set.
   it.each([
     [
       "SELECT 1/(n-3) AS v FROM generate_series(1,5) n",

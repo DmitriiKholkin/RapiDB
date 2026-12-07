@@ -1090,8 +1090,6 @@ describe("DynamoDB cursor cache refresh", () => {
     const first = await driver.readTablePage(req);
     expect(first.rows.map((row) => row.user_id)).toEqual(["a", "b"]);
 
-    // The cached key still marks the position after b even though a and b
-    // were removed before this read.
     const second = await driver.readTablePage({
       ...req,
       page: 2,

@@ -147,7 +147,6 @@ describe("TableGrid editing regressions", () => {
     );
     expect(cellValueEditor().tagName).toBe("TEXTAREA");
     unmount();
-    // Other enums (MySQL ENUM) keep the one-line editor.
     render(
       <TableGrid
         {...buildProps({

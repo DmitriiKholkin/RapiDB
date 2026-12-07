@@ -4,11 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 
-// The AWS SDK serializes a request from the action's input shape: a member
-// the shape does not have, or a null, is dropped without a word. So a request
-// that does not fit the shape at every depth is refused before review and
-// before dispatch, and the body sent is the body the review shows.
-
 function fixture() {
   const bodies: unknown[] = [];
   const handle = vi.fn(async (request: { body?: unknown }) => {
@@ -426,9 +421,6 @@ describe("DynamoDB request shape", () => {
     ]);
   });
 
-  // The SDK builds each map by assignment, so a key named __proto__ sets the
-  // map's prototype instead of a member and is not sent: at the top of Item,
-  // a PutItem would replace the item without it.
   it("drops a __proto__ map key in the installed SDK (why it is refused)", async () => {
     const { driver, bodies } = fixture();
     const client = (driver as unknown as { client: DynamoDBClient }).client;

@@ -23,8 +23,6 @@ function formatRowCount(count: number): string {
 }
 
 function formatAffectedRows(result: QueryResult): string | undefined {
-  // A script that stopped part-way can know its completed requests' count
-  // even though the failing request's outcome (and so the total) is unknown.
   const completedOnly =
     result.error !== undefined &&
     result.rowCountKind === "returned" &&
@@ -43,8 +41,6 @@ function formatAffectedRows(result: QueryResult): string | undefined {
   return `${formatRowCount(count)} affected${inCompleted}`;
 }
 
-// After an error: whether the script's earlier statements took effect, so
-// the user does not rerun work that was already committed.
 function scriptOutcomeNote(result: QueryResult | null): string | undefined {
   if (!result?.error) return undefined;
   const summary = result.writeReport?.summary;
@@ -53,9 +49,7 @@ function scriptOutcomeNote(result: QueryResult | null): string | undefined {
   if (!failed || failed.of <= 1) return undefined;
   const head = `Statement ${failed.number} of ${failed.of} failed.`;
   const ran = failed.number - 1;
-  // The database undid the whole script: its error says so.
   if (ran < 1 || result.batchRolledBack === true) return head;
-  // Whether a transaction held their work back is not known here.
   return ran === 1
     ? `${head} Statement 1 ran before it; changes it made may already be committed.`
     : `${head} Statements 1–${ran} ran before it; changes they made may already be committed.`;
@@ -83,8 +77,6 @@ export function QueryModeTableGrid({
     ? resultSets.indexOf(selectedResultSet)
     : 0;
   const displayedColumns = selectedResultSet?.columns ?? result?.columns;
-  // Preserve dataset identity through layout/parent renders, but invalidate
-  // preview snapshots when the source result or the selected set changes.
   const displayedResult = useMemo(
     () =>
       selectedResultSet && result

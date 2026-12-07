@@ -101,7 +101,6 @@ async function loadBoundDefinition(
   lookup: () => Promise<string | null> | undefined,
   onLoaded: (definition: string | null, binding: QueryTargetBinding) => void,
 ): Promise<void> {
-  // Use the driver's recorded owner, not just the current profile at this ID.
   const sessionKey = connectionManager.getConnectedDriverSessionKey(
     connectionId,
     driver,
@@ -457,8 +456,6 @@ export function registerExplorerCommands(
 
     try {
       if (!driver || !connectionManager.isConnected(connectionId)) {
-        // Initialize a cold profile's credential revision before taking its
-        // session key, but don't allow settings edits during that read.
         const generation =
           connectionManager.getConnectionSessionGeneration(connectionId);
         const isSameGeneration = () =>

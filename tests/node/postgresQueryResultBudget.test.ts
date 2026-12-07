@@ -45,7 +45,6 @@ describe("PostgreSQL Query Editor byte limits", () => {
     fields("text");
     const parse = vi.spyOn(query.currentResult, "parseRow");
     row("first");
-    // 40 UTF-16 units, 120 UTF-8 bytes: exceeds the remaining cell budget.
     row("文".repeat(40));
     row("not part of the prefix");
     complete("SELECT 3");

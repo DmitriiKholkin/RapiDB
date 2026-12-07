@@ -95,7 +95,6 @@ describe("uuid and enum exact filters", () => {
       enrich(pg, "mood", { postgresEnum: true, nullable: false })
         .filterOperators,
     ).toEqual(["like", "eq", "neq", "in"]);
-    // A label is compared as entered, spaces included, like text.
     expect(where(pg, mood, "eq", " happy ")).toEqual({
       clause: 'WHERE "value" = $1',
       params: [" happy "],
@@ -106,7 +105,6 @@ describe("uuid and enum exact filters", () => {
     });
     expect(where(pg, mood, "neq", "sad").clause).toBe('WHERE "value" <> $1');
     expect(pg.buildInsertValueExpr(mood, 3)).toBe("$3::mood");
-    // Without the catalog flag a named type stays "other", like only.
     expect(enrich(pg, "mood").filterOperators).toEqual([
       "like",
       "is_null",
@@ -171,7 +169,6 @@ describe("uuid and enum exact filters", () => {
     for (const nativeType of ["enum('a','b')", "set('a','b')"]) {
       const column = enrich(mysql, nativeType);
       expect(column.filterOperators).toEqual(EXACT);
-      // As entered, like text: MySQL keeps a leading space in a member.
       expect(where(mysql, column, "eq", " a ")).toEqual({
         clause: "WHERE `value` = CAST(UNHEX(?) AS CHAR)",
         params: [hex(" a ")],
@@ -181,14 +178,11 @@ describe("uuid and enum exact filters", () => {
           "WHERE (`value` IS NOT NULL AND NOT (`value` = CAST(UNHEX(?) AS CHAR)))",
         params: [hex("a")],
       });
-      // Empty entries are dropped, as for text.
       expect(where(mysql, column, "in", "a, , b,")).toEqual({
         clause:
           "WHERE (`value` = CAST(UNHEX(?) AS CHAR) OR `value` = CAST(UNHEX(?) AS CHAR))",
         params: [hex("a"), hex("b")],
       });
-      // In the column's character set, with the round-trip check of text:
-      // a value latin1 cannot hold matches nothing instead of failing.
       const latin1 = {
         ...column,
         characterSet: "latin1",
@@ -224,7 +218,6 @@ describe("PostgreSQL citext", () => {
   it.each([
     ["citext", "public"],
     ['"Ext Schema".citext', "Ext Schema"],
-    // A domain over citext, which the catalog follows to its base type.
     ["ci_name", "public"],
   ])("%s from the catalog is text with citext's own operators", (nativeType, schema) => {
     const column = enrich(pg, nativeType, { postgresCitextSchema: schema });
@@ -461,7 +454,6 @@ describe("SQLite columns without a declared type", () => {
   });
 
   it("add the number only when it holds the entered value exactly", () => {
-    // Integral beyond 2^53: the exact integer, not the double beside it.
     for (const value of [
       "9007199254740993.0",
       "9007199254740993e0",
@@ -476,7 +468,6 @@ describe("SQLite columns without a declared type", () => {
       clause: 'WHERE "value" NOT IN (?, ?)',
       params: ["9007199254740993.0", 9007199254740993n],
     });
-    // No double holds these, and the next one would match another number.
     for (const value of [
       "9007199254740992.5",
       "0.30000000000000001",
@@ -591,7 +582,6 @@ describe("Oracle", () => {
   });
 
   it("reads type names without their length semantics", () => {
-    // VARRAY elements are matched against plain type names.
     const varray = enrich(oracle, "VARCHAR2(20 BYTE)", {
       collectionKind: "varray",
       collectionElementType: "VARCHAR2(20 BYTE)",

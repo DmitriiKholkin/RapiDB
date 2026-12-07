@@ -254,13 +254,9 @@ export interface QuerySchemaPayload<TSchemaObject> {
 
 export interface QueryResultCounts {
   rowCount: number;
-  /** This driver always uses rowCount for returned rows, even without a rowset. */
   rowCountKind?: "returned";
-  /** Confirmed count, including zero. On partial results this excludes failed requests. */
   affectedRows?: number;
-  /** Batch APIs confirm processed writes, not whether every delete found an item. */
   affectedRowsKind?: "processed-writes";
-  /** No exact affected count is available for the reported result. */
   affectedRowsUnknown?: boolean;
 }
 

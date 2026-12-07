@@ -130,7 +130,6 @@ type ValueCategory = (
   column: string,
 ) => TypeCategory | undefined;
 
-// The category inferColumnsFromRows gives one sampled value.
 function sampledValueCategory(value: unknown): TypeCategory {
   return (
     inferValueCategory(value) ??
@@ -138,12 +137,10 @@ function sampledValueCategory(value: unknown): TypeCategory {
   );
 }
 
-/** Whether gt, lt and between compare values of this category in order. */
 export function isRangeCategory(category: TypeCategory | undefined): boolean {
   return isNumericCategory(category) || isTemporalCategory(category);
 }
 
-/** Whether a value can be compared as a value of the category. */
 export function isComparableAs(
   category: TypeCategory | undefined,
   value: unknown,
@@ -270,8 +267,6 @@ export function splitInFilterValues(value: string): string[] {
   return entries;
 }
 
-// The values of an in filter a driver does not parse itself: whole values
-// separated by commas, each trimmed.
 export function splitPlainInFilterValues(value: string): string[] {
   return value
     .split(",")
@@ -279,10 +274,6 @@ export function splitPlainInFilterValues(value: string): string[] {
     .filter(Boolean);
 }
 
-// The only values the eq and in filters on the column let through together
-// (distinct values every one of them allows), for a driver that fetches them
-// directly instead of reading everything; applyFilters still decides on what
-// it fetched. A caller's limit applies to this list.
 export function exactFilterValues(
   filters: readonly FilterExpression[],
   column: string,

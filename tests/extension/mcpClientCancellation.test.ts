@@ -91,7 +91,6 @@ describe("MCP calls end when the client gives up on them", () => {
           ),
         { timeout: 5_000 },
       );
-      // Long before the statement would have finished or timed out.
       expect(Date.now() - startedAt).toBeLessThan(2_000);
     } finally {
       restore();
@@ -137,9 +136,6 @@ describe("MCP calls end when the client gives up on them", () => {
     });
   });
 
-  // Each client numbers its requests from the start, and a cancellation is
-  // ignored for an id another call used in the last minute: every test gets
-  // a tool service of its own.
   beforeEach(() => {
     tools = createTools();
   });
@@ -185,8 +181,6 @@ describe("MCP calls end when the client gives up on them", () => {
 
   it("leaves a call alone when two clients have one with the cancelled id in flight", async () => {
     const [first, second] = [await connect("legacy"), await connect("legacy")];
-    // Both clients are at the same request id: neither cancellation may end
-    // the other client's call, so both run to their own answer.
     const logs: LogRecord[] = [];
     const restore = installLoggerSink((record) => logs.push(record));
     try {
@@ -297,7 +291,6 @@ describe("MCP writes end when the client gives up during the review", () => {
       (_request, signal) =>
         new Promise<boolean>((answer) => {
           reviewSignal = signal;
-          // Closed by RapiDB, as the editor's review is.
           signal?.addEventListener("abort", () => answer(false), {
             once: true,
           });
@@ -348,8 +341,6 @@ describe("MCP writes end when the client gives up during the review", () => {
     const logs: LogRecord[] = [];
     const restore = installLoggerSink((record) => logs.push(record));
     setConfirmation(async () => true);
-    // History is recorded as the statement is handed to the driver: the
-    // client gives up at that moment, after the write was sent.
     const giveUp = new AbortController();
     const history = manager.addToHistory.bind(manager);
     const spy = vi
@@ -359,7 +350,6 @@ describe("MCP writes end when the client gives up during the review", () => {
         return history(...args);
       });
     try {
-      // Long enough to still be running when the client gives up.
       const statement =
         "INSERT INTO ledger (id) SELECT 1000 + count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000000) SELECT x FROM c)";
       await expect(

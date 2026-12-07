@@ -15,9 +15,6 @@ export interface SQLiteFilePin {
 
 export interface SQLitePrebuildPin extends SQLiteFilePin {
   path: string;
-  // Linux glibc prebuilds only: the highest GLIBC_x.y and GLIBCXX_x.y.z symbol
-  // versions the binary needs, read from its ELF .gnu.version_r section by
-  // scripts/refresh-sqlite-artifact-pins.mjs.
   minGlibc?: string;
   minGlibcxx?: string;
 }
@@ -38,8 +35,6 @@ export interface SQLiteArtifactManifest {
   prebuilds: Record<string, SQLitePrebuildPin>;
 }
 
-// Where the selected prebuild is installed inside the managed package. The
-// runtime always passes this exact path to better-sqlite3 as nativeBinding.
 export const SQLITE_INSTALLED_BINARY_PATH = "build/Release/better_sqlite3.node";
 
 export interface SQLiteInstallFile {
@@ -75,7 +70,6 @@ const GLIBC_TARGETS: readonly SQLiteNativeTarget[] = [
 ];
 const MIN_GLIBC_PATTERN = /^2\.\d{1,3}$/;
 const MIN_GLIBCXX_PATTERN = /^3\.4\.\d{1,3}$/;
-// Bounds for individual pinned files; the archive limits bound the rest.
 const MAX_PINNED_FILE_BYTES = 16 * 1024 * 1024;
 
 export function sqliteTarballUrl(version: string): string {
@@ -189,8 +183,6 @@ export function sqlitePackagePlan(
   };
 }
 
-// The cache directory is keyed by version, target and the reviewed pins that
-// apply to the target, never by the host's ABI: the prebuilds use Node-API.
 export function sqliteArtifactPolicyId(
   target: SQLiteNativeTarget,
   manifest: SQLiteArtifactManifest = REVIEWED_SQLITE_ARTIFACTS,

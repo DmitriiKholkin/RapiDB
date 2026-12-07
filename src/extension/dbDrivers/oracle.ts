@@ -293,7 +293,6 @@ function hasUnprovenOracleDynamicSql(
     );
   });
 }
-// Work a script has done, as far as RapiDB can tell.
 type OracleScriptWork = "none" | "maybe" | "some";
 function moreOracleScriptWork(
   a: OracleScriptWork,
@@ -305,8 +304,6 @@ function moreOracleScriptWork(
       ? "maybe"
       : "none";
 }
-// Whether a DDL statement has IF EXISTS or IF NOT EXISTS (Oracle 23ai) in
-// its header, before the object's name and definition.
 function isOracleConditionalDdl(tokens: readonly SqlCapToken[]): boolean {
   const words = tokens
     .slice(0, 10)
@@ -322,48 +319,13 @@ function isOracleConditionalDdl(tokens: readonly SqlCapToken[]): boolean {
         (words[index + 1] === "NOT" && words[index + 2] === "EXISTS")),
   );
 }
-// Oracle commits the open transaction before it runs a DDL statement, but
-// after it parses it. Errors a DDL statement raises while it parses: the
-// work before it was not committed.
 const ORACLE_DDL_PARSE_ERRORS = new Set([
-  900, // invalid SQL statement
-  901, // invalid CREATE command
-  902, // invalid datatype
-  905, // missing keyword
-  906, // missing left parenthesis
-  907, // missing right parenthesis
-  911, // invalid character
-  922, // missing or invalid option
-  933, // SQL command not properly ended
-  936, // missing expression
-  940, // invalid ALTER command
-  950, // invalid DROP option
-  1735, // invalid ALTER TABLE option
-  3049, // SQL keyword is not syntactically valid here (23ai)
-  3050, // invalid identifier: a reserved word (23ai)
+  900, 901, 902, 905, 906, 907, 911, 922, 933, 936, 940, 950, 1735, 3049, 3050,
 ]);
-// Errors a DDL statement raises while it runs: the work before it was
-// committed. Other errors (such as ORA-00904, raised both ways) leave it
-// unknown.
 const ORACLE_DDL_RUN_ERRORS = new Set([
-  942, // table or view does not exist
-  955, // name is already used by an existing object
-  1031, // insufficient privileges
-  1408, // such column list already indexed
-  1418, // specified index does not exist
-  1430, // column being added already exists in table
-  1442, // column to be modified to NOT NULL is already NOT NULL
-  1451, // column to be modified to NULL cannot be modified to NULL
-  1918, // user does not exist
-  2260, // table can have only one primary key
-  2261, // such unique or primary key already exists in the table
-  2264, // name already used by an existing constraint
-  2289, // sequence does not exist
-  2443, // cannot drop constraint - nonexistent constraint
-  4043, // object does not exist
+  942, 955, 1031, 1408, 1418, 1430, 1442, 1451, 1918, 2260, 2261, 2264, 2289,
+  2443, 4043,
 ]);
-// The savepoint a SAVEPOINT or ROLLBACK … TO [SAVEPOINT] names, as Oracle
-// compares it.
 function oracleSavepointName(tokens: SqlCapToken[]): string | undefined {
   const [first, second] = tokens;
   const token =
@@ -760,10 +722,6 @@ function parseOracleRoutineIdentity(value: string | undefined): {
     kind: match[1].toLowerCase() as "procedure" | "package",
   };
 }
-// A JavaScript number binds as NUMBER, whose magnitudes run from 1e-130 to
-// below 1e126. One outside that range (a BINARY_DOUBLE value) binds as
-// BINARY_DOUBLE: Oracle converts it for the column, or reports an overflow
-// for a NUMBER one, instead of node-oracledb refusing it (NJS-115).
 function oracleNumberBind(value: unknown): unknown {
   if (typeof value !== "number" || !Number.isFinite(value) || value === 0) {
     return value;
@@ -872,9 +830,6 @@ function parseOracleNumberScale(nativeType: string): number | null {
   if (!match) return null;
   return Number(match[1]);
 }
-// A physical rowid is 18 base-64 characters (or the restricted
-// BBBBBBBB.RRRR.FFFF form); a logical rowid of an index-organized table,
-// which only UROWID holds, starts with "*". Oracle still decodes the value.
 const ORACLE_ROWID_RE =
   /^(?:[A-Za-z0-9+/]{18}|[0-9A-Fa-f]{8}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4})$/;
 const ORACLE_LOGICAL_ROWID_RE = /^\*[A-Za-z0-9+/]+$/;
@@ -1294,14 +1249,7 @@ interface OracleTemporalQueryProjection {
   sql: string;
   columnNames: Map<string, string>;
   datetimeColumns: Set<string>;
-  /** Number of leading projected columns that belong to the caller's query. */
   visibleColumns: number;
-  /**
-   * LOB columns (by index) and the index of their empty-LOB indicator. The
-   * thin driver fetches a LOB as text/bytes over the LONG protocol, where a
-   * zero-length value is sent as NULL, so an empty LOB (which Oracle treats
-   * as NOT NULL) would otherwise read as null.
-   */
   emptyLobFlags: Map<number, { flagIndex: number; binary: boolean }>;
 }
 function isOracleLobDbType(dbType: unknown): boolean {
@@ -1311,7 +1259,6 @@ function isOracleLobDbType(dbType: unknown): boolean {
     dbType === oracledb.DB_TYPE_BLOB
   );
 }
-/** Restores an empty LOB that the driver delivered as null. */
 export function applyOracleEmptyLobFlags(
   row: readonly unknown[],
   projection: Pick<
@@ -1705,8 +1652,6 @@ interface OracleSelectDescription {
   metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
 }
 
-// Unknown types fail closed. In particular, an Oracle named object type can
-// invoke its MAP or ORDER method implicitly in an otherwise ordinary SELECT.
 const ORACLE_READ_SCALAR_TYPES = new Set<oracledb.DbType>([
   oracledb.DB_TYPE_CHAR,
   oracledb.DB_TYPE_NCHAR,
@@ -1952,7 +1897,6 @@ export class OracleDriver extends BaseDBDriver {
           "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
         );
       } catch {
-        // Ignore unsupported formatting, but not an expired operation.
         check();
       }
       check();
@@ -3318,8 +3262,6 @@ export class OracleDriver extends BaseDBDriver {
         plan.range,
         plan.query,
         async (table) => {
-          // Prepare only a RapiDB-generated shape query. Do not describe the
-          // user's SELECT until its expressions have been bound to columns.
           const source = table.map(quoteOracleReadName).join(".");
           const info = await this.describeSelect(
             conn,
@@ -3334,8 +3276,6 @@ export class OracleDriver extends BaseDBDriver {
           const alias = quoteOracleReadName(correlation);
           const field = quoteOracleReadName(column);
           try {
-            // Describe a single generated reference, never the caller's
-            // expression. Unlike *, this also sees invisible columns.
             const info = await this.describeSelect(
               conn,
               `SELECT ${alias}.${field} FROM ${source} ${alias} WHERE 1 = 0`,
@@ -3353,7 +3293,6 @@ export class OracleDriver extends BaseDBDriver {
             ) {
               return undefined;
             }
-            // Failure to rule out a column isn't proof of absence.
             throw error;
           }
         },
@@ -3415,50 +3354,30 @@ export class OracleDriver extends BaseDBDriver {
     let dispatched = false;
     let statementCount = 0;
     let completedStatements = 0;
-    // Work done in the open transaction, and work committed so far: "maybe"
-    // where a PL/SQL block or procedure call ran, as its changes are unknown.
     let pendingWork: OracleScriptWork = "none";
     let committedWork: OracleScriptWork = "none";
     const savepoints = new Map<string, OracleScriptWork>();
-    // The last statement that committed work known to be there (COMMIT, or
-    // DDL, which commits on its own), and whether a ROLLBACK undid work
-    // before it.
     let lastCommit:
       | {
           number: number;
           head: string;
           afterRollback: boolean;
-          // A DDL statement that committed before it failed.
           failed?: boolean;
         }
       | undefined;
-    // The last statement after it that committed only work a PL/SQL block
-    // or procedure call may have done.
     let possibleCommit:
       | { number: number; head: string; failed?: boolean }
       | undefined;
-    // Whether the failing DDL statement may have committed the work before
-    // it: its error does not show whether it came before that commit.
     let failingDdlMayHaveCommitted = false;
     let rolledBackWork = false;
-    // Whether work may have committed on its own after the last commit.
     let independentCommit = false;
-    // The last completed DDL statement with IF [NOT] EXISTS (Oracle 23ai),
-    // which succeeds alike whether it changed something or found nothing
-    // to do: its own work is only possible.
     let conditionalDdl: { number: number; head: string } | undefined;
-    // Whether the failing statement may commit work of its own.
     let failingMayCommit = false;
     let failingDdl = false;
     let failingHead: string | undefined;
-    // Set once every statement completed and RapiDB commits the script.
     let closingCommit = false;
     let countedDml = false;
-    // Whether the script controls a transaction of its own (SET TRANSACTION,
-    // SAVEPOINT, COMMIT, ROLLBACK) and leaves it open: RapiDB commits it.
     let controlsTransactions = false;
-    // For the Query Editor's report: whether a statement can have committed
-    // work, or an explicit COMMIT is known to have kept counted changes.
     let editorEarlierMayCommit = false;
     let editorFailingMayCommit = false;
     try {
@@ -3467,8 +3386,6 @@ export class OracleDriver extends BaseDBDriver {
       let preparedRead: Awaited<ReturnType<typeof bindOracleRead>> | undefined;
       if (read) {
         if (!read.oracle) throw new OracleReadBindingError();
-        // The same leased connection performs the describe, execution and
-        // fetch. Do not send the user's SQL if the transaction setup fails.
         await conn.execute("SET TRANSACTION READ ONLY", [], {
           autoCommit: false,
         });
@@ -3492,13 +3409,8 @@ export class OracleDriver extends BaseDBDriver {
         let tokens: SqlCapToken[] = [];
         try {
           tokens = scanSqlForCap(stmt, "oracle");
-        } catch {
-          // Unclassified text might do work outside our transaction.
-        }
+        } catch {}
         const head = tokens[0]?.text.toUpperCase();
-        // Session and transaction control statements (ALTER SESSION, SET
-        // ROLE, SET TRANSACTION, SET CONSTRAINT[S]) run no code of the
-        // script's and commit nothing.
         const second = tokens[1]?.text.toUpperCase() ?? "";
         const sessionControl =
           (head === "ALTER" && second === "SESSION") ||
@@ -3545,11 +3457,6 @@ export class OracleDriver extends BaseDBDriver {
             (head !== "SET" || /^\s*SET\s+TRANSACTION\b/i.test(stmt));
           if ((result.affectedRows ?? 0) > 0) pendingWork = "some";
           if (failingMayCommit) {
-            // A block or procedure call can change data, and commit it. It
-            // can also commit or roll back the work pending before it: that
-            // work is now only possible, and so is the work before each
-            // savepoint (a commit or rollback ends them). Commits seen
-            // before it stay as they were.
             rolledBackWork ||= pendingWork !== "none";
             pendingWork = "maybe";
             committedWork = moreOracleScriptWork(committedWork, "maybe");
@@ -3574,7 +3481,6 @@ export class OracleDriver extends BaseDBDriver {
               pendingWork = "none";
               savepoints.clear();
             } else {
-              // Work done before the savepoint stays in the transaction.
               const kept =
                 name === undefined ? undefined : savepoints.get(name);
               pendingWork = kept ?? (pendingWork === "none" ? "none" : "maybe");
@@ -3584,11 +3490,6 @@ export class OracleDriver extends BaseDBDriver {
             }
           }
           if (head === "COMMIT" || ddl) {
-            // What this commit contributed: a COMMIT with nothing pending
-            // committed nothing, and is not named as the last commit; one
-            // that committed only what a block may have done is named as
-            // one that may have committed. A conditional DDL statement
-            // commits what is pending, and may have done nothing itself.
             const conditional = ddl && isOracleConditionalDdl(tokens);
             const contributed = ddl && !conditional ? "some" : pendingWork;
             if (conditional) {
@@ -3630,7 +3531,6 @@ export class OracleDriver extends BaseDBDriver {
       checkOracleQueryOperation(operation);
       if (read) await conn.rollback();
       else {
-        // What fails now is RapiDB's commit, not a statement of the script.
         closingCommit = true;
         failingHead = undefined;
         failingDdl = false;
@@ -3651,7 +3551,6 @@ export class OracleDriver extends BaseDBDriver {
             }
           : {}),
         ...retainedResults(totalAffected),
-        // A write reports the rows its DML counted, also beside result sets.
         ...((resultSets.length === 0 ||
           operationContext?.ownSession === true) &&
         (totalAffected > 0 || countedDml)
@@ -3670,29 +3569,18 @@ export class OracleDriver extends BaseDBDriver {
         !operation.cancelled &&
         rollbackError === undefined &&
         isServerReportedQueryError(error);
-      // ORA-06550: the PL/SQL block did not compile, so none of it ran. Not
-      // where the error stack has a frame of running PL/SQL (ORA-06512, "at
-      // line …"): then it is the compile error of dynamic PL/SQL the block
-      // ran (EXECUTE IMMEDIATE), after work it may have committed.
       const compileError =
         (error as { errorNum?: unknown } | null)?.errorNum === 6550 &&
         !/^ORA-06512:/m.test(
           String((error as { message?: unknown } | null)?.message ?? ""),
         );
-      // A block or procedure call that failed can have committed work of
-      // its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE,
-      // autonomous transactions): RapiDB rolled back only what it left.
       const blockMayHaveCommitted = failingMayCommit && !compileError;
       if (failingDdl) {
-        // Oracle commits the work before a DDL statement once it has parsed
-        // it, also when the statement then fails.
         const errorNum = (error as { errorNum?: unknown } | null)?.errorNum;
         if (
           ORACLE_DDL_RUN_ERRORS.has(errorNum as number) &&
           pendingWork !== "none"
         ) {
-          // With nothing pending this commit committed nothing: the last
-          // commit stays the one before it.
           committedWork = moreOracleScriptWork(committedWork, pendingWork);
           const commit = {
             number: completedStatements + 1,
@@ -3716,10 +3604,6 @@ export class OracleDriver extends BaseDBDriver {
         }
       }
       if (answered && (completedStatements > 0 || blockMayHaveCommitted)) {
-        // Only work a statement reported counts as committed: what a PL/SQL
-        // block or procedure call did, the failing one included, is not
-        // known (a block that raised rolled back its own work, unless it
-        // committed it).
         const status =
           committedWork === "some"
             ? "partial"
@@ -3727,9 +3611,6 @@ export class OracleDriver extends BaseDBDriver {
               ? "unknown"
               : "failed";
         const failed = `statement ${completedStatements + 1}${failingHead ? ` (${failingHead})` : ""}`;
-        // A COMMIT that failed (a deferred constraint violated: ORA-02091)
-        // committed nothing; Oracle, or RapiDB after it, rolled back what
-        // it was to commit.
         const commitFailed = closingCommit || failingHead === "COMMIT";
         const committed =
           lastCommit !== undefined
@@ -3787,7 +3668,6 @@ export class OracleDriver extends BaseDBDriver {
             executionTimeMs: Date.now() - start,
             error: normalizeUnknownError(error, this.config).message,
             serverReportedError: true,
-            // RapiDB's closing commit is no statement of the script.
             ...(closingCommit
               ? { closingCommitFailed: true }
               : {
@@ -3826,8 +3706,6 @@ export class OracleDriver extends BaseDBDriver {
           operation.cancelled ||
           rollbackError !== undefined)
       ) {
-        // The session was lost or the call cancelled after a commit Oracle
-        // confirmed: that work stays whatever became of the rest.
         const closing = completedStatements >= statementCount;
         return {
           ...retainedResults(),
@@ -3850,17 +3728,12 @@ export class OracleDriver extends BaseDBDriver {
           ),
         };
       }
-      // An abort of the caller's signal (abort() set operation.cancelled, so
-      // nothing above took the error as Oracle's answer) after no confirmed
-      // commit: the caller gets its reason.
       if (signal?.aborted) throw signal.reason;
       if (
         completedStatements === 0 &&
         rollbackError === undefined &&
         (error as { code?: unknown } | null)?.code === "NJS-098"
       ) {
-        // node-oracledb counts the bind placeholders before it sends the
-        // statement: none was sent.
         throw markRequestRefusal(
           markQueryNotSent(
             new Error(
@@ -3870,7 +3743,6 @@ export class OracleDriver extends BaseDBDriver {
         );
       }
       if (answered && completedStatements === 0) {
-        // Nothing before it ran, and RapiDB rolled back what it did.
         markQueryNoEffect(
           error,
           compileError
@@ -4015,10 +3887,6 @@ export class OracleDriver extends BaseDBDriver {
     }
     return undefined;
   }
-  /**
-   * Describe only a known SELECT. Thin mode can fail trying to materialize
-   * object-type metadata; the parse-only fallback needs only names and types.
-   */
   private async describeSelect(
     conn: oracledb.Connection,
     sql: string,
@@ -4073,9 +3941,6 @@ END;`,
     checkCancellation?.();
     if (typeof text !== "string") return {};
     const described = JSON.parse(text) as Array<{ name: string; type: number }>;
-    // DESCRIBE_COLUMNS3 returns Oracle's SQL type codes, not the driver's
-    // DbType IDs. Keep scalar types available even if one sibling column
-    // needed the object metadata fallback.
     const types = new Map<number, oracledb.DbType>([
       [1, oracledb.DB_TYPE_VARCHAR],
       [2, oracledb.DB_TYPE_NUMBER],
@@ -4464,10 +4329,6 @@ END;`,
       for (const [index, op] of operations.entries()) {
         throwIfTransactionCancelled(context);
         if (op.oracleDeleteRowLock) {
-          // A DBMS_LOB write can leave the row version unchanged. A DELETE
-          // that begins while that write holds a lock can otherwise compare
-          // the LOB at the old statement SCN. Lock the key, then compare and
-          // delete at a new statement SCN without giving up that lock.
           const lock = replacePositionalParams(
             op.oracleDeleteRowLock.sql,
             op.oracleDeleteRowLock.params,
@@ -4574,8 +4435,6 @@ END;`,
         (!commitAttempted &&
           !context?.signal.aborted &&
           isServerReportedQueryError(e) &&
-          // An exception propagated by a trigger or PL/SQL routine can
-          // follow an autonomous commit that this rollback did not undo.
           !/^ORA-(?:04088|06512):/m.test(oracleErrorMessage(e)))
       ) {
         throw new MutationNotExecutedError(oracleErrorMessage(e), e);
@@ -4699,8 +4558,6 @@ END;`,
       col.objectTypeName ||
       col.objectAttributes?.length
     ) {
-      // The catalog names an object type: one named like a scalar type
-      // (CHAR_LABEL, INTERVAL_T) must not keep that type's operators.
       const filterable = this.isFilterable(enriched.nativeType, "json");
       return {
         ...enriched,
@@ -4782,7 +4639,6 @@ END;`,
     );
   }
   protected override supportsExactTextFilter(nativeType: string): boolean {
-    // XMLType has no = (ORA-22950); CLOB and NCLOB compare with DBMS_LOB.
     return oracleTypeName(nativeType.toUpperCase().trim()) !== "XMLTYPE";
   }
   override quoteIdentifier(name: string): string {
@@ -4805,7 +4661,6 @@ END;`,
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string | null {
     const kind =
       column.isPrimaryKey && oracleTemporalIdentityKind(column.nativeType);
-    // Oracle does not permit TIMESTAMP WITH TIME ZONE as a primary key.
     return kind && kind !== "timeZone"
       ? oracleTemporalIdentityProjection(
           kind,
@@ -5382,8 +5237,6 @@ END;`,
       }
       return value;
     }
-    // Oracle compares bytes only with bytes: other text fails at run time
-    // (ORA-06553 for a BLOB, ORA-01465 for a RAW).
     const binaryType = oracleTypeName(column.nativeType);
     if (
       (binaryType === "BLOB" || binaryType === "RAW") &&
@@ -5406,7 +5259,6 @@ END;`,
       (operator === "eq" || operator === "neq" || operator === "in") &&
       typeof normalized === "string"
     ) {
-      // Oracle rejects a malformed rowid with ORA-01410 only when it runs.
       const rowids =
         operator === "in"
           ? splitSqlFilterList(normalized)
@@ -5809,7 +5661,6 @@ END;`,
     const val = preamble.value;
     const buildInSql = (expression: string, count: number): string => {
       const groups: string[] = [];
-      // Older Oracle versions allow at most 1,000 expressions per IN list.
       const groupSize = 1000;
       for (let offset = 0; offset < count; offset += groupSize) {
         const placeholders = Array.from(
@@ -5877,8 +5728,6 @@ END;`,
       const typeName = oracleTypeName(column.nativeType);
       const coerced = this.coerceInputValue(val, column);
       if (Buffer.isBuffer(coerced) && coerced.length === 0) {
-        // An empty bind is NULL in Oracle. An empty BLOB is not NULL; an
-        // empty RAW is stored as NULL, so no RAW value is empty.
         return {
           sql:
             typeName === "BLOB"
@@ -5890,10 +5739,6 @@ END;`,
         };
       }
       if (typeName === "BLOB") {
-        // SQL TO_BLOB converts a RAW bind; a value too long for RAW is
-        // already bound as a BLOB and is compared as it is. NVL only gives
-        // the bind a BLOB type when the query is described without binds
-        // (a bare bind is ambiguous to DBMS_LOB.COMPARE); it is never NULL.
         const param = oracleBindValue(coerced, column.nativeType);
         const operand = isOracleTypedBind(param)
           ? `NVL(${bind}, EMPTY_BLOB())`
@@ -5984,7 +5829,6 @@ END;`,
       const typeName = oracleTypeName(column.nativeType);
       if (typeName === "CLOB" || typeName === "NCLOB") {
         if (val === "") {
-          // An empty bind is NULL in Oracle; an empty LOB is not.
           return {
             sql: `DBMS_LOB.GETLENGTH(${col}) ${operator === "neq" ? ">" : "="} 0`,
             params: [],
@@ -6109,8 +5953,6 @@ END;`,
       typeof val === "string" &&
       (operator === "eq" || operator === "neq" || operator === "in")
     ) {
-      // A CHAR or NCHAR bind keeps Oracle's blank-padded comparison of
-      // fixed-width columns; a VARCHAR2 bind would not match their padding.
       const typeName = oracleTypeName(column.nativeType);
       const exactBind = (text: string): unknown =>
         typeName === "CHAR"
@@ -6120,7 +5962,6 @@ END;`,
             : textBind(text);
       if (operator !== "in") {
         if (val === "") {
-          // Oracle stores an empty string as NULL, so no value equals it.
           return {
             sql: operator === "neq" ? `${col} IS NOT NULL` : "1 = 0",
             params: [],

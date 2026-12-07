@@ -119,7 +119,6 @@ describe("ConnectionFormView MCP access", () => {
       />,
     );
 
-    // Not shown as on: the stored value has no effect here.
     expect(mcpAccess().value).toBe("none");
     expect(mcpAccess().disabled).toBe(true);
     expect(
@@ -132,7 +131,6 @@ describe("ConnectionFormView MCP access", () => {
     ).toBeNull();
     await expectNoAxeViolations(container);
 
-    // Saving for another reason leaves the stored value as it was.
     expect((await save(user)).mcpAccess).toBe(stored);
   });
 

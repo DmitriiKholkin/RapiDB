@@ -10,9 +10,6 @@ import type {
 } from "../../src/extension/dbDrivers/types";
 import { logger } from "../../src/extension/utils/logger";
 
-// eq and in on the Redis key and the Elasticsearch _id fetch those keys
-// directly. Every request runs twice, once with the lookup and once with it
-// turned off (the keyspace scan or full index read), and must answer the same.
 const lookup = vi.hoisted(() => ({ off: false }));
 vi.mock("../../src/extension/dbDrivers/nosqlUtils", async (importOriginal) => {
   const actual =
@@ -28,8 +25,6 @@ vi.mock("../../src/extension/dbDrivers/nosqlUtils", async (importOriginal) => {
 });
 
 const live = process.env.RAPIDB_LIVE_NOSQL === "1";
-// A database of its own: keys other suites write to db0 cannot change what a
-// scan here returns.
 const redisDatabase = 11;
 const redisUri = (() => {
   const url = new URL(
@@ -85,8 +80,6 @@ describe.runIf(live)("Redis eq and in on key without a scan (live)", () => {
     await admin.sAdd(k("set"), ["m"]);
     await admin.zAdd(k("zset"), [{ score: 2, value: "z" }]);
     for (const key of outside) await admin.set(key, "outside");
-    // A table prefix with glob characters, and a key its unescaped pattern
-    // would match.
     await admin.set(k("g*?[x]:m"), "glob");
     await admin.set(k("gzzqx:m"), "decoy");
     driver = new RedisDriver({
@@ -96,7 +89,6 @@ describe.runIf(live)("Redis eq and in on key without a scan (live)", () => {
       connectionUri: redisUri,
     });
     await driver.connect();
-    // SCANs of this driver only, not the server's: other clients scan too.
     scanCalls = vi.spyOn(
       driver as unknown as { scanKeys: (...args: unknown[]) => unknown },
       "scanKeys",
@@ -120,8 +112,6 @@ describe.runIf(live)("Redis eq and in on key without a scan (live)", () => {
     return scanCalls.mock.calls.length;
   }
 
-  // The rows of two reads a moment apart: the same keys, values and types,
-  // a TTL on the same keys, and TTLs at most 2 seconds apart.
   function expectSameRows(
     direct: Record<string, unknown>[],
     scanned: Record<string, unknown>[],
@@ -708,7 +698,6 @@ describe.runIf(live)(
       expect(some.totalCount).toBe(3);
       expect(searches.length).toBeGreaterThan(0);
       for (const query of searches) expect(query).toHaveProperty("ids");
-      // The same filters without the ids query read the whole index.
       lookup.off = true;
       try {
         await expect(

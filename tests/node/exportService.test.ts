@@ -157,7 +157,6 @@ describe("exportService", () => {
   });
 
   it.each([
-    // At 165 bytes the old staging name fit, but the old link probe did not.
     { kind: "165-byte ASCII", basename: `${"a".repeat(161)}.csv` },
     { kind: "255-byte ASCII", basename: `${"a".repeat(251)}.csv` },
     {

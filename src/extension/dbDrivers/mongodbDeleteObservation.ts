@@ -11,9 +11,6 @@ import {
   Timestamp,
 } from "mongodb";
 
-// Server $eq is numeric for numbers: it merges +0/-0 and the representations
-// of an equal Decimal128 (1.0 vs 1.00). Leaves that need more than $eq carry
-// an extra exact check that is evaluated server-side in the same filter.
 type ExactBson =
   | { type: "object"; fields: Array<[string, ExactBson]> }
   | { type: "array"; elements: ExactBson[] }
@@ -21,10 +18,6 @@ type ExactBson =
   | { type: "decimal"; value: Decimal128; text: string }
   | { type: string; value: unknown };
 
-// Command size and expression depth are bounded independently of the
-// server's BSON document limit. Every document/array level adds about eight
-// levels of expression nesting ($cond/$let/$and/$map...), so the depth bound
-// keeps the filter below MongoDB's nesting limit for command documents.
 export const MONGO_DELETE_OBSERVATION_LIMITS = Object.freeze({
   wireBytes: 256 * 1024,
   nodes: 2048,
@@ -37,8 +30,6 @@ export interface MongoDeleteState {
   retainedBytes: number;
 }
 
-// Bound the command size and expression depth independently of the server's
-// BSON document limit (an expression can be larger than the observed row).
 export function observeMongoDeleteState(
   document: Document,
   wire: Uint8Array,
@@ -76,7 +67,6 @@ export function observeMongoDeleteState(
       };
     }
     if (value instanceof Double) {
-      // NaN payloads are merged by every comparison; never use them as proof.
       if (Number.isNaN(value.value))
         throw new Error("Unsupported BSON equality");
       return value.value === 0
@@ -84,9 +74,6 @@ export function observeMongoDeleteState(
         : { type: "double", value };
     }
     if (value instanceof Decimal128) {
-      // Compare the exact decimal representation (sign, coefficient and
-      // exponent) as text. Only canonical encodings round-trip; NaN payloads
-      // have no distinguishing text.
       const text = value.toString();
       if (
         /nan/i.test(text) ||
@@ -99,7 +86,6 @@ export function observeMongoDeleteState(
       return { type: "decimal", value, text };
     }
     if (value instanceof RegExp || value instanceof BSONRegExp) {
-      // BSON regex equality compares pattern and options byte-wise.
       return { type: "regex", value };
     }
     const type =
@@ -128,13 +114,10 @@ export function observeMongoDeleteState(
 
   try {
     const snapshot = read(document, 0);
-    // Reject anything the SDK folded or reordered (e.g. duplicate keys,
-    // undefined, nonroundtrippable dates, invalid UTF-8, DBPointer).
     if (!Buffer.from(wire).equals(BSON.serialize(document))) return undefined;
     return {
       id: document._id,
       document: snapshot,
-      // Include the cost of the recursive predicate generated for a preview.
       retainedBytes: wire.byteLength + (maxNodes - remaining) * 256,
     };
   } catch {
@@ -209,7 +192,6 @@ export function buildMongoObservedDeleteFilter(
     }
     const equal = { $eq: [value, literal(snapshot.value)] };
     if (snapshot.type === "double" && "negativeZero" in snapshot) {
-      // atan2(+0, -1) = pi and atan2(-0, -1) = -pi: the sign of a zero.
       return {
         $and: [
           sameType,

@@ -185,9 +185,6 @@ function mssqlHarness(count = 1) {
     type: "mssql",
   });
   const pool = mockMssqlSessionPool(requests);
-  // The completion contract now needs the metadata that tedious drops from
-  // native emit. Expose the parser boundary in this fixture, not fake extra
-  // emit arguments absent from the real SDK. Assertions remain unchanged.
   Object.assign(pool.connections[0], {
     config: { options: {} },
     createTokenStreamParser: (_message: unknown, handler: object) => handler,
@@ -196,9 +193,6 @@ function mssqlHarness(count = 1) {
   return { driver, requests };
 }
 
-// Mirrors node-mssql: its DONE/DONEINPROC handler emits `rowsaffected` for
-// every counted token (SELECTs and trigger statements included) before the
-// driver's completion hook observes the same native event.
 function streamTokens(
   request: MockMssqlRequest,
   script: (
@@ -299,9 +293,6 @@ describe("MSSQL script affectedRows", () => {
     const result = await driver.query("EXEC p; UPDATE b ...", undefined, {
       hardCap: 10,
     });
-    // The same DONEINPROC -> DONEPROC -> DONE stream can come from a
-    // procedure inside an UPDATE trigger. DONEPROC is not a top-level
-    // boundary, so promoting its body count would double-count that case.
     expect(result).toMatchObject({
       rowCount: 0,
       affectedRows: undefined,

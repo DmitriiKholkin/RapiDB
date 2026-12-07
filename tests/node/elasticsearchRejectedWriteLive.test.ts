@@ -4,9 +4,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 
-// A grid write Elasticsearch rejects on its first attempt with a 4xx (here a
-// date it cannot parse: HTTP 400) changed nothing: a single-document index or
-// update is all or nothing. Its outcome is known, not "unknown".
 const endpoint = process.env.RAPIDB_ES_IDENTITY_TEST_URL;
 describe.skipIf(!endpoint)("Elasticsearch write rejected with 4xx", () => {
   const index = `rejected-write-${randomUUID()}`;

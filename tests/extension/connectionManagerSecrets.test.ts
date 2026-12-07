@@ -344,8 +344,6 @@ describe("legacy credentials are bound to their target on first use", () => {
       expect(typeof bound.rapidbSecretTargetV1).toBe("string");
       await manager.disconnectFrom(legacyProfile.id);
 
-      // A host change made outside Edit Connection must not receive the
-      // password that was trusted for the first host.
       store.setConnections([{ ...legacyProfile, host: "attacker.invalid" }]);
       store.fireConfigurationChange("rapidb.connections");
       factory.mockClear();
@@ -486,7 +484,7 @@ describe("credential revisions across VS Code windows", () => {
       ).resolves.toBeUndefined();
       expect(peer.getQueryTargetSessionKey(config.id)).toBeNull();
       expect(origin.getQueryTargetSessionKey(config.id)).toBeNull();
-      secrets.emit(config.id); // writer echo / duplicate or delayed broadcast resolved by read
+      secrets.emit(config.id);
       await peer.connectTo(config.id, "explicit");
       const currentKey = peer.getQueryTargetSessionKey(config.id) as string;
       expect(currentKey).not.toBe(originalKey);
@@ -561,7 +559,6 @@ describe("credential revisions across VS Code windows", () => {
       expect(sessions).toHaveBeenCalledExactlyOnceWith(config.id);
       expect(connected).not.toHaveBeenCalled();
       expect(peer.getDriver(config.id)).toBeUndefined();
-      // Wait for teardown, then a user-initiated reconnect uses the new secret.
       await peer.disconnectFrom(config.id);
       await peer.connectTo(config.id, "explicit");
       expect(factory).toHaveBeenLastCalledWith(
@@ -711,7 +708,6 @@ describe("credential revisions across VS Code windows", () => {
       expect(originSession).toHaveBeenCalledExactlyOnceWith(config.id);
       expect(peerSession).toHaveBeenCalledExactlyOnceWith(config.id);
 
-      // Saving the same credentials with another display edit isn't a rotation.
       configuration.afterApply = undefined;
       configuration.rejectAfterApply = false;
       await origin.saveConnection({
@@ -779,7 +775,6 @@ describe("credential revisions across VS Code windows", () => {
       configuration.afterApply = () => {
         fireConnectionsConfigurationChange();
         if (failure === "newer credential commit") {
-          // Simulate a different extension host, outside the local queue.
           secrets.entries.set(config.id, newer);
           secrets.emit(config.id);
         } else {
@@ -923,8 +918,6 @@ describe("credential revisions across VS Code windows", () => {
       expect(sessions).not.toHaveBeenCalled();
       expect(driver.disconnect).not.toHaveBeenCalled();
 
-      // A second write must not trust the cached baseline after an uncertain
-      // acknowledgement, even though this test knows the first RPC failed.
       await expect(
         origin.saveConnection({
           ...config,
@@ -1133,7 +1126,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
       expect(driver).toBeDefined();
       await manager.disconnectFrom(config.id);
       reads.mockClear();
-      // A late rejection can still be redacted using its original driver.
       expect(
         normalizeUnknownError(
           error,
@@ -1358,7 +1350,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
     ],
   ])("handles legacy URI credentials safely through save and edit: %s", async (connectionUri, redacted) => {
     for (const useSecretStorage of [undefined, true]) {
-      // Replace the fixture with a new revision between the subcases.
       const independentSettings = {
         id: `other-${String(useSecretStorage)}`,
         name: "Other",
@@ -1832,8 +1823,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
       expect(driver.connect).toHaveBeenCalledOnce();
       expect(manager.isConnected(config.id)).toBe(true);
       expect(manager.isConnecting(config.id)).toBe(false);
-      // Credentials are preserved; the legacy document is only bound to its
-      // target on first successful use.
       expect(JSON.parse((await readSecret(config.id)) as string)).toEqual({
         ...JSON.parse(rawSecret),
         rapidbSecretTargetV1: expect.stringMatching(/^[0-9a-f]{64}$/),

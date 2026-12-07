@@ -79,7 +79,6 @@ export type ConnectionFormBrowseTarget =
 export interface ConnectionFormInitialState extends PanelRetentionState {
   view: "connection";
   existing: ConnectionFormExistingState | null;
-  /** Set when MCP access cannot take effect where connections are stored. */
   mcpAccessUnavailable?: boolean;
 }
 

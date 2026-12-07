@@ -8,12 +8,8 @@ import {
   ObjectId,
 } from "mongodb";
 
-// The SDK always decodes 0x0c as a DBRef and may split its namespace at a dot.
-// Record provenance without changing the values used for display, CSV or edits.
 const wireDbRefTypes = new WeakMap<DBRef, string | false>();
 
-// The SDK can inherit useBigInt64 from the URI, but BSON rejects it with
-// promoteValues: false. Keep int64 as BSON Long on type-preserving paths.
 export const MONGO_NATIVE_BSON_OPTIONS = {
   useBigInt64: false,
   promoteValues: false,
@@ -43,7 +39,6 @@ export function mongoExportDbPointerNamespace(ref: DBRef): string | undefined {
   const wireType = wireDbRefTypes.get(ref);
   if (typeof wireType === "string") return wireType;
   if (wireType === undefined && couldBeDbPointer(ref)) {
-    // Even a DBRef with a database name might have come from a dotted DBPointer.
     throw new Error(
       "MongoDB export cannot distinguish this DBRef from a deprecated BSON DBPointer because the SDK did not expose its original BSON bytes. Use a BSON backup to preserve this value's type.",
     );
@@ -51,25 +46,18 @@ export function mongoExportDbPointerNamespace(ref: DBRef): string | undefined {
   return undefined;
 }
 
-// A BSON date beyond ±8.64e15 ms decodes to an Invalid Date; its stored
-// milliseconds, read from the document's bytes.
 const outOfRangeDates = new WeakMap<Date, bigint>();
 
 export function mongoOutOfRangeDateMs(value: Date): bigint | undefined {
   return outOfRangeDates.get(value);
 }
 
-// A DBRef's $id is its oid, not one of its fields: its stored element is
-// named $id all the same.
 function storedMembers(document: Document): Record<string, unknown> {
   return document instanceof DBRef
     ? { ...document.fields, $id: document.oid }
     : document;
 }
 
-// Whether values decoded with the document that holds them (arrays and code
-// scopes) need its bytes: for a date beyond the range of a JavaScript Date,
-// or a code scope the SDK took for a DBRef.
 function needsInlineLayout(values: readonly unknown[]): boolean {
   return values.some((value) =>
     value instanceof Date
@@ -84,16 +72,9 @@ function needsInlineLayout(values: readonly unknown[]): boolean {
   );
 }
 
-/**
- * A DBRef as its document is stored: the SDK takes any document whose `$`
- * keys are `$ref`, `$id` and `$db` for a DBRef, splits a dotted `$ref` and
- * puts the keys in its own order, so different documents decode alike.
- */
 export interface MongoWireDbRefLayout {
-  /** The document's keys, in stored order. */
   keys: string[];
   ref: string;
-  /** The stored `$db`: absent, a string, or null. */
   db?: string | null;
 }
 
@@ -105,7 +86,6 @@ export function mongoWireDbRefLayout(
   return wireDbRefLayouts.get(ref);
 }
 
-// Sizes of the BSON element values that have a fixed one.
 const BSON_FIXED_SIZES = new Map([
   [0x01, 8],
   [0x06, 0],
@@ -121,8 +101,6 @@ const BSON_FIXED_SIZES = new Map([
   [0xff, 0],
 ]);
 
-// Walks the top-level elements of one BSON document (or array): each
-// element's type, name, and where its value starts and how long it is.
 function forEachBsonElement(
   bytes: Uint8Array,
   visit: (type: number, name: string, offset: number, size: number) => void,
@@ -155,9 +133,6 @@ function forEachBsonElement(
   }
 }
 
-// Embedded documents are decoded, and walked, on their own; arrays and code
-// scopes are decoded with the document that holds them, so what their values
-// cannot carry is recorded from its bytes.
 function recordInlineLayouts(
   bytes: Uint8Array,
   members: Record<string, unknown> | unknown[],
@@ -172,14 +147,11 @@ function recordInlineLayouts(
     } else if (type === 0x04 && Array.isArray(value)) {
       recordInlineLayouts(bytes.subarray(offset, offset + size), value);
     } else if (type === 0x0f && value instanceof Code && value.scope) {
-      // int32 total length, the code as a BSON string, then the scope.
       const scopeStart = offset + 8 + view.getInt32(offset + 4, true);
       if (scopeStart + 4 > offset + size) return;
       const scopeEnd = scopeStart + view.getInt32(scopeStart, true);
       if (scopeEnd > offset + size) return;
       const scope = bytes.subarray(scopeStart, scopeEnd);
-      // The SDK takes a scope with DBRef keys for a DBRef, as it does a
-      // document: its stored order and $ref come from its bytes.
       if (value.scope instanceof DBRef) recordDbRefLayout(scope, value.scope);
       recordInlineLayouts(scope, storedMembers(value.scope));
     }
@@ -187,7 +159,6 @@ function recordInlineLayouts(
 }
 
 function readBsonString(bytes: Uint8Array, offset: number, size: number) {
-  // int32 length (with the trailing NUL), the UTF-8 bytes, then NUL.
   return Buffer.from(bytes.subarray(offset + 4, offset + size - 1)).toString(
     "utf8",
   );
@@ -233,15 +204,10 @@ function deserializeMongoExportDocument(
 }
 
 function decodeMongoRawValue(value: unknown, validateUtf8: boolean): unknown {
-  // In raw mode BSON still decodes the root, arrays and Code scopes, but
-  // leaves embedded documents as byte views. Binary values are BSON Binary
-  // (promoteValues is false), so a byte view always means an embedded document.
   if (types.isUint8Array(value)) {
     return deserializeMongoExportDocument(value, validateUtf8);
   }
   if (value instanceof DBRef && couldBeDbPointer(value)) {
-    // Only wire DBPointer becomes an inline DBRef here. BSON 7.2 splits a
-    // namespace only at exactly one dot; reverse that conversion losslessly.
     wireDbRefTypes.set(
       value,
       value.db === undefined
@@ -263,8 +229,6 @@ function decodeMongoRawDocument(
   validateUtf8: boolean,
   isCommandReply = false,
 ): void {
-  // The document itself may be promoted to DBRef, but it is not a DBPointer
-  // element: it came from a known document boundary or a Code scope.
   const members = document instanceof DBRef ? document.fields : document;
   if (document instanceof DBRef) {
     wireDbRefTypes.set(document, false);
@@ -273,7 +237,6 @@ function decodeMongoRawDocument(
   for (const name of Object.keys(members)) {
     members[name] = decodeMongoRawValue(
       members[name],
-      // Match the driver's UTF-8 exception for command write errors.
       validateUtf8 && !(isCommandReply && name === "writeErrors"),
     );
   }
@@ -284,14 +247,11 @@ export function readMongoExportCursor(
   validateUtf8 = true,
   signal?: AbortSignal,
 ): Promise<Document[]> {
-  // Decode while consuming each batch; do not collect or retain raw row views.
   const decoded = cursor.map?.((value: Document) => {
     signal?.throwIfAborted();
     if (!types.isUint8Array(value)) return value;
     return deserializeMongoExportDocument(value, validateUtf8);
   });
-  // A cursor adapter may already return decoded documents. If so, the JSON
-  // serializer still refuses any ambiguous DBRef without wire provenance.
   return (decoded ?? cursor).toArray();
 }
 
@@ -306,15 +266,11 @@ export async function* iterateMongoTableCursor(
   wire?: Uint8Array;
 }> {
   signal?.throwIfAborted();
-  // Returning or throwing closes the SDK iterator, including a live server
-  // cursor. The SDK exposes raw document views, not decoded objects.
   for await (const value of cursor) {
     signal?.throwIfAborted();
     if (types.isUint8Array(value)) {
       const bsonBytes = value.byteLength;
       acceptBytes(bsonBytes);
-      // BSON Binary and other decoded values may hold views into these bytes.
-      // Copy the accepted document, so they can't pin the entire SDK reply.
       const wire = Buffer.from(value);
       yield {
         document: deserializeMongoExportDocument(wire, validateUtf8),
@@ -322,8 +278,6 @@ export async function* iterateMongoTableCursor(
         wire,
       };
     } else {
-      // For adapters that already decoded a document, compute size without
-      // serializing or manufacturing wire evidence.
       const bsonBytes = BSON.calculateObjectSize(value, {
         ignoreUndefined: false,
       });

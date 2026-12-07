@@ -2,9 +2,6 @@ import { Int32, MongoServerError } from "mongodb";
 import { describe, expect, it } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 
-// The metadata reads that tolerate a failure (is it a view?) must not
-// swallow an interruption: MaxTimeMSExpired, whose code arrives as a number
-// or, from a read with lossless BSON options, as an Int32.
 function driverWhoseCatalogFailsWith(error: unknown) {
   const driver = new MongoDBDriver({
     id: "mongo-interruption",

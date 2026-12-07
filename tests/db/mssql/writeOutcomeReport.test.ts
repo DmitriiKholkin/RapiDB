@@ -4,8 +4,6 @@ import type { IDBDriver } from "../../../src/extension/dbDrivers/types";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// What an MCP write's report says SQL Server kept when a script fails,
-// checked against what the table holds afterwards.
 describe("SQL Server write report after a failing script (live)", () => {
   let driver: IDBDriver;
   let external: IDBDriver;
@@ -66,7 +64,6 @@ describe("SQL Server write report after a failing script (live)", () => {
     expect(result.writeReport?.status).toBe("partial");
   });
 
-  // SET NOCOUNT ON: DML completes without a row count.
   it("does not report partial when an uncounted UPDATE matched nothing", async () => {
     await reset();
     const result = await write(
@@ -95,8 +92,6 @@ describe("SQL Server write report after a failing script (live)", () => {
     expect(result.writeReport?.status).toBe("unknown");
   });
 
-  // The notes say only what happened: which transaction SQL Server rolled
-  // back, and whether one stayed open after an error.
   const ROLLED_BACK_AT_ERROR =
     "SQL Server rolled back the open transaction at the error.";
   const STAYED_OPEN = "stayed open until the script ended it";
@@ -124,7 +119,6 @@ describe("SQL Server write report after a failing script (live)", () => {
     expect(result.writeReport?.summary).not.toContain(ROLLED_BACK_AT_ERROR);
   });
 
-  // Only what SQL Server ran before the error says what XACT_ABORT was then.
   const WAS_OFF = "XACT_ABORT was OFF at the error";
   it.each([
     [
@@ -282,8 +276,6 @@ describe("SQL Server write report after a failing script (live)", () => {
       expect(["partial", "unknown"]).toContain(result?.writeReport?.status);
     });
 
-    // SET NOCOUNT ON keeps SQL Server from reporting each statement of a
-    // procedure: nothing shows the write.
     it("does not report failed when a NOCOUNT procedure wrote and then raised an error", async () => {
       await reset();
       const { result, error } = await run("EXEC <t>_quietWritesThenThrows;");
@@ -316,13 +308,10 @@ describe("SQL Server write report after a failing script (live)", () => {
       await reset();
       const { result, error } = await run("EXEC <t>_throws;");
       expect(await ids()).toEqual([]);
-      // Nothing shows what a procedure did before its error.
       expect(error).toBeUndefined();
       expect(result?.writeReport?.status).toBe("unknown");
     });
 
-    // A syntax error in a batch stops SQL Server from running any of it:
-    // the EXEC in its text never ran.
     it("reports failed for a batch with a syntax error and EXEC text", async () => {
       await reset();
       const { result, error } = await run(
@@ -336,8 +325,6 @@ describe("SQL Server write report after a failing script (live)", () => {
       }
     });
 
-    // Dynamic SQL a procedure runs is compiled when it runs: its syntax
-    // error comes after the procedure's work.
     it.each([
       ["a procedure", "writesThenBadDynamic", 956],
       ["a NOCOUNT procedure", "quietWritesThenBadDynamic", 957],
@@ -351,7 +338,6 @@ describe("SQL Server write report after a failing script (live)", () => {
       expect(["partial", "unknown"]).toContain(result?.writeReport?.status);
     });
 
-    // A procedure call that is the first statement of a batch needs no EXEC.
     it.each([
       ["alone", "<t>_quietCommitsRethrowsBadDynamic"],
       ["with an argument", "<t>_quietCommitsRethrowsBadDynamic 1"],
@@ -387,12 +373,6 @@ describe("SQL Server write report after a failing script (live)", () => {
       expect(["partial", "unknown"]).toContain(result?.writeReport?.status);
     });
 
-    // sp_describe_undeclared_parameters, which tells a batch that never ran,
-    // also fails batches that compile and run: SQL Server resolves a name
-    // missing at compile time when it reaches the statement, after the EXEC
-    // before it ran. Such an error is not wrapped in 11501, and the
-    // procedure's completion shows it ran: neither may be reported as
-    // nothing having taken effect.
     describe("compile probe", () => {
       const made = `${table}_made`;
       afterAll(async () => {
@@ -431,8 +411,6 @@ describe("SQL Server write report after a failing script (live)", () => {
         expect(result?.writeReport?.status).not.toBe("failed");
       });
 
-      // Under SET NOCOUNT ON SQL Server sends no completion for statements
-      // of dynamic SQL: nothing shows the insert ran before the error.
       it.each([
         [
           "set in an earlier batch",
@@ -454,7 +432,6 @@ describe("SQL Server write report after a failing script (live)", () => {
         expect(result?.writeReport?.status).not.toBe("failed");
       });
 
-      // A table variable is bound when the batch compiles: nothing ran.
       it("does not claim the procedure ran for a table variable's missing column", async () => {
         await reset();
         const { result, error } = await run(
@@ -489,8 +466,6 @@ describe("SQL Server write report after a failing script (live)", () => {
         if (result) expect(result.writeReport?.status).toBe("failed");
       });
 
-      // The probe compiles the text only: the INSERT and the procedure's
-      // insert never run.
       it("runs nothing of the batch it probes", async () => {
         await reset();
         const result = await external.query(

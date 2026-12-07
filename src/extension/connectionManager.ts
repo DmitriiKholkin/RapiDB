@@ -196,8 +196,6 @@ function connectionSessionChanged(
         previous,
       )
     ) {
-      // Moving credentials already present inline into Secret Storage may
-      // add a link without moving the connection or changing its auth.
       sanitizedPrevious.secretStorageProfile = next.secretStorageProfile;
     }
     return !(
@@ -813,17 +811,9 @@ interface ConnectionManagerDependencies {
   createSshRuntime?: typeof createSshRuntime;
 }
 
-/**
- * Something that holds handles of its own on the databases of connections,
- * for example a second process that has a SQLite file open. It is asked to
- * let go before a driver here is closed.
- */
 export type ConnectionReleaseParticipant = (
-  /** The connection whose driver is about to close; none means all. */
   connectionId: string | undefined,
-  /** Settles once the driver has been closed: nothing is reopened before. */
   closed: Promise<void>,
-  /** The identity of the file the outgoing driver opened. */
   sqliteFile?: string,
 ) => Promise<void>;
 
@@ -838,8 +828,6 @@ export class ConnectionManager
   private readonly validationService = new ConnectionValidationService();
   private readonly store: ConnectionManagerStore;
   private driverMap = new Map<string, IDBDriver>();
-  // Reuse the config already hydrated for this exact driver, including for
-  // in-flight failures after the connection ID is rebound to another driver.
   private readonly driverDiagnosticConfigs = new WeakMap<
     IDBDriver,
     readonly ConnectionConfig[]
@@ -893,7 +881,6 @@ export class ConnectionManager
     new vscode.EventEmitter<string>();
   private readonly _connectionSessionGenerations = new Map<string, number>();
   private readonly unpersistedSessionNonces = new Map<string, string>();
-  // Only opaque revisions are cached, never the SecretStorage documents.
   private readonly credentialRevisions = new Map<string, string | undefined>();
   private readonly credentialRevisionReads = new Map<
     string,
@@ -904,8 +891,6 @@ export class ConnectionManager
   private _connectionsSource: ConnectionsSource = "unknown";
   private readonly releaseParticipants =
     new Set<ConnectionReleaseParticipant>();
-  // For each disconnectAll() under way, the connections it has asked them
-  // for and has not finished disconnecting yet.
   private readonly releasedForAll = new Set<Set<string>>();
   private readonly _driverStaticMetadataCache = new Map<
     string,
@@ -1014,8 +999,6 @@ export class ConnectionManager
       }
     }, context.subscriptions);
     this.credentialChangeSubscription = this.store.onDidChangeSecret?.((id) => {
-      // Application-scoped delivery also reaches windows that don't use this
-      // key. Cold profiles read their initial revision before binding a session.
       if (
         !this._disposed &&
         (this.credentialRevisions.has(id) ||
@@ -1069,8 +1052,6 @@ export class ConnectionManager
         ? key
         : null;
     }
-    // Cold hint for restored panels only. getDriverForQuery must still connect
-    // and compare against an observed destination before an operation runs.
     const local = this.dynamoDBTargets.get(id);
     try {
       const remembered =
@@ -1111,8 +1092,6 @@ export class ConnectionManager
       );
   }
 
-  // Return no promise on the hot path. A panel restored in a different host
-  // must load the same committed revision before it trusts a saved target key.
   initializeConnectionCredentialRevision(
     id: string,
   ): Promise<boolean> | undefined {
@@ -1160,13 +1139,8 @@ export class ConnectionManager
             error instanceof ConnectionSecretBindingError &&
             raw !== undefined
           ) {
-            // An unreferenced staged document is not a rotation of this
-            // target. Existing sessions keep their original credentials.
-            // Fresh connections cannot use it, even without a settings event.
             return false;
           }
-          // An unreadable event cannot verify that a live session is still safe.
-          // A cold read failure alone doesn't change the session key.
           if (
             hadRevision &&
             !this._disposed &&
@@ -1175,8 +1149,6 @@ export class ConnectionManager
           ) {
             await this.invalidateCredentialSession(id, true);
           }
-          // Preserve the existing fallback for legacy profiles without an
-          // explicit Secret Storage opt-in or an observed credential revision.
           return (
             !hadRevision &&
             config.secretStorageProfile === undefined &&
@@ -1195,8 +1167,6 @@ export class ConnectionManager
         ) {
           return true;
         }
-        // Unstamped events include migration and transactional writes/rollbacks.
-        // Only the first load or a committed revision can change the baseline.
         if (revision !== undefined || !this.credentialRevisions.has(id)) {
           await this.applyConnectionCredentialRevision(id, revision);
         }
@@ -1372,13 +1342,10 @@ export class ConnectionManager
     stagedSecret: string,
   ): Promise<(settingsWriteUnconfirmed?: boolean) => Promise<void>> {
     const restore = async (settingsWriteUnconfirmed = false): Promise<void> => {
-      // A different window may have committed a credential-only revision while
-      // this settings write was pending. Do not undo its committed secret.
       if ((await this.store.getSecret(id)) !== stagedSecret) {
         return;
       }
       if (previousSecret === undefined) {
-        // Only undo a new key when no settings write could have published it.
         if (!settingsWriteUnconfirmed) await this.store.deleteSecret(id);
       } else {
         await this.store.storeSecret(id, previousSecret);
@@ -1450,13 +1417,6 @@ export class ConnectionManager
     return { persisted: settingsChanged ? persisted : undefined, rollback };
   }
 
-  // Older DynamoDB profiles have no explicit credential source. Two cases are
-  // unambiguous once Secret Storage has been read successfully and holds no
-  // AWS access keys for the profile (and no keys are in settings): a named
-  // AWS profile means "profile", no profile means the default chain. Persist
-  // the source so a later loss of Secret Storage cannot reclassify a profile.
-  // Anything else (keys next to a profile name, a read failure, a document
-  // already bound to its target) stays unresolved and Edit Connection asks.
   private async _migrateLegacyDynamoDBCredentialMode(
     config: ConnectionConfig,
   ): Promise<void> {
@@ -1627,8 +1587,6 @@ export class ConnectionManager
 
     this._scheduleSecretMigration();
 
-    // Read around the list: if the settings changed in between, the list is
-    // not taken to be the user's own.
     const sourceBefore = this.store.getConnectionsSource();
     this._connectionsCache = this.store.getConnections().map((c) => ({
       ...canonicalizeOracleServiceName({
@@ -1643,14 +1601,10 @@ export class ConnectionManager
     this.lastKnownConnections = structuredClone(this._connectionsCache);
     return this._connectionsCache;
   }
-  /** Where the connections returned by getConnections() are stored. */
   getConnectionsSource(): ConnectionsSource {
     this.getConnections();
     return this._connectionsSource;
   }
-  // A workspace can carry its own connection list, pointing at any host or
-  // local file. Only a connection the user saved in their own settings can
-  // be offered to MCP clients, whatever the profile itself asks for.
   isConnectionExposedToMcp(
     connection: Pick<ConnectionConfig, "mcpAccess"> | undefined,
   ): boolean {
@@ -1659,7 +1613,6 @@ export class ConnectionManager
       this.getConnectionsSource() === "user"
     );
   }
-  /** Whether MCP may ask the user to confirm a write on this connection. */
   isConnectionWritableByMcp(
     connection: Pick<ConnectionConfig, "mcpAccess" | "readOnly"> | undefined,
   ): boolean {
@@ -1711,7 +1664,6 @@ export class ConnectionManager
       } else if (canonicalConfig.awsSessionToken?.trim()) {
         canonicalConfig.awsSessionTokenRequired = true;
       }
-      // Validate the source before persisting/redacting any secrets.
       buildDynamoDBClientConfig(canonicalConfig);
     }
 
@@ -1721,7 +1673,6 @@ export class ConnectionManager
     }
 
     let persistedConfig = sanitizePersistedConnectionConfig(canonicalConfig);
-    // An incoming form / caller never chooses a Secret Storage link.
     delete persistedConfig.secretStorageProfile;
     let replacesSecretProfileWithSqlite = false;
     let credentialCommit: { revision: string; generation: number } | undefined;
@@ -1777,8 +1728,6 @@ export class ConnectionManager
         let previousSecret: string | undefined;
         let previousEffectiveSecrets: string | undefined;
         if (repairingStorageBinding) {
-          // Keep the rejected document only for the credential write's
-          // comparison and rollback. Do not hydrate or inherit from it.
           previousSecret = editSecretSnapshot;
         } else if (previous) {
           const safePrevious = omitAmbiguousCredentialBearingUris(previous);
@@ -1795,8 +1744,6 @@ export class ConnectionManager
           canonicalConfig.type !== "sqlite" &&
           shouldForceSecretStorage(canonicalConfig);
         if (storesSecrets && !usesStoredCredentials(previous)) {
-          // Read for rollback only. Never inherit an entry with no originating
-          // saved profile in this scope, or from a plaintext/SQLite profile.
           previousSecret = await this.store.getSecret(canonicalConfig.id);
         }
         const sameTarget =
@@ -1833,8 +1780,6 @@ export class ConnectionManager
             persistedConfig.secretStorageProfile = randomUUID();
           }
         }
-        // A new link is published only in settings. Before that, old settings
-        // reject the staged document even if both URIs redact to the same URL.
         const nextSecret =
           storesSecrets &&
           (nextSecrets !== previousSecret ||
@@ -1894,8 +1839,6 @@ export class ConnectionManager
               revision,
             );
             const commit = async (expected: string | undefined) => {
-              // Participating writers in this settings scope are serialized.
-              // SecretStorage still has no CAS across different scopes.
               await assertCredentialsCurrent(expected);
               const generation = this.getConnectionSessionGeneration(id);
               try {
@@ -1929,9 +1872,6 @@ export class ConnectionManager
               result: true,
               rollback,
               afterSettingsWrite: async () => {
-                // Presentation settings don't fence sessions on other hosts.
-                // The staged write retained the old revision; publish one only
-                // after settings succeed and only for our own staged value.
                 try {
                   const current = this.store
                     .getConnections()
@@ -1946,14 +1886,11 @@ export class ConnectionManager
                 } catch (error) {
                   let cause = error;
                   try {
-                    await rollback(true); // Settings may already reference the staged key.
+                    await rollback(true);
                   } catch (rollbackError) {
                     credentialRollbackFailed = true;
                     cause = new AggregateError([error, rollbackError]);
                   }
-                  // Settings already applied. Never roll back the whole array.
-                  // A crash or failed rollback can leave an unstamped secret;
-                  // that cannot be treated as a peer commit notification.
                   credentialCommitError = new Error(
                     credentialRollbackFailed
                       ? "The connection settings write completed, but the credential update could not be confirmed and rollback failed. Verify the saved credentials before reconnecting or retrying."
@@ -2003,8 +1940,6 @@ export class ConnectionManager
     if (credentialCommitError) {
       const id = canonicalConfig.id;
       try {
-        // A peer may have won the save, or the write acknowledgement was
-        // inconclusive. Reconcile only what SecretStorage actually exposes.
         const generation = this.getConnectionSessionGeneration(id);
         await this.refreshConnectionCredentialRevision(id);
         if (
@@ -2030,7 +1965,6 @@ export class ConnectionManager
         if (this.getConnectionSessionGeneration(id) === generation) {
           await this.applyConnectionCredentialRevision(id, revision, true);
         } else if (this.credentialRevisions.get(id) !== revision) {
-          // Don't install an older acknowledgement over a newer observed commit.
           await this.refreshConnectionCredentialRevision(id);
         }
       }
@@ -2066,8 +2000,6 @@ export class ConnectionManager
         (connection) => connection.id !== id,
       );
       if (remaining.length === connections.length) return { result: false };
-      // SecretStorage may be shared with workspaces and profiles we cannot
-      // inspect. Removing a settings entry is not proof its secret is unused.
       return { connections: remaining, result: true };
     });
     if (!removed) {
@@ -2076,8 +2008,6 @@ export class ConnectionManager
     this._connectionsCache = null;
     this.credentialRevisions.delete(id);
     this.markConnectionSessionChanged(id);
-    // Clear metadata even without an active driver. Do this after the settings
-    // commit, so a rejected removal does not disconnect a usable connection.
     await this.disconnectFrom(id);
     this.automaticReconnectBlocks.delete(id);
     this.invalidateDriverStaticMetadata(id);
@@ -2757,8 +2687,6 @@ export class ConnectionManager
         return;
       }
       if (revision === this.credentialRevisions.get(id)) return;
-      // A reconnect must never attach newly read credentials to an old query
-      // or table binding, even if the storage event hasn't arrived yet.
       void this.applyConnectionCredentialRevision(id, revision).catch(
         (error) => {
           logger.error(
@@ -2779,13 +2707,6 @@ export class ConnectionManager
     return fullConfig;
   }
 
-  // Trust on first use for secrets saved before target binding existed: bind
-  // the document to the target it is being used with now, under the settings
-  // lock, only if neither the profile's target nor the document changed since
-  // they were read. Later target changes made outside Edit Connection are
-  // then refused. If the binding cannot be written (Secret Storage failure,
-  // read-only settings scope) the connection proceeds as before and the
-  // binding is retried on the next use.
   private async bindLegacySecretOnFirstUse(
     config: ConnectionConfig,
     raw: string,
@@ -2977,10 +2898,6 @@ export class ConnectionManager
     };
   }
 
-  // SQLite folds a write-ahead log back into the database file only when the
-  // last handle to close is one that can write. So every other holder lets
-  // go first, within the cleanup budget: a slow or failing one does not hold
-  // up the disconnect. Call the returned function once the driver is closed.
   private async releaseOtherHandles(
     id: string | undefined,
     sqliteFile?: string,
@@ -2991,8 +2908,6 @@ export class ConnectionManager
     });
     const label = `Release of other database handles${id === undefined ? "" : ` for ${id}`}`;
     await awaitBoundedCleanup(label, async () => {
-      // Every participant is asked and waited for, also when one of them
-      // throws or rejects, and every failure is reported.
       const results = await Promise.allSettled(
         [...this.releaseParticipants].map(async (release) =>
           release(id, closed, sqliteFile),
@@ -3013,18 +2928,12 @@ export class ConnectionManager
   ): Promise<boolean> {
     const hadDriver = this.driverMap.has(id);
     const driver = this.driverMap.get(id);
-    // Closing a lost driver may clear its reason. Keep it before teardown;
-    // cleanup checks again in case an active SQLite query lost its session
-    // during the disconnect.
     this.getAutomaticReconnectBlockReason(id);
     const owner = {
       epoch: this._connectionEpochMap.get(id),
       driver,
       runtime: this.sshRuntimeMap.get(id),
     };
-    // Not asked again for a connection that disconnectAll() is closing: the
-    // participants were asked once for all of those, and hold until the end.
-    // Any other connection, such as one opened meanwhile, is asked for here.
     let releasedForAll = false;
     for (const ids of this.releasedForAll) {
       if (ids.has(id)) releasedForAll = true;
@@ -3118,8 +3027,6 @@ export class ConnectionManager
         if (!beforeMigration) {
           throw new Error(`[RapiDB] Connection "${id}" not found`);
         }
-        // Migration can publish a profile link while retaining the same
-        // inline credentials. Capture the session key after that write.
         await this._migrateSingleConnectionSecretsIfNeeded(beforeMigration);
         const afterMigration = this.getConnection(id);
         if (
@@ -3147,8 +3054,6 @@ export class ConnectionManager
           resolveAttempt();
           return;
         }
-        // The session can be lost while replacing its driver, after the
-        // initial check. Only an explicit Connect may replace it then.
         const replacementBlock = this.automaticReconnectBlocks.get(id);
         if (intent === "automatic" && replacementBlock) {
           throw new Error(replacementBlock);
@@ -3163,9 +3068,6 @@ export class ConnectionManager
           config,
           connectEpoch,
         );
-        // Hydration can reveal a legacy DynamoDB static pair without adding
-        // a persisted mode. Check the settings snapshot here, then bind the
-        // driver to its independently verified target after connecting.
         const currentSettings =
           fullConfig?.type === "dynamodb" ? this.getConnection(id) : fullConfig;
         if (
@@ -3256,8 +3158,6 @@ export class ConnectionManager
     return { promise: attempt, isNew: true, epoch: connectEpoch };
   }
 
-  // Some cancelled connect attempts resolve normally. Only the attempt this
-  // query joined may supply its driver, even after a same-target reconnect.
   async getDriverForQuery(
     id: string,
     expectedKey: string,
@@ -3347,8 +3247,6 @@ export class ConnectionManager
 
   private acknowledgeSessionLoss(id: string): void {
     if (!this.automaticReconnectBlocks.has(id)) return;
-    // Disconnect acknowledges the old session loss. Only an explicit Connect
-    // may open its replacement; an existing tab may still target old state.
     this.automaticReconnectBlocks.set(
       id,
       "[RapiDB] Automatic reconnect is disabled after disconnecting the lost SQLite session. Use Connect to start a new session.",
@@ -3437,7 +3335,6 @@ export class ConnectionManager
     id: string,
     driver = this.driverMap.get(id),
   ): unknown {
-    // Do not call getConnections(): warming its cache can schedule migration.
     return (
       (driver && this.driverDiagnosticConfigs.get(driver)) ??
       this._connectionsCache?.find((config) => config.id === id)
@@ -3898,8 +3795,6 @@ export class ConnectionManager
         this._schemaCacheMap.get(connectionId)?.scopes.get(scopeKey);
       const inFlight = getScope()?.loading;
       if (inFlight) await inFlight;
-      // Query completion needs objects in the whole target database, not just
-      // the first schema preloaded for a lazily expanded Explorer database.
       if (!inFlight || getScope()?.status !== "error") {
         this._startDatabaseScopeLoad(
           connectionId,
@@ -4816,7 +4711,6 @@ export class ConnectionManager
       ...this._connectAbortControllerMap.keys(),
       ...this._disconnectingMap.keys(),
     ]);
-    // Also for connections that have no driver here but a handle elsewhere.
     const driversClosed =
       this.releaseParticipants.size > 0
         ? await this.releaseOtherHandles(undefined)
@@ -4829,7 +4723,6 @@ export class ConnectionManager
           try {
             await this.disconnectFrom(id);
           } finally {
-            // A later disconnect of the same connection asks for itself.
             askedFor.delete(id);
           }
         }),

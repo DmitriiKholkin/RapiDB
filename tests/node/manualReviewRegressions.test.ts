@@ -1019,8 +1019,6 @@ describe("manual review: catalog and projection collisions", () => {
   });
 });
 
-// Exercise the client comparison explicitly; the fixture's readRows does not
-// evaluate native criteria, unlike MongoDB.
 const mongoClientFallback = {
   planMongoTableRead: (localFilters: FilterExpression[]) => ({
     criteria: {},
@@ -1597,8 +1595,6 @@ describe("manual review: IN value boundaries", () => {
       `"Alice, Smith","Jane"`,
     ]) {
       const filter = { column: "name", operator: "in", value } as const;
-      // A field of strings takes each comma-separated value as given, quotes
-      // included, as Equals does.
       const expected = value.startsWith('"Alice, Smith",')
         ? value.endsWith("Jane")
           ? ["Jane"]

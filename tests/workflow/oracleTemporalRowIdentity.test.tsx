@@ -109,8 +109,6 @@ it("oracle grid does not confuse matching BC and AD displays during edits, delet
       { __col_0: `${key} AD`, __col_1: 3 },
     ]);
 
-    // When BC is deleted, the draft on the visually identical AD key must
-    // survive and follow AD from row 2 to row 1.
     stageAmount(1, "9");
     await session.user.click(
       screen.getByRole("checkbox", { name: "Select row 1" }),

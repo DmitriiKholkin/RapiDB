@@ -391,8 +391,6 @@ export function registerLiveDriverConformanceTests(
                 code: "57014",
                 message: expect.stringMatching(/statement timeout/i),
               });
-              // Force the other side of the original race, with prior rows
-              // but no server deadline to compete with pg's read deadline.
               await expect(
                 timed.query(
                   "SELECT generate_series(1, 20), repeat('x', 8192); SET LOCAL statement_timeout = 0; SELECT pg_sleep(3)",
@@ -814,7 +812,6 @@ export function registerLiveDriverConformanceTests(
         ),
       ).toBe(true);
       expect(ddl.toLowerCase()).toContain(fixtureRows.toLowerCase());
-      // A table's DDL keeps its foreign keys (Show DDL is its definition).
       const childDdl = await harness.driver.getCreateTableDDL(
         harness.databaseName,
         harness.schemaName,

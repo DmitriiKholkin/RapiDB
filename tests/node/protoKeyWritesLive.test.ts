@@ -7,11 +7,6 @@ import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 import { logger } from "../../src/extension/utils/logger";
 
-// A field named __proto__ is a plain key to MongoDB and Elasticsearch. The
-// engines whose request objects reach the wire as written must store it as
-// the write review shows it, and a filter on it must not widen to every
-// document (RAPIDB_LIVE_NOSQL=1). DynamoDB's SDK drops it, so DynamoDB
-// refuses it: see dynamodbRequestShape.test.ts.
 const live = process.env.RAPIDB_LIVE_NOSQL === "1";
 const id = randomUUID().replaceAll("-", "");
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -34,7 +29,6 @@ describe.runIf(live)("Field named __proto__ (live)", () => {
       database,
     });
     const collection = () => admin.db(database).collection("c");
-    // Own keys of each stored document, __proto__ included.
     const stored = async () =>
       (
         await collection()
@@ -109,7 +103,6 @@ describe.runIf(live)("Field named __proto__ (live)", () => {
       type: "elasticsearch",
       endpoint: node,
     });
-    // The stored _source as text, so an own __proto__ key stays visible.
     const source = async (docId: string) => {
       const response = await fetch(`${node}/${index}/_source/${docId}`);
       return JSON.parse(await response.text());

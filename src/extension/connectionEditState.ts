@@ -55,8 +55,6 @@ export function inspectConnectionEditState(
     } catch (error) {
       if (!(error instanceof ConnectionSecretBindingError)) throw error;
       const state = connectionEditState(config, {});
-      // Fence the exact entry we intend to replace. Its values are only used
-      // for presence hints, never hydrated into the edit state.
       state.mismatchedSecret =
         raw === undefined
           ? "missing"
@@ -132,8 +130,6 @@ export function connectionEditStatesMatch(
   current: ConnectionEditState,
 ): boolean {
   const config = { ...expected.config };
-  // Inline migration can introduce a profile link without changing the
-  // credential material represented by the edit state.
   if (
     expected.inlineMigration &&
     !config.secretStorageProfile &&

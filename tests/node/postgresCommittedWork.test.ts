@@ -26,7 +26,6 @@ function run(
   return runScript(undefined, steps);
 }
 
-// As the driver runs it: with the statements read from the script's text.
 function runScript(
   sql: string | undefined,
   steps: ReadonlyArray<Step>,
@@ -50,8 +49,6 @@ function runScript(
 }
 
 describe("BoundedPostgresQuery committed work", () => {
-  // CREATE TABLE … AS, SELECT … INTO and CREATE MATERIALIZED VIEW report
-  // a SELECT tag but return no rows.
   it.each([
     ["CREATE TABLE AS", ["BEGIN", "SELECT 1", "COMMIT"]],
     ["CREATE TABLE AS without rows", ["BEGIN", "SELECT 0", "COMMIT"]],
@@ -154,7 +151,6 @@ describe("BoundedPostgresQuery committed work", () => {
       undefined,
     ]);
     expect(postgresScriptStatements("SELECT 1").commitsInside).toBe(false);
-    // Unsplittable: any statement can be one.
     expect(
       postgresScriptStatements(
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; CALL p()",
@@ -167,7 +163,6 @@ describe("BoundedPostgresQuery committed work", () => {
     });
   });
 
-  // They process tables one transaction at a time.
   it("marks VACUUM, ANALYZE, CLUSTER and REINDEX as maintenance", () => {
     expect(
       postgresScriptStatements(

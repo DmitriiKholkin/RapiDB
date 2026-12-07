@@ -422,7 +422,6 @@ describe.runIf(live).each(["redis:7", "redis:6-alpine"])(
       expect(await client.keys(`${source}:rapidb-edit:*`)).toEqual([]);
     });
 
-    // A list edit compares one member at a time via LRANGE or LINDEX.
     const listMembers = Array.from({ length: 40 }, (_, n) => `member ${n}`);
     function updateList(
       driver: RedisDriver,

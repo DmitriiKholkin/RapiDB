@@ -46,7 +46,6 @@ export function registerSqlDeleteObservationIntegration(
     }) => Promise<void>,
   ) {
     const config = await resolveConnectionSeed(engine);
-    // Only this regression uses a dynamic port for independent, disposable DBs.
     const isolatedPort = process.env.RAPIDB_TEST_SQL_DELETE_PORT;
     if (isolatedPort) config.port = Number(isolatedPort);
     const database = config.database ?? "";
@@ -247,7 +246,6 @@ export function registerSqlDeleteObservationIntegration(
                 changesPossible: false,
               },
             });
-            // Leave the writer's lock open while the guarded transaction begins.
             await pause(250);
             await writer.commit();
             await pending;

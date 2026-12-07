@@ -3124,8 +3124,6 @@ describe("ConnectionManager", () => {
         { signal: expect.any(AbortSignal) },
       );
     }
-    // Credentials are unchanged; the legacy document is bound to its target
-    // on first successful use (trust on first use).
     expect(JSON.parse((await readSecret(config.id)) as string)).toEqual({
       ...JSON.parse(rawSecret),
       rapidbSecretTargetV1: expect.stringMatching(/^[0-9a-f]{64}$/),

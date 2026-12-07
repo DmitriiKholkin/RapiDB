@@ -733,8 +733,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     ]);
   });
 
-  // createCollection and createView run one create command, options as
-  // written: MongoDB's createCollection helper takes some for itself.
   it("executes createCollection", async () => {
     const { driver, mockCommand, mockCreateCollection } = createMockDriver();
     const result = await driver.query('db.createCollection("newcoll")');
@@ -984,8 +982,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     expect(setClause.t_symbol).toBeInstanceOf(BSONSymbol);
     expect(setClause.t_minkey).toBeInstanceOf(MinKey);
     expect(setClause.t_maxkey).toBeInstanceOf(MaxKey);
-    // A statement holding undefined is refused: BSON writes it as null or
-    // leaves it out by the connection's ignoreUndefined option.
     await expect(
       driver.query("db.bson_types.updateOne({_id: 1}, {$set: {t: undefined}})"),
     ).rejects.toThrow(/undefined/);
@@ -1141,7 +1137,6 @@ describe("MongoDB table mutations", () => {
     ["mongos", { msg: "isdbgrid" }, false],
     ["load-balanced", {}, true],
     ["config server", { configsvr: 2, setName: "config" }, false],
-    // A modern shard member is recognized by $collStats, not by hello.
     ["direct shard", { setName: "shard" }, false],
   ] as const)("disables row identity and updates/deletes on %s even with one visible row", async (_name, hello, loadBalanced) => {
     const {
@@ -1217,7 +1212,6 @@ describe("MongoDB table mutations", () => {
       setName: "ordinary",
       isWritablePrimary: true,
       maxWireVersion,
-      // Reported by ordinary replica sets as well; not a shard signal.
       isImplicitDefaultMajorityWC: true,
     });
     mockAggregateToArray.mockResolvedValue([
@@ -1235,7 +1229,6 @@ describe("MongoDB table mutations", () => {
     );
     expect(mockUpdateOne).toHaveBeenCalledOnce();
 
-    // A shard member of the same version is refused, as is missing evidence.
     for (const stats of [
       [{ ns: "testdb.users", host: "member:27017", shard: "rs-shard" }],
       [],
@@ -1350,7 +1343,7 @@ describe("MongoDB table mutations", () => {
         },
       },
     );
-    expect(mockHello).toHaveBeenCalledTimes(3); // No legacy fallback on denial.
+    expect(mockHello).toHaveBeenCalledTimes(3);
     expect(mockDeleteOne).not.toHaveBeenCalled();
   });
 

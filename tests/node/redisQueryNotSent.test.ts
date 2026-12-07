@@ -6,9 +6,6 @@ import {
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
-// A Redis script is split and tokenized before its first command is sent:
-// an error there sent nothing, so the run's outcome is known and the Query
-// Editor must not ask the user to check the database.
 describe("Redis query errors raised before anything is sent", () => {
   const driver = new RedisDriver({
     id: "redis-not-sent",

@@ -167,18 +167,10 @@ export function oracleAlternativeQuoteEnd(
 export const SESSION_BACKSLASH_MESSAGE =
   "A backslash inside a quoted string means different things depending on session settings (PostgreSQL standard_conforming_strings, MySQL/MariaDB NO_BACKSLASH_ESCAPES), so RapiDB cannot tell where the string ends. Write it without one: PostgreSQL E'…' or $$…$$ quoting, CHR(92) (PostgreSQL) or CHAR(92) (MySQL), or a hex literal (decode('…', 'hex'), X'…' or UNHEX('…')).";
 
-/**
- * How backslashes in quoted strings are read where the session decides:
- * "literal" where the session reads them as plain characters (PostgreSQL
- * with standard_conforming_strings on, MySQL with NO_BACKSLASH_ESCAPES),
- * "escape" where they escape the next character. Unset, such text is
- * refused with SESSION_BACKSLASH_MESSAGE.
- */
 export interface SqlScanOptions {
   backslashes?: "literal" | "escape";
 }
 
-/** Whether the meaning of the text's quoted strings depends on the session. */
 export function hasSessionDependentBackslash(
   rawSql: string,
   dialect: ConnectionType,

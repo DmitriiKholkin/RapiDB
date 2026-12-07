@@ -78,7 +78,6 @@ describe.skipIf(!endpoint)(
       expect(page.rows[0]._identity).toEqual(expect.any(String));
     }, 30000);
 
-    // eq and in on _id read only the documents they name, with an ids query.
     it("fails closed above the full-index cap even for a narrow like filter and a window of 3", async () => {
       const { driver, index } = await fixture(10001, 3);
       await expect(

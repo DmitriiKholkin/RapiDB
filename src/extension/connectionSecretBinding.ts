@@ -25,8 +25,6 @@ export class ConnectionSecretBindingError extends Error {
   }
 }
 
-// Hash only non-secret settings. URI credentials (including URI usernames)
-// travel with the secret; changing that material rotates the profile link.
 export function connectionSecretTarget(config: StoredConnectionConfig): string {
   const ssh = config.ssh;
   const tls = config.tls;
@@ -72,15 +70,11 @@ export function connectionSecretTarget(config: StoredConnectionConfig): string {
           ssh.username?.trim(),
           ssh.authMethod,
           ssh.hostVerificationMode ?? "manual",
-          // TOFU can add a pin without editing credentials; the SSH layer
-          // checks the pin on every connection.
           ssh.hostVerificationMode !== "trustOnFirstUse"
             ? ssh.hostFingerprintSha256?.trim()
             : undefined,
         ]
       : undefined,
-    // Appended only when set, so profiles without it keep their target hash.
-    // Account verification through another STS endpoint is another target.
     ...(config.awsStsEndpoint?.trim()
       ? [["awsStsEndpoint", config.awsStsEndpoint.trim()]]
       : []),
@@ -103,18 +97,10 @@ export function assertConnectionSecretBinding(
   }
 }
 
-/**
- * A document saved before secrets were bound to their target: no profile
- * link in settings or in the document, and no target hash. It is bound to the
- * target on first use (trust on first use); afterwards a different target is
- * refused like any other mismatch.
- */
 export function isUnboundLegacyConnectionSecret(
   config: StoredConnectionConfig,
   raw: string | undefined,
 ): boolean {
-  // Inline settings secrets are migrated first; a bound document would then
-  // be refused while they remain.
   if (
     raw === undefined ||
     config.secretStorageProfile !== undefined ||
@@ -147,9 +133,6 @@ export function credentialBearingUriChanged(
   );
 }
 
-// A pin learned by a connection is not included in the target hash because
-// it can be persisted after the initial SSH handshake. Explicit edits to it
-// still cannot inherit credentials or publish replacements under the old link.
 export function sameConnectionTofuPin(
   before: StoredConnectionConfig,
   after: StoredConnectionConfig,

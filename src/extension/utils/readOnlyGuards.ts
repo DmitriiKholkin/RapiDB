@@ -369,15 +369,11 @@ const SQL_MUTATING_FUNCTIONS = new Set([
   "lowrite",
   "lo_truncate",
   "lo_lseek",
-  // adminpack: these write, rename and delete files of the server host.
   "pg_file_write",
   "pg_file_sync",
   "pg_file_rename",
   "pg_file_unlink",
   "pg_logfile_rotate",
-  // Functions that run SQL given to them as text outside the calling
-  // transaction (another session, another server). The classifier only sees
-  // a string literal there, so whatever that text does would pass unseen.
   "pg_background_launch",
   "run_command_on_workers",
   "run_command_on_shards",
@@ -392,10 +388,6 @@ const SQL_MUTATING_FUNCTIONS = new Set([
   "opendatasource",
 ]);
 
-// Functions that run SQL given to them as text in the calling transaction,
-// so the READ ONLY transaction of a read-only connection holds for that SQL
-// as well. Like pgRouting (below), the query editor allows them there; a
-// caller that must not run SQL it cannot check asks for them separately.
 const SQL_TEXT_SESSION_FUNCTIONS = new Set([
   "query_to_xml",
   "query_to_xmlschema",
@@ -411,16 +403,9 @@ const SQL_TEXT_SESSION_FUNCTIONS = new Set([
   "connectby",
 ]);
 
-// ts_rewrite(query, 'select …') runs its second argument as SQL. Only the
-// three-argument form, which substitutes values, is harmless.
 const SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS: Readonly<Record<string, number>> =
   { ts_rewrite: 3 };
 
-// Functions that read or write files of the database server host, and the
-// SQLite names that return the path of the open file. Those that only read
-// are no writes to the database, so a read-only connection in the query
-// editor may use them (the ones that write are in the list above as well);
-// a caller that must not learn about the host asks for them separately.
 const SQL_SERVER_FILE_FUNCTIONS = new Set([
   "pg_read_file",
   "pg_read_binary_file",
@@ -441,8 +426,6 @@ const SQL_SERVER_FILE_FUNCTIONS = new Set([
   "fsdir",
   "load_extension",
 ]);
-// pg_ls_dir and the functions that list one server directory each
-// (pg_ls_waldir, pg_ls_logdir, …): every PostgreSQL release adds some.
 const SQL_SERVER_FILE_FUNCTION_PREFIXES = ["pg_ls_"];
 const SQLITE_FILE_PATH_PRAGMA = "database_list";
 const SQLITE_FILE_PATH_TABLE = "pragma_database_list";
@@ -462,12 +445,6 @@ function isServerFileAccessName(keyword: string): boolean {
   );
 }
 
-// pgRouting: its functions take their graph as a SQL text and run it. That
-// is what a routing query is, so the query editor allows them on a read-only
-// connection; a caller that must not run SQL it cannot check asks for them
-// separately. The public functions are named pgr_…, the internal ones they
-// call _pgr_…, and two internal ones _trsp and _v4trsp (the signature list
-// of pgRouting 3.6).
 const SQL_TEXT_EXTENSION_FUNCTION = /^(?:_*pgr_|_(?:v4)?trsp$)/;
 
 function isSqlTextExtensionFunctionName(keyword: string): boolean {
@@ -478,9 +455,6 @@ function isSqlTextExtensionFunctionName(keyword: string): boolean {
   );
 }
 
-// Quoted names that are kept as written for findServerFileAccess and
-// findUncheckedSqlTextCall. To the read-only classification they are
-// identifiers like any other.
 function isSeparatelyCheckedName(keyword: string): boolean {
   return (
     isServerFileAccessName(keyword) || isSqlTextExtensionFunctionName(keyword)
@@ -512,10 +486,6 @@ function isMutatingFunctionCall(tokens: string[], index: number): boolean {
   );
 }
 
-// The number of arguments of the call whose "(" is at `openIndex`, or
-// undefined when the list cannot be followed to its end with every bracket
-// matched and every argument present. Tokens that keep "[" and "]" are
-// needed for an answer that can be relied on (see isUnsafeSqlTextCall).
 function countCallArguments(
   tokens: string[],
   openIndex: number,
@@ -547,11 +517,6 @@ function countCallArguments(
   return undefined;
 }
 
-// Whether the token at `index` calls a function that runs SQL passed to it
-// as text. `tokens` keep "[" and "]": a comma inside ARRAY[…] must not pass
-// for an argument separator, or a two-argument ts_rewrite for the
-// three-argument one. Anything that is not positively ts_rewrite's safe form
-// is treated as the unsafe one.
 function isUnsafeSqlTextCall(tokens: string[], index: number): boolean {
   const keyword = tokens[index].toLowerCase();
   if (!isSqlTextExtensionFunctionName(keyword)) {
@@ -746,8 +711,6 @@ function readOnlyClassifiedStatements(
     : undefined;
 }
 
-// Words a SQL statement of any of the engines can start with, reads and
-// writes alike: a refused statement that starts otherwise was not classified.
 const SQL_STATEMENT_START_WORDS = new Set([
   "abort",
   "alter",
@@ -822,11 +785,6 @@ const SQL_STATEMENT_START_WORDS = new Set([
   "xa",
 ]);
 
-/**
- * Why a SQL text the read-only guard refused could not be classified at all,
- * or undefined when it was classified (as a write) or looks like SQL. Used
- * only to word a refusal: it never lets anything through.
- */
 export function describeUnclassifiableSql(
   queryText: string,
   dialect: QueryEditorSqlDialect,
@@ -853,11 +811,6 @@ export function describeUnclassifiableSql(
   return undefined;
 }
 
-/**
- * Names the first thing in a SQL text that reads or writes files of the
- * database server host, or returns the path of the open SQLite file. Text
- * that cannot be scanned reliably answers as if it did.
- */
 export function findServerFileAccess(
   queryText: string,
   dialect: QueryEditorSqlDialect,
@@ -878,8 +831,6 @@ export function findServerFileAccess(
       }
       if (dialect !== "sqlite") continue;
       if (keyword === SQLITE_FILE_PATH_TABLE) return keyword;
-      // The name of the pragma, after an optional schema; the same word as
-      // an argument, as in PRAGMA table_info(database_list), is a table.
       if (
         index === 0 &&
         keyword === "pragma" &&
@@ -893,12 +844,6 @@ export function findServerFileAccess(
   return undefined;
 }
 
-/**
- * Names the first call of a function that runs SQL passed to it as text and
- * that the read-only guard itself lets through (pgRouting, query_to_xml,
- * crosstab, ts_rewrite other than its three-argument form and the like).
- * Text that cannot be scanned reliably answers as if it had one.
- */
 export function findUncheckedSqlTextCall(
   queryText: string,
   dialect: QueryEditorSqlDialect,
@@ -917,10 +862,7 @@ export function findUncheckedSqlTextCall(
   return index < 0 ? undefined : `${tokens[index].toLowerCase()}()`;
 }
 
-// Words that can stand before "(" without calling a routine that could
-// write: SQL keywords and common built-in functions of the SQL engines.
 const SQL_NON_ROUTINE_CALL_WORDS = new Set([
-  // keywords
   "all",
   "and",
   "any",
@@ -975,7 +917,6 @@ const SQL_NON_ROUTINE_CALL_WORDS = new Set([
   "where",
   "with",
   "within",
-  // aggregates and window functions
   "array_agg",
   "avg",
   "count",
@@ -998,7 +939,6 @@ const SQL_NON_ROUTINE_CALL_WORDS = new Set([
   "string_agg",
   "sum",
   "variance",
-  // scalar functions
   "abs",
   "ceil",
   "ceiling",
@@ -1058,8 +998,6 @@ const SQL_NON_ROUTINE_CALL_WORDS = new Set([
   "typeof",
   "unhex",
   "upper",
-  // built-in date, time, session and text functions of the SQL engines,
-  // which read and write nothing in the database
   "add_months",
   "app_name",
   "ascii",
@@ -1149,7 +1087,6 @@ const SQL_NON_ROUTINE_CALL_WORDS = new Set([
   "uuid",
   "version",
   "year",
-  // type names that take a length or precision in CAST and CONVERT
   "binary",
   "char",
   "datetime2",
@@ -1170,11 +1107,6 @@ const SQL_NON_ROUTINE_CALL_WORDS = new Set([
   "varchar2",
 ]);
 
-/**
- * Whether a SQL text calls a function or procedure other than the common
- * built-ins: such a routine can write, even inside a statement the read-only
- * guard accepts. Text that cannot be scanned reliably answers as if it did.
- */
 export function callsSqlRoutine(
   queryText: string,
   dialect: QueryEditorSqlDialect,
@@ -1192,7 +1124,6 @@ export function callsSqlRoutine(
     if (tokens[index + 1] !== "(") return false;
     if (!/^[\p{L}\p{Nl}_]/u.test(token)) return false;
     if (cteNames.has(index)) return false;
-    // A qualified name (schema.function) is never a plain built-in.
     if (tokens[index - 1] === ".") return true;
     return !SQL_NON_ROUTINE_CALL_WORDS.has(token.toLowerCase());
   });
@@ -1210,12 +1141,6 @@ function closingParenIndex(tokens: string[], open: number): number {
   return -1;
 }
 
-/**
- * The indexes of CTE names followed by a column list, as in
- * WITH name(a, b) AS (...), and of MATERIALIZED before a CTE body: neither
- * is a call. Only a WITH clause that reads as one throughout counts;
- * anything else is left to be a call.
- */
 function cteNamesWithColumnLists(tokens: string[]): Set<number> {
   const names = new Set<number>();
   tokens.forEach((token, withIndex) => {
@@ -1628,12 +1553,6 @@ export function mayChangeDatabaseSchema(
   );
 }
 
-// Transaction control a script runs itself, as a statement or inside a
-// block, and calls of code that can run it (a procedure, a PL/SQL block, a
-// batch run with EXEC). Strings and comments do not count; a text that
-// cannot be read with certainty does. Erring this way only withholds a row
-// count. PostgreSQL is not here: its driver reads the statements the server
-// reports instead.
 const TRANSACTION_CONTROL: Partial<Record<QueryEditorSqlDialect, RegExp>> = {
   mysql:
     /\b(?:BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|XA|CALL|EXECUTE|AUTOCOMMIT)\b/i,
@@ -1641,14 +1560,9 @@ const TRANSACTION_CONTROL: Partial<Record<QueryEditorSqlDialect, RegExp>> = {
     /\b(?:BEGIN\s+(?:DISTRIBUTED\s+)?TRAN(?:SACTION)?|COMMIT|ROLLBACK|SAVE\s+TRAN(?:SACTION)?|EXEC(?:UTE)?|IMPLICIT_TRANSACTIONS)\b/i,
   plsql: /\b(?:COMMIT|ROLLBACK|SAVEPOINT|BEGIN|DECLARE|CALL|EXEC(?:UTE)?)\b/i,
 };
-// SQLite's END also closes CASE and trigger bodies: only a statement that
-// starts with one of these counts.
 const SQLITE_TRANSACTION_STATEMENT =
   /^\s*(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 
-// SQL Server permits omitting EXEC for a procedure at the start of a batch.
-// If its first token is not a known SQL statement starter, don't assume it
-// is harmless (including a quoted name). False positives only cost a count.
 function mayInvokeBareMssqlProcedure(sanitized: string): boolean {
   return sanitized.split(/^[\t ]*GO(?:\s+\d+)?[\t \r]*$/im).some((batch) => {
     const first = /^[\s;]*(\S+)/.exec(batch)?.[1];
@@ -1659,7 +1573,6 @@ function mayInvokeBareMssqlProcedure(sanitized: string): boolean {
   });
 }
 
-/** Opaque invocations for which MCP cannot check the actual DDL. */
 export function mayRunSchemaChangingCode(
   sql: string,
   dialect: QueryEditorSqlDialect,
@@ -1682,11 +1595,6 @@ export function mayRunSchemaChangingCode(
   }
 }
 
-/**
- * Whether a script may begin, commit or roll back a transaction of its own,
- * so that the rows its statements report changed can include rows it later
- * rolled back.
- */
 export function mayControlTransactions(
   queryText: string,
   dialect: QueryEditorSqlDialect,
@@ -1721,9 +1629,6 @@ function createsTableFromSelect(tokens: string[]): boolean {
   return false;
 }
 
-// "[" and "]" are left out unless asked for: quoted identifiers that use
-// them are gone by now, and what remains (array subscripts and constructors)
-// plays no part in telling statements apart.
 function tokenizeSql(
   statement: string,
   dialect: QueryEditorSqlDialect,
@@ -2198,8 +2103,6 @@ function isReadOnlyCteTokens(
       return false;
     }
 
-    // A body is a query: a SELECT, a WITH, or VALUES where the dialect
-    // takes VALUES as a statement.
     const body = tokens.slice(bodyStart, index - 1);
     const readOnlyBody =
       body[0]?.toLowerCase() === "values" &&

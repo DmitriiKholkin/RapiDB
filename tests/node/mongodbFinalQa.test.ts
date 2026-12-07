@@ -21,11 +21,6 @@ import { colKey } from "../../src/extension/dbDrivers/types";
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
-// Final QA findings on MongoDB (typed Extended JSON, the write review and
-// run_query's read check).
-
-// Decodes BSON documents as the MCP readers do: raw bytes, then the export
-// decoder, which records what the SDK's values cannot carry.
 async function decode(...documents: Uint8Array[]): Promise<Document[]> {
   const cursor = {
     map: (fn: (value: Document) => Document) => ({
@@ -36,7 +31,6 @@ async function decode(...documents: Uint8Array[]): Promise<Document[]> {
   return readMongoExportCursor(cursor as never);
 }
 
-// A BSON date beyond ±8.64e15 ms: serialize an int64 and retype its element.
 function withDateElement(document: Document, name: string): Uint8Array {
   const bytes = Buffer.from(BSON.serialize(document));
   const element = Buffer.concat([
@@ -87,7 +81,6 @@ describe("MongoDB typed values: Code with scope (finding 3)", () => {
       },
       "d",
     );
-    // The array element is named "0".
     const element = Buffer.concat([
       Buffer.from([0x12]),
       Buffer.from("0"),
@@ -142,10 +135,8 @@ describe("MongoDB typed values: DBRefs as stored (finding 4)", () => {
       $id: { $date: { $numberLong: ms } },
       $db: "db",
     };
-    // run_query's cursor reader
     const [found] = await decode(bytes);
     expect(toMongoTypedJson(found?.v)).toEqual(expected);
-    // read_table's cursor reader
     const read: Document[] = [];
     for await (const { document } of iterateMongoTableCursor(
       (async function* () {
@@ -183,7 +174,6 @@ describe("MongoDB typed values: DBRefs as stored (finding 4)", () => {
 
 describe("MongoDB write review: a field named _bsontype (finding 6)", () => {
   it("still shows the server's timestamp in a document with a _bsontype field", () => {
-    // BSON writes a null _bsontype as a field; any other value it refuses.
     expect(
       parseNonSqlWrite(
         "mongodb",
@@ -202,7 +192,6 @@ describe("MongoDB write review: a field named _bsontype (finding 6)", () => {
     "db.c.updateOne({_id:1},{$set:{a:[{_bsontype:'Long'}]}})",
     "db.runCommand({insert:'c',documents:[{_bsontype:'Long'}]})",
   ])("refuses %s before the review, as the driver's BSON cannot send it", (statement) => {
-    // What the driver would send: its BSON refuses it before any request.
     const [operation] = parseMongoQueryOperations(statement);
     expect(() =>
       BSON.serialize({ args: operation?.args, chain: operation?.chainOps }),
@@ -357,7 +346,6 @@ describe("MongoDB index metadata and read commands (findings 5 and 8)", () => {
     "db.runCommand({eval:'1'})",
     "db.runCommand('ping')",
     "db.runCommand({ping:1}); db.c.insertOne({})",
-    // Its reply names the replica set's hosts.
     "db.runCommand({hello:1})",
     "db.adminCommand({hello:1})",
   ])("refuses %s as a write", (query) => {
@@ -384,7 +372,6 @@ describe("MongoDB index metadata and read commands (findings 5 and 8)", () => {
       "killCursors",
     ]);
     expect(commands[1]).toMatchObject({ killCursors: "c" });
-    // The SDK's cursor sends killCursors in the session that owns it.
     expect(commands[1].lsid).toEqual(commands[0].lsid);
     expect(found.rows).toHaveLength(1);
     expect(found.columns).toEqual(["ok", "cursor"]);
@@ -415,7 +402,7 @@ describe("MongoDB read command cursor cleanup", () => {
           },
         };
       }
-      return undefined; // killCursors never answers.
+      return undefined;
     });
     const driver = new MongoDBDriver({
       id: "mongo-cursor-cleanup",

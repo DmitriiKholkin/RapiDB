@@ -10,8 +10,6 @@ type ResultSizeLimits = { cellBytes: number; totalBytes: number };
 const ROW_OVERHEAD = 32;
 const CELL_OVERHEAD = 48;
 
-// Include representation overhead as well as display encoding. This is an
-// accounting budget, not a measurement or a guarantee about the V8 heap.
 function decodedCellSize(value: unknown, limit: number): number {
   let remaining = limit;
   const charge = (bytes: number) => {
@@ -29,8 +27,6 @@ function decodedCellSize(value: unknown, limit: number): number {
         ),
       );
     }
-    // Top-level bytea is displayed as hex. A nested Buffer would be serialized
-    // as JSON decimal bytes, up to 4 bytes per input byte plus its wrapper.
     if (Buffer.isBuffer(entry))
       return charge(depth === 0 ? 2 * entry.length : 4 * entry.length + 32);
     if (typeof entry === "bigint")
@@ -40,7 +36,6 @@ function decodedCellSize(value: unknown, limit: number): number {
     if (Array.isArray(entry)) {
       for (const item of entry) if (!visit(item, depth + 1)) return false;
     } else {
-      // pg's interval and geometric parsers produce small scalar records.
       for (const key in entry) {
         if (
           Object.hasOwn(entry, key) &&
@@ -79,8 +74,6 @@ export class PostgresQueryResultBudget {
     return true;
   }
 
-  // pg-protocol has already materialized the wire row (normally strings).
-  // Check it before pg runs the column parsers (bytea, arrays, etc.).
   wireRowSize(fields: readonly unknown[]): number | undefined {
     let remaining = this.remaining - ROW_OVERHEAD;
     for (const field of fields) {
@@ -113,7 +106,6 @@ export class PostgresQueryResultBudget {
       );
       if (remaining < 0) return false;
     }
-    // A parser may keep pieces of the original wire string alive.
     this.remaining = Math.min(remaining, this.remaining - wireBytes);
     return true;
   }

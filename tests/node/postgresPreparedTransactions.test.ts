@@ -6,8 +6,6 @@ import {
 } from "../../src/extension/dbDrivers/postgres";
 import { BoundedPostgresQuery } from "../../src/extension/dbDrivers/postgresBoundedQuery";
 
-// The test server runs with max_prepared_transactions = 0, which refuses
-// PREPARE TRANSACTION: these drive the command tags PostgreSQL reports.
 type WireQuery = BoundedPostgresQuery & {
   handleCommandComplete(message: { text: string }, connection: object): void;
   handleReadyForQuery(connection: object): void;

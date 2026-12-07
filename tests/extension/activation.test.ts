@@ -266,7 +266,6 @@ describe("extension activation", () => {
     expect(vscodeState.statusBarItems.map((item) => item.id)).toEqual([
       "rapidb.mcpStatus",
     ]);
-    // The server is off by default, so the item is not shown.
     expect(vscodeState.statusBarItems[0].visible).toBe(false);
     await extension.deactivate();
     expect(vscodeState.statusBarItems[0].disposed).toBe(true);
@@ -282,7 +281,6 @@ describe("extension activation", () => {
     extension.activate(context as never);
 
     expect(getMcpWriteConfirmation()).toBeTypeOf("function");
-    // The review opens as a webview tab, not a virtual text document.
     expect(
       vscodeState.registerTextDocumentContentProvider,
     ).not.toHaveBeenCalled();

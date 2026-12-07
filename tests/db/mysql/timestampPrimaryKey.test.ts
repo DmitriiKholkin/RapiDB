@@ -31,7 +31,6 @@ async function withTable(
   await driver.connect();
   try {
     const pool = (driver as unknown as { pool: Pool }).pool;
-    // Only the isolated test driver's sessions change zone; never SET GLOBAL.
     pool.on("connection", (connection) => connection.query(timezoneSql));
     const connection = await pool.getConnection();
     try {
@@ -139,8 +138,6 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
           changesPossible: false,
           error: expect.stringContaining("already existing primary key"),
         });
-        // Verification uses the exact newly written instant, rather than the
-        // late row with the same wall clock one microsecond from the old key.
         expect(
           await apply(
             { id: "2024-11-03 01:30:00.123457", amount: 4 },

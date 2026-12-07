@@ -1,5 +1,3 @@
-// Count UTF-8 JSON bytes without allocating an escaped copy. For JSON stored
-// *as a string* in the result grid, account for the second layer of escaping.
 export function jsonStringByteSize(
   value: string,
   limit: number,
@@ -28,10 +26,6 @@ export function jsonStringByteSize(
   return bytes <= limit ? bytes : Infinity;
 }
 
-// The PostgreSQL webview DTO consists of ordinary arrays/records and scalar
-// display values. Bound the whole envelope, not just the row arrays, without
-// allocating another full JSON string. Undefined object fields and numeric
-// values are deliberately overcounted. Reject unsupported shapes/depth.
 export function queryResultJsonFits(value: unknown, limit: number): boolean {
   let remaining = limit;
   const charge = (bytes: number) => {
@@ -46,7 +40,6 @@ export function queryResultJsonFits(value: unknown, limit: number): boolean {
     if (typeof entry === "number") return charge(25);
     if (typeof entry === "boolean") return charge(5);
     if (typeof entry !== "object") return false;
-    // An invalid Date can survive normalization; it is JSON null.
     if (entry instanceof Date) return charge(32);
     if (!charge(2)) return false;
     if (Array.isArray(entry)) {

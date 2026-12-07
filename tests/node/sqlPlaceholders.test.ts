@@ -91,7 +91,6 @@ describe("preview backslash policy", () => {
     driver,
     from,
   }) => {
-    // Question marks are native SQLite binds; Oracle uses :n in generated SQL.
     const literals = String.raw`'notes\', 'today''s folder ?\'`;
     const sql = `SELECT ${literals}, ?, ?${from}`;
     expect(driver.materializePreviewSql(sql, [7, 8])).toBe(

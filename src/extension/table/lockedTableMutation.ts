@@ -15,19 +15,12 @@ let confirmUnverifiedTriggerVisibility:
   | UnverifiedTriggerVisibilityConfirmation
   | undefined;
 
-/** Registered by the extension host; absent means fail closed. */
 export function setUnverifiedTriggerVisibilityConfirmation(
   confirm: UnverifiedTriggerVisibilityConfirmation | undefined,
 ): void {
   confirmUnverifiedTriggerVisibility = confirm;
 }
 
-/**
- * Runs a locked table mutation. If the driver refused it before any DML
- * because trigger visibility cannot be proven, ask the user once and, only
- * after an explicit confirmation, retry with exactly the reported tables
- * accepted. Without a confirmation the original (not executed) error stands.
- */
 export async function runLockedTableTransaction<TResult>(
   options: Pick<TransactionOptions, "lockedTableMutation">,
   run: (

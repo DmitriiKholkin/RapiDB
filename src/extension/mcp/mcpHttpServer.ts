@@ -35,17 +35,8 @@ const MAX_HTTP_REQUESTS = 40;
 const HEADER_TIMEOUT_MS = 5_000;
 const BODY_TIMEOUT_MS = 5_000;
 
-/** What one authorized request may still rely on while it runs. */
 export interface McpRequestAuthority {
-  /**
-   * False once the server was closed or the token the request presented is
-   * no longer the valid one.
-   */
   isStillAuthorized(): boolean;
-  /**
-   * Ends when the HTTP exchange that carries the request ends before its
-   * answer was sent: the client closed the socket, at any stage.
-   */
   readonly signal: AbortSignal;
 }
 
@@ -55,19 +46,12 @@ const REVOKED: McpRequestAuthority = {
 };
 
 export interface McpHttpServerOptions {
-  /** Preferred port; 0 lets the system choose a free one. */
   port: number;
-  /** Read on every request, so a replaced token takes effect at once. */
   getToken: () => string;
   createMcpServer: (request: McpRequestAuthority) => McpServer;
   onError?: (error: Error) => void;
 }
 
-/**
- * Why the port asked for could not be listened on: it is in use, or the
- * system does not allow it (as macOS and Linux refuse ports below 1024
- * without administrator rights).
- */
 export type McpPortProblem = {
   state: "portInUse" | "portDenied";
   port: number;
@@ -84,11 +68,6 @@ const PORT_PROBLEM_CODES = new Map<unknown, McpPortProblem["state"]>([
   ["EACCES", "portDenied"],
 ]);
 
-/**
- * The port asked for cannot be used. A server is never started on another
- * one instead: clients set up for that port would keep sending their token
- * to whatever owns it.
- */
 export class McpPortError extends Error {
   constructor(readonly problem: McpPortProblem) {
     super(`Port ${problem.port} ${MCP_PORT_PROBLEM_REASONS[problem.state]}.`);
@@ -100,8 +79,6 @@ function digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
 
-// Hashing first gives timingSafeEqual inputs of one length, so neither the
-// token nor its length can be learned from how long a comparison takes.
 export function isAuthorizedMcpRequest(
   authorization: string | undefined,
   token: string,
@@ -114,7 +91,6 @@ export function isAuthorizedMcpRequest(
   );
 }
 
-// A page that rebinds its own name to 127.0.0.1 still sends that name here.
 export function isLoopbackHostHeader(
   host: string | undefined,
   port: number,
@@ -124,8 +100,6 @@ export function isLoopbackHostHeader(
   );
 }
 
-// MCP clients are not browsers and send no Origin. A browser always names the
-// page that issued a cross-origin request, and none of those may reach this.
 export function isAllowedMcpOrigin(origin: string | undefined): boolean {
   if (origin === undefined) return true;
   try {
@@ -165,13 +139,8 @@ function rejectJsonRpc(
   );
 }
 
-// Protocol 2025-06-18 removed JSON-RPC batching: a POST carries one message.
-// The SDK still runs a batch array, whatever version the request declares.
 const BATCHES_REMOVED_IN = "2025-06-18";
 
-// The versions a batch declares: the header's, and the one the SDK negotiates
-// for an initialize request in it (that request's own version when the SDK
-// supports it, else its newest), which it uses whatever the header says.
 function declaredProtocolVersions(
   request: IncomingMessage,
   batch: readonly unknown[],
@@ -194,17 +163,9 @@ function declaredProtocolVersions(
     ...(typeof header === "string" ? [header] : []),
     ...(negotiated !== undefined ? [negotiated] : []),
   ];
-  return versions.length > 0
-    ? versions
-    : // What the SDK takes a request without the header to speak.
-      [DEFAULT_NEGOTIATED_PROTOCOL_VERSION];
+  return versions.length > 0 ? versions : [DEFAULT_NEGOTIATED_PROTOCOL_VERSION];
 }
 
-/**
- * The whole request body, or `undefined` once it is declared or found to be
- * over `limit` bytes. `refuse` answers then, before reading stops: leaving
- * the read ends the connection.
- */
 async function readBodyWithin(
   request: IncomingMessage,
   limit: number,
@@ -228,15 +189,8 @@ async function readBodyWithin(
   return Buffer.concat(chunks);
 }
 
-/** The request body was answered already; nothing is left to serve. */
 const ANSWERED = Symbol("answered");
 
-/**
- * The parsed JSON body of an MCP POST, or `undefined` when the SDK reads and
- * answers the request itself (another method or content type). Refuses a
- * body over the size limit, one that is not JSON, and a JSON-RPC batch the
- * declared protocol version does not allow.
- */
 async function readMcpBody(
   request: IncomingMessage,
   response: ServerResponse,
@@ -351,11 +305,7 @@ export class McpHttpServer {
       options.onError?.(
         error instanceof Error ? error : new Error(String(error)),
       );
-    // The SDK hands the request's AuthInfo object through to the factory
-    // unchanged; it carries nothing but its identity.
     const authorities = new WeakMap<AuthInfo, McpRequestAuthority>();
-    // A fresh protocol server per request: nothing is kept between requests,
-    // so there is no session an attacker could ride on.
     const handler = createMcpHandler(
       (context) =>
         options.createMcpServer(
@@ -381,7 +331,6 @@ export class McpHttpServer {
     const server = createServer(
       {
         headersTimeout: HEADER_TIMEOUT_MS,
-        // The body has a separate, absolute deadline below.
         requestTimeout: 0,
         connectionsCheckingInterval: 1_000,
       },
@@ -396,11 +345,6 @@ export class McpHttpServer {
           return;
         }
         active += 1;
-        // The SDK ends a call when its request's signal ends, but serves a
-        // clone of the request whose signal, on VS Code's runtime (Node 24,
-        // undici 7), follows the original only until a garbage collection
-        // drops it. Every stage of the exchange ends here instead: the call
-        // runs with this signal, whenever the socket closes.
         const exchange = new AbortController();
         const socket = request.socket;
         const closed = () => {
@@ -432,8 +376,6 @@ export class McpHttpServer {
             signal: exchange.signal,
           });
           (request as IncomingMessage & { auth?: AuthInfo }).auth = auth;
-          // Read here, so that the SDK serves this request and not a clone,
-          // and a batch can be refused by the protocol version it declares.
           const body = await readMcpBody(request, response);
           if (body === ANSWERED) return;
           return serveMcp(request, response, body);
@@ -470,8 +412,6 @@ export class McpHttpServer {
       socket.once("close", () => clearHeaderTimer(socket));
     });
     server.on("clientError", (error: NodeJS.ErrnoException, socket) => {
-      // Node's parser has a deadline too. Only send a raw 408 if this
-      // socket has never served a request (no response to interleave).
       if (
         error.code === "ERR_HTTP_REQUEST_TIMEOUT" &&
         socket instanceof Socket &&
@@ -514,8 +454,6 @@ export class McpHttpServer {
       return;
     }
     const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
-    // Asked without the token: proving that this server holds it is the
-    // point, and the answer reveals nothing about it.
     if (pathname === MCP_IDENTIFY_PATH) {
       await answerIdentify(request, response, port, token);
       return;
@@ -539,8 +477,6 @@ export class McpHttpServer {
     const stopped = new Promise<void>((resolve) => {
       this.server.close(() => resolve());
     });
-    // Aborts requests in flight. Their handlers observe that asynchronously,
-    // possibly after this returns; each one cancels only its own operation.
     await this.handler.close().catch(() => undefined);
     this.server.closeAllConnections();
     await stopped;

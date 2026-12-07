@@ -4039,8 +4039,6 @@ describe("TableView", () => {
     );
     expect(screen.queryByRole("button", { name: "Deleting…" })).toBeNull();
     expect(screen.getByText(/Reduced table mode/)).toBeTruthy();
-    // Add Row stays, but an insert whose values must be read back to check
-    // them is refused without a key: the banner says so up front.
     expect(
       screen.getByText(
         /New rows are refused when a value must be read back to check what was stored\./,
@@ -7149,7 +7147,6 @@ describe("TableView", () => {
     if (timing === "after") await act(async () => reply());
     const retainedValue = timing === "read-error" ? "Newer edit" : "Retained";
     if (timing === "read-error") {
-      // A late success for a failed fetch is ignored, so row order is unchanged.
       expect(getBodyCell("name", 0).textContent).toBe(retainedValue);
       expect(getBodyCell("name", 1).textContent).toBe("Bob");
     } else {
@@ -7530,7 +7527,6 @@ describe("TableView", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog")).toBeTruthy();
     });
-    // Nothing is applied until the preview is confirmed.
     expect(screen.getByText("Waiting for confirmation…")).toBeTruthy();
     expect(screen.queryByText("Applying…")).toBeNull();
 
@@ -9021,7 +9017,6 @@ describe("TableView", () => {
     await waitFor(() => {
       expect(screen.getByRole("dialog")).toBeTruthy();
     });
-    // Nothing is deleted until the preview is confirmed.
     expect(screen.getByText("Waiting for confirmation…")).toBeTruthy();
     expect(screen.queryByText("Deleting…")).toBeNull();
 

@@ -27,8 +27,6 @@ function readTokenAt(
   return re.exec(input)?.[0];
 }
 
-// A repeated regexp group can overflow irregexp's stack on large valid strings.
-// Scan code units instead; JSON permits lone surrogates, but not raw controls.
 function readStringAt(input: string, start: number): string {
   for (let pos = start + 1; pos < input.length; pos++) {
     const code = input.charCodeAt(pos);
@@ -155,10 +153,6 @@ function validate(tokens: readonly JsonToken[]): void {
   }
 }
 
-/**
- * The tokens of strictly valid JSON, each with its offset; null when the
- * text is not strictly valid JSON.
- */
 export function jsonTokenSpans(
   input: string,
 ): { text: string; start: number }[] | null {
@@ -171,11 +165,6 @@ export function jsonTokenSpans(
   }
 }
 
-/**
- * Pretty-prints JSON with 2-space indentation without round-tripping through
- * JSON.parse, so number literals, duplicate keys and string escapes are kept
- * byte-for-byte. Input must be strictly valid JSON.
- */
 export function formatJsonPreservingTokens(
   input: string,
 ): { result: string } | { error: string } {
@@ -186,8 +175,6 @@ export function formatJsonPreservingTokens(
     const tokens = tokenize(input);
     validate(tokens);
 
-    // Pretty-printing has quadratic expansion at extreme nesting depths. Bound
-    // allocations before creating indentation, while allowing large flat input.
     const maxLength = Math.max(16 * 1024 * 1024, input.length * 4);
     const parts: string[] = [];
     let length = 0;

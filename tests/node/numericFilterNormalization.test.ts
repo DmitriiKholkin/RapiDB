@@ -223,7 +223,6 @@ describe("SQLite decimal filter bindings", () => {
     "1 OR 1=1",
     "1); DROP TABLE items; --",
   ])("binds decimal text %j that is not a number as stored text, and refuses it in ranges", (value) => {
-    // NUMERIC affinity keeps such text as text (final QA finding 9).
     for (const [operator, sqlOp] of [
       ["eq", "="],
       ["neq", "!="],

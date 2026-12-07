@@ -169,7 +169,7 @@ it("round-trips an explicit same-spelling string edit through the grid and a sav
 it.each([
   [legacyText, oidText],
   [legacyText, stringText],
-  [oidText, oidText], // Legacy text could also come from a literal BSON document ID.
+  [oidText, oidText],
 ])("keeps a pre-fix DBRef draft unresolved: %s against %s", (baseline, ref) => {
   const signature = rowPrimaryKeySignature({ _id: "row" }, ["_id"], "string");
   expect.assert(signature);

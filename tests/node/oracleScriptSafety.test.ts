@@ -386,8 +386,6 @@ describe("Oracle write outcome after a PL/SQL block", () => {
     return driver.query(sql, undefined, { ownSession: true });
   };
 
-  // The block can roll back (or commit) the work before it: the COMMIT
-  // after it may have committed nothing.
   it("does not report partial when a COMMIT follows a block after the work", async () => {
     const result = await run(
       "INSERT INTO t VALUES (1);\nBEGIN ROLLBACK; END;\n/\nCOMMIT;\nSELECT nope FROM t",

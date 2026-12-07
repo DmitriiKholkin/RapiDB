@@ -10,8 +10,6 @@ const HANDLER_BODY_START = new RegExp(
   String.raw`${NOT_PART_OF_NAME}HANDLER\s+FOR\s+${HANDLER_CONDITION}(?:\s*,\s*${HANDLER_CONDITION})*$`,
   "i",
 );
-// BEGIN and END are non-reserved, so after an operator or clause keyword
-// they are column references such as `SET end = 1`, not block delimiters.
 const OPERAND_POSITION = new RegExp(
   String.raw`(?:[=<>!+\-*%&|^~,(.]|(?<!\*)\/|${NOT_PART_OF_NAME}(?:SET|SELECT|WHERE|AND|OR|NOT|XOR|ON|BY|AS|VALUES|IS|LIKE|IN|OUT|INOUT|BETWEEN|WHEN|THEN|ELSE|CASE|UNTIL|RETURN|DIV|MOD|REGEXP|RLIKE|INTERVAL|DISTINCT|HAVING|FROM|JOIN|INTO|UPDATE|TABLE|COLUMN|DECLARE|USING))$`,
   "i",

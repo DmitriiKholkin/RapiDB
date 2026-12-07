@@ -305,8 +305,6 @@ function harness(
 
 afterEach(() => vi.restoreAllMocks());
 
-// Use raw describeTable metadata: hand-built ColumnTypeMeta can accidentally
-// omit MSSQL's bit semantics and exercise a route that real tables never use.
 const bitColumns: ColumnMeta[] = [
   {
     name: "id",

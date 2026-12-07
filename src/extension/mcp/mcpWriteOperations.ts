@@ -20,7 +20,6 @@ import {
 } from "../dbDrivers/redis";
 import type { McpWriteOperations } from "./mcpWriteConfirmation";
 
-// Operations that create, drop, rename or index collections or views.
 const MONGO_SCHEMA_OPERATIONS = new Set([
   "createCollection",
   "createView",
@@ -29,14 +28,9 @@ const MONGO_SCHEMA_OPERATIONS = new Set([
 ]);
 export interface McpParsedWrite {
   operations: McpWriteOperations;
-  /** Set where the parsed operations decide it better than the text. */
   mayChangeSchema?: boolean;
 }
 
-/**
- * What a statement for a non-SQL engine runs, read by the parser its driver
- * uses. Throws that parser's error for a text the driver would refuse.
- */
 export function parseNonSqlWrite(
   engine: ConnectionType,
   statement: string,
@@ -105,19 +99,12 @@ export function parseNonSqlWrite(
   }
 }
 
-/**
- * Why a statement holding half of a UTF-16 surrogate pair is refused: in its
- * text, or written as an escape that its parser decodes.
- */
 export function loneSurrogateRefusal(code: number, escaped: boolean): string {
   return `"statement" contains U+${code.toString(16).toUpperCase()}${escaped ? " (written as an escape)" : ""}, half of a UTF-16 surrogate pair without its other half. It is no character: a database stores it as U+FFFD, keeps it or refuses it, so RapiDB could not show the statement as it would run. Nothing ran: remove it, or write the whole character.`;
 }
 
 const LONE_SURROGATE = /\p{Cs}/u;
 
-// A raw lone surrogate is refused in the statement text (see mcpTools), so
-// one in a value its parser decoded was written as an escape: in JSON, the
-// review shows it as that escape.
 function assertNoEscapedLoneSurrogate(value: unknown): void {
   const check = (text: string | undefined): void => {
     const found = text === undefined ? null : LONE_SURROGATE.exec(text);
@@ -153,8 +140,6 @@ function formatRedisArgument(argument: string | Buffer): string {
   if (/^[\x21-\x7e]+$/.test(argument) && !/["'\\;]/.test(argument)) {
     return argument;
   }
-  // Only printable ASCII is shown as itself, so that an argument holding a
-  // character that looks like a space, or like another letter, stands out.
   return `"${Array.from(argument, (character) => {
     if (character === '"' || character === "\\") return `\\${character}`;
     if (/^[\x20-\x7e]$/.test(character)) return character;
@@ -163,10 +148,6 @@ function formatRedisArgument(argument: string | Buffer): string {
   }).join("")}"`;
 }
 
-// The driver parses the statement again when it runs it: new Date(),
-// ObjectId() and the like take their value then, not the one parsed here.
-// The server sets an empty timestamp it is to store (see
-// serverSetTimestamps) to its clock.
 const EXECUTION_TIME_LABELS = {
   date: "<current time at execution>",
   objectId: "<new ObjectId at execution>",
@@ -175,8 +156,6 @@ const EXECUTION_TIME_LABELS = {
     "<Timestamp(0, 0) or server timestamp, depending on stage and server>",
 } as const;
 
-// A user document may have a field named _bsontype: only the BSON classes
-// are BSON values.
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return (
     value !== null &&
@@ -186,10 +165,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
-// The driver's BSON refuses some values before it sends anything: a field
-// named _bsontype other than null is taken for the type tag of a BSON value
-// (of another BSON version when it is text). Such a statement is refused
-// here, before the review shows it as a document.
 function assertMongoSerializable({ args, chainOps }: MongoshOperation): void {
   try {
     BSON.serialize({ args, chain: chainOps.map((chain) => chain.args) });
@@ -204,8 +179,6 @@ function assertMongoSerializable({ args, chainOps }: MongoshOperation): void {
   }
 }
 
-// The text a value sends (strings, field names, regexes, symbols, code,
-// DBRef names) and the values it holds.
 function mongoTextAndValues(value: unknown): {
   texts: Array<string | undefined>;
   values: unknown[];
@@ -213,8 +186,6 @@ function mongoTextAndValues(value: unknown): {
   if (typeof value === "string") return { texts: [value], values: [] };
   if (Array.isArray(value)) return { texts: [], values: value };
   if (value instanceof BSON.Code) {
-    // BSON writes a scope as a document whatever it is.
-    // The parser refuses such a scope already (and one it would drop).
     if (value.scope != null && !isPlainRecord(value.scope)) {
       throw new Error(MONGO_CODE_SCOPE_ERROR);
     }
@@ -239,11 +210,6 @@ function mongoTextAndValues(value: unknown): {
   return { texts: Object.keys(value), values: Object.values(value) };
 }
 
-// BSON stores text as UTF-8, where a lone UTF-16 surrogate becomes U+FFFD: the
-// review would show text other than the one sent, and two field names that
-// differ only there would reach the server as one name twice. A Code scope
-// that is not a document would be sent as another document. Such a
-// statement is refused before review.
 function assertMongoTextAsReviewed(operation: MongoshOperation): void {
   const pending: unknown[] = [
     operation.dbName,
@@ -266,7 +232,6 @@ function assertMongoTextAsReviewed(operation: MongoshOperation): void {
   }
 }
 
-// A replacement document, unlike an update, has no operator keys.
 function isReplacement(value: unknown): value is Record<string, unknown> {
   return (
     isPlainRecord(value) && !Object.keys(value).some((key) => key[0] === "$")
@@ -277,7 +242,6 @@ function isEmptyTimestamp(value: unknown): value is Timestamp {
   return value instanceof Timestamp && value.t === 0 && value.i === 0;
 }
 
-// Every empty timestamp in a pipeline's documents and arrays.
 function collectEmptyTimestamps(value: unknown, into: Set<unknown>): void {
   if (isEmptyTimestamp(value)) into.add(value);
   else if (Array.isArray(value)) {
@@ -289,8 +253,6 @@ function collectEmptyTimestamps(value: unknown, into: Set<unknown>): void {
   }
 }
 
-// The documents an operation stores as they are written: those it inserts
-// and its replacements, an upsert's included.
 function storedDocuments({ op, args }: MongoshOperation): unknown[] {
   const [first] = args;
   if (op === "insertOne") return [first];
@@ -314,7 +276,6 @@ function storedDocuments({ op, args }: MongoshOperation): unknown[] {
   ) {
     documents.push(first.update);
   }
-  // The server takes an operation's kind from its first field.
   if (command === "bulkWrite" && Array.isArray(first.ops)) {
     for (const operation of first.ops) {
       if (!isPlainRecord(operation)) continue;
@@ -330,14 +291,6 @@ function storedDocuments({ op, args }: MongoshOperation): unknown[] {
 
 type ServerTimestampKind = "timestamp" | "maybeTimestamp";
 
-// What the server stores for each Timestamp(0, 0) of the operation, where
-// that is not the value itself. MongoDB (checked against 7.0, and the code
-// of 8.0) sets it to the current time in a top-level field, other than _id,
-// of a document it inserts or of a replacement: an upsert of one, too, but
-// not one made by update operators or a pipeline. A command with
-// bypassEmptyTsReplacement: true (the server refuses any value that is not
-// a boolean) keeps them all. $out and $merge store what their pipeline
-// computes: there it depends on the stage, its options and the server.
 function serverSetTimestamps(
   operation: MongoshOperation,
 ): Map<unknown, ServerTimestampKind> {
@@ -371,15 +324,11 @@ function serverSetTimestamps(
   return kinds;
 }
 
-// Wrapper keys that MongoDB also reads as operators: $regex in a query,
-// $literal in an expression. The review shows no typed value with them.
 const MONGO_OPERATOR_KEYS: ReadonlySet<string> = new Set([
   "$literal",
   "$regex",
 ]);
 
-// The update arguments of an operation: operator documents, replacements or
-// pipelines.
 function updateArguments({ op, args }: MongoshOperation): unknown[] {
   const [first, second] = args;
   if (op === "updateOne" || op === "updateMany") return [second];
@@ -391,7 +340,6 @@ function updateArguments({ op, args }: MongoshOperation): unknown[] {
   if (command === "findAndModify" || command === "findandmodify") {
     return [first.update];
   }
-  // The server takes an operation's kind from its first field.
   if (command === "bulkWrite" && Array.isArray(first.ops)) {
     return first.ops
       .filter(
@@ -403,8 +351,6 @@ function updateArguments({ op, args }: MongoshOperation): unknown[] {
   return [];
 }
 
-// Update operators whose operands are stored, or compared, as written: a
-// document {$regex: "a"} under $set is stored as a document (MongoDB 7).
 const MONGO_DATA_UPDATE_OPERATORS: ReadonlySet<string> = new Set([
   "$set",
   "$setOnInsert",
@@ -416,10 +362,6 @@ const MONGO_DATA_UPDATE_OPERATORS: ReadonlySet<string> = new Set([
   "$pullAll",
 ]);
 
-// The values a classic update document stores or compares as written. $pull
-// takes a query condition; $push reads a value with an $each field as
-// modifiers, $addToSet one whose first field is $each (checked on MongoDB 7):
-// then only the elements of $each are data.
 function updateOperandValues(update: unknown): unknown[] {
   if (!isPlainRecord(update) || isReplacement(update)) return [];
   const values: unknown[] = [];
@@ -440,10 +382,6 @@ function updateOperandValues(update: unknown): unknown[] {
   return values;
 }
 
-// The documents and arrays of an operation that are data, at every depth:
-// those it stores as written, the operands of update operators that store
-// or compare them as written, and the value of each $literal. Their keys
-// are field names, not operators.
 function mongoDataValues(operation: MongoshOperation): Set<unknown> {
   const data = new Set<unknown>();
   const addData = (value: unknown): void => {
@@ -472,19 +410,12 @@ function mongoDataValues(operation: MongoshOperation): Set<unknown> {
   return data;
 }
 
-// Each value as the driver writes it (see toMongoTypedJson): every number
-// with its BSON type, text as UTF-8 stores it. Values taken at execution
-// show as such, wherever they are. Operators show as written; a document an
-// Extended JSON reader would take for a typed value ({"$date": …} as a
-// document) shows as <document {…}>, which no MongoDB text is. In data,
-// one with $literal or $regex is marked too.
 function formatMongoValue(
   value: unknown,
   serverTimestamps: ReadonlyMap<unknown, ServerTimestampKind>,
   data: ReadonlySet<unknown>,
 ): string {
   if (value === undefined) return "undefined";
-  // No text of the statement holds a random token.
   const token = `rapidb-execution-${randomUUID()}`;
   const markDocument = (
     document: Record<string, unknown>,
@@ -502,8 +433,6 @@ function formatMongoValue(
       toMongoTypedJson(
         value,
         (entry) => {
-          // Not reached: parseMongoQueryOperations refuses undefined, which
-          // the driver sends as null or leaves out by ignoreUndefined.
           if (entry === undefined) return null;
           const kind =
             mongoshExecutionTimeKind(entry) ?? serverTimestamps.get(entry);
@@ -544,7 +473,6 @@ function formatMongoOperation(operation: MongoshOperation): string {
     .join("")}`;
 }
 
-// $out and $merge create the collection they write to.
 function writesCollection(pipeline: unknown): boolean {
   return (
     Array.isArray(pipeline) &&
@@ -570,7 +498,6 @@ function changesMongoSchema({ op, args }: MongoshOperation): boolean {
     if (command === "aggregate") {
       return writesCollection((first as { pipeline?: unknown }).pipeline);
     }
-    // Raw commands can create collections implicitly or invoke server code.
     return command !== undefined;
   }
   return (

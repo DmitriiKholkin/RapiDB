@@ -34,8 +34,6 @@ afterEach(() => {
   restoreSQLiteArtifacts();
 });
 
-// The installer exactly as the extension configures it, with the consent
-// dialog replaced by a spy that would decline.
 async function configureInstaller() {
   const root = await createProjectTempDir("mcp-non-interactive");
   const storageRoot = join(root, "storage");
@@ -80,7 +78,6 @@ function createTools(connections: ConnectionConfig[]) {
     isConnected: () => true,
     disconnect: vi.fn(async () => undefined),
   };
-  // Stands in for the SQLite process MCP would start for itself.
   const createSqliteDriver = vi.fn(() => driver as unknown as IDBDriver);
   const find = (id: string) => connections.find((entry) => entry.id === id);
   const manager = {
@@ -171,7 +168,6 @@ describe("SQLite runtime consent probe", () => {
     await configureInstaller();
     setSQLiteHostForTests({ probe: null, nodeApiVersion: "1" });
 
-    // Connecting fails with an explanation there; nothing is offered.
     expect(sqliteRuntimeInstallNeedsConsent()).toBe(false);
   });
 });

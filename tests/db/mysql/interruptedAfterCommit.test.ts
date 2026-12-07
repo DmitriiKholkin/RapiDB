@@ -15,9 +15,6 @@ import {
 } from "../../runtime/testRuntimeConfig";
 import { createDriver } from "../../support/liveDbHarness";
 
-// A write script whose session an administrator ends (KILL) while a later
-// statement runs, after an INSERT MySQL committed in autocommit mode: the
-// INSERT stays, so the write is "partial"; the killed statement is unknown.
 describe("MySQL write that loses its session after a commit (live)", () => {
   let driver: IDBDriver;
   let admin: IDBDriver;
@@ -54,7 +51,6 @@ describe("MySQL write that loses its session after a commit (live)", () => {
         (result) => ({ result }),
         (error: unknown) => ({ error }),
       );
-    // The session, once it runs the SLEEP (each statement is sent alone).
     let session: unknown;
     for (let attempt = 0; attempt < 200 && session === undefined; attempt++) {
       const found = await admin.query(
@@ -88,13 +84,9 @@ describe("MySQL write that loses its session after a commit (live)", () => {
     ]);
   });
 
-  // A write statement that waits, until it is killed, for a user lock
-  // another session holds; it inserts its row only once it gets the lock.
   const slowInsert = (id: number) =>
     `INSERT INTO ${table} (id) SELECT ${id} FROM DUAL WHERE GET_LOCK('${table}', 30) = 1`;
 
-  // Runs the script and kills the slow statement's session with `kill`
-  // ("KILL QUERY" or "KILL CONNECTION") while it waits.
   async function runAndKill(
     script: string,
     kill: string,
@@ -141,9 +133,6 @@ describe("MySQL write that loses its session after a commit (live)", () => {
     }
   }
 
-  // mysql2 delivers KILL QUERY as an error packet on a live session
-  // (ER_QUERY_INTERRUPTED, 1317), and KILL CONNECTION as a lost connection
-  // (PROTOCOL_CONNECTION_LOST, fatal). Neither is the statement's answer.
   it.each([
     ["KILL QUERY", /interrupted/],
     ["KILL CONNECTION", /Connection lost/],
@@ -172,7 +161,6 @@ describe("MySQL write that loses its session after a commit (live)", () => {
       kill,
     );
     expect(ids).toEqual([]);
-    // Thrown without a claim of no effect: MCP reports it as unknown.
     expect(result).toBeUndefined();
     expect(isServerReportedQueryError(error)).toBe(false);
     expect(queryNoEffectReason(error)).toBeUndefined();

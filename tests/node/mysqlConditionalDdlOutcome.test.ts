@@ -4,23 +4,8 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { queryNoEffectReason } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type { QueryResult } from "../../src/extension/dbDrivers/types";
 
-// What an MCP write reports when a MariaDB script fails after an IF [NOT]
-// EXISTS statement, with mysql2 replies mocked: no MariaDB server runs in
-// the test setup. The notes are those MariaDB raises for a clause it skips
-// (sql/sql_table.cc handle_if_exists_options, sql/sql_acl.cc,
-// sql/sql_sequence.cc, sql/sql_view.cc, sql/sql_rename.cc; codes from
-// sql/share/errmsg-utf8.txt and the MariaDB Error Code Reference):
-// 1054 ER_BAD_FIELD_ERROR, 1060 ER_DUP_FIELDNAME, 1061 ER_DUP_KEYNAME (also
-// for a skipped ADD PRIMARY KEY / FOREIGN KEY), 1091
-// ER_CANT_DROP_FIELD_OR_KEY, 1146 ER_NO_SUCH_TABLE, 1176
-// ER_KEY_DOES_NOT_EXISTS, 1396 ER_CANNOT_USER, 1507
-// ER_PARTITION_DOES_NOT_EXIST, 1517 ER_SAME_NAME_PARTITION, 1826
-// ER_DUP_CONSTRAINT_NAME, 1973-1976 ER_USER/ROLE_CREATE/DROP_EXISTS, 4091
-// ER_UNKNOWN_SEQUENCES, 4092 ER_UNKNOWN_VIEW.
-
 type Reply = {
   warnings?: readonly (readonly [string, number])[];
-  /** OK packet warning count, when it differs from the warnings stored. */
   warningCount?: number;
   rows?: number;
   inTransaction?: boolean;
@@ -313,8 +298,6 @@ describe("MariaDB IF [NOT] EXISTS statements before a failing statement", () => 
     expect(result?.writeReport?.status).toBe("partial");
   });
 
-  // The first default reads the same way in both modes; the second only
-  // under NO_BACKSLASH_ESCAPES, so the script is split on that mode.
   it.each([
     ["the default mode", "STRICT_TRANS_TABLES", String.raw`'C:\x'`],
     ["NO_BACKSLASH_ESCAPES", "NO_BACKSLASH_ESCAPES", String.raw`'C:\x'`],

@@ -30,8 +30,6 @@ const COLUMNS: ColumnTypeMeta[] = [
   },
 ];
 
-// A SQL driver the table reader reads through with plain queries, as it
-// does for PostgreSQL, SQL Server and Oracle.
 function sqlDriver() {
   const query = vi.fn(async (sql: string, ..._rest: unknown[]) =>
     sql.startsWith("SELECT COUNT")
@@ -115,7 +113,6 @@ describe("read-only reads of MCP's read_table", () => {
   it.each([
     ["pg", true],
     ["mysql", true],
-    // Their drivers refuse or ignore a read-only query; see usage notes.
     ["mssql", false],
     ["oracle", false],
   ] as const)("read_table on %s reads in a read-only transaction: %s", async (type, readOnly) => {

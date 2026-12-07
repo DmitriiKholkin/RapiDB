@@ -8,23 +8,16 @@ import { MONGO_TYPED_VALUE_KEYS } from "../../src/extension/dbDrivers/mongodbTyp
 import { parseNonSqlWrite } from "../../src/extension/mcp/mcpWriteOperations";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
-// The MongoDB write review ("Operations as interpreted by RapiDB") shows
-// operators as written: a $literal of the statement is the one the driver
-// sends. Only a document an Extended JSON reader would take for a typed
-// value is marked, with <document …>, which no MongoDB text uses.
-
 const items = (statement: string) =>
   parseNonSqlWrite("mongodb", statement)?.operations.items;
 
 const MARK = "\u0000document";
-// The review's wrappers: $literal and $regex are MongoDB operators there.
 const WRAPPER_KEYS = new Set(
   [...MONGO_TYPED_VALUE_KEYS].filter(
     (key) => key !== "$literal" && key !== "$regex",
   ),
 );
 
-// <document {…}> as {MARK: {…}}, outside JSON strings.
 function unmark(text: string): string {
   let out = "";
   let inString = false;
@@ -57,7 +50,6 @@ function unmark(text: string): string {
   return out;
 }
 
-// A value of the review text as the BSON value it stands for.
 function revive(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(revive);
   if (node === null || typeof node !== "object") return node;
@@ -159,8 +151,6 @@ describe("MongoDB write review shows operators as written", () => {
       "db.adminCommand({bulkWrite: 1, ops: [{insert: 0, document: {a: {$literal: 1}}}, {update: 0, filter: {a: {$regex: 'x'}}, updateMods: [{$set: {s: {$literal: 'closed'}}}]}, {update: 0, filter: {}, updateMods: {r: {$regex: 'y'}}}, {delete: 0, filter: {a: {$regex: 'z'}}}], nsInfo: [{ns: 'd.c'}]})",
       'db.getSiblingDB("admin").runCommand({"bulkWrite":1,"ops":[{"insert":0,"document":{"a":<document {"$literal":1}>}},{"update":0,"filter":{"a":{"$regex":"x"}},"updateMods":[{"$set":{"s":{"$literal":"closed"}}}]},{"update":0,"filter":{},"updateMods":{"r":<document {"$regex":"y"}>}},{"delete":0,"filter":{"a":{"$regex":"z"}}}],"nsInfo":[{"ns":"d.c"}]})',
     ],
-    // Values of classic update operators are data: MongoDB 7 stores
-    // {$regex: "a"} under $set as a document with a field named $regex.
     [
       "documents with $regex or $literal keys set by update operators",
       'db.c.updateOne({_id: 1}, {$set: {x: {$regex: "a"}, y: {$literal: 1}}, $setOnInsert: {s: {n: {$regex: "b"}}}, $max: {m: [{$literal: 2}]}, $unset: {u: {$regex: "c"}}})',
@@ -199,7 +189,6 @@ describe("MongoDB write review shows operators as written", () => {
   ])("%s", (_label, statement, shown) => {
     const reviewed = items(statement);
     expect(reviewed).toEqual([shown]);
-    // Read back, the review is the BSON the driver is given to send.
     const [operation] = parseMongoQueryOperations(statement);
     expect(operation).toBeDefined();
     expect(bytes(reviewedArgs(reviewed?.[0] as string))).toEqual(
@@ -223,7 +212,6 @@ describe("MongoDB write review refuses what BSON would send differently", () => 
     ["a date", 'db.c.insertOne({a: Code("var x = 1", new Date(0))})'],
     ["an ObjectId", 'db.c.insertOne({a: Code("x", ObjectId())})'],
     ["a regex", 'db.c.insertOne({a: Code("x", /y/)})'],
-    // Neither a scope nor sent: the review would show code without one.
     ["a string", 'db.c.insertOne({a: Code("return n", "n")})'],
     ["a number", 'db.c.insertOne({a: Code("return n", 5)})'],
     ["a boolean", 'db.c.insertOne({a: Code("return n", true)})'],
@@ -232,7 +220,6 @@ describe("MongoDB write review refuses what BSON would send differently", () => 
     ["a long", 'db.c.insertOne({a: Code("return n", NumberLong(1))})'],
   ])("refuses a Code scope that is %s before review", (_label, statement) => {
     const refusal = /Code scope must be a document.*Nothing was sent/s;
-    // The parser query() uses refuses it, so the Query Editor does too.
     expect(() => parseMongoQueryOperations(statement)).toThrow(refusal);
     expect(() => items(statement)).toThrow(refusal);
   });
@@ -329,7 +316,6 @@ describe("MongoDB raw update reply with a write error", () => {
   }
 
   it.each([
-    // n counts the documents matched, changed or not.
     ["only n", { n: 1 }, "unknown"],
     ["n and nModified 0", { n: 1, nModified: 0 }, "failed"],
     ["n and nModified 1", { n: 1, nModified: 1 }, "partial"],

@@ -8,14 +8,6 @@ import {
 import type { QueryResult } from "../../src/extension/dbDrivers/types";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
-// A server error is proof that nothing took effect only for an operation
-// MongoDB applies whole (one document, index or collection, or a $out, which
-// replaces its target only at the end), or for one it refused before
-// running. Anything else ($merge, insertMany, updateMany, raw commands) can
-// have written documents before the error: MongoDB documents that $merge
-// keeps the documents it wrote before a schema validation error. Without
-// counts the outcome is unknown, not failed.
-
 const validation = {
   ok: 0,
   code: 121,
@@ -97,16 +89,12 @@ describe("MongoDB write outcome after a server error without counts", () => {
     expect(result?.serverReportedError).toBe(true);
     expect(result?.affectedRows).toBeUndefined();
     expect(result?.affectedRowsUnknown).toBe(true);
-    // The server's own error stays with the result, for MCP to show.
     const reported = reportedQueryErrorOf(result as object);
     expect(reported).toBeInstanceOf(MongoServerError);
     expect(Number((reported as MongoServerError).code)).toBe(121);
     expect(result?.error).toBe("The server reported an error (code 121).");
   });
 
-  // MongoDB writes $out to a temporary collection and renames it over the
-  // target at the end: after an error the target is as it was (checked live
-  // in mongodbMergeValidationLive.test.ts).
   it.each([
     ["$out", "db.c.aggregate([{$match: {}}, {$out: 'o'}])"],
     [

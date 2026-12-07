@@ -4,10 +4,6 @@ const REDIS_URL = "redis://:redis_pass123@127.0.0.1:6379/0";
 const MONGO_URL = "mongodb://mongo_admin:mongo_pass123@127.0.0.1:27017/admin";
 const ELASTICSEARCH_URL = "http://127.0.0.1:9200";
 
-// The MCP matrix brings its own fixtures and does not read the seed. The
-// checks after it drop and rewrite parts of the seed. The last ones bring
-// their own keys, documents and indexes; their files name no server, so the
-// services of this stack are named here, unless the environment does.
 const runs = [
   { files: ["tests/node/mcpLiveNoSql.test.ts"] },
   {

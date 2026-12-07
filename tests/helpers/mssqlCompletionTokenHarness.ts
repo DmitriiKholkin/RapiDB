@@ -13,9 +13,6 @@ const { RequestTokenHandler } = require("tedious/lib/token/handler") as {
   RequestTokenHandler: new (connection: object, native: object) => object;
 };
 
-/** Adds the actual tedious parser/handler boundary to public-request mocks.
- * Only node-mssql's rowsaffected forwarding is simulated; native done events
- * retain their real SDK signature, without invented CurCmd arguments. */
 export function mssqlCompletionTokenHarness(
   connection: object,
   request: EventEmitter,

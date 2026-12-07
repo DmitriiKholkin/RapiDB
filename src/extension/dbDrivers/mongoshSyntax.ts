@@ -45,8 +45,6 @@ const ARITHMETIC_OPERATORS = new Set([
 type HandleKind = "database" | "collection" | "operation";
 type Handle = HandleKind | { owner: HandleKind; name: string };
 
-// TypeScript's own kind names (FirstStatement for a variable declaration and
-// the like) mean nothing to the person who wrote the text.
 function describeSyntax(node: ts.Node): string {
   if (ts.isVariableStatement(node) || ts.isVariableDeclarationList(node))
     return "a variable declaration (const, let or var)";
@@ -85,14 +83,6 @@ function unsupported(reason: string): never {
   );
 }
 
-/**
- * This is a syntax boundary, not a mongosh interpreter or a dataflow heuristic.
- * No operation/namespace expression is admitted in the data grammar, and no
- * binding, arbitrary call, mutation or control flow is admitted in the program.
- * Validate the ENTIRE source before the VM sees any of it, using the same text.
- * TypeScript is deliberately bundled by esbuild, not required from the VSIX's
- * production node_modules (it is a build-time devDependency).
- */
 export function assertMongoshSupportedSyntax(text: string): void {
   if (text.length > 1_000_000)
     unsupported("query exceeds 1,000,000 characters");
@@ -104,8 +94,6 @@ export function assertMongoshSupportedSyntax(text: string): void {
     false,
     ts.ScriptKind.JS,
   );
-  // Use public syntactic diagnostics, with an entirely in-memory compiler host.
-  // No library, package resolution, filesystem reads, type checking or emit.
   const program = ts.createProgram(
     [filename],
     {
@@ -147,7 +135,6 @@ export function assertMongoshSupportedSyntax(text: string): void {
       return;
     }
     if (ts.isIdentifier(node)) {
-      // Non-finite values still receive the existing precise BSON validation.
       if (["undefined", "NaN", "Infinity"].includes(node.text)) return;
       unsupported(`identifier "${node.text}" is not literal data`);
     }

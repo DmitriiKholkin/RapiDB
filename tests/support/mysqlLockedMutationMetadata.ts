@@ -1,4 +1,3 @@
-/** Benign metadata for tests covering DML/verification after MySQL preflight. */
 export function mysqlLockedMutationMetadata(sql: string) {
   if (
     (sql.startsWith("SELECT CONNECTION_ID() FROM ") &&

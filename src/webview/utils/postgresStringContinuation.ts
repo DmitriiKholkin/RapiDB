@@ -41,8 +41,6 @@ function scanForContinuation(
   sql: string,
   standardConformingStrings: boolean,
 ): boolean {
-  // Match whole unquoted identifiers so an embedded "$tag$" or "e" is not
-  // mistaken for the start of a dollar-quoted or escape string.
   const token =
     /--|\/\*|(?:e|b|x|u&)?'|"|\$(?:[a-z_\u0080-\uffff][a-z0-9_\u0080-\uffff]*)?\$|[a-z_\u0080-\uffff][a-z0-9_$\u0080-\uffff]*/gi;
   const blockMarker = /\/\*|\*\//g;
@@ -70,8 +68,6 @@ function scanForContinuation(
         text.toLowerCase() === "e'" ||
         (text === "'" && !standardConformingStrings);
       token.lastIndex = endOfQuote(sql, token.lastIndex, "'", backslashEscapes);
-      // A newline must be outside the literal. PostgreSQL permits line
-      // comments in this gap, but a block comment ends the continuation.
       if (hasContinuationAt(sql, token.lastIndex)) return true;
     }
   }
@@ -82,7 +78,6 @@ export function hasPostgresStringContinuation(sql: string): boolean {
   if (!sql.includes("'") || !/[\r\n]/.test(sql)) return false;
   return (
     scanForContinuation(sql, true) ||
-    // Monaco does not know the session's standard_conforming_strings setting.
     (sql.includes("\\") && scanForContinuation(sql, false))
   );
 }

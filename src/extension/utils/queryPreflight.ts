@@ -25,23 +25,12 @@ type QueryPreflightConnectionManager = {
 };
 
 export interface QueryPreflightOptions {
-  /** Apply the read-only rules even when the connection is not read-only. */
   forceReadOnly?: boolean;
-  /**
-   * Also refuse SQL that reads or writes files of the database server host
-   * or returns the path of the open SQLite file.
-   */
   refuseServerFileAccess?: boolean;
-  /**
-   * Also refuse PostgreSQL extension functions that run SQL passed to them
-   * as text and that read-only mode itself allows (pgRouting).
-   */
   refuseUncheckedSqlText?: boolean;
-  /** Refuse Redis KEYS in MCP; the query editor keeps its own command list. */
   refuseRedisKeys?: boolean;
 }
 
-// The engines whose free-form queries can run at all under read-only rules.
 const SERVER_FILE_ACCESS_DIALECTS: Readonly<
   Partial<Record<ConnectionType, QueryEditorSqlDialect>>
 > = {
@@ -64,7 +53,6 @@ const SCHEMA_DIALECT_BY_CONNECTION_TYPE: Readonly<
   dynamodb: "sql",
 };
 
-/** Whether running the query may change what the schema explorer shows. */
 export function mayQueryChangeSchema(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,
@@ -107,10 +95,6 @@ export function isQueryExecutionReadOnly(
   );
 }
 
-/**
- * The guards every free-form query passes before it reaches a driver, and
- * again once the driver is connected. Returns the reason it must not run.
- */
 export function getQueryExecutionBlockReason(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,
@@ -121,7 +105,6 @@ export function getQueryExecutionBlockReason(
   if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
     return MYSQL_EXECUTABLE_COMMENT_MESSAGE;
   }
-  // Refused here so that an MCP write is not put to the user only to fail.
   if (connection?.type === "pg" && hasPostgresCopyFromStdin(queryText)) {
     return POSTGRES_COPY_FROM_STDIN_MESSAGE;
   }
@@ -161,10 +144,6 @@ export function getQueryExecutionBlockReason(
   return undefined;
 }
 
-/**
- * Bounds a query to `rowLimit` rows plus one probe row that detects
- * truncation: by rewriting the SQL, or by a cap the driver enforces itself.
- */
 export function boundQueryToRowLimit(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,

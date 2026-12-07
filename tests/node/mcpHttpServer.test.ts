@@ -51,7 +51,6 @@ function send(
         method: "POST",
         path: options.path ?? "/mcp",
         ...(options.agent ? { agent: options.agent } : {}),
-        // Set explicitly so a test can also send the wrong one.
         setHost: false,
         headers: {
           host: `127.0.0.1:${port}`,
@@ -221,7 +220,6 @@ describe("McpHttpServer", () => {
 
   it("refuses a request body above the size limit, and only for its size", async () => {
     const server = await start();
-    // The same request, made longer in a field that may hold any text.
     const padded = (bytes: number) => {
       const request = JSON.parse(INITIALIZE);
       request.params.clientInfo.name = "";
@@ -239,23 +237,17 @@ describe("McpHttpServer", () => {
         (error: NodeJS.ErrnoException) => error.code,
       );
 
-    // The control: a body of exactly the limit is served, so what follows
-    // is not some other failure of this connection.
     const atLimit = padded(MCP_LIMITS.requestBodyBytes);
     expect(Buffer.byteLength(atLimit)).toBe(MCP_LIMITS.requestBodyBytes);
     expect(await post(atLimit)).toBe("200");
     expect(createMcpServer).toHaveBeenCalledOnce();
 
-    // One byte more. The answer is sent, and the connection closed, while
-    // the body is still being uploaded: the client sees the 413 or a reset
-    // upload.
     const outcome = await post(padded(MCP_LIMITS.requestBodyBytes + 1));
 
     expect(["413", "ECONNRESET", "EPIPE"]).toContain(outcome);
     expect(createMcpServer).toHaveBeenCalledOnce();
   });
 
-  // Protocol 2025-06-18 removed JSON-RPC batching: one message per POST.
   describe("JSON-RPC batches", () => {
     const ping = (id: number) => ({ jsonrpc: "2.0", id, method: "ping" });
     const initialize = (protocolVersion: string) => ({
@@ -284,13 +276,11 @@ describe("McpHttpServer", () => {
         {},
         [initialize("2025-06-18"), ping(2)],
       ],
-      // The SDK negotiates the initialize request's version, not the header's.
       [
         "2025-06-18 in a lone initialize request, 2025-03-26 in the header",
         { "mcp-protocol-version": "2025-03-26" },
         [initialize("2025-06-18")],
       ],
-      // A version the SDK does not know negotiates its newest one.
       [
         "an unknown version in a lone initialize request",
         {},
@@ -569,8 +559,6 @@ describe("McpHttpServer", () => {
   });
 });
 
-// A client that gives up closes its socket and may send nothing else (no
-// notifications/cancelled): whenever that happens, the call has to end.
 describe("a call whose client closes the connection", () => {
   const servers: McpHttpServer[] = [];
   const ERAS = {
@@ -613,7 +601,6 @@ describe("a call whose client closes the connection", () => {
     await Promise.all(servers.splice(0).map((server) => server.close()));
   });
 
-  // A tool that runs until its signal ends it, as a blocked query does.
   async function startBlocking() {
     const signals: AbortSignal[] = [];
     const tools = {
@@ -695,8 +682,6 @@ describe("a call whose client closes the connection", () => {
       const { outgoing, text } = open(server.port, era, 2);
       outgoing.end(text, () => setImmediate(() => outgoing.destroy()));
 
-      // The call may not have started yet when the socket closed: once it
-      // does, it starts ended.
       await expectEnded(signals);
     });
 
@@ -730,9 +715,6 @@ describe("a call whose client closes the connection", () => {
       }
     });
 
-    // On VS Code's runtime (Node 24, undici 7), a Request clone follows the
-    // original's signal only through a WeakRef: after a garbage collection
-    // its signal never aborts. Model that clone here.
     it("ends a call even when a cloned request's signal never aborts", async () => {
       const clone = Request.prototype.clone;
       vi.spyOn(Request.prototype, "clone").mockImplementation(function (
@@ -755,8 +737,6 @@ describe("a call whose client closes the connection", () => {
   });
 });
 
-// Request ids are unique only per client: a late notifications/cancelled may
-// be for another client's call that had the same id.
 describe("a notifications/cancelled for a request id", () => {
   const servers: McpHttpServer[] = [];
 
@@ -765,7 +745,6 @@ describe("a notifications/cancelled for a request id", () => {
     await Promise.all(servers.splice(0).map((server) => server.close()));
   });
 
-  // Each call runs until the test answers it or its signal ends.
   async function startCalls() {
     const calls: Array<{ signal: AbortSignal; answer: () => void }> = [];
     const tools = {
@@ -825,8 +804,6 @@ describe("a notifications/cancelled for a request id", () => {
 
   it("leaves a call alone when another call with its id ended recently", async () => {
     const { server, calls } = await startCalls();
-    // Client A's call 7 ends; client B's call 7 is still running when A's
-    // late cancellation arrives.
     const first = call(server.port, 7);
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     calls[0].answer();
@@ -838,7 +815,6 @@ describe("a notifications/cancelled for a request id", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(calls[1].signal.aborted).toBe(false);
 
-    // Once that call is long gone, the id is unambiguous again.
     calls[1].answer();
     await second;
     const now = Date.now();
@@ -856,8 +832,6 @@ describe("a notifications/cancelled for a request id", () => {
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     calls[0].answer();
     await first;
-    // Over 4,096 other ids end within seconds: the memory of the ended
-    // calls drops id 7 long before its 60 seconds are over.
     const agent = new Agent({ keepAlive: true, maxSockets: 32 });
     try {
       const others = calls.length;
@@ -894,7 +868,6 @@ describe("a notifications/cancelled for a request id", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(calls[4201].signal.aborted).toBe(false);
 
-    // 60 seconds after the youngest id it forgot, ids are unambiguous again.
     calls[4201].answer();
     await second;
     const now = Date.now();

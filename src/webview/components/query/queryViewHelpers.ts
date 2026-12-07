@@ -115,8 +115,6 @@ export function resolveQueryEditorState({
     editorPresentation,
   );
 
-  // The opening panel may override its original connection's driver default
-  // (e.g. keep bookmarked text verbatim). Do not carry it to another target.
   const shouldFormatOnOpen =
     (resolvedConnectionId === initialConnectionId
       ? (editorPresentation?.formatOnOpen ?? formatOnOpen)

@@ -20,7 +20,6 @@ afterEach(async () => {
 });
 
 async function open(worker = false) {
-  // Use only the installed runtime, never download or install one in this test.
   vi.spyOn(sqliteInstaller, "ensureSQLiteRuntimeInstalled").mockResolvedValue(
     null,
   );

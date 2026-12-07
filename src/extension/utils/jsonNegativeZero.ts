@@ -1,12 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-// Stands for a -0 while JSON.stringify runs, which writes it as 0.
 const NEGATIVE_ZERO_MARKER = `rapidb-negative-zero-${randomUUID()}`;
 
-/**
- * JSON.stringify that keeps the sign of a negative zero, written -0.0: a value
- * a database returned as -0 (a float column, a JSON document) reads back as -0.
- */
 export function stringifyJsonKeepingNegativeZero(
   value: unknown,
   replacer?: (

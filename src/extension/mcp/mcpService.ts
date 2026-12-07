@@ -25,10 +25,6 @@ function createToken(): string {
   return randomBytes(MCP_TOKEN_BYTES).toString("base64url");
 }
 
-/**
- * The fixed port is held by the RapiDB MCP server of another window of this
- * editor: its clients reach the same connections through that window.
- */
 type McpServedElsewhere = {
   state: "servedElsewhere";
   port: number;
@@ -41,14 +37,12 @@ export type McpServiceStatus =
   | McpPortProblem
   | { state: "disabled" | "starting" | "untrusted" | "stopped" };
 
-/** Whether a server answers on the status's URL, this window's or another's. */
 export function isMcpServed(
   status: McpServiceStatus,
 ): status is Extract<McpServiceStatus, { url: string }> {
   return status.state === "running" || status.state === "servedElsewhere";
 }
 
-/** How often a window whose fixed port is taken tries to take it. */
 const PORT_RETRY_MS = 5_000;
 
 function readSettings(): { enabled: boolean; port: number } {
@@ -75,7 +69,6 @@ function portProblemMessage({ state, port }: McpPortProblem): string {
   }
 }
 
-/** One sentence or more on the status, as every RapiDB surface says it. */
 export function mcpStatusMessage(status: McpServiceStatus): string {
   switch (status.state) {
     case "running":
@@ -102,31 +95,17 @@ export class McpService {
   private readonly subscriptions: vscode.Disposable[] = [];
   private readonly definitionsChanged = new vscode.EventEmitter<void>();
   private readonly statusChanged = new vscode.EventEmitter<void>();
-  /**
-   * Fires when applying settings or trust begins, when a running server is
-   * taken down, and when applying ends; read getStatus() then. A quiet
-   * retry for a taken port fires only when the status changed. Fired from
-   * within refresh(), so a listener must not call refresh() itself.
-   */
   readonly onDidChangeStatus = this.statusChanged.event;
-  // Calls of refresh() that have not ended yet.
   private pendingRefreshes = 0;
   private server: McpHttpServer | undefined;
   private configuredPort = 0;
   private token = "";
-  // After a successful store, do not accept the previous token again while
-  // waiting for a verified replacement.
   private resetPendingFrom?: string;
   private transition: Promise<void> = Promise.resolve();
   private disposed = false;
   private watchingToken = false;
-  // A superseded read follows its replacement rather than applying an
-  // older snapshot of Secret Storage.
   private tokenRead?: Promise<"valid" | "missing" | "unavailable">;
-  // What the last start found when it could not listen on the fixed port:
-  // a problem, or a RapiDB server of another window serving it.
   private portOutcome: McpPortProblem | McpServedElsewhere | undefined;
-  // Each port problem is said once per port and reason in each window.
   private readonly warnedPortProblems = new Set<string>();
   private readonly portRetryMs: number;
   private portRetry: ReturnType<typeof setTimeout> | undefined;
@@ -166,17 +145,13 @@ export class McpService {
     if (!settings.enabled) return { state: "disabled" };
     if (!vscode.workspace.isTrusted) return { state: "untrusted" };
     if (this.pendingRefreshes > 0) return { state: "starting" };
-    // Replaced whenever the settings are applied again, so never stale here.
     return this.portOutcome ? { ...this.portOutcome } : { state: "stopped" };
   }
 
-  /** Applies the current settings and trust state; calls run one at a time. */
   refresh(): Promise<void> {
     return this.queueApply({ quiet: false });
   }
 
-  // A quiet run is a retry for a taken port: nothing changed that the user
-  // did, so the status shows no spinner meanwhile.
   private queueApply({ quiet }: { quiet: boolean }): Promise<void> {
     if (!quiet) {
       this.pendingRefreshes += 1;
@@ -189,8 +164,6 @@ export class McpService {
         return this.applySettings();
       })
       .catch((error: unknown) => {
-        // Whatever the last start said about the port no longer holds, and
-        // no retry is armed: the status says it could not start.
         this.portOutcome = undefined;
         logger.error("RapiDB MCP server could not be updated", error);
       })
@@ -207,7 +180,6 @@ export class McpService {
     await this.refresh();
     const status = this.getStatus();
     if (!isMcpServed(status)) {
-      // Settings cannot change the trust of a workspace.
       if (status.state === "untrusted") {
         void vscode.window.showWarningMessage(mcpStatusMessage(status));
         return;
@@ -270,20 +242,15 @@ export class McpService {
     );
     if (choice !== reset) return;
     let stored = false;
-    // Queued behind a pending start or stop, which reads the stored token.
     this.transition = this.transition.then(async () => {
       const previous = this.resetPendingFrom ?? this.token;
       try {
-        // Stored first: a token that cannot be saved would let the old one
-        // come back after a restart, so nothing changes in that case.
         await this.context.secrets.store(MCP_TOKEN_SECRET_KEY, createToken());
       } catch (error) {
         logger.error("RapiDB MCP token could not be reset", error);
         return;
       }
       stored = true;
-      // A successful store may complete after another window changed the
-      // value. Refuse requests until a fresh read verifies the replacement.
       this.resetPendingFrom = previous;
       this.setToken("");
       await this.adoptStoredToken();
@@ -310,10 +277,6 @@ export class McpService {
     );
   }
 
-  /**
-   * Stops the server, gives running calls a moment to notice that they were
-   * aborted, and closes MCP's own database handles.
-   */
   async stop(): Promise<void> {
     if (this.disposed) return this.transition;
     this.disposed = true;
@@ -328,8 +291,6 @@ export class McpService {
   }
 
   private async applySettings(): Promise<void> {
-    // Cleared here, not when the run was queued: a run already under way
-    // may still arm a retry, and only the run applied last decides.
     clearTimeout(this.portRetry);
     this.portRetry = undefined;
     const settings = readSettings();
@@ -338,12 +299,8 @@ export class McpService {
     if (this.server && (!shouldRun || settings.port !== this.configuredPort)) {
       const server = this.server;
       this.server = undefined;
-      // Said at once: closing can take a while, and it serves no one now.
       this.statusChanged.fire();
       await server.close();
-      // Closing aborts the requests; the calls behind them notice a moment
-      // later. They are given that moment, and MCP's own database handles
-      // are closed whether or not they took it.
       await this.tools.whenIdle(MCP_LIMITS.shutdownGraceMs);
       await this.tools.closeSessions();
       logger.info("RapiDB MCP server stopped");
@@ -358,8 +315,6 @@ export class McpService {
       if (this.resetPendingFrom !== undefined) await this.adoptStoredToken();
       return;
     }
-    // Listening first: a token another window stores while this one reads
-    // or creates its own is not missed.
     this.watchToken();
     await this.loadToken();
     let server: McpHttpServer;
@@ -372,7 +327,6 @@ export class McpService {
             this.tools,
             this.version,
             {
-              // Read again before a confirmed write runs.
               isCurrent: () =>
                 request.isStillAuthorized() &&
                 !this.disposed &&
@@ -408,11 +362,6 @@ export class McpService {
     this.definitionsChanged.fire();
   }
 
-  // The fixed port could not be listened on. Logged once while the reason
-  // stays the same. A RapiDB server of another window is not worth an error:
-  // its clients are served. A taken port is tried again quietly, so that
-  // this window serves it once it is free; a port the system refuses stays
-  // refused.
   private holdOff(outcome: McpPortProblem | McpServedElsewhere): void {
     const changed =
       this.portOutcome?.state !== outcome.state ||
@@ -443,10 +392,6 @@ export class McpService {
     }, this.portRetryMs);
   }
 
-  // Never on another port: a client given the configured port would keep
-  // sending its token there, to whatever process owns that port now. Said
-  // once per port and reason in each window; the status says it until it
-  // changes.
   private warnAboutPortProblem(problem: McpPortProblem): void {
     const key = `${problem.state}:${problem.port}`;
     if (this.warnedPortProblems.has(key)) return;
@@ -464,9 +409,6 @@ export class McpService {
     );
   }
 
-  // Persisted so that a client configured once keeps working after a
-  // restart. Every window of this editor that shares its Secret Storage
-  // shares the token.
   private async loadToken(): Promise<void> {
     const status = await this.adoptStoredToken();
     if (status === "valid" || this.resetPendingFrom !== undefined) return;
@@ -488,8 +430,6 @@ export class McpService {
     this.token ||= created;
   }
 
-  // Two windows starting together can each create a token; the one that
-  // ends up stored is the one every window has to accept.
   private watchToken(): void {
     if (this.watchingToken) return;
     this.watchingToken = true;
@@ -527,8 +467,6 @@ export class McpService {
     if (this.server) this.definitionsChanged.fire();
   }
 
-  // Editors built on older or modified VS Code versions have no MCP API;
-  // their users connect clients with the copied config instead.
   private registerDefinitionProvider(): void {
     try {
       const lm = (vscode as { lm?: Partial<typeof vscode.lm> }).lm;
