@@ -1,5 +1,5 @@
 import { copyFileSync, existsSync, readdirSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionManager } from "../../src/extension/connectionManager";
@@ -317,7 +317,7 @@ describe("MCP's own SQLite process", () => {
     }
   });
 
-  it("does not describe a file it cannot open", async () => {
+  it("reports that the file could not be opened without naming it", async () => {
     await open();
     await rm(connection.filePath as string);
     const tools = await createTools();
@@ -332,13 +332,27 @@ describe("MCP's own SQLite process", () => {
     expect(outcomes.map(data)).toEqual(
       Array.from({ length: 3 }, () => ({
         error:
-          'Connection "Notes" could not be opened. Connect it in RapiDB to see the reason.',
+          'Connection "Notes" could not be opened. Check that the configured SQLite database file exists and that RapiDB can read it.',
       })),
     );
     expect(mcpDrivers).toHaveLength(1);
     expect(tools.sqliteSessionCount).toBe(0);
     // A read-only handle does not create the file either.
     expect(existsSync(connection.filePath as string)).toBe(false);
+  });
+
+  it("distinguishes an invalid database file from a missing one", async () => {
+    await open();
+    await writeFile(connection.filePath as string, "not a SQLite database");
+    const tools = await createTools();
+
+    const outcome = await tools.listDatabases({ connectionId: connection.id });
+
+    expect(outcome.isError).toBe(true);
+    expect(data(outcome)).toEqual({
+      error:
+        'Connection "Notes" could not be opened. The configured file is not a valid SQLite database.',
+    });
   });
 
   it.each([

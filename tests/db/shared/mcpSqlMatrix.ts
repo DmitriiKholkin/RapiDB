@@ -20,11 +20,6 @@ import {
 } from "./mcpNativeSql";
 import { type McpStack, type McpToolReply, startMcpStack } from "./mcpStack";
 
-// What a connection that cannot be opened answers: its RapiDB name and
-// nothing about the host, port, user or password behind it.
-function couldNotBeOpened(connection: StoredConnectionConfig): string {
-  return `Connection "${connection.name}" could not be opened. Connect it in RapiDB to see the reason.`;
-}
 const NOT_FOUND = (id: string) =>
   `Connection "${id}" was not found or is not enabled for MCP.`;
 const FIXTURE_TABLES = [
@@ -1941,7 +1936,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           });
           expect(reply.isError, testCase.label).toBe(true);
           expect(reply.text, testCase.label).not.toMatch(
-            /5499|127\.0\.0\.1|localhost|not_the_password_zq|ECONNREFUSED|password authentication failed/i,
+            /5499|127\.0\.0\.1|localhost|not_the_password_zq|password authentication failed/i,
           );
         }
         const logged = stack.logs.map((record) => record.message).join("\n");
@@ -1959,7 +1954,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
 
     cell(
       caps.wrongPort,
-      "answers a wrong port and a wrong password with the sentence that names the connection only",
+      "explains a wrong port and a wrong password without revealing connection settings",
       "file database: no port or password",
       async () => {
         const cases = [
@@ -1981,11 +1976,17 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             connectionId: testCase.connection.id,
           });
           expect(reply.isError, testCase.label).toBe(true);
-          expect(reply.data, testCase.label).toEqual({
-            error: couldNotBeOpened(testCase.connection),
-          });
+          const message = String(dataOf(reply).error);
+          expect(message, testCase.label).toContain(
+            `Connection "${testCase.connection.name}" could not be opened.`,
+          );
+          expect(message, testCase.label).toMatch(
+            testCase.label === "wrong port"
+              ? /refused the connection|timed out|no Oracle listener|network connection/i
+              : /rejected (authentication|the login)/i,
+          );
           expect(reply.text, testCase.label).not.toMatch(
-            /5499|127\.0\.0\.1|localhost|not_the_password_zq|ECONNREFUSED|password authentication failed/i,
+            /5499|127\.0\.0\.1|localhost|not_the_password_zq|password authentication failed/i,
           );
           for (const detail of [
             testCase.connection.host,

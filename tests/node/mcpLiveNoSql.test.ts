@@ -169,12 +169,6 @@ const COMMON_CONNECTION = {
   mcpAccess: "readOnly",
 } as const;
 
-// What a connection that cannot be opened answers: its RapiDB name and
-// nothing about the host, port, user or password behind it.
-function couldNotBeOpened(connection: StoredConnectionConfig) {
-  return `Connection "${connection.name}" could not be opened. Connect it in RapiDB to see the reason.`;
-}
-
 function notFound(connectionId: string) {
   return `Connection "${connectionId}" was not found or is not enabled for MCP.`;
 }
@@ -931,11 +925,13 @@ liveDescribe("MCP live matrix on MongoDB", () => {
     }
   });
 
-  it("answers a wrong password with the sentence that names the connection only", async () => {
+  it("explains a wrong password without exposing it", async () => {
     const reply = await stack.call("list_databases", {
       connectionId: wrongPassword.id,
     });
-    expect(reply.data).toEqual({ error: couldNotBeOpened(wrongPassword) });
+    expect(reply.data).toEqual({
+      error: `Connection "${wrongPassword.name}" could not be opened. The server rejected authentication. Check the credentials and authentication database (authSource).`,
+    });
   });
 });
 
@@ -2207,11 +2203,13 @@ liveDescribe("MCP live matrix on Redis", () => {
     }
   });
 
-  it("answers a wrong password with the sentence that names the connection only", async () => {
+  it("explains a wrong password without exposing it", async () => {
     const reply = await stack.call("list_databases", {
       connectionId: wrongPassword.id,
     });
-    expect(reply.data).toEqual({ error: couldNotBeOpened(wrongPassword) });
+    expect(reply.data).toEqual({
+      error: `Connection "${wrongPassword.name}" could not be opened. The server rejected authentication. Check the connection credentials.`,
+    });
   });
 });
 
@@ -3178,8 +3176,10 @@ liveDescribe("MCP live matrix on Elasticsearch", () => {
       connectionId: wrongPort.id,
     });
     expect(reply.isError).toBe(true);
-    expect(reply.text).not.toMatch(/9299|127\.0\.0\.1|localhost|ECONNREFUSED/);
-    expect(reply.data).toEqual({ error: couldNotBeOpened(wrongPort) });
+    expect(reply.text).not.toMatch(/9299|127\.0\.0\.1|localhost/);
+    expect(String(dataOf(reply).error)).toMatch(
+      /refused the connection|could not establish a network connection/,
+    );
   });
 });
 
@@ -3780,8 +3780,9 @@ liveDescribe("MCP live matrix on DynamoDB", () => {
     const reply = await stack.call("list_databases", {
       connectionId: wrongPort.id,
     });
-    expect(reply.data).toEqual({ error: couldNotBeOpened(wrongPort) });
-    expect(reply.text).not.toMatch(/8099|127\.0\.0\.1|localhost|ECONNREFUSED/);
+    expect(reply.isError).toBe(true);
+    expect(String(dataOf(reply).error)).toContain("refused the connection");
+    expect(reply.text).not.toMatch(/8099|127\.0\.0\.1|localhost/);
   });
 
   // Last in this block: the driver keeps the count it makes here.

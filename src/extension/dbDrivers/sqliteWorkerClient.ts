@@ -415,7 +415,12 @@ export class SQLiteWorkerClient {
         return;
       }
       if (response.error && current.request.method === "connect") {
-        void this.stop(new Error(response.error.message));
+        void this.stop(
+          Object.assign(new Error(response.error.message), {
+            name: response.error.name,
+            code: response.error.engineCode,
+          }),
+        );
         return;
       }
       this.active = undefined;

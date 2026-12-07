@@ -1,5 +1,8 @@
+import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
+import { errors as elasticErrors } from "@elastic/elasticsearch";
 import { Int32, MongoOperationTimeoutError, MongoServerError } from "mongodb";
 import { DatabaseError } from "pg";
+import { ErrorReply } from "redis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionConfig } from "../../src/extension/connectionManagerModels";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
@@ -3284,7 +3287,143 @@ describe("McpToolService", () => {
       expect(JSON.stringify(logs)).not.toContain(PASSWORD);
     });
 
-    it("does not describe a failed connection attempt to the client", async () => {
+    it.each([
+      [
+        new DriverTimeoutError("connection", "connect", 15_000),
+        "The connection attempt timed out after 15 seconds.",
+      ],
+      [
+        new Error("Connection terminated due to connection timeout"),
+        "The connection attempt timed out.",
+      ],
+      [
+        new Error("Could not connect", {
+          cause: Object.assign(new Error("connect ETIMEDOUT 10.1.2.3:5432"), {
+            code: "ETIMEDOUT",
+          }),
+        }),
+        "The connection attempt timed out (ETIMEDOUT).",
+      ],
+    ])("reports a connection timeout before running a query (%s)", async (error, reason) => {
+      const harness = createHarness([connection("pg")]);
+      harness.manager.getDriverForQuery.mockRejectedValue(error);
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({
+        error: `Connection "pg connection" could not be opened. ${reason} Check network access and whether a VPN is required.`,
+      });
+      expect(harness.driver.query).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["ETIMEOUT", "The connection attempt timed out"],
+      ["ECONNREFUSED", "The endpoint refused the connection"],
+      ["ENOTFOUND", "DNS could not resolve the hostname"],
+      ["EAI_AGAIN", "DNS could not resolve the hostname"],
+      ["EHOSTUNREACH", "The endpoint is unreachable"],
+      ["ENETUNREACH", "The endpoint is unreachable"],
+    ])("explains connection errors with code %s", async (code, reason) => {
+      const harness = createHarness([connection("pg")]);
+      harness.manager.getDriverForQuery.mockRejectedValue(
+        Object.assign(
+          new Error(`connect ${code} 10.1.2.3:5432 (db.internal.example)`),
+          { code },
+        ),
+      );
+
+      const outcome = await harness.tools.listDatabases({
+        connectionId: "pg-1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({
+        error: `Connection "pg connection" could not be opened. ${reason} (${code}). Check network access and whether a VPN is required.`,
+      });
+    });
+
+    const privateDiagnostic = `db.internal.example:5432 app_user ${PASSWORD} /home/user/private/data.db`;
+
+    it.each([
+      [
+        "pg",
+        pgError(privateDiagnostic, "28P01", "FATAL"),
+        "The server rejected authentication. Check the connection credentials.",
+      ],
+      [
+        "mysql",
+        mysqlError(privateDiagnostic, 1049, "42000", "ER_BAD_DB_ERROR"),
+        "The configured database does not exist. Check its name in RapiDB.",
+      ],
+      [
+        "mssql",
+        Object.assign(new Error(privateDiagnostic), { code: "ELOGIN" }),
+        "The server rejected the login. Check the credentials and access to the configured database.",
+      ],
+      [
+        "oracle",
+        Object.assign(new Error(privateDiagnostic), { code: "NJS-518" }),
+        "The Oracle listener does not recognize the service name or SID. Check the Oracle connection settings.",
+      ],
+      [
+        "mongodb",
+        new Error(privateDiagnostic, {
+          cause: new MongoServerError({ errmsg: privateDiagnostic, code: 18 }),
+        }),
+        "The server rejected authentication. Check the credentials and authentication database (authSource).",
+      ],
+      [
+        "redis",
+        new ErrorReply(`WRONGPASS ${privateDiagnostic}`),
+        "The server rejected authentication. Check the connection credentials.",
+      ],
+      [
+        "elasticsearch",
+        new elasticErrors.ResponseError({
+          statusCode: 401,
+          body: privateDiagnostic,
+          headers: {},
+          warnings: null,
+          meta: { attempts: 0, request: { params: { method: "HEAD" } } },
+        } as never),
+        "The endpoint rejected authentication (HTTP 401). Check the credentials or API key.",
+      ],
+      [
+        "dynamodb",
+        new DynamoDBServiceException({
+          name: "AccessDeniedException",
+          message: privateDiagnostic,
+          $fault: "client",
+          $metadata: { httpStatusCode: 400 },
+        }),
+        "AWS denied access. Check the IAM permissions for the connection.",
+      ],
+      [
+        "sqlite",
+        Object.assign(new Error(privateDiagnostic), { code: "SQLITE_NOTADB" }),
+        "The configured file is not a valid SQLite database.",
+      ],
+    ] as const)("explains %s open failures without exposing details", async (type, error, reason) => {
+      const config = connection(type);
+      const harness = createHarness([config]);
+      harness.manager.getDriverForQuery.mockRejectedValue(error);
+      harness.driver.connect.mockRejectedValue(error);
+
+      const outcome = await harness.tools.listDatabases({
+        connectionId: config.id,
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({
+        error: `Connection "${config.name}" could not be opened. ${reason}`,
+      });
+    });
+
+    it("keeps an unrecognized connection error private", async () => {
       const harness = createHarness([connection("pg")]);
       harness.manager.getDriverForQuery.mockRejectedValue(
         new Error(
@@ -6290,7 +6429,7 @@ describe("McpToolService", () => {
       expect(outcomes.map(parse)).toEqual(
         Array.from({ length: 3 }, () => ({
           error:
-            'Connection "sqlite connection" could not be opened. Connect it in RapiDB to see the reason.',
+            'Connection "sqlite connection" could not be opened. Check that the configured SQLite database file exists and that RapiDB can read it.',
         })),
       );
       // One attempt for the three of them, and nothing left of it.
@@ -6405,7 +6544,7 @@ describe("McpToolService", () => {
 
       expect(parse(outcome)).toEqual({
         error:
-          'Connection "sqlite connection" could not be opened. Connect it in RapiDB to see the reason.',
+          'Connection "sqlite connection" could not be opened. Check that the configured SQLite database file exists and that RapiDB can read it.',
       });
       expect(outcome.text).not.toContain("/home/user");
       expect(harness.tools.sqliteSessionCount).toBe(0);

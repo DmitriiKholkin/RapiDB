@@ -1,8 +1,15 @@
 import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
 import { errors } from "@elastic/elasticsearch";
-import { MongoOperationTimeoutError, MongoServerError } from "mongodb";
+import {
+  MongoNetworkTimeoutError,
+  MongoOperationTimeoutError,
+  MongoParseError,
+  MongoServerError,
+  MongoServerSelectionError,
+} from "mongodb";
 import { DatabaseError } from "pg";
-import { ErrorReply } from "redis";
+import { ConnectionTimeoutError, ErrorReply } from "redis";
+import type { ConnectionType } from "../../shared/connectionTypes";
 import {
   findServerReportedQueryError,
   isQueryNotSent,
@@ -12,6 +19,7 @@ import {
   isRequestRefusal,
   requestRefusalMessage,
 } from "../dbDrivers/requestRefusal";
+import { DriverTimeoutError } from "../dbDrivers/timeout";
 import type { QueryWriteItemError } from "../dbDrivers/types";
 import { truncateText } from "./mcpResultShaping";
 
@@ -275,6 +283,224 @@ function errorCode(error: object): string | undefined {
     if (typeof value === "number") return String(value);
   }
   return undefined;
+}
+
+const NETWORK_GUIDANCE = "Check network access and whether a VPN is required.";
+const CONNECTION_TIMED_OUT = "The connection attempt timed out.";
+const AUTHENTICATION_REJECTED =
+  "The server rejected authentication. Check the connection credentials.";
+const DATABASE_MISSING =
+  "The configured database does not exist. Check its name in RapiDB.";
+const ACCESS_DENIED =
+  "The server denied access to the configured database. Check the account's permissions.";
+const SERVER_BUSY =
+  "The server is not accepting new connections. Check its availability and connection limits.";
+const VERIFY_TLS =
+  "TLS certificate verification failed. Check the CA certificates and server name in RapiDB.";
+const CHECK_NETWORK = `The driver could not establish a network connection. ${NETWORK_GUIDANCE}`;
+const ORACLE_SERVICE_UNKNOWN =
+  "The Oracle listener does not recognize the service name or SID. Check the Oracle connection settings.";
+const AWS_CREDENTIALS_REJECTED =
+  "AWS rejected the credentials. Check the AWS access keys, session token or profile.";
+const AWS_ACCESS_DENIED =
+  "AWS denied access. Check the IAM permissions for the connection.";
+const CHECK_SQLITE_FILE =
+  "Check that the configured SQLite database file exists and that RapiDB can read it.";
+const CHECK_ELASTICSEARCH_ENDPOINT =
+  "The endpoint did not respond as an Elasticsearch cluster. Check the URL in RapiDB.";
+
+const CONNECTION_ERRORS: Record<ConnectionType, Record<string, string>> = {
+  pg: {
+    "28000":
+      "The server rejected authorization. Check the credentials and PostgreSQL host-based authentication rules.",
+    "28P01": AUTHENTICATION_REJECTED,
+    "3D000": DATABASE_MISSING,
+    "42501": ACCESS_DENIED,
+    "53300": SERVER_BUSY,
+    "57P03": SERVER_BUSY,
+  },
+  mysql: {
+    ER_ACCESS_DENIED_ERROR: AUTHENTICATION_REJECTED,
+    ER_DBACCESS_DENIED_ERROR: ACCESS_DENIED,
+    ER_BAD_DB_ERROR: DATABASE_MISSING,
+    ER_CON_COUNT_ERROR: SERVER_BUSY,
+    ER_SECURE_TRANSPORT_REQUIRED:
+      "The server requires a secure connection. Check the TLS settings in RapiDB.",
+  },
+  mssql: {
+    ELOGIN:
+      "The server rejected the login. Check the credentials and access to the configured database.",
+    EINSTLOOKUP: `SQL Server instance lookup failed. Check the instance name. ${NETWORK_GUIDANCE}`,
+  },
+  oracle: {
+    "ORA-01017": AUTHENTICATION_REJECTED,
+    "ORA-28000": "The Oracle account is locked.",
+    "ORA-28001": "The Oracle account password has expired.",
+    "ORA-12170": `${CONNECTION_TIMED_OUT} ${NETWORK_GUIDANCE}`,
+    "ORA-12514": ORACLE_SERVICE_UNKNOWN,
+    "ORA-12505": ORACLE_SERVICE_UNKNOWN,
+    "NJS-503": CHECK_NETWORK,
+    "NJS-504":
+      "The Oracle connection through the proxy failed. Check the proxy settings and network access.",
+    "NJS-505":
+      "Oracle could not start a TLS connection. Check the TLS settings and wallet credentials.",
+    "NJS-506": "The Oracle TLS handshake failed. Check the TLS settings.",
+    "NJS-507": VERIFY_TLS,
+    "NJS-508": VERIFY_TLS,
+    "NJS-518": ORACLE_SERVICE_UNKNOWN,
+    "NJS-519": ORACLE_SERVICE_UNKNOWN,
+    "NJS-510": `${CONNECTION_TIMED_OUT} ${NETWORK_GUIDANCE}`,
+    "ORA-12541": `No Oracle listener answered. Check the host and port in RapiDB. ${NETWORK_GUIDANCE}`,
+    "NJS-511": `No Oracle listener answered. Check the host and port in RapiDB. ${NETWORK_GUIDANCE}`,
+  },
+  mongodb: {
+    "13": ACCESS_DENIED,
+    "18": "The server rejected authentication. Check the credentials and authentication database (authSource).",
+  },
+  redis: {
+    NOAUTH: AUTHENTICATION_REJECTED,
+    WRONGPASS: AUTHENTICATION_REJECTED,
+    NOPERM: "Redis denied access. Check the user's Redis ACL permissions.",
+    LOADING: "Redis is still loading its data. Retry when it is ready.",
+  },
+  elasticsearch: {
+    "HTTP 401":
+      "The endpoint rejected authentication (HTTP 401). Check the credentials or API key.",
+    "HTTP 403":
+      "The endpoint denied access (HTTP 403). Check the account or API key permissions.",
+    "HTTP 429":
+      "The endpoint is rate limiting connections (HTTP 429). Retry later.",
+    "HTTP 502":
+      "The Elasticsearch gateway could not reach the service (HTTP 502). Check the endpoint or proxy.",
+    "HTTP 503":
+      "Elasticsearch is unavailable (HTTP 503). Check the service and retry.",
+    "HTTP 504":
+      "The Elasticsearch gateway timed out (HTTP 504). Check the endpoint or proxy.",
+  },
+  dynamodb: {
+    CredentialsProviderError:
+      "AWS credentials could not be loaded. Check the credential source or AWS profile.",
+    ExpiredToken: AWS_CREDENTIALS_REJECTED,
+    ExpiredTokenException: AWS_CREDENTIALS_REJECTED,
+    InvalidClientTokenId: AWS_CREDENTIALS_REJECTED,
+    InvalidSignatureException: AWS_CREDENTIALS_REJECTED,
+    UnrecognizedClientException: AWS_CREDENTIALS_REJECTED,
+    SignatureDoesNotMatch: AWS_CREDENTIALS_REJECTED,
+    AccessDenied: AWS_ACCESS_DENIED,
+    AccessDeniedException: AWS_ACCESS_DENIED,
+  },
+  sqlite: {
+    SQLITE_CANTOPEN: CHECK_SQLITE_FILE,
+    SQLITE_NOTADB: "The configured file is not a valid SQLite database.",
+    SQLITE_CORRUPT: "SQLite reported that the database file is corrupt.",
+    SQLITE_BUSY:
+      "The SQLite database is busy. Retry when the other operation finishes.",
+    SQLITE_LOCKED:
+      "The SQLite database is locked. Retry when the other operation finishes.",
+  },
+};
+
+// Elasticsearch's HTTP transport and Oracle Net can discard the original
+// socket error. Only use its code if it matches the fixed cases below.
+const SOCKET_CODE = /^(?:connect|getaddrinfo) ([A-Z_]+)\b/m;
+
+/** Classify an open failure without returning the driver's diagnostic text. */
+export function describeConnectionFailure(
+  type: ConnectionType,
+  error: unknown,
+): string | undefined {
+  const guidance = type === "sqlite" ? "" : ` ${NETWORK_GUIDANCE}`;
+  let fallback: string | undefined;
+  for (
+    let current = error, depth = 0;
+    current instanceof Error && depth < 8;
+    current =
+      current.cause ??
+      (type === "mssql" ? Reflect.get(current, "originalError") : undefined),
+      depth += 1
+  ) {
+    if (
+      current instanceof DriverTimeoutError &&
+      current.timeoutKind === "connection"
+    ) {
+      const seconds = Math.max(1, Math.round(current.timeoutMs / 1000));
+      return `The connection attempt timed out after ${seconds} ${seconds === 1 ? "second" : "seconds"}.${guidance}`;
+    }
+    // pg-pool wraps its connection timeout without assigning an error code.
+    if (
+      (type === "pg" &&
+        current.message ===
+          "Connection terminated due to connection timeout") ||
+      current instanceof MongoNetworkTimeoutError ||
+      current instanceof ConnectionTimeoutError ||
+      current instanceof errors.TimeoutError ||
+      (type === "dynamodb" && current.name === "TimeoutError")
+    ) {
+      return `${CONNECTION_TIMED_OUT}${guidance}`;
+    }
+
+    const code = errorCode(current);
+    const networkCode =
+      (type === "oracle" && code === "NJS-503") ||
+      (code === undefined && current instanceof errors.ConnectionError)
+        ? (SOCKET_CODE.exec(current.message)?.[1] ?? code)
+        : code;
+    switch (networkCode) {
+      case "ETIMEDOUT":
+      case "ETIMEOUT":
+      case "UND_ERR_CONNECT_TIMEOUT":
+        return `The connection attempt timed out (${networkCode}).${guidance}`;
+      case "ECONNREFUSED":
+        return `The endpoint refused the connection (${networkCode}).${guidance}`;
+      case "ENOTFOUND":
+      case "EAI_AGAIN":
+        return `DNS could not resolve the hostname (${networkCode}).${guidance}`;
+      case "EHOSTUNREACH":
+      case "ENETUNREACH":
+        return `The endpoint is unreachable (${networkCode}).${guidance}`;
+      case "ECONNRESET":
+        return `The endpoint closed the connection during setup (${networkCode}).${guidance}`;
+      case "CERT_HAS_EXPIRED":
+        return "The TLS certificate has expired. Check the server certificate.";
+      case "DEPTH_ZERO_SELF_SIGNED_CERT":
+      case "SELF_SIGNED_CERT_IN_CHAIN":
+      case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
+      case "UNABLE_TO_GET_ISSUER_CERT_LOCALLY":
+      case "ERR_TLS_CERT_ALTNAME_INVALID":
+        return VERIFY_TLS;
+    }
+
+    const errorsByCode = CONNECTION_ERRORS[type];
+    const key = type === "dynamodb" ? current.name : (code ?? current.name);
+    if (Object.hasOwn(errorsByCode, key)) return errorsByCode[key];
+
+    if (type === "mongodb" && current instanceof MongoParseError) {
+      return "The MongoDB connection URI or options are invalid. Check the connection settings in RapiDB.";
+    }
+    if (
+      type === "elasticsearch" &&
+      (current instanceof errors.ProductNotSupportedError ||
+        current.message ===
+          "Elasticsearch ping failed: the endpoint did not respond as an Elasticsearch cluster.")
+    ) {
+      return CHECK_ELASTICSEARCH_ENDPOINT;
+    }
+    if (type === "sqlite" && current.name === "SQLiteRuntimeLoadError") {
+      return "The SQLite runtime could not be loaded. Open this connection in RapiDB to check the runtime installation.";
+    }
+
+    // A wrapper can report a broad symptom; prefer a specific cause underneath.
+    if (current instanceof MongoServerSelectionError) {
+      fallback ??= `MongoDB could not find a reachable server matching the connection settings. ${NETWORK_GUIDANCE}`;
+    } else if (
+      current instanceof errors.ConnectionError ||
+      current instanceof errors.NoLivingConnectionsError ||
+      (type === "mssql" && code === "ESOCKET")
+    ) {
+      fallback ??= CHECK_NETWORK;
+    }
+  }
+  return fallback ?? (type === "sqlite" ? CHECK_SQLITE_FILE : undefined);
 }
 
 function describesRequest(error: object): boolean {

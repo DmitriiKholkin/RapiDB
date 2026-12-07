@@ -103,6 +103,7 @@ import {
 } from "../utils/sqlStatementScan";
 import {
   boundErrorText,
+  describeConnectionFailure,
   describeDatabaseReportedError,
   describeHiddenDatabaseError,
   describeWriteItemError,
@@ -4454,8 +4455,7 @@ export class McpToolService {
     return session;
   }
 
-  // Connection failures name hosts, ports and file paths. They are logged
-  // for the user and never described to the client.
+  // The driver's full diagnostic stays in the local log.
   private connectFailure(
     connection: ConnectionConfig,
     error: unknown,
@@ -4467,8 +4467,9 @@ export class McpToolService {
           connection,
       )}`,
     );
+    const reason = describeConnectionFailure(connection.type, error);
     return new McpToolError(
-      `Connection "${connection.name}" could not be opened. Connect it in RapiDB to see the reason.`,
+      `Connection "${connection.name}" could not be opened. ${reason ?? "Connect it in RapiDB to see the reason."}`,
     );
   }
 

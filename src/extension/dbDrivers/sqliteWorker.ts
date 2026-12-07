@@ -71,8 +71,7 @@ process.on("message", (request: SQLiteWorkerRequest) => {
           );
         }
       } catch (error) {
-        const engineError =
-          request.method === "connect" ? undefined : sqliteCause(error);
+        const engineError = sqliteCause(error);
         const executionState =
           error && typeof error === "object"
             ? (error as { executionState?: unknown }).executionState
