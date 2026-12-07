@@ -335,6 +335,14 @@ describe("connection edits through real commands, form, manager and VSCode store
     expect(JSON.stringify(f.connections())).not.toContain("db-secret");
   });
 
+  it("removes the icon color from settings when the edit goes back to the theme color", async () => {
+    const f = fixture([{ ...original, color: "#336791" }]);
+    const edit = await f.openEdit();
+    await save(edit.panel, { color: undefined });
+    await edit.result;
+    expect(f.connections()[0]?.color).toBeUndefined();
+  });
+
   it("does not treat automatic inline-secret migration as a conflicting edit", async () => {
     const legacy = {
       ...original,

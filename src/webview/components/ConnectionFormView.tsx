@@ -550,7 +550,8 @@ export function ConnectionFormView({
   const [connectionId] = useState(() => existing?.id ?? crypto.randomUUID());
 
   const [name, setName] = useState(existing?.name ?? "");
-  const [color, setColor] = useState(existing?.color ?? getDefaultColor());
+  // Empty means the tree icon follows the theme's icon color.
+  const [color, setColor] = useState(existing?.color ?? "");
   const [type, setType] = useState<ConnectionType>(existing?.type ?? "pg");
   const [host, setHost] = useState(
     (existingMongo ? getMongoFormHost(existingMongo) : existing?.host) ??
@@ -1511,21 +1512,15 @@ export function ConnectionFormView({
                     overflow: "hidden",
                   }}
                 >
-                  <span
-                    aria-hidden="true"
-                    style={{
-                      width: 16,
-                      height: 16,
-                      borderRadius: 4,
-                      backgroundColor: color,
-                      border: `1px solid ${color}`,
-                      flexShrink: 0,
-                    }}
+                  <Icon
+                    name="server"
+                    size={16}
+                    color={color || "var(--vscode-icon-foreground)"}
                   />
                   <input
                     type="color"
                     aria-label="Connection color"
-                    value={color}
+                    value={color || getDefaultColor()}
                     onChange={(e) => setColor(e.target.value)}
                     style={{
                       opacity: 0,
@@ -1539,6 +1534,23 @@ export function ConnectionFormView({
                     }}
                   />
                 </label>
+                {color ? (
+                  <button
+                    type="button"
+                    aria-label="Use theme color"
+                    title="Use theme color"
+                    onClick={() => setColor("")}
+                    style={{
+                      ...buildButtonStyle("ghost", { disabled: saving }),
+                      width: 28,
+                      height: 28,
+                      padding: 0,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Icon name="discard" size={14} />
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>
