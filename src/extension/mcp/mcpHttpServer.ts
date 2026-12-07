@@ -57,14 +57,35 @@ export interface McpHttpServerOptions {
 }
 
 /**
- * The port asked for is in use. A server is never started on another one
- * instead: clients set up for that port would keep sending their token to
- * whatever owns it.
+ * Why the port asked for could not be listened on: it is in use, or the
+ * system does not allow it (as macOS and Linux refuse ports below 1024
+ * without administrator rights).
  */
-export class McpPortInUseError extends Error {
-  constructor(readonly port: number) {
-    super(`Port ${port} is already in use.`);
-    this.name = "McpPortInUseError";
+export type McpPortProblem = {
+  state: "portInUse" | "portDenied";
+  port: number;
+};
+
+export const MCP_PORT_PROBLEM_REASONS: Record<McpPortProblem["state"], string> =
+  {
+    portInUse: "is already in use",
+    portDenied: "is not allowed by the system",
+  };
+
+const PORT_PROBLEM_CODES = new Map<unknown, McpPortProblem["state"]>([
+  ["EADDRINUSE", "portInUse"],
+  ["EACCES", "portDenied"],
+]);
+
+/**
+ * The port asked for cannot be used. A server is never started on another
+ * one instead: clients set up for that port would keep sending their token
+ * to whatever owns it.
+ */
+export class McpPortError extends Error {
+  constructor(readonly problem: McpPortProblem) {
+    super(`Port ${problem.port} ${MCP_PORT_PROBLEM_REASONS[problem.state]}.`);
+    this.name = "McpPortError";
   }
 }
 
@@ -404,11 +425,11 @@ export class McpHttpServer {
     try {
       await listen(server, options.port);
     } catch (error) {
-      if (
-        options.port !== 0 &&
-        (error as NodeJS.ErrnoException).code === "EADDRINUSE"
-      ) {
-        throw new McpPortInUseError(options.port);
+      const state = PORT_PROBLEM_CODES.get(
+        (error as NodeJS.ErrnoException).code,
+      );
+      if (options.port !== 0 && state) {
+        throw new McpPortError({ state, port: options.port });
       }
       throw error;
     }

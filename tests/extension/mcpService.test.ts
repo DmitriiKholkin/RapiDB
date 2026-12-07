@@ -1,5 +1,13 @@
-import { createServer, type Server } from "node:net";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer, Server } from "node:net";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { McpService } from "../../src/extension/mcp/mcpService";
 import {
   installLoggerSink,
@@ -197,7 +205,9 @@ describe("McpService", () => {
   let logs: LogRecord[];
   let restoreLogger: () => void;
 
-  async function createService(): Promise<McpService> {
+  async function createService({
+    awaitStart = true,
+  } = {}): Promise<McpService> {
     const { McpService: Service } = await import(
       "../../src/extension/mcp/mcpService"
     );
@@ -206,7 +216,7 @@ describe("McpService", () => {
       { getConnections: () => [] } as never,
     );
     services.push(service);
-    await service.refresh();
+    if (awaitStart) await service.refresh();
     return service;
   }
 
@@ -361,6 +371,129 @@ describe("McpService", () => {
     ).toEqual([]);
   });
 
+  it("tells status listeners about every state it moves to", async () => {
+    const blocker = createServer();
+    blockers.push(blocker);
+    await new Promise<void>((resolve) =>
+      blocker.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const taken = (blocker.address() as { port: number }).port;
+    host.state.trusted = false;
+    const service = await createService();
+    const seen: string[] = [];
+    service.onDidChangeStatus(() => {
+      const { state } = service.getStatus();
+      if (seen.at(-1) !== state) seen.push(state);
+    });
+    const settle = (state: string) =>
+      vi.waitFor(() => expect(seen.at(-1)).toBe(state));
+
+    // Only the editor's own events; nothing here calls refresh().
+    host.state.settings.enabled = true;
+    fireConfigurationChange("rapidb.mcp.enabled");
+    await settle("untrusted");
+    host.state.trusted = true;
+    for (const listener of host.state.trustListeners) listener();
+    await settle("running");
+    host.state.settings.port = taken;
+    fireConfigurationChange("rapidb.mcp.port");
+    await settle("portInUse");
+    host.state.settings.enabled = false;
+    fireConfigurationChange("rapidb.mcp.enabled");
+    await settle("disabled");
+
+    expect(seen).toEqual([
+      "untrusted",
+      "starting",
+      "running",
+      // The old server is closed before the new port is tried.
+      "starting",
+      "portInUse",
+      "disabled",
+    ]);
+  });
+
+  it.each([
+    [
+      "turned off",
+      "disabled",
+      () => {
+        host.state.settings.enabled = false;
+      },
+    ],
+    [
+      "moved to another port",
+      "starting",
+      () => {
+        host.state.settings.port = 0;
+      },
+    ],
+  ])("stops saying it runs as soon as it is %s, not once the old server closed", async (_label, next, change) => {
+    host.state.settings = { enabled: true, port: 0 };
+    const service = await createService();
+    // A fixed port, so that setting 0 again is a move.
+    host.state.settings.port = Number(new URL(runningUrl(service)).port);
+    fireConfigurationChange("rapidb.mcp.port");
+    await service.refresh();
+    logs.length = 0;
+    const seen: Array<{ state: string; closed: boolean }> = [];
+    service.onDidChangeStatus(() =>
+      seen.push({
+        state: service.getStatus().state,
+        closed: logs.some((r) => r.message === "RapiDB MCP server stopped"),
+      }),
+    );
+
+    change();
+    fireConfigurationChange("rapidb.mcp");
+    await service.refresh();
+
+    expect(seen).toContainEqual({ state: next, closed: false });
+  });
+
+  it("says it is starting, not that it failed, until the first start ends", async () => {
+    let open!: () => void;
+    host.state.secretReadGates.push(
+      new Promise<void>((resolve) => {
+        open = resolve;
+      }),
+    );
+    host.state.settings.enabled = true;
+    const service = await createService({ awaitStart: false });
+
+    expect(service.getStatus()).toEqual({ state: "starting" });
+
+    open();
+    await service.refresh();
+    expect(service.getStatus().state).toBe("running");
+  });
+
+  it("does not report an old port problem again while it retries", async () => {
+    const blocker = createServer();
+    blockers.push(blocker);
+    await new Promise<void>((resolve) =>
+      blocker.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const taken = (blocker.address() as { port: number }).port;
+    host.state.settings = { enabled: true, port: taken };
+    const service = await createService();
+    expect(service.getStatus().state).toBe("portInUse");
+    host.state.settings.enabled = false;
+    fireConfigurationChange("rapidb.mcp.enabled");
+    await service.refresh();
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    blockers.splice(blockers.indexOf(blocker), 1);
+    const seen: string[] = [];
+    service.onDidChangeStatus(() => seen.push(service.getStatus().state));
+
+    host.state.settings.enabled = true;
+    fireConfigurationChange("rapidb.mcp.enabled");
+    await service.refresh();
+
+    expect(seen).not.toContain("portInUse");
+    expect(seen.at(-1)).toBe("running");
+  });
+
   it("ignores unrelated setting changes", async () => {
     host.state.settings.enabled = true;
     const service = await createService();
@@ -470,6 +603,75 @@ describe("McpService", () => {
     fireConfigurationChange("rapidb.mcp.port");
     await service.refresh();
     expect(runningUrl(service)).toBe(`http://127.0.0.1:${taken}/mcp`);
+  });
+
+  it("says the configured port is not allowed when the system refuses it", async () => {
+    // As macOS answers for a port below 1024 without administrator rights.
+    const listen = vi.spyOn(Server.prototype, "listen");
+    onTestFinished(() => listen.mockRestore());
+    listen.mockImplementationOnce(function (this: Server) {
+      process.nextTick(() =>
+        this.emit(
+          "error",
+          Object.assign(
+            new Error("listen EACCES: permission denied 127.0.0.1:23"),
+            { code: "EACCES" },
+          ),
+        ),
+      );
+      return this;
+    });
+    host.state.settings = { enabled: true, port: 23 };
+
+    const service = await createService();
+
+    expect(service.getStatus()).toEqual({ state: "portDenied", port: 23 });
+    expect(host.state.errors).toEqual([
+      expect.stringContaining(
+        "port 23, set in rapidb.mcp.port, is not allowed by the system",
+      ),
+    ]);
+    expect(host.state.errors[0]).toContain("below 1024");
+    expect(
+      logs.some(
+        (record) =>
+          record.level === "warn" &&
+          record.message.includes("port 23 (rapidb.mcp.port) is not allowed"),
+      ),
+    ).toBe(true);
+    await service.copyClientConfig();
+    expect(host.state.clipboard).toEqual([]);
+    expect(host.state.warnings).toEqual([host.state.errors[0]]);
+  });
+
+  it("says it again when the same port fails for another reason", async () => {
+    const blocker = createServer();
+    blockers.push(blocker);
+    await new Promise<void>((resolve) =>
+      blocker.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const taken = (blocker.address() as { port: number }).port;
+    host.state.settings = { enabled: true, port: taken };
+    const service = await createService();
+    const listen = vi.spyOn(Server.prototype, "listen");
+    onTestFinished(() => listen.mockRestore());
+    listen.mockImplementationOnce(function (this: Server) {
+      process.nextTick(() =>
+        this.emit(
+          "error",
+          Object.assign(new Error("listen EACCES"), { code: "EACCES" }),
+        ),
+      );
+      return this;
+    });
+
+    await service.refresh();
+
+    expect(service.getStatus()).toEqual({ state: "portDenied", port: taken });
+    expect(host.state.errors).toEqual([
+      expect.stringContaining("is already in use"),
+      expect.stringContaining("is not allowed by the system"),
+    ]);
   });
 
   it("says nothing about ports when the configured one is free or random", async () => {

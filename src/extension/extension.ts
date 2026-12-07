@@ -24,6 +24,7 @@ import {
   removeObsoleteReviewStoreSetting,
 } from "./feedbackPrompt";
 import { McpService } from "./mcp/mcpService";
+import { createMcpStatusBarItem } from "./mcp/mcpStatusBar";
 import { setMcpWriteConfirmation } from "./mcp/mcpWriteConfirmation";
 import { createMcpWriteDialog } from "./mcp/mcpWriteDialog";
 import { ErdPanel } from "./panels/erdPanel";
@@ -265,6 +266,7 @@ function activateOnce(context: vscode.ExtensionContext): void {
       dispose: () => setMcpWriteConfirmation(undefined),
     });
     setMcpWriteConfirmation(mcpWriteDialog.confirm, mcpWriteDialog.notRun);
+    disposables.push(createMcpStatusBarItem(mcpService, connectionManager));
   } catch (error) {
     logger.error("RapiDB MCP server could not be set up", error);
   }

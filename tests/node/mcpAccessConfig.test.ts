@@ -384,6 +384,7 @@ describe("mcpAccess connection field", () => {
     ) as {
       contributes: {
         commands: Array<{ command: string; title: string }>;
+        menus: { commandPalette: Array<{ command: string; when?: string }> };
         mcpServerDefinitionProviders: Array<{ id: string; label: string }>;
         languages: Array<{ id: string }>;
         configurationDefaults: Record<string, Record<string, unknown>>;
@@ -438,6 +439,18 @@ describe("mcpAccess connection field", () => {
         category: "RapiDB",
       }),
     );
+    expect(manifest.contributes.commands).toContainEqual(
+      expect.objectContaining({
+        command: RAPIDB_COMMANDS.showMcpActions,
+        title: "MCP Server Actions",
+        category: "RapiDB",
+      }),
+    );
+    // Offered in the palette only while there is a server to act on.
+    expect(manifest.contributes.menus.commandPalette).toContainEqual({
+      command: RAPIDB_COMMANDS.showMcpActions,
+      when: "config.rapidb.mcp.enabled",
+    });
     const { MCP_DEFINITION_PROVIDER_ID } = await import(
       "../../src/extension/mcp/mcpService"
     );

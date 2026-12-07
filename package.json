@@ -202,6 +202,12 @@
         "title": "Reset MCP Token",
         "category": "RapiDB",
         "icon": "$(key)"
+      },
+      {
+        "command": "rapidb.showMcpActions",
+        "title": "MCP Server Actions",
+        "category": "RapiDB",
+        "icon": "$(radio-tower)"
       }
     ],
     "mcpServerDefinitionProviders": [
@@ -279,6 +285,10 @@
         {
           "command": "rapidb.clearHistory",
           "when": "false"
+        },
+        {
+          "command": "rapidb.showMcpActions",
+          "when": "config.rapidb.mcp.enabled"
         }
       ],
       "view/title": [
@@ -836,7 +846,7 @@
           "default": 0,
           "minimum": 0,
           "maximum": 65535,
-          "description": "TCP port on 127.0.0.1 for the RapiDB MCP server. 0 picks a free port on each start. If a fixed port is already in use, for example by another window, the server does not start in this window and shows an error. It does not fall back to another port.",
+          "description": "TCP port on 127.0.0.1 for the RapiDB MCP server. 0 picks a free port on each start. If a fixed port is already in use, for example by another window, the server does not start in this window and shows an error. The same happens for a port the system does not allow: macOS and Linux refuse ports below 1024 without administrator rights, and Windows reserves some port ranges. It does not fall back to another port.",
           "scope": "application"
         },
         "rapidb.skipTableMutationPreview": {

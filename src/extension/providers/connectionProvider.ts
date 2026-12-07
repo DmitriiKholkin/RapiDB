@@ -1820,15 +1820,11 @@ export class ConnectionProvider
 
     this._connectionNodes.set(config.id, node);
 
-    const mcpAccess = this.mcpAccessLabel(config);
-    const description = mcpAccess
-      ? `${config.type} · ${mcpAccess === "read-write" ? "MCP rw" : "MCP"}`
-      : config.type;
-    node.description = connected ? `${description} ●` : description;
+    node.description = connected ? `${config.type} ●` : config.type;
     if (connected) {
       // Screen readers would otherwise read the dot out by its glyph name.
       node.accessibilityInformation = {
-        label: `${config.name}, ${description}, connected`,
+        label: `${config.name}, ${config.type}, connected`,
       };
     }
 

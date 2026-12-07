@@ -1,13 +1,13 @@
 import { Agent, type IncomingHttpHeaders, request } from "node:http";
-import { createConnection, createServer, type Server } from "node:net";
+import { createConnection, createServer, Server } from "node:net";
 import { networkInterfaces } from "node:os";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   isAllowedMcpOrigin,
   isAuthorizedMcpRequest,
   isLoopbackHostHeader,
   McpHttpServer,
-  McpPortInUseError,
+  McpPortError,
   type McpRequestAuthority,
 } from "../../src/extension/mcp/mcpHttpServer";
 import { MCP_LIMITS } from "../../src/extension/mcp/mcpLimits";
@@ -517,8 +517,33 @@ describe("McpHttpServer", () => {
 
     const started = start({ port: taken });
 
-    await expect(started).rejects.toBeInstanceOf(McpPortInUseError);
-    await expect(started).rejects.toMatchObject({ port: taken });
+    await expect(started).rejects.toBeInstanceOf(McpPortError);
+    await expect(started).rejects.toMatchObject({
+      problem: { state: "portInUse", port: taken },
+    });
+  });
+
+  it("says so when the system does not allow the configured port", async () => {
+    const listen = vi.spyOn(Server.prototype, "listen");
+    onTestFinished(() => listen.mockRestore());
+    listen.mockImplementationOnce(function (this: Server) {
+      process.nextTick(() =>
+        this.emit(
+          "error",
+          Object.assign(new Error("listen EACCES: permission denied"), {
+            code: "EACCES",
+          }),
+        ),
+      );
+      return this;
+    });
+
+    const started = start({ port: 23 });
+
+    await expect(started).rejects.toBeInstanceOf(McpPortError);
+    await expect(started).rejects.toMatchObject({
+      problem: { state: "portDenied", port: 23 },
+    });
   });
 
   it("listens on the configured port when it is free", async () => {

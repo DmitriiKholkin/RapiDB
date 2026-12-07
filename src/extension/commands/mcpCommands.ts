@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
 import type { McpService } from "../mcp/mcpService";
+import { showMcpActions } from "../mcp/mcpStatusBar";
 
 export interface McpCommandContext {
   readonly mcpService: McpService | undefined;
@@ -31,5 +32,9 @@ export function registerMcpCommands(
   registerCommand(
     CMD.resetMcpToken,
     withService((mcpService) => mcpService.resetToken()),
+  );
+  registerCommand(
+    CMD.showMcpActions,
+    withService((mcpService) => showMcpActions(mcpService)),
   );
 }

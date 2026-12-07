@@ -35,6 +35,7 @@ const expectedCommands = [
   "rapidb.disconnectAll",
   "rapidb.copyMcpConfig",
   "rapidb.resetMcpToken",
+  "rapidb.showMcpActions",
 ];
 
 describe("extension activation", () => {
@@ -255,6 +256,20 @@ describe("extension activation", () => {
         showCollapseAll: true,
       }),
     );
+  });
+
+  it("adds the MCP status bar item, and removes it on deactivation", async () => {
+    const extension = await import("../../src/extension/extension");
+
+    extension.activate({ subscriptions: [] } as never);
+
+    expect(vscodeState.statusBarItems.map((item) => item.id)).toEqual([
+      "rapidb.mcpStatus",
+    ]);
+    // The server is off by default, so the item is not shown.
+    expect(vscodeState.statusBarItems[0].visible).toBe(false);
+    await extension.deactivate();
+    expect(vscodeState.statusBarItems[0].disposed).toBe(true);
   });
 
   it("registers the MCP write confirmation, and withdraws it on deactivation", async () => {

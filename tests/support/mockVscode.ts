@@ -71,7 +71,10 @@ export interface MockVscodeState {
   setTextDocumentLanguage: ReturnType<typeof vi.fn>;
   showTextDocument: ReturnType<typeof vi.fn>;
   createQuickPick: ReturnType<typeof vi.fn>;
+  showQuickPick: ReturnType<typeof vi.fn>;
+  executeCommand: ReturnType<typeof vi.fn>;
   closeTabs: ReturnType<typeof vi.fn>;
+  statusBarItems: MockStatusBarItem[];
   panels: MockWebviewPanel[];
   treeViews: MockTreeView[];
   quickPicks: MockQuickPick[];
@@ -83,6 +86,22 @@ export interface MockVscodeState {
   extraVisibleTextDocuments: MockUri[];
   /** Tells listeners of tabGroups.onDidChangeTabs that the tabs changed. */
   fireTabsChanged(): void;
+}
+
+export interface MockStatusBarItem {
+  id: string;
+  alignment: number;
+  name?: string;
+  text: string;
+  tooltip?: string;
+  command?: string;
+  backgroundColor?: { id: string };
+  accessibilityInformation?: { label: string };
+  visible: boolean;
+  disposed: boolean;
+  show(): void;
+  hide(): void;
+  dispose(): void;
 }
 
 export interface MockQuickPickItem {
@@ -269,6 +288,7 @@ export function createMockVscodeModule(): {
   const treeViews: MockTreeView[] = [];
   const contentProviders = new Map<string, MockTextDocumentContentProvider>();
   const quickPicks: MockQuickPick[] = [];
+  const statusBarItems: MockStatusBarItem[] = [];
   const tabs: MockVscodeState["tabs"] = [];
   const extraVisibleTextDocuments: MockUri[] = [];
   const tabsChanged = new MockEventEmitter<void>();
@@ -386,6 +406,8 @@ export function createMockVscodeModule(): {
       quickPicks.push(pick);
       return pick;
     }),
+    showQuickPick: vi.fn(),
+    executeCommand: vi.fn(),
     closeTabs: vi.fn(async (closing: { input: unknown }[]) => {
       for (const tab of closing) {
         const index = tabs.indexOf(tab);
@@ -394,6 +416,7 @@ export function createMockVscodeModule(): {
       tabsChanged.fire();
       return true;
     }),
+    statusBarItems,
     panels,
     treeViews,
     quickPicks,
@@ -409,7 +432,29 @@ export function createMockVscodeModule(): {
       ExtensionMode: { Production: 1, Development: 2, Test: 3 },
       ViewColumn: { Active: -1, One: 1, Beside: -2 },
       ConfigurationTarget: { Global: 1 },
+      StatusBarAlignment: { Left: 1, Right: 2 },
       window: {
+        createStatusBarItem: (id: string, alignment: number) => {
+          const item: MockStatusBarItem = {
+            id,
+            alignment,
+            text: "",
+            visible: false,
+            disposed: false,
+            show: () => {
+              item.visible = true;
+            },
+            hide: () => {
+              item.visible = false;
+            },
+            dispose: () => {
+              item.visible = false;
+              item.disposed = true;
+            },
+          };
+          statusBarItems.push(item);
+          return item;
+        },
         createTreeView: state.createTreeView,
         createWebviewPanel: state.createWebviewPanel,
         registerWebviewPanelSerializer: state.registerWebviewPanelSerializer,
@@ -420,6 +465,7 @@ export function createMockVscodeModule(): {
         withProgress: state.withProgress,
         showTextDocument: state.showTextDocument,
         createQuickPick: state.createQuickPick,
+        showQuickPick: state.showQuickPick,
         tabGroups: {
           get all() {
             return [{ tabs: [...tabs] }];
@@ -445,6 +491,7 @@ export function createMockVscodeModule(): {
       },
       commands: {
         registerCommand: state.registerCommand,
+        executeCommand: state.executeCommand,
       },
       env: {
         clipboard: {

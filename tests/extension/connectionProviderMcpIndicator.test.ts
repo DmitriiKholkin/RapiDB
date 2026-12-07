@@ -111,10 +111,10 @@ describe("explorer MCP indicator", () => {
   it.each([
     ["PostgreSQL", postgres, "pg"],
     ["SQLite", sqlite, "sqlite"],
-  ])("marks a %s connection that is exposed to MCP", async (_label, config, type) => {
+  ])("marks a %s connection that is exposed to MCP in its tooltip only", async (_label, config, type) => {
     const node = await connectionNode({ ...config, mcpAccess: "readOnly" });
 
-    expect(node.description).toBe(`${type} · MCP`);
+    expect(node.description).toBe(type);
     expect(node.tooltip).toContain("MCP: `read-only`");
     expect(node.tooltip.endsWith("MCP: `read-only`")).toBe(true);
   });
@@ -122,10 +122,10 @@ describe("explorer MCP indicator", () => {
   it.each([
     ["PostgreSQL", postgres, "pg"],
     ["SQLite", sqlite, "sqlite"],
-  ])("marks a %s connection that accepts MCP writes", async (_label, config, type) => {
+  ])("marks a %s connection that accepts MCP writes in its tooltip only", async (_label, config, type) => {
     const node = await connectionNode({ ...config, mcpAccess: "readWrite" });
 
-    expect(node.description).toBe(`${type} · MCP rw`);
+    expect(node.description).toBe(type);
     expect(node.tooltip.endsWith("MCP: `read-write`")).toBe(true);
   });
 
@@ -136,7 +136,6 @@ describe("explorer MCP indicator", () => {
       mcpAccess: "readWrite",
     });
 
-    expect(node.description).toBe("pg · MCP");
     expect(node.tooltip.endsWith("MCP: `read-only`")).toBe(true);
     expect(node.tooltip).not.toContain("read-write");
   });

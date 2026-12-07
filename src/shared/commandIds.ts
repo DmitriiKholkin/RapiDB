@@ -24,4 +24,5 @@ export const RAPIDB_COMMANDS = {
   showAllConnections: "rapidb.showAllConnections",
   copyMcpConfig: "rapidb.copyMcpConfig",
   resetMcpToken: "rapidb.resetMcpToken",
+  showMcpActions: "rapidb.showMcpActions",
 } as const;
