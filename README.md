@@ -66,7 +66,7 @@ PostgreSQL, SQL Server, MySQL, MariaDB, SQLite, Oracle, Redis, MongoDB, Elastics
 
 Store credentials with **VS Code Secret Storage**, configure encryption, or connect through an **SSH bastion** - all from the same form.
 
-When a connection's target changes, including through `settings.json`, open **Edit Connection** and re-enter its credentials before **Test Connection** or **Save**, or explicitly remove them where the form offers that choice. Saved credentials are not sent to a changed target. Credentials saved by older versions are bound to their target the first time they are used; see the [usage notes](docs/usage-notes.md#editing-shared-connection-settings).
+Saved credentials are bound to the target they were saved for: when the host, database or user changes, re-enter them in **Edit Connection**. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#editing-shared-connection-settings) for details.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/connection-security.png" alt="Secret Storage, password management, encryption, and SSH tunnel settings" width="620" />
@@ -107,7 +107,7 @@ The query editor runs on **Monaco** - the same engine as VS Code itself. You get
 - 📊 View query results and execution time directly below your SQL
 - 📤 Export the displayed results to CSV or JSON
 
-The editor reports where a script failed when it can identify the statement, and keeps earlier results when available. In a short results pane, scroll the notices separately from the result-set tabs. A confirmed read-only Stop is shown as **Cancelled**, as is a SQLite query stopped before it was sent. A database error that arrives after Stop stays visible, including during Elasticsearch, DynamoDB and MongoDB scripts. Stopping SQLite's execution process loses an in-memory database. See [Query execution](docs/usage-notes.md#query-execution) for how the editor reports these outcomes and earlier changes.
+When a script fails, the editor shows which statement failed and keeps the results of the statements before it. See [Query execution](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#query-execution) for details.
 
 <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/sql-editor.png" alt="SQL editor running a warehouse inventory query with joins and displaying low-stock results" width="100%" />
 
@@ -115,7 +115,7 @@ The editor reports where a script failed when it can identify the statement, and
 
 ## 🗂️ Query History & Bookmarks
 
-Keep useful queries close at hand. **Query History** lets you reopen previous queries with their connection; the editor's **Bookmark** button saves queries you want to reuse. Deleting a bookmark in the sidebar makes the button available again in a matching open tab.
+Keep useful queries close at hand. **Query History** lets you reopen previous queries with their connection; the editor's **Bookmark** button saves queries you want to reuse.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/query-history-and-bookmarks.png" alt="Query History and Bookmarks in the RapiDB sidebar, with saved queries linked to Core Platform" width="400" />
@@ -129,7 +129,7 @@ Keep useful queries close at hand. **Query History** lets you reopen previous qu
 
 Open a table to work with your data in a **virtualized grid**. Sort and resize columns, filter individual fields, and distinguish keys, numbers, dates, and NULL values at a glance.
 
-In MongoDB and DynamoDB, the **Is NULL** filter also matches missing fields or attributes. See the [Table Viewer notes](docs/usage-notes.md#table-viewer-filters) for engine-specific editing and filtering behavior.
+See the [Table Viewer notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#table-viewer-filters) for engine-specific editing and filtering behavior.
 
 | Feature | Detail |
 |---|---|
@@ -153,12 +153,10 @@ RapiDB's local **MCP server** lets AI agents browse schemas, read table data, an
 
 1. Turn on `rapidb.mcp.enabled`.
 2. In **Edit Connection**, set **MCP access** to **Read-only** or **Read and write**. Only connections from your user settings can opt in.
-3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code. With a fixed port, one VS Code window serves it for all windows.
+3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code.
 4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
 
 With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
-
-For DynamoDB item writes, `execute_write` reports an `affectedRows` total only when every request's effect is known. Batch and transaction writes report processed requests separately.
 
 See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for database support, limits, and security guidance.
 
@@ -178,7 +176,7 @@ See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/doc
 | `rapidb.export.csvUtf8Bom` | `false` | Add a UTF-8 BOM to CSV exports for Excel |
 | `rapidb.skipTableMutationPreview` | `false` | Skip table mutation command previews; deleting multiple Redis keys still requires confirmation |
 | `rapidb.mcp.enabled` | `false` | Start the local MCP server in trusted workspaces; only opted-in connections are exposed |
-| `rapidb.mcp.port` | `0` | Listen on `127.0.0.1`. `0` picks a free port at startup. A fixed port is never swapped for another: if another VS Code window serves it, this window uses that server; if anything else holds it, RapiDB shows an error and starts once the port is free |
+| `rapidb.mcp.port` | `0` | Port on `127.0.0.1`; `0` picks a free port at startup, a fixed port is never replaced by another |
 
 For database-specific behavior and safety details, see the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md).
 
