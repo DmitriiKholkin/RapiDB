@@ -48,6 +48,11 @@ import {
 } from "../driverRuntimeConfig";
 import { resolveConnectionTlsSettings } from "../services/connectionTls";
 import {
+  ConnectionLossError,
+  connectionLossDetail,
+  lostTopology,
+} from "../utils/connectionLoss";
+import {
   JsonNumericPrecisionError,
   parseJsonForWrite,
 } from "../utils/jsonWriteSafety";
@@ -58,6 +63,7 @@ import {
   isHexLike,
   parseHexToBuffer,
 } from "./BaseDBDriver";
+import { ConnectionLossSignal } from "./connectionLossSignal";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
   assertFilterBetweenOrder,
@@ -118,12 +124,14 @@ import {
 import type {
   ColumnMeta,
   ColumnTypeMeta,
+  ConnectionLossListener,
   DatabaseInfoList,
   DriverDeleteRowsRequest,
   DriverEntityManifest,
   DriverInsertRowRequest,
   DriverMutationResult,
   DriverOperationContext,
+  DriverSubscription,
   DriverTableExportChunk,
   DriverTableExportFormat,
   DriverTablePageRequest,
@@ -3437,6 +3445,7 @@ export class MongoDBDriver implements IDBDriver {
   >();
   private client: MongoClient | null = null;
   private connected = false;
+  private readonly connectionLoss = new ConnectionLossSignal();
   private timeoutRecoveryInFlight: Promise<void> | null = null;
   private connectionEpoch = 0;
   private connectionAbortController?: AbortController;
@@ -3551,6 +3560,7 @@ export class MongoDBDriver implements IDBDriver {
         directConnection: this.config.directConnection,
       });
       this.client = client;
+      this.watchTopology(client);
       this.assertConnectionEpoch(epoch);
       await client.connect();
       this.assertConnectionEpoch(epoch);
@@ -3593,6 +3603,21 @@ export class MongoDBDriver implements IDBDriver {
         this.connectionAbortController = undefined;
       }
     }
+  }
+
+  private watchTopology(client: MongoClient): void {
+    client.on("topologyDescriptionChanged", (event) => {
+      if (this.client !== client || !this.connected) return;
+      const topology = lostTopology(event.newDescription.servers);
+      if (topology === undefined) return;
+      this.connectionLoss.report(
+        new ConnectionLossError(
+          topology.loss.summary,
+          connectionLossDetail(topology.error),
+          { cause: topology.error, confirmed: topology.loss.confirmed },
+        ),
+      );
+    });
   }
 
   private assertConnectionEpoch(epoch: number): void {
@@ -3645,6 +3670,10 @@ export class MongoDBDriver implements IDBDriver {
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  onDidLoseConnection(listener: ConnectionLossListener): DriverSubscription {
+    return this.connectionLoss.subscribe(listener);
   }
 
   getEntityManifest(): DriverEntityManifest {

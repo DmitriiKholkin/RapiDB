@@ -21,6 +21,10 @@ import {
 } from "../dbDrivers/requestRefusal";
 import { DriverTimeoutError } from "../dbDrivers/timeout";
 import type { QueryWriteItemError } from "../dbDrivers/types";
+import {
+  type NetworkFailureKind,
+  networkFailureKind,
+} from "../utils/connectionLoss";
 import { truncateText } from "./mcpResultShaping";
 
 export const MCP_ERROR_TEXT_CHARS = 2000;
@@ -293,6 +297,14 @@ const CONNECTION_ERRORS: Record<ConnectionType, Record<string, string>> = {
 
 const SOCKET_CODE = /^(?:connect|getaddrinfo) ([A-Z_]+)\b/m;
 
+const CONNECT_FAILURE_TEXTS: Record<NetworkFailureKind, string> = {
+  timedOut: "The connection attempt timed out",
+  refused: "The endpoint refused the connection",
+  dns: "DNS could not resolve the hostname",
+  unreachable: "The endpoint is unreachable",
+  closed: "The endpoint closed the connection during setup",
+};
+
 export function describeConnectionFailure(
   type: ConnectionType,
   error: unknown,
@@ -332,21 +344,12 @@ export function describeConnectionFailure(
       (code === undefined && current instanceof errors.ConnectionError)
         ? (SOCKET_CODE.exec(current.message)?.[1] ?? code)
         : code;
+    const networkFailure =
+      networkCode === "ETIMEOUT" ? "timedOut" : networkFailureKind(networkCode);
+    if (networkFailure) {
+      return `${CONNECT_FAILURE_TEXTS[networkFailure]} (${networkCode}).${guidance}`;
+    }
     switch (networkCode) {
-      case "ETIMEDOUT":
-      case "ETIMEOUT":
-      case "UND_ERR_CONNECT_TIMEOUT":
-        return `The connection attempt timed out (${networkCode}).${guidance}`;
-      case "ECONNREFUSED":
-        return `The endpoint refused the connection (${networkCode}).${guidance}`;
-      case "ENOTFOUND":
-      case "EAI_AGAIN":
-        return `DNS could not resolve the hostname (${networkCode}).${guidance}`;
-      case "EHOSTUNREACH":
-      case "ENETUNREACH":
-        return `The endpoint is unreachable (${networkCode}).${guidance}`;
-      case "ECONNRESET":
-        return `The endpoint closed the connection during setup (${networkCode}).${guidance}`;
       case "CERT_HAS_EXPIRED":
         return "The TLS certificate has expired. Check the server certificate.";
       case "DEPTH_ZERO_SELF_SIGNED_CERT":

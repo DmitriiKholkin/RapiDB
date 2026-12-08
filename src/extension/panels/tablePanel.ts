@@ -9,6 +9,7 @@ import {
   type ApplyResultPayload,
   type DeleteResultPayload,
   parseTablePanelMessage,
+  type TableConnectionNotice,
   type TableInitPayload,
   type TableMutationPreviewPayload,
 } from "../../shared/webviewContracts";
@@ -252,6 +253,10 @@ interface TableSchemaSnapshot {
   readonly signature: string;
 }
 
+function droppedDraftWarning(subject: string, reason: string): string {
+  return `[RapiDB] ${subject} was reopened without its unsaved changes because ${reason}. The changes were discarded so they cannot be applied to a different database.`;
+}
+
 export class TablePanel {
   private static readonly viewType = "rapidb.tablePanel";
 
@@ -295,6 +300,10 @@ export class TablePanel {
   > = [];
   private readonly dynamoExportColumns = new Map<string, ColumnTypeMeta>();
   private sqliteAttachmentTarget?: SQLiteAttachmentTarget;
+  private heldTarget: "changed" | "removed" | undefined;
+  private connectingNoticeShown = false;
+  private postedConnectionNotice: string | undefined;
+  private knownConnectionName: string | undefined;
 
   private schemaSnapshot: TableSchemaSnapshot = {
     generation: 0,
@@ -342,6 +351,7 @@ export class TablePanel {
     this.table = table;
     this.isView = isView;
     this.objectKind = objectKind;
+    this.connectionName();
     this.hasUnsavedChanges = restoredDraft;
     this.sessionKey = currentConnectionSessionKey(
       connectionManager,
@@ -371,27 +381,9 @@ export class TablePanel {
     const metadataInvalidationSubscription =
       connectionManager.onDidInvalidateConnectionMetadata?.((id) => {
         if (this.disposed || id !== connectionId) return;
-        ++this.connectionGeneration;
-        this.dynamoExportColumns.clear();
-        this.previewController.clear();
-        this.pageReadAbortController.abort();
-        this.noSqlDeletePages.length = 0;
-        this.resetBrowsingSnapshot();
-        this.pageReadAbortController = new AbortController();
-        this.inFlightPageRequests.clear();
-        if (!this.initializationAttempt?.waitingForConnect) {
-          this.initializationAttempt = undefined;
-          this.initializationPromise = undefined;
-        }
-        if (this.initialized) {
-          void this.postMessage("tableConnectionInvalidated", {});
-        }
-        this.metadataInvalidated = true;
-        this.svc.clearForConnection(connectionId);
-        ++this.schemaRefreshGeneration;
-        this.schemaRefreshPromise = Promise.resolve();
-        this.schemaRefreshError =
-          "Connection changed. Waiting for metadata from the new session.";
+        this.invalidateConnection();
+        if (this.holdIfTargetChanged()) return;
+        void this.postConnectionNotice();
       });
     const schemaRefreshSubscription = connectionManager.onDidRefreshSchemas?.(
       (refreshedConnectionId) => {
@@ -405,13 +397,25 @@ export class TablePanel {
     const sessionSubscription =
       connectionManager.onDidChangeConnectionSession?.(
         (changedConnectionId) => {
-          if (changedConnectionId === connectionId)
-            this.closeIfSessionChanged();
+          if (changedConnectionId === connectionId) this.holdIfTargetChanged();
         },
       );
+    const connectionsSubscription = connectionManager.onDidChangeConnections?.(
+      () => {
+        if (
+          this.disposed ||
+          !this.connectingNoticeShown ||
+          this.initializationAttempt?.waitingForConnect ||
+          connectionManager.isConnecting?.(connectionId)
+        )
+          return;
+        void this.postConnectionNotice();
+      },
+    );
     this.panel.onDidDispose(() => {
       if (this.disposed) return;
       this.disposed = true;
+      connectionsSubscription?.dispose();
       this.messageEpoch++;
       this.pageReadAbortController.abort();
       this.noSqlDeletePages.length = 0;
@@ -451,6 +455,32 @@ export class TablePanel {
         );
       },
     );
+  }
+
+  private invalidateIfDriverGone(): boolean {
+    if (this.disposed || !this.isDisconnected()) return false;
+    this.invalidateConnection();
+    void this.postConnectionNotice();
+    return true;
+  }
+
+  private invalidateConnection(): void {
+    ++this.connectionGeneration;
+    this.dynamoExportColumns.clear();
+    this.previewController.clear();
+    this.pageReadAbortController.abort();
+    this.noSqlDeletePages.length = 0;
+    this.resetBrowsingSnapshot();
+    this.pageReadAbortController = new AbortController();
+    this.inFlightPageRequests.clear();
+    if (!this.initializationAttempt?.waitingForConnect) {
+      this.initializationAttempt = undefined;
+      this.initializationPromise = undefined;
+    }
+    this.metadataInvalidated = true;
+    this.svc.clearForConnection(this.connectionId);
+    ++this.schemaRefreshGeneration;
+    this.schemaRefreshPromise = Promise.resolve();
   }
 
   private diagnosticContext(): unknown {
@@ -508,27 +538,35 @@ export class TablePanel {
             !saved.connectionSessionKey ||
             saved.connectionSessionKey !== currentSessionKey);
         if (
-          currentSessionKey === undefined ||
-          restoredAttachmentDraft ||
-          restoredDynamoTargetMismatch ||
-          (hasDraft &&
-            (!credentialsVerified ||
-              (saved.connectionSessionKey === undefined
-                ? connectionManager.getConnectionSessionNonce?.(
-                    saved.connectionId,
-                  ) !== undefined
-                : saved.connectionSessionKey !== currentSessionKey)))
+          currentSessionKey !== undefined &&
+          (restoredAttachmentDraft ||
+            restoredDynamoTargetMismatch ||
+            (hasDraft &&
+              (!credentialsVerified ||
+                (saved.connectionSessionKey === undefined
+                  ? connectionManager.getConnectionSessionNonce?.(
+                      saved.connectionId,
+                    ) !== undefined
+                  : saved.connectionSessionKey !== currentSessionKey))))
         ) {
-          if (hasDraft) {
-            void vscode.window.showWarningMessage(
-              currentSessionKey === undefined
-                ? `[RapiDB] A restored table panel for "${saved.table}" was closed because its connection no longer exists. Its unsaved changes were discarded.`
-                : restoredAttachmentDraft
-                  ? `[RapiDB] A restored SQLite table panel for "${saved.table}" was closed because attachment identity cannot be verified across restarts. Its unsaved changes were discarded.`
-                  : `[RapiDB] A restored table panel for "${saved.table}" was closed because its connection settings changed since its unsaved changes were made. The changes were discarded so they cannot be applied to a different database.`,
-            );
-          }
-          panel.dispose();
+          TablePanel.reopen(
+            panel,
+            context,
+            connectionManager,
+            { ...saved, isView: saved.isView ?? false },
+            hasDraft
+              ? droppedDraftWarning(
+                  restoredAttachmentDraft
+                    ? `A restored SQLite table panel for "${saved.table}"`
+                    : `A restored table panel for "${saved.table}"`,
+                  restoredAttachmentDraft
+                    ? "attachment identity cannot be verified across restarts"
+                    : !credentialsVerified
+                      ? "the saved credentials of its connection could not be verified"
+                      : "its connection settings changed since they were made",
+                )
+              : undefined,
+          );
           return;
         }
         const title = TablePanel.buildPanelTitle(
@@ -608,7 +646,8 @@ export class TablePanel {
       connectionManager,
       connectionId,
       () => {
-        if (instance.closeIfSessionChanged()) return;
+        instance.connectionName();
+        if (instance.holdIfTargetChanged()) return;
         panel.title = TablePanel.buildPanelTitle(
           connectionManager,
           connectionId,
@@ -618,27 +657,9 @@ export class TablePanel {
           objectKind,
         );
       },
-      () => instance.keepOpenAfterDisconnect(),
+      { closeOnDisconnect: false },
     );
     return instance;
-  }
-
-  private keepOpenAfterDisconnect(): boolean {
-    const hasDeleteRecovery = this.hasDeleteRecovery();
-    if (this.disposed || (!this.hasUnsavedChanges && !hasDeleteRecovery))
-      return false;
-    const sessionChange = this.sessionChangeWarning();
-    void vscode.window.showWarningMessage(
-      sessionChange ??
-        (hasDeleteRecovery
-          ? this.sqliteAttachmentTarget
-            ? `[RapiDB] "${this.panel.title}" was kept open with an unresolved delete. Reconnecting cannot restore this SQLite attachment or transfer the delete recovery.`
-            : `[RapiDB] "${this.panel.title}" was kept open with a delete in progress or awaiting verification. Reconnect and verify the data before retrying.`
-          : this.sqliteAttachmentTarget
-            ? `[RapiDB] "${this.panel.title}" was kept open with unsaved changes. Reconnecting cannot restore this SQLite attachment or transfer the changes.`
-            : `[RapiDB] "${this.panel.title}" has unsaved changes and was kept open. Reconnect to apply them, or use Revert All to discard them.`),
-    );
-    return sessionChange === null;
   }
 
   private hasDeleteRecovery(): boolean {
@@ -653,49 +674,215 @@ export class TablePanel {
     );
   }
 
-  private sessionChangeWarning(): string | null {
+  private targetChanged(): boolean {
     const key = currentConnectionSessionKey(
       this.connectionManager,
       this.connectionId,
     );
-    if (
+    return !(
       typeof key === "string" &&
       key === this.sessionKey &&
       this.currentSessionGeneration() === this.sessionGeneration
-    ) {
-      return null;
-    }
-    const warning =
-      key === undefined
-        ? `[RapiDB] "${this.panel.title}" was closed because its connection was removed. Its unsaved changes were discarded.`
-        : `[RapiDB] "${this.panel.title}" was closed because its connection settings changed. Its unsaved changes were discarded so they cannot be applied to a different database.`;
-    return this.hasDeleteRecovery()
-      ? `${warning} A previous delete may have affected the original target; verify it there before retrying.`
-      : warning;
+    );
   }
 
-  private closeIfSessionChanged(): boolean {
-    if (this.disposed) return true;
-    const warning = this.sessionChangeWarning();
-    if (warning === null) return false;
-    const hasRetainedWork = this.hasUnsavedChanges || this.hasDeleteRecovery();
-    if (
-      !hasRetainedWork &&
-      !this.initialized &&
-      !this.initiallyBoundDynamoTarget
-    ) {
-      const key = currentConnectionSessionKey(
-        this.connectionManager,
+  private connectionName(): string {
+    try {
+      const name = this.connectionManager.getConnection(
         this.connectionId,
-      );
-      if (key !== undefined) {
+      )?.name;
+      if (name) this.knownConnectionName = name;
+    } catch {}
+    return this.knownConnectionName ?? this.connectionId;
+  }
+
+  private isDisconnected(): boolean {
+    return (
+      this.connectionManager.isConnected?.(this.connectionId) === false &&
+      !this.connectionManager.isConnecting?.(this.connectionId)
+    );
+  }
+
+  private connectionNotice(failure?: string): TableConnectionNotice {
+    const name = this.connectionName();
+    const deleteRecovery = this.hasDeleteRecovery();
+    const originalTargetDelete = deleteRecovery
+      ? " A previous delete may have affected the original target; verify it there."
+      : "";
+    if (this.heldTarget === "removed") {
+      return {
+        message: `Connection "${name}" was removed. This tab shows the last data read from it.${originalTargetDelete}`,
+      };
+    }
+    if (this.heldTarget === "changed") {
+      return {
+        message:
+          this.hasUnsavedChanges || deleteRecovery
+            ? `The settings of connection "${name}" changed. This tab still shows data read with the previous settings, and its unsaved changes cannot be applied with the new ones. Reload opens the table with the current settings and discards the unsaved changes.${originalTargetDelete}`
+            : `The settings of connection "${name}" changed. This tab still shows data read with the previous settings. Reload opens the table with the current settings.`,
+        action: "reload",
+      };
+    }
+    if (this.connectionManager.isConnected?.(this.connectionId)) {
+      return {
+        message: `Connection "${name}" is connected again. Refresh to load the current data.`,
+        action: "refresh",
+      };
+    }
+    if (this.connectionManager.isConnecting?.(this.connectionId)) {
+      return { message: `Connecting to "${name}"…` };
+    }
+    const reconnectCaveats = `${
+      this.sqliteAttachmentTarget
+        ? " Reconnecting cannot restore this SQLite attachment."
+        : ""
+    }${
+      deleteRecovery
+        ? " A delete is in progress or awaiting verification; check the data after reconnecting."
+        : ""
+    }`;
+    return {
+      message: `${failure ?? this.disconnectedReason(name)}${reconnectCaveats}`,
+      action: "reconnect",
+    };
+  }
+
+  private disconnectedReason(name = this.connectionName()): string {
+    const loss = this.connectionManager.getConnectionLoss(this.connectionId);
+    if (!loss) return `Connection "${name}" is disconnected.`;
+    return `${loss.summary}${
+      loss.detail
+        ? ` Details: ${redactDiagnosticText(loss.detail, this.diagnosticContext())}`
+        : ""
+    }`;
+  }
+
+  private async postConnectionNotice(
+    failure?: string,
+    { onlyIfChanged = false }: { onlyIfChanged?: boolean } = {},
+  ): Promise<void> {
+    if (this.disposed) return;
+    const notice = this.connectionNotice(failure);
+    this.connectingNoticeShown =
+      this.heldTarget === undefined &&
+      this.connectionManager.isConnected?.(this.connectionId) === false &&
+      this.connectionManager.isConnecting?.(this.connectionId) === true;
+    this.schemaRefreshError = notice.message;
+    let message: { type: string; payload: unknown } | undefined;
+    if (this.initialized) {
+      message = { type: "tableConnectionInvalidated", payload: notice };
+    } else if (
+      this.webviewReady &&
+      this.heldTarget === undefined &&
+      this.isDisconnected()
+    ) {
+      message = {
+        type: "tableError",
+        payload: { error: failure ?? this.disconnectedReason() },
+      };
+    } else if (this.heldTarget === "removed") {
+      message = {
+        type: "tableError",
+        payload: {
+          error: `The connection this table belongs to no longer exists.${
+            this.hasUnsavedChanges
+              ? " Its unsaved changes cannot be applied."
+              : ""
+          }`,
+          retryable: false,
+        },
+      };
+    }
+    if (!message) return;
+    const posted = JSON.stringify(message);
+    if (onlyIfChanged && posted === this.postedConnectionNotice) return;
+    this.postedConnectionNotice = posted;
+    await this.postMessage(message.type, message.payload);
+  }
+
+  private replaceWithFreshPanel(warning?: string): void {
+    TablePanel.reopen(
+      this.panel,
+      this.context,
+      this.connectionManager,
+      {
+        connectionId: this.connectionId,
+        database: this.database,
+        schema: this.schema,
+        table: this.table,
+        isView: this.isView,
+        objectKind: this.objectKind,
+      },
+      warning,
+    );
+  }
+
+  private static reopen(
+    panel: vscode.WebviewPanel,
+    context: vscode.ExtensionContext,
+    connectionManager: ConnectionManager,
+    target: {
+      connectionId: string;
+      database: string;
+      schema: string;
+      table: string;
+      isView: boolean;
+      objectKind?: TablePanelObjectKind;
+    },
+    warning?: string,
+  ): void {
+    const viewColumn = panel.viewColumn;
+    panel.dispose();
+    TablePanel.createOrShow(
+      context,
+      connectionManager,
+      target.connectionId,
+      target.database,
+      target.schema,
+      target.table,
+      target.isView,
+      target.objectKind,
+      viewColumn,
+    );
+    if (warning) void vscode.window.showWarningMessage(warning);
+  }
+
+  private holdIfTargetChanged(): boolean {
+    if (this.disposed) return true;
+    const changed = this.targetChanged();
+    if (!changed && this.heldTarget === undefined) return false;
+    const key = currentConnectionSessionKey(
+      this.connectionManager,
+      this.connectionId,
+    );
+    const hasRetainedWork = this.hasUnsavedChanges || this.hasDeleteRecovery();
+    if (!this.initialized && key !== undefined) {
+      if (!hasRetainedWork && !this.initiallyBoundDynamoTarget) {
+        const wasRemoved = this.heldTarget === "removed";
         this.sessionKey = key;
         this.sessionGeneration = this.currentSessionGeneration();
+        this.heldTarget = undefined;
+        if (wasRemoved && this.webviewReady) {
+          queueMicrotask(() => void this._handleReady());
+        }
         return false;
       }
+      this.replaceWithFreshPanel(
+        hasRetainedWork
+          ? droppedDraftWarning(
+              `"${this.panel.title}"`,
+              "its connection settings changed",
+            )
+          : undefined,
+      );
+      return true;
     }
-    if (hasRetainedWork) void vscode.window.showWarningMessage(warning);
-    this.panel.dispose();
+    const held = key === undefined ? "removed" : "changed";
+    if (held !== this.heldTarget) {
+      this.heldTarget = held;
+      this.invalidateConnection();
+      void this.postConnectionNotice();
+    }
     return true;
   }
 
@@ -927,8 +1114,8 @@ export class TablePanel {
     return (
       !this.disposed &&
       generation === this.connectionGeneration &&
-      (!this.initiallyBoundDynamoTarget ||
-        this.sessionChangeWarning() === null) &&
+      (!this.initiallyBoundDynamoTarget || !this.targetChanged()) &&
+      this.heldTarget === undefined &&
       this.connectionManager.isConnected?.(this.connectionId) !== false &&
       this.connectionManager.isConnecting?.(this.connectionId) !== true
     );
@@ -1069,6 +1256,7 @@ export class TablePanel {
     table: string,
     isView = false,
     objectKind?: TablePanelObjectKind,
+    viewColumn: vscode.ViewColumn = vscode.ViewColumn.One,
   ): void {
     const key = TablePanel.panelKey(connectionId, database, schema, table);
     const existing = TablePanel.panels.get(key);
@@ -1087,7 +1275,7 @@ export class TablePanel {
         isView,
         objectKind,
       ),
-      vscode.ViewColumn.One,
+      viewColumn,
       createPanelWebviewOptions(TABLE_PANEL_RETENTION_MODE, {
         extensionUri: context.extensionUri,
       }),
@@ -1115,6 +1303,9 @@ export class TablePanel {
     switch (parsed.type) {
       case "ready":
         await this._handleReady();
+        break;
+      case "reloadTable":
+        if (this.heldTarget === "changed") this.replaceWithFreshPanel();
         break;
       case "fetchPage":
         if (parsed.payload) await this._handleFetchPage(parsed.payload);
@@ -1154,6 +1345,7 @@ export class TablePanel {
           this.hasUnsavedChanges = parsed.payload.hasUnsavedChanges;
           this.webviewHasDeleteRecovery =
             parsed.payload.hasDeleteRecovery === true;
+          await this.refreshHeldNotice();
         }
         break;
       case "deleteRecoveryResolved":
@@ -1162,9 +1354,15 @@ export class TablePanel {
           this.deleteOperations.get(parsed.payload.operationId) === "recovery"
         ) {
           this.deleteOperations.delete(parsed.payload.operationId);
+          await this.refreshHeldNotice();
         }
         break;
     }
+  }
+
+  private async refreshHeldNotice(): Promise<void> {
+    if (this.heldTarget)
+      await this.postConnectionNotice(undefined, { onlyIfChanged: true });
   }
 
   private async _handleReadClipboard(
@@ -1197,6 +1395,10 @@ export class TablePanel {
   private async _handleReady(): Promise<void> {
     if (this.disposed) return;
     this.webviewReady = true;
+    if (this.holdIfTargetChanged()) {
+      await this.postConnectionNotice();
+      return;
+    }
     if (this.initializationPromise) return this.initializationPromise;
     const attempt = { waitingForConnect: false };
     this.initializationAttempt = attempt;
@@ -1215,18 +1417,18 @@ export class TablePanel {
     if (
       !this.disposed &&
       this.webviewReady &&
+      !this.initialized &&
+      this.heldTarget === undefined &&
       this.connectionManager.isConnected(this.connectionId)
     ) {
-      if (!this.initialized) {
-        this.svc.clearForConnection(this.connectionId);
-        await this._handleReady();
-      } else if (this.metadataInvalidated) {
-        this.refreshMetadata();
-      }
+      this.svc.clearForConnection(this.connectionId);
+      await this._handleReady();
     }
   }
 
   private refreshMetadata(): void {
+    if (this.heldTarget || (this.initialized && this.metadataInvalidated))
+      return;
     this.resetBrowsingSnapshot();
     this.svc.clearForConnection(this.connectionId);
     const generation = ++this.schemaRefreshGeneration;
@@ -1247,6 +1449,7 @@ export class TablePanel {
       .catch((error: unknown) => {
         if (this.disposed || generation !== this.schemaRefreshGeneration)
           return;
+        if (this.invalidateIfDriverGone()) return;
         this.schemaRefreshError = normalizeUnknownError(error).message;
         void this.postMessage("tableError", {
           error: `Schema metadata refresh failed: ${redactDiagnosticText(this.schemaRefreshError, this.diagnosticContext())}`,
@@ -1290,14 +1493,13 @@ export class TablePanel {
       return;
     const driver = this.connectionManager.getDriver(this.connectionId);
     if (!driver?.verifyDynamoDBTarget) return;
-    if (this.closeIfSessionChanged())
-      throw new Error(MUTATION_SESSION_CONFLICT);
+    if (this.holdIfTargetChanged()) throw new Error(MUTATION_SESSION_CONFLICT);
     return this.connectionManager
       .verifyLiveDynamoDBTarget(this.connectionId, driver)
       .then(() => {
         if (
           this.connectionManager.getDriver(this.connectionId) !== driver ||
-          this.closeIfSessionChanged()
+          this.holdIfTargetChanged()
         )
           throw new Error(MUTATION_SESSION_CONFLICT);
       });
@@ -1331,7 +1533,7 @@ export class TablePanel {
             "Could not verify the connection's saved credentials. Unlock Secret Storage and retry.",
           );
         }
-        if (!isCurrent() || this.closeIfSessionChanged()) return;
+        if (!isCurrent() || this.holdIfTargetChanged()) return;
       }
       const reconnectBlock =
         this.connectionManager.getAutomaticReconnectBlockReason?.(
@@ -1350,7 +1552,14 @@ export class TablePanel {
         }
         if (!isCurrent()) return;
         if (!this.connectionManager.isConnected(this.connectionId)) {
-          throw new Error(`[RapiDB] Not connected: ${this.connectionId}`);
+          if (this.initialized || this.isDisconnected()) {
+            await this.postConnectionNotice();
+          } else {
+            await this.postMessage("tableError", {
+              error: this.disconnectedReason(),
+            });
+          }
+          return;
         }
       }
       if (!isCurrent()) return;
@@ -1375,6 +1584,14 @@ export class TablePanel {
         return;
       }
       const error = normalizeUnknownError(err, this.diagnosticContext());
+      if (
+        this.initialized &&
+        this.heldTarget === undefined &&
+        this.isDisconnected()
+      ) {
+        await this.postConnectionNotice(error.message);
+        return;
+      }
       await this.postMessage("tableError", { error: error.message });
     }
   }
@@ -1383,7 +1600,7 @@ export class TablePanel {
     columns: ColumnTypeMeta[],
     intent: TableInitPayload["intent"] = "initialize",
   ): void {
-    if (this.closeIfSessionChanged()) return;
+    if (this.holdIfTargetChanged()) return;
     const reference = this.connectionManager
       .getDriver(this.connectionId)
       ?.getTableDataReference?.(
@@ -1436,6 +1653,10 @@ export class TablePanel {
       >["payload"]
     >,
   ): Promise<void> {
+    if (this.heldTarget) {
+      await this.postConnectionNotice();
+      return;
+    }
     const fetchId = raw.fetchId;
     const connectionGeneration = this.connectionGeneration;
     const isCurrentSession = () =>
@@ -1629,7 +1850,7 @@ export class TablePanel {
         executionTimeMs: result.executionTimeMs,
       });
     } catch (err: unknown) {
-      if (!isCurrentSession()) return;
+      if (!isCurrentSession() || this.invalidateIfDriverGone()) return;
       const isFilterError =
         filters.length > 0 &&
         Boolean(
@@ -2004,6 +2225,10 @@ export class TablePanel {
     format: DriverTableExportFormat,
     payload: ExportPayload | undefined,
   ): Promise<void> {
+    if (this.heldTarget) {
+      await this.postConnectionNotice();
+      return;
+    }
     const connectionGeneration = this.connectionGeneration;
     const {
       sort = null,

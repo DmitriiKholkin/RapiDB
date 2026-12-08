@@ -16,6 +16,7 @@ import {
   serializeCanonicalJson,
 } from "../utils/jsonCanonical";
 import { createSqlReadOnlyQueryGuard } from "../utils/readOnlyGuards";
+import { ConnectionLossSignal } from "./connectionLossSignal";
 import {
   assertFilterBetweenOrder,
   DATE_FILTER_FORMAT,
@@ -48,8 +49,10 @@ import {
 import type {
   ColumnMeta,
   ColumnTypeMeta,
+  ConnectionLossListener,
   DatabaseInfo,
   DriverCapabilities,
+  DriverSubscription,
   FilterConditionResult,
   FilterOperator,
   ForeignKeyMeta,
@@ -797,9 +800,15 @@ function findApproximateNumericPrecisionLoss(
   };
 }
 export abstract class BaseDBDriver implements IDBDriver {
+  protected readonly connectionLoss = new ConnectionLossSignal();
+
   protected constructor(
     private readonly timeoutSettingsProvider: DriverTimeoutSettingsProvider = getDefaultDriverTimeoutSettings,
   ) {}
+
+  onDidLoseConnection(listener: ConnectionLossListener): DriverSubscription {
+    return this.connectionLoss.subscribe(listener);
+  }
 
   abstract connect(): Promise<void>;
   abstract disconnect(): Promise<void>;

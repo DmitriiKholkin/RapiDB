@@ -466,6 +466,45 @@ describe("QueryPanelController", () => {
       await expectStatus(run, outcome);
     });
 
+    it.each([
+      ["a read that cannot write", "mssql", "SELECT 1", false],
+      [
+        "a PostgreSQL SELECT, which can call a writing function",
+        "pg",
+        "SELECT 1",
+        true,
+      ],
+      ["a write", "mssql", "DELETE FROM users", true],
+    ] as const)("says a mutation outcome may be unknown after a lost connection only for %s", async (_label, type, queryText, noted) => {
+      const { ConnectionLossError } = await import(
+        "../../src/extension/utils/connectionLoss"
+      );
+      const { driver, identity, submit, view } = await createController(
+        false,
+        type,
+      );
+      driver.query.mockRejectedValueOnce(
+        new ConnectionLossError(
+          "The database server is not responding.",
+          undefined,
+          {
+            note: "Mutation outcome may be unknown. Refresh and verify the data before retrying.",
+          },
+        ),
+      );
+      const run = identity(`lost-${type}-${queryText}`);
+      await submit(run, queryText);
+      expect(view.postMessage).toHaveBeenLastCalledWith({
+        type: "queryResult",
+        payload: expect.objectContaining({
+          run,
+          error: noted
+            ? "The database server is not responding. Mutation outcome may be unknown. Refresh and verify the data before retrying."
+            : "The database server is not responding.",
+        }),
+      });
+    });
+
     it("keeps a server error unknown when the session was lost with it", async () => {
       const { driver, expectStatus, identity, submit } =
         await createController();

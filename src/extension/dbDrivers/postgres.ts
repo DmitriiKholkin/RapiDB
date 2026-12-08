@@ -1610,6 +1610,7 @@ export class PostgresDriver extends BaseDBDriver {
       logger.error("PostgreSQL pool error", err);
       if (epoch === this.connectionEpoch && this.pool === pool) {
         this._connected = false;
+        this.connectionLoss.reportIfLost(err);
       }
     });
     try {

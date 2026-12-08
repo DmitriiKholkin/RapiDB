@@ -109,6 +109,8 @@ export function registerMcpForcedReadOnly(engine: Engine) {
         getDriverEntityManifest: () =>
           driver.getEntityManifest?.() ?? DEFAULT_DRIVER_ENTITY_MANIFEST,
         getConnectionDiagnosticContext: () => config,
+        getConnectionLoss: () => undefined,
+        checkConnection: async () => undefined,
       } as unknown as McpConnectionManager;
       return new McpToolService({
         connectionManager: manager,

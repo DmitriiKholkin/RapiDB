@@ -374,6 +374,12 @@ export interface PersistedEditCheckResult {
   shouldVerify: boolean;
   message?: string;
 }
+export type ConnectionLossListener = (error: unknown) => void;
+
+export interface DriverSubscription {
+  dispose(): void;
+}
+
 export interface IDBDriver {
   getDynamoDBTargetFingerprint?(): string | undefined;
   verifyDynamoDBTarget?(): Promise<void>;
@@ -381,6 +387,7 @@ export interface IDBDriver {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   isConnected(): boolean;
+  onDidLoseConnection?(listener: ConnectionLossListener): DriverSubscription;
   getAutomaticReconnectBlockReason?(): string | undefined;
   cancelCurrentOperation?(
     context?: OperationCancellationContext,

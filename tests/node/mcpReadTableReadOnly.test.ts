@@ -140,6 +140,8 @@ describe("read-only reads of MCP's read_table", () => {
       getConnectionDiagnosticContext: () => connection,
       addToHistory: async () => undefined,
       refreshSchemaCache: () => undefined,
+      getConnectionLoss: () => undefined,
+      checkConnection: async () => undefined,
     } satisfies McpConnectionManager;
     const tools = new McpToolService({
       connectionManager: manager,

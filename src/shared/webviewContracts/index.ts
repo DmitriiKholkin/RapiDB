@@ -83,6 +83,8 @@ export type {
   DeleteResultPayload,
   DeleteRowOutcome,
   RowUpdateMessagePayload,
+  TableConnectionAction,
+  TableConnectionNotice,
   TableInitialState,
   TableInitPayload,
   TableMutationPreviewDecisionPayload,
@@ -90,7 +92,7 @@ export type {
   TableMutationPreviewPayload,
   TablePanelMessage,
 } from "./table";
-export { parseTablePanelMessage } from "./table";
+export { isTableConnectionAction, parseTablePanelMessage } from "./table";
 
 import type { ConnectionFormInitialState } from "./connection";
 import { parseConnectionFormInitialState } from "./connection";

@@ -2468,12 +2468,18 @@ export class MySQLDriver extends BaseDBDriver {
       });
       const connections = new Set<NativeMysqlConnection>();
       this.poolConnections.set(pool, connections);
+      const poolOfTheseConnections = pool;
       pool.on?.("connection", (connection) => {
         const native = connection as unknown as NativeMysqlConnection;
         connections.add(native);
         const forget = () => connections.delete(native);
         native.once("end", forget);
-        native.once("error", forget);
+        native.once("error", (error: unknown) => {
+          forget();
+          if (this.pool === poolOfTheseConnections) {
+            this.connectionLoss.reportIfLost(error);
+          }
+        });
         const status = mysqlHandshakeStatus(native);
         if (
           typeof status === "number" &&

@@ -2304,6 +2304,7 @@ export class MSSQLDriver extends BaseDBDriver {
     this.poolConnections.set(pool, connections);
     pool.on("error", (err: unknown) => {
       logger.error("MSSQL pool error", err);
+      if (this.pool === pool) this.connectionLoss.reportIfLost(err);
     });
     try {
       await pool.connect();

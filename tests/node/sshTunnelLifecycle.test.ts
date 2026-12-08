@@ -345,6 +345,29 @@ describe("ConnectionManager SSH tunnel lifecycle", () => {
       expect(manager.getDriver(config.id)).toBeUndefined();
       expect(manager.isConnected(config.id)).toBe(false);
       expect(runtime.dispose).toHaveBeenCalledOnce();
+      expect(manager.getConnectionLoss(config.id)).toMatchObject({
+        summary: "The SSH tunnel to the database server closed unexpectedly.",
+        detail: "[RapiDB] SSH connection closed",
+      });
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("forgets a lost connection when the connection is deleted", async () => {
+    const config = createSshRedisConfig("tunnel-drop-then-delete");
+    const runtime = createControllableRuntime();
+    const { manager } = await createManager(config, async () => runtime);
+    try {
+      await manager.connectTo(config.id);
+      runtime.close();
+      await vi.waitFor(() =>
+        expect(manager.getConnectionLoss(config.id)).toBeDefined(),
+      );
+
+      await manager.removeConnection(config.id);
+
+      expect(manager.getConnectionLoss(config.id)).toBeUndefined();
     } finally {
       await manager.dispose();
     }

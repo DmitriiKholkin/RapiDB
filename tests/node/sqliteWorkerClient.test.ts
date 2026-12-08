@@ -519,6 +519,26 @@ process.on("disconnect", () => process.exit(0));
     expect(client.connected).toBe(true);
   });
 
+  it("reports an unexpected worker exit once, and not a requested close", async () => {
+    const { client: crashing } = await startClient();
+    const crashed = vi.fn();
+    crashing.onDidStopUnexpectedly(crashed);
+
+    await rejection(crashing.call("query", ["CRASH"], 2_000));
+
+    expect(crashed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        message: expect.stringContaining("process exited"),
+      }),
+    );
+
+    const { client: closing } = await startClient();
+    const closed = vi.fn();
+    closing.onDidStopUnexpectedly(closed);
+    await closing.close();
+    expect(closed).not.toHaveBeenCalled();
+  });
+
   it("keeps an active unknown outcome separate from queued requests when the worker crashes", async () => {
     const { client, logPath } = await startClient();
     const active = rejection(client.call("query", ["CRASH"], 2_000));

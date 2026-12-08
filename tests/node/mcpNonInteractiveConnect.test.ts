@@ -100,6 +100,8 @@ function createTools(connections: ConnectionConfig[]) {
     getDriverCapabilities: () => undefined,
     getDriverEntityManifest: () => DEFAULT_DRIVER_ENTITY_MANIFEST,
     getConnectionDiagnosticContext: find,
+    getConnectionLoss: () => undefined,
+    checkConnection: async () => undefined,
   };
   return {
     tools: new McpToolService({

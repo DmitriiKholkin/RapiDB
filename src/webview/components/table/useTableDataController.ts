@@ -45,6 +45,8 @@ import {
 } from "../../../shared/tableTypes";
 import {
   isRecord,
+  isTableConnectionAction,
+  type TableConnectionAction,
   type TableInitPayload,
 } from "../../../shared/webviewContracts";
 import type { Row } from "../../types";
@@ -342,6 +344,7 @@ export function useTableDataController({
   const loadingRef = useRef(true);
   const [hasCommittedData, setHasCommittedData] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorRetryable, setErrorRetryable] = useState(true);
   const [readError, setReadError] = useState<string | null>(null);
   const [filterError, setFilterError] = useState<string | null>(null);
   const [filterDraftError, setFilterDraftError] = useState<{
@@ -430,6 +433,9 @@ export function useTableDataController({
   const queuedMetadataRef = useRef<TableInitPayload | null>(null);
   const [metadataTick, setMetadataTick] = useState(0);
   const [schemaWarning, setSchemaWarning] = useState<string | null>(null);
+  const [schemaWarningAction, setSchemaWarningAction] =
+    useState<TableConnectionAction | null>(null);
+  const [connectionInvalidated, setConnectionInvalidated] = useState(false);
   const metadataBlockedRef = useRef(false);
   const committedColumnNamesRef = useRef<ReadonlySet<string>>(new Set());
   const pageDiscoveredColumnNamesRef = useRef<ReadonlySet<string>>(new Set());
@@ -437,6 +443,7 @@ export function useTableDataController({
   const refreshRefetchRef = useRef(false);
   const fetchHadFiltersRef = useRef(false);
   const connectionInvalidatedRef = useRef(false);
+  const lastFetchTriggerRef = useRef<string | null>(null);
   const deferredReadRef = useRef(false);
   const reconciliationFetchIdRef = useRef<number | null>(null);
   const conflictFetchIdRef = useRef<number | null>(null);
@@ -563,6 +570,7 @@ export function useTableDataController({
       });
     if (busy || (hasWork && incompatible)) {
       metadataBlockedRef.current = true;
+      setSchemaWarningAction(null);
       setSchemaWarning(
         busy
           ? "Schema metadata changed during an active operation or editor. Pending work and the displayed schema are retained until it finishes."
@@ -575,6 +583,7 @@ export function useTableDataController({
     queuedMetadataRef.current = null;
     metadataBlockedRef.current = false;
     setSchemaWarning(null);
+    setSchemaWarningAction(null);
     metadataNeedsReadRef.current = hasWork;
     columnsRef.current = nextColumns;
     pageDiscoveredColumnNamesRef.current = new Set(
@@ -818,7 +827,10 @@ export function useTableDataController({
 
         const connectionRefresh =
           intent === "connectionRefresh" || connectionInvalidatedRef.current;
-        if (connectionRefresh) connectionInvalidatedRef.current = false;
+        if (connectionRefresh) {
+          connectionInvalidatedRef.current = false;
+          setConnectionInvalidated(false);
+        }
         if (
           (intent === "metadataRefresh" || connectionRefresh) &&
           initializedRef.current
@@ -848,6 +860,7 @@ export function useTableDataController({
         columnsRef.current = nextColumns;
         pageDiscoveredColumnNamesRef.current = new Set();
         connectionInvalidatedRef.current = false;
+        setConnectionInvalidated(false);
         pendingPrimaryKeyColumnsRef.current = primaryKeyColumns;
 
         if (isDuplicateInit) {
@@ -866,6 +879,7 @@ export function useTableDataController({
         committedSnapshotRef.current = null;
         metadataBlockedRef.current = false;
         setSchemaWarning(null);
+        setSchemaWarningAction(null);
 
         initializedRef.current = true;
         setIsInitialized(true);
@@ -944,10 +958,11 @@ export function useTableDataController({
       },
     );
 
-    const unConnectionInvalidated = onMessage(
+    const unConnectionInvalidated = onMessage<unknown>(
       "tableConnectionInvalidated",
-      () => {
+      (payload) => {
         connectionInvalidatedRef.current = true;
+        setConnectionInvalidated(true);
         queuedMetadataRef.current = null;
         metadataNeedsReadRef.current = false;
         metadataBlockedRef.current = true;
@@ -958,9 +973,14 @@ export function useTableDataController({
         conflictFetchIdRef.current = null;
         loadingRef.current = false;
         setLoading(false);
+        const message = isRecord(payload) ? payload.message : undefined;
+        const action = isRecord(payload) ? payload.action : undefined;
         setSchemaWarning(
-          "Connection changed. Waiting for metadata from the new session.",
+          typeof message === "string" && message.trim() !== ""
+            ? message
+            : "Connection changed. Waiting for metadata from the new session.",
         );
+        setSchemaWarningAction(isTableConnectionAction(action) ? action : null);
       },
     );
 
@@ -1234,7 +1254,7 @@ export function useTableDataController({
         readIdentityFailedRef.current
       )
         return;
-      const { fetchId, error: nextError, isFilterError } = payload;
+      const { fetchId, error: nextError, isFilterError, retryable } = payload;
       if (
         fetchId === undefined
           ? reconciliationFetchIdRef.current !== null ||
@@ -1289,6 +1309,7 @@ export function useTableDataController({
         }
       } else if (!hasCommittedDataRef.current) {
         setError(nextError);
+        setErrorRetryable(retryable !== false);
       } else {
         setReadError(nextError);
       }
@@ -1339,12 +1360,18 @@ export function useTableDataController({
       return;
     }
 
+    const triggerChanged = lastFetchTriggerRef.current !== fetchTrigger;
+    lastFetchTriggerRef.current = fetchTrigger;
     if (skipNextFetchRef.current) {
       skipNextFetchRef.current = false;
       return;
     }
 
-    fetchPage();
+    fetchPage(
+      triggerChanged && connectionInvalidatedRef.current
+        ? { refreshData: true }
+        : undefined,
+    );
   }, [fetchPage, fetchTrigger]);
 
   useEffect(() => {
@@ -1417,6 +1444,15 @@ export function useTableDataController({
     !readIdentityFailedRef.current &&
     !metadataBlockedRef.current;
 
+  const canRetryInitialization =
+    !isInitialized && error !== null && errorRetryable;
+
+  const retryInitialization = () => {
+    if (!canRetryInitialization) return;
+    setError(null);
+    postMessage("ready");
+  };
+
   const retryInitialRead = (clearSort = false) => {
     if (
       !canRetryInitialRead ||
@@ -1464,9 +1500,13 @@ export function useTableDataController({
     metadataTick,
     canRetryInitialRead,
     retryInitialRead,
+    canRetryInitialization,
+    retryInitialization,
     retryMetadataRefresh,
     retryPendingFilter,
     schemaWarning,
+    schemaWarningAction,
+    connectionInvalidated,
     loadingRef,
     fetchEpochRef,
     columns: gridColumns,

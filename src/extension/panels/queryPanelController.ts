@@ -50,6 +50,7 @@ import {
 } from "../dbDrivers/types";
 import { getConfiguredDefaultDatabaseName } from "../schema/schemaHelpers";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
+import { ConnectionLossError } from "../utils/connectionLoss";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import {
@@ -1104,7 +1105,15 @@ export class QueryPanelController {
         return;
       }
       this.postQueryError(
-        normalized.message,
+        normalized instanceof ConnectionLossError &&
+          normalized.note !== undefined &&
+          cancelledQueryOnlyReads(
+            this.connectionManager,
+            connectionId,
+            queryText,
+          )
+          ? normalized.withoutNote().message
+          : normalized.message,
         requestToken,
         resultIdentity,
         connectionType === "pg",

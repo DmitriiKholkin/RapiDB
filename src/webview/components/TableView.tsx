@@ -316,6 +316,31 @@ export function TableView({
     action();
   };
   const showRefetchOverlay = data.loading && data.hasCommittedData;
+  const reconnect = () => {
+    if (data.loadingRef.current) return;
+    data.fetchPage({ refreshMetadata: true });
+  };
+  const statusBanners = (
+    <TableStatusBanners
+      schemaWarning={data.schemaWarning}
+      schemaWarningAction={data.schemaWarningAction}
+      schemaWarningActionDisabled={mutationBusy}
+      onSchemaWarningAction={(action) => {
+        if (action === "reload") postMessage("reloadTable");
+        else reconnect();
+      }}
+      rowMutationBlockReason={
+        data.hasCommittedData && !data.readOnlyTable
+          ? data.mongoRowMutationBlockReason
+          : null
+      }
+      filterError={data.filterError}
+      readError={data.readError}
+      showMissingPrimaryKeyNotice={showMissingPrimaryKeyNotice}
+      onDismissFilterError={data.clearFilterError}
+      onDismissReadError={() => data.setReadError(null)}
+    />
+  );
 
   if (data.error) {
     return (
@@ -333,6 +358,17 @@ export function TableView({
         <div role="alert">
           <strong>Error:</strong> {data.error}
         </div>
+        {data.canRetryInitialization && (
+          <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+            <button
+              type="button"
+              style={tableButtonStyle("primary")}
+              onClick={data.retryInitialization}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {data.canRetryInitialRead && (
           <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
             <button
@@ -358,10 +394,12 @@ export function TableView({
   }
 
   if (!data.hasCommittedData) {
+    const waitingForConnection =
+      data.connectionInvalidated && Boolean(data.schemaWarning);
     return (
       <main
         aria-label={`Table data for ${displayTableName}`}
-        aria-busy="true"
+        aria-busy={!waitingForConnection}
         style={{
           display: "flex",
           flexDirection: "column",
@@ -370,7 +408,11 @@ export function TableView({
           position: "relative",
         }}
       >
-        <GridLoadingOverlay mode="fullscreen" message="Loading data..." />
+        {waitingForConnection ? (
+          statusBanners
+        ) : (
+          <GridLoadingOverlay mode="fullscreen" message="Loading data..." />
+        )}
       </main>
     );
   }
@@ -395,19 +437,7 @@ export function TableView({
         />
       )}
 
-      <TableStatusBanners
-        schemaWarning={data.schemaWarning}
-        rowMutationBlockReason={
-          data.hasCommittedData && !data.readOnlyTable
-            ? data.mongoRowMutationBlockReason
-            : null
-        }
-        filterError={data.filterError}
-        readError={data.readError}
-        showMissingPrimaryKeyNotice={showMissingPrimaryKeyNotice}
-        onDismissFilterError={data.clearFilterError}
-        onDismissReadError={() => data.setReadError(null)}
-      />
+      {statusBanners}
 
       <TableToolbar
         canSelectAndDeleteRows={canSelectAndDeleteRows}
@@ -416,6 +446,7 @@ export function TableView({
         awaitingConfirmation={mutation.mutationPreview !== null}
         executionTimeMs={data.executionTimeMs}
         mutationBusy={mutationBusy}
+        exportBlocked={data.connectionInvalidated}
         schemaBlocked={
           Boolean(data.schemaWarning) ||
           mutation.reconciliationRequired ||
@@ -454,6 +485,7 @@ export function TableView({
           if (!mutation.retryReconciliation()) {
             if (unresolvedPendingCount > 0)
               data.fetchPage({ refreshData: true });
+            else if (data.connectionInvalidated) reconnect();
             else
               guardRowNavigation(() =>
                 data.fetchPage({ refreshMetadata: true }),

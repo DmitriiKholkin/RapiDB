@@ -1,4 +1,5 @@
 import type React from "react";
+import type { TableConnectionAction } from "../../../shared/webviewContracts";
 import { Icon } from "../Icon";
 import {
   type PendingRestoreEntry,
@@ -60,8 +61,17 @@ function BannerDismissButton({ ariaLabel, onClick }: BannerDismissButtonProps) {
   );
 }
 
+const CONNECTION_ACTION_LABELS: Record<TableConnectionAction, string> = {
+  reconnect: "Reconnect",
+  refresh: "Refresh",
+  reload: "Reload",
+};
+
 interface TableStatusBannersProps {
   schemaWarning?: string | null;
+  schemaWarningAction?: TableConnectionAction | null;
+  schemaWarningActionDisabled?: boolean;
+  onSchemaWarningAction?: (action: TableConnectionAction) => void;
   rowMutationBlockReason?: string | null;
   filterError: string | null;
   readError: string | null;
@@ -72,6 +82,9 @@ interface TableStatusBannersProps {
 
 export function TableStatusBanners({
   schemaWarning,
+  schemaWarningAction,
+  schemaWarningActionDisabled = false,
+  onSchemaWarningAction,
   rowMutationBlockReason,
   filterError,
   readError,
@@ -86,7 +99,17 @@ export function TableStatusBanners({
           role="alert"
           style={{ ...bannerLayoutStyle, ...warningBannerToneStyle }}
         >
-          {schemaWarning}
+          <span style={{ flex: 1 }}>{schemaWarning}</span>
+          {schemaWarningAction && onSchemaWarningAction && (
+            <button
+              type="button"
+              style={tableButtonStyle("ghost", schemaWarningActionDisabled)}
+              disabled={schemaWarningActionDisabled}
+              onClick={() => onSchemaWarningAction(schemaWarningAction)}
+            >
+              {CONNECTION_ACTION_LABELS[schemaWarningAction]}
+            </button>
+          )}
         </div>
       )}
       {filterError && (

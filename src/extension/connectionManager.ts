@@ -93,6 +93,7 @@ import {
   readConnectionCredentialRevision,
   withConnectionCredentialRevision,
 } from "./connectionSecretsData";
+import { watchConnectionLoss } from "./dbDrivers/connectionLossWatch";
 import { DynamoDBDriver } from "./dbDrivers/dynamodb";
 import {
   buildDynamoDBClientConfig,
@@ -108,12 +109,18 @@ import { PostgresDriver } from "./dbDrivers/postgres";
 import { RedisDriver } from "./dbDrivers/redis";
 import { SQLiteDriver } from "./dbDrivers/sqlite";
 import { sqliteFileIdentity } from "./dbDrivers/sqliteFileIdentity";
-import { createTimeoutAwareDriver } from "./dbDrivers/timeout";
+import {
+  createDriverTimeoutSettingsSnapshot,
+  createTimeoutAwareDriver,
+  DriverTimeoutError,
+  type DriverTimeoutSettingsProvider,
+} from "./dbDrivers/timeout";
 import {
   DEFAULT_DRIVER_ENTITY_MANIFEST,
   type DriverCapabilities,
   type DriverEntityManifest,
   type DriverStaticMetadata,
+  type DriverSubscription,
   type IDBDriver,
 } from "./dbDrivers/types";
 import type { DriverConnectionConfig } from "./driverRuntimeConfig";
@@ -136,6 +143,14 @@ import {
   type SshRuntimeRequest,
 } from "./services/sshRuntime";
 import { runAbortableFilesystemOperation } from "./utils/abortableFilesystem";
+import {
+  CONNECTION_CHECK_TIMEOUT_SECONDS,
+  CONNECTION_LOST_SUMMARY,
+  ConnectionLossError,
+  classifyConnectionLoss,
+  confirmLossByCheck,
+  connectionLossSummary,
+} from "./utils/connectionLoss";
 import { redactDiagnosticValue } from "./utils/diagnosticRedaction";
 import { normalizeUnknownError } from "./utils/errorHandling";
 import { logger } from "./utils/logger";
@@ -777,6 +792,15 @@ function flattenSchemaSnapshot(snapshot: SchemaSnapshot): SchemaObjectEntry[] {
 
 const TEST_CONNECTION_ID = "__test__";
 const CONNECTION_CLEANUP_BUDGET_MS = 1_500;
+const CONNECTION_CHECK_EVERY_MS = 10_000;
+const SSH_TUNNEL_CLOSED =
+  "The SSH tunnel to the database server closed unexpectedly.";
+
+export interface ConnectionLoss {
+  at: number;
+  summary: string;
+  detail: string | undefined;
+}
 
 async function awaitBoundedCleanup(
   label: string,
@@ -839,6 +863,17 @@ export class ConnectionManager
   >();
   private readonly dynamoDBTargets = new Map<string, DynamoDBTargetRecord>();
   private readonly automaticReconnectBlocks = new Map<string, string>();
+  private readonly connectionLosses = new Map<string, ConnectionLoss>();
+  private readonly connectionChecks = new WeakMap<
+    IDBDriver,
+    Promise<ConnectionLossError | undefined>
+  >();
+  private readonly lostDrivers = new WeakSet<IDBDriver>();
+  private readonly connectionProbes = new Set<IDBDriver>();
+  private readonly connectionLossSubscriptions = new WeakMap<
+    IDBDriver,
+    DriverSubscription
+  >();
   private readonly sshRuntimeMap = new Map<string, SshRuntime>();
   private readonly disposedSshRuntimes = new WeakSet<SshRuntime>();
   private readonly createSshRuntimeForConnection: typeof createSshRuntime;
@@ -949,7 +984,10 @@ export class ConnectionManager
         );
         for (const before of previous) {
           const next = current.get(before.id);
-          if (!next) this.automaticReconnectBlocks.delete(before.id);
+          if (!next) {
+            this.automaticReconnectBlocks.delete(before.id);
+            this.connectionLosses.delete(before.id);
+          }
           if (
             !usesStoredCredentials(next) ||
             before.secretStorageProfile !== next?.secretStorageProfile
@@ -2010,6 +2048,7 @@ export class ConnectionManager
     this.markConnectionSessionChanged(id);
     await this.disconnectFrom(id);
     this.automaticReconnectBlocks.delete(id);
+    this.connectionLosses.delete(id);
     this.invalidateDriverStaticMetadata(id);
     await this._purgeHistoryForConnection(id);
     await this._purgeBookmarksForConnection(id);
@@ -2206,8 +2245,22 @@ export class ConnectionManager
   }
 
   private createDriver(config: ConnectionConfig): IDBDriver {
-    const timeoutSettingsProvider = () => this.getDriverTimeoutSettings();
+    const timed = this.createTimedDriver(config, () =>
+      this.getDriverTimeoutSettings(),
+    );
+    if (config.type === "sqlite") return timed;
+    const watched: IDBDriver = watchConnectionLoss(timed, {
+      onLost: (error) => this.handleConnectionLost(config.id, watched, error),
+      checkReachable: () => this.checkReachable(watched),
+      checkEveryMs: CONNECTION_CHECK_EVERY_MS,
+    });
+    return watched;
+  }
 
+  private createTimedDriver(
+    config: ConnectionConfig,
+    timeoutSettingsProvider: DriverTimeoutSettingsProvider,
+  ): IDBDriver {
     const driver = (() => {
       switch (config.type) {
         case "mysql":
@@ -2236,6 +2289,142 @@ export class ConnectionManager
     })();
 
     return createTimeoutAwareDriver(driver, timeoutSettingsProvider);
+  }
+
+  getConnectionLoss(id: string): ConnectionLoss | undefined {
+    return this.connectionLosses.get(id);
+  }
+
+  async checkConnection(id: string): Promise<ConnectionLoss | undefined> {
+    const driver = this.driverMap.get(id);
+    if (driver && !this.lostDrivers.has(driver)) {
+      const unreachable = await this.checkReachable(driver);
+      if (unreachable) this.handleConnectionLost(id, driver, unreachable);
+    }
+    return this.connectionLosses.get(id);
+  }
+
+  private disconnectAfterLoss(id: string, reason: string): void {
+    void this.disconnectFrom(id)
+      .then(() => {
+        if (!this._disposed) this._onDidChangeConnections.fire();
+      })
+      .catch((error) => {
+        logger.error(`Failed to disconnect after ${reason}`, error);
+      });
+  }
+
+  private handleConnectionLost(
+    id: string,
+    driver: IDBDriver,
+    error: unknown,
+  ): void {
+    if (
+      this._disposed ||
+      this.driverMap.get(id) !== driver ||
+      this._disconnectingMap.has(id) ||
+      this.lostDrivers.has(driver)
+    ) {
+      return;
+    }
+    if (classifyConnectionLoss(error)?.confirmed === false) {
+      void this.checkReachable(driver)
+        .then((unreachable) => {
+          if (unreachable) {
+            this.handleConnectionLost(
+              id,
+              driver,
+              confirmLossByCheck(unreachable, error),
+            );
+          }
+        })
+        .catch((checkError) => {
+          logger.error("Connection check failed", checkError);
+        });
+      return;
+    }
+    this.lostDrivers.add(driver);
+    const normalized = normalizeUnknownError(
+      error,
+      this.getConnectionDiagnosticContext(id, driver),
+    );
+    this.connectionLosses.set(id, {
+      at: Date.now(),
+      summary: connectionLossSummary(normalized) ?? CONNECTION_LOST_SUMMARY,
+      detail:
+        normalized instanceof ConnectionLossError
+          ? normalized.detail
+          : normalized.message,
+    });
+    logger.warn(
+      `Connection "${id}" was lost; disconnecting: ${normalized.message}`,
+    );
+    const timer = setTimeout(() => {
+      if (this._disposed || this.driverMap.get(id) !== driver) return;
+      this.disconnectAfterLoss(id, "the connection was lost");
+    }, 0);
+    timer.unref?.();
+  }
+
+  private checkReachable(
+    driver: IDBDriver,
+  ): Promise<ConnectionLossError | undefined> {
+    const diagnosticConfigs = this.driverDiagnosticConfigs.get(driver);
+    const [, preparedConfig] = diagnosticConfigs ?? [];
+    if (!preparedConfig || preparedConfig.type === "sqlite" || this._disposed) {
+      return Promise.resolve(undefined);
+    }
+    const pending = this.connectionChecks.get(driver);
+    if (pending) return pending;
+    const settings = this.getDriverTimeoutSettings();
+    const seconds = Math.min(
+      CONNECTION_CHECK_TIMEOUT_SECONDS,
+      settings.connectionTimeoutSeconds,
+    );
+    const timeouts = createDriverTimeoutSettingsSnapshot({
+      connectionTimeoutSeconds: seconds,
+      dbOperationTimeoutSeconds: settings.dbOperationTimeoutSeconds,
+    });
+    const check = (async () => {
+      let probe: IDBDriver | undefined;
+      try {
+        probe = this.createTimedDriver(preparedConfig, () => timeouts);
+        this.connectionProbes.add(probe);
+        await probe.connect();
+        return undefined;
+      } catch (error) {
+        if (
+          error instanceof DriverTimeoutError &&
+          error.timeoutKind === "connection"
+        ) {
+          return new ConnectionLossError(
+            `The database server is not responding: a new connection could not be opened within ${seconds} ${seconds === 1 ? "second" : "seconds"}.`,
+          );
+        }
+        const normalized = normalizeUnknownError(error, diagnosticConfigs);
+        return normalized instanceof ConnectionLossError
+          ? new ConnectionLossError(normalized.summary, normalized.detail, {
+              cause: error,
+            })
+          : undefined;
+      } finally {
+        if (probe && this.connectionProbes.delete(probe)) {
+          this.closeProbe(probe, diagnosticConfigs);
+        }
+      }
+    })().finally(() => {
+      this.connectionChecks.delete(driver);
+    });
+    this.connectionChecks.set(driver, check);
+    return check;
+  }
+
+  private closeProbe(probe: IDBDriver, diagnosticConfigs?: unknown): void {
+    void awaitBoundedCleanup(
+      "Connection check disconnect",
+      () => probe.disconnect(),
+      diagnosticConfigs,
+    );
   }
 
   private buildConnectionSshSettings(
@@ -2848,7 +3037,7 @@ export class ConnectionManager
     runtime: SshRuntime,
     connectEpoch: number,
   ): void {
-    runtime.onDidClose?.(() => {
+    runtime.onDidClose?.((error) => {
       if (
         this._disposed ||
         this.disposedSshRuntimes.has(runtime) ||
@@ -2857,16 +3046,21 @@ export class ConnectionManager
       ) {
         return;
       }
+      const driver = this.driverMap.get(id);
+      if (driver) {
+        this.handleConnectionLost(
+          id,
+          driver,
+          new ConnectionLossError(SSH_TUNNEL_CLOSED, error.message, {
+            cause: error,
+          }),
+        );
+        return;
+      }
       logger.warn(
         `SSH tunnel for connection "${id}" closed unexpectedly; disconnecting.`,
       );
-      void this.disconnectFrom(id)
-        .then(() => {
-          if (!this._disposed) this._onDidChangeConnections.fire();
-        })
-        .catch((error) => {
-          logger.error("Failed to disconnect after SSH tunnel closed", error);
-        });
+      this.disconnectAfterLoss(id, "SSH tunnel closed");
     });
   }
 
@@ -2945,6 +3139,10 @@ export class ConnectionManager
             driver && this.sqliteDriverFiles.get(driver),
           )
         : undefined;
+    if (driver) {
+      this.connectionLossSubscriptions.get(driver)?.dispose();
+      this.connectionLossSubscriptions.delete(driver);
+    }
     try {
       if (driver) {
         await awaitBoundedCleanup(
@@ -3126,6 +3324,13 @@ export class ConnectionManager
           key: targetKey,
         });
         this.driverMap.set(id, driver);
+        this.connectionLosses.delete(id);
+        const lossSubscription = driver.onDidLoseConnection?.((error) =>
+          this.handleConnectionLost(id, driver, error),
+        );
+        if (lossSubscription) {
+          this.connectionLossSubscriptions.set(driver, lossSubscription);
+        }
         if (intent === "explicit") this.automaticReconnectBlocks.delete(id);
         if (runtime) {
           this.sshRuntimeMap.set(id, runtime);
@@ -4739,6 +4944,8 @@ export class ConnectionManager
     }
 
     this._disposed = true;
+    for (const probe of this.connectionProbes) this.closeProbe(probe);
+    this.connectionProbes.clear();
     this.credentialChangeSubscription?.dispose();
     this.credentialRevisionReads.clear();
     this.credentialRevisions.clear();

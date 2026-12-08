@@ -208,6 +208,12 @@ function createHarness(
     getConnectionDiagnosticContext: (id: string) => find(id),
     addToHistory: vi.fn(async (..._args: unknown[]) => undefined),
     refreshSchemaCache: vi.fn((_id: string) => undefined),
+    getConnectionLoss: vi.fn<McpConnectionManager["getConnectionLoss"]>(
+      () => undefined,
+    ),
+    checkConnection: vi.fn<McpConnectionManager["checkConnection"]>(
+      async () => undefined,
+    ),
   } satisfies McpConnectionManager;
   const tools = new McpToolService({
     connectionManager: manager,
@@ -1560,6 +1566,64 @@ describe("execute_write", () => {
       expect(parse(outcome).error).not.toMatch(/not applied|did not run/);
     });
 
+    let harness: ReturnType<typeof createHarness>;
+    it.each<[string, () => unknown]>([
+      [
+        "the driver's error",
+        () =>
+          Object.assign(new Error("read EADDRNOTAVAIL"), {
+            code: "EADDRNOTAVAIL",
+          }),
+      ],
+      [
+        "a loss RapiDB recorded while the statement ran",
+        () => {
+          harness.manager.getConnectionLoss.mockReturnValue({
+            at: Date.now(),
+            summary:
+              "The database server is unreachable: the network path to it is unavailable.",
+            detail: "read EADDRNOTAVAIL",
+          });
+          return new Error("socket hang up");
+        },
+      ],
+    ])("tells the agent the database is unreachable when a sent write lost its connection, from %s", async (_label, error) => {
+      harness = createHarness([connection("pg")]);
+      harness.driver.query.mockImplementationOnce(async () => {
+        throw error();
+      });
+
+      const outcome = await write(harness);
+
+      expect(parse(outcome)).toEqual({
+        outcome: "unknown",
+        error:
+          "Outcome unknown: check the database. The statement may have been sent, but RapiDB cannot tell whether it took effect: the connection was lost. The database server is unreachable: the network path to it is unavailable. Ask the user to check network access to the database before retrying. Do not simply run it again.",
+      });
+    });
+
+    it("names a loss recorded while the write was being prepared when opening its connection fails", async () => {
+      const harness = createHarness([connection("pg")]);
+      Object.assign(harness.manager, { getQueryTargetSessionKey: () => null });
+      const summary =
+        "The database server is unreachable: the network path to it is unavailable.";
+      harness.manager.connectTo.mockImplementationOnce(async () => {
+        harness.manager.getConnectionLoss.mockReturnValue({
+          at: Date.now(),
+          summary,
+          detail: "read EADDRNOTAVAIL",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        throw new Error("socket hang up");
+      });
+
+      const outcome = await write(harness);
+
+      expect(parse(outcome).error).toContain(
+        `cannot reach its database. ${summary}`,
+      );
+    });
+
     it("says why an outcome is unknown, and reports an answered error whose text is withheld as failed", async () => {
       const harness = createHarness([connection("pg")]);
       harness.driver.query.mockRejectedValueOnce(
@@ -1578,6 +1642,28 @@ describe("execute_write", () => {
           "The database reported an error (code 53100). Its text is not shown here: errors of this kind can describe the server or the session rather than the statement.",
         note: expect.stringMatching(/Some of the write may have taken effect/),
       });
+    });
+
+    it("checks the connection after a sent write lost its session, unless the client cancelled", async () => {
+      const harness = createHarness([connection("pg")]);
+      const reset = () =>
+        Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      const client = new AbortController();
+      harness.driver.query.mockImplementationOnce(async () => {
+        client.abort();
+        throw reset();
+      });
+
+      const cancelled = await write(harness, {}, client.signal);
+
+      expect(parse(cancelled).outcome).toBe("unknown");
+      expect(harness.manager.checkConnection).not.toHaveBeenCalled();
+
+      harness.driver.query.mockRejectedValueOnce(reset());
+      const answered = await write(harness);
+
+      expect(parse(answered).outcome).toBe("unknown");
+      expect(harness.manager.checkConnection).toHaveBeenCalledWith("pg-1");
     });
 
     it("reports a script that left a transaction open by what committed before it", async () => {
@@ -2523,6 +2609,29 @@ describe("execute_write", () => {
       });
       expect(redis.sent).toEqual([]);
       expect(harness.manager.refreshSchemaCache).not.toHaveBeenCalled();
+    });
+
+    it("says why a write was not sent when the database cannot be reached", async () => {
+      const { harness, redis } = redisHarness();
+      vi.mocked(
+        (redis.actual as unknown as { openClient: () => unknown }).openClient,
+      ).mockImplementationOnce(() => {
+        throw Object.assign(
+          new Error("connect ECONNREFUSED 10.20.30.40:6379"),
+          {
+            code: "ECONNREFUSED",
+          },
+        );
+      });
+      const reply = await write(harness, { statement: "SET newprefix:k x" });
+
+      expect(parse(reply)).toMatchObject({
+        outcome: "failed",
+        error:
+          "The statement was not sent: The database server refused the connection. Ask the user to check network access to the database before retrying.",
+      });
+      expect(reply.text).not.toContain("10.20.30.40");
+      expect(redis.sent).toEqual([]);
     });
 
     it.each([

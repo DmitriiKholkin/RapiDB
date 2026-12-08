@@ -125,6 +125,7 @@ async function setup(
       connectListeners.add(listener);
       return { dispose: () => connectListeners.delete(listener) };
     },
+    getConnectionLoss: () => undefined,
     onDidDisconnect: (listener: (id: string) => void) => {
       disconnectListeners.add(listener);
       return { dispose: () => disconnectListeners.delete(listener) };
@@ -701,14 +702,14 @@ it("redacts a confirmed delete's diagnostics without changing reconciliation evi
 });
 
 describe("PNL-2 unsaved table edits survive disconnect", () => {
-  it("closes a clean table panel on disconnect", async () => {
+  it("keeps a clean table panel open on disconnect without a notification", async () => {
     const s = await setupPostgres();
     s.disconnect();
-    expect(s.onDispose).toHaveBeenCalledOnce();
+    expect(s.onDispose).not.toHaveBeenCalled();
     expect(state.showWarningMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps a table panel with unsaved edits open and warns", async () => {
+  it("keeps a table panel with unsaved edits open on disconnect without a notification", async () => {
     const s = await setupPostgres();
     await s.panel.dispatchMessage({
       type: "unsavedChangesState",
@@ -716,16 +717,14 @@ describe("PNL-2 unsaved table edits survive disconnect", () => {
     });
     s.disconnect();
     expect(s.onDispose).not.toHaveBeenCalled();
-    expect(state.showWarningMessage).toHaveBeenCalledWith(
-      expect.stringContaining("unsaved changes"),
-    );
 
     await s.panel.dispatchMessage({
       type: "unsavedChangesState",
       payload: { hasUnsavedChanges: false },
     });
     s.disconnect();
-    expect(s.onDispose).toHaveBeenCalledOnce();
+    expect(s.onDispose).not.toHaveBeenCalled();
+    expect(state.showWarningMessage).not.toHaveBeenCalled();
   });
 });
 
@@ -772,7 +771,7 @@ describe("M4 clean table delete recovery", () => {
   it.each([
     false,
     true,
-  ])("disposes clean unexecuted previews (cancelled=%s)", async (cancelled) => {
+  ])("never runs an unexecuted preview after a disconnect (cancelled=%s)", async (cancelled) => {
     const s = await setupPostgres();
     prepare();
     const execute = vi.spyOn(
@@ -787,9 +786,16 @@ describe("M4 clean table delete recovery", () => {
       });
     }
     s.disconnect();
-    expect(s.onDispose).toHaveBeenCalledOnce();
+    expect(s.onDispose).not.toHaveBeenCalled();
     expect(execute).not.toHaveBeenCalled();
     expect(state.showWarningMessage).not.toHaveBeenCalled();
+    if (!cancelled) {
+      await s.panel.dispatchMessage({
+        type: "confirmMutationPreview",
+        payload: preview,
+      });
+      expect(execute).not.toHaveBeenCalled();
+    }
   });
 
   const lateOutcomes = [
@@ -824,10 +830,18 @@ describe("M4 clean table delete recovery", () => {
         });
     await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
     expect(s.onDispose).not.toHaveBeenCalled();
-    expect(state.showWarningMessage).toHaveBeenCalledWith(
-      expect.stringContaining("awaiting verification"),
-    );
+    expect(state.showWarningMessage).not.toHaveBeenCalled();
+    expect(
+      s.panel
+        .hostMessages()
+        .filter((message) => message.type === "tableConnectionInvalidated")
+        .at(-1)?.payload,
+    ).toMatchObject({
+      message: expect.stringContaining("awaiting verification"),
+      action: "reconnect",
+    });
     s.reconnect();
+    await s.panel.dispatchMessage({ type: "ready" });
     await vi.waitFor(() =>
       expect(s.panel.hostMessages().at(-1)).toMatchObject({
         type: "tableInit",
@@ -868,27 +882,34 @@ describe("M4 clean table delete recovery", () => {
         },
       }),
     );
+    const lastNotice = () =>
+      s.panel
+        .hostMessages()
+        .filter((message) => message.type === "tableConnectionInvalidated")
+        .at(-1)?.payload as { message: string } | undefined;
     s.disconnect();
+    expect(s.onDispose).not.toHaveBeenCalled();
     if (outcome === "not executed") {
-      expect(s.onDispose).toHaveBeenCalledOnce();
+      expect(lastNotice()?.message).not.toContain("awaiting verification");
     } else {
-      expect(s.onDispose).not.toHaveBeenCalled();
+      expect(lastNotice()?.message).toContain("awaiting verification");
       await s.panel.dispatchMessage({
         type: "deleteRecoveryResolved",
         payload: { operationId: "stale-operation" },
       });
       s.disconnect();
-      expect(s.onDispose).not.toHaveBeenCalled();
+      expect(lastNotice()?.message).toContain("awaiting verification");
       await s.panel.dispatchMessage(resolveRecovery);
       s.disconnect();
-      expect(s.onDispose).toHaveBeenCalledOnce();
+      expect(lastNotice()?.message).not.toContain("awaiting verification");
     }
+    expect(s.onDispose).not.toHaveBeenCalled();
   });
 
   it.each([
     false,
     true,
-  ])("discards old recovery on target change (removed=%s)", async (removed) => {
+  ])("holds the panel and keeps the delete warning on target change (removed=%s)", async (removed) => {
     const s = await setupPostgres();
     prepare();
     vi.spyOn(
@@ -906,10 +927,14 @@ describe("M4 clean table delete recovery", () => {
       }),
     );
     s.changeTarget(removed);
-    expect(s.onDispose).toHaveBeenCalledOnce();
-    expect(state.showWarningMessage).toHaveBeenCalledWith(
-      expect.stringContaining("verify it there"),
-    );
+    expect(s.onDispose).not.toHaveBeenCalled();
+    expect(state.showWarningMessage).not.toHaveBeenCalled();
+    expect(
+      s.panel
+        .hostMessages()
+        .filter((message) => message.type === "tableConnectionInvalidated")
+        .at(-1)?.payload,
+    ).toMatchObject({ message: expect.stringContaining("verify it there") });
   });
 });
 

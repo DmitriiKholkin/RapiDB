@@ -4,6 +4,7 @@ import { Int32, MongoOperationTimeoutError, MongoServerError } from "mongodb";
 import { DatabaseError } from "pg";
 import { ErrorReply } from "redis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConnectionLoss } from "../../src/extension/connectionManager";
 import type { ConnectionConfig } from "../../src/extension/connectionManagerModels";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
@@ -62,6 +63,7 @@ import {
   validateFilterExpressions,
 } from "../../src/extension/table/filterSql";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import { ConnectionLossError } from "../../src/extension/utils/connectionLoss";
 import {
   installLoggerSink,
   type LogRecord,
@@ -270,6 +272,8 @@ function createHarness(
     addToHistory: vi.fn(async () => undefined),
     refreshSchemaCache: vi.fn(),
     disconnectFrom: vi.fn(),
+    getConnectionLoss: () => undefined,
+    checkConnection: vi.fn(async () => undefined),
   };
   const reader: Harness["reader"] = {
     getColumns: vi.fn(async () => []),
@@ -2677,11 +2681,34 @@ describe("McpToolService", () => {
           address: "10.20.30.40",
           port: 5432,
         }),
+        "The database server refused the connection.",
       ],
       [
         "a failed lookup",
         new Error("getaddrinfo ENOTFOUND db.internal.example"),
+        "The database server's hostname could not be resolved.",
       ],
+    ])("says %s cannot reach the database without its details", async (_label, failure, summary) => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockRejectedValue(failure);
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({
+        error: `Connection "pg connection" cannot reach its database. ${summary} Ask the user to check network access to the database before retrying.`,
+      });
+      for (const detail of ["10.20.30.40", "db.internal", "5432"]) {
+        expect(outcome.text).not.toContain(detail);
+      }
+      expect(logs).toHaveLength(1);
+      expect(logs[0].message).toContain("connection lost: ");
+    });
+
+    it.each([
       [
         "a host-based authentication failure",
         pgError(
@@ -2748,6 +2775,7 @@ describe("McpToolService", () => {
           new Error("Failed to connect to db.internal.example:1433 in 15000ms"),
           { name: "ConnectionError", code: "ETIMEOUT" },
         ),
+        "The database server did not respond: the network connection timed out.",
       ],
       [
         "mssql",
@@ -2755,14 +2783,7 @@ describe("McpToolService", () => {
           name: "ConnectionError",
           code: "ESOCKET",
         }),
-      ],
-      [
-        "pg",
-        pgError(
-          'password authentication failed for user "app_user"',
-          "28P01",
-          "FATAL",
-        ),
+        "The connection to the database server was lost.",
       ],
       [
         "mysql",
@@ -2771,13 +2792,40 @@ describe("McpToolService", () => {
           errno: -61,
           fatal: true,
         }),
+        "The database server refused the connection.",
       ],
-    ] as const)("describes a %s connection failure before the query was sent generically", async (type, failure) => {
+    ] as const)("says a %s network failure before the query was sent cannot reach the database", async (type, failure, summary) => {
       const harness = createHarness([connection(type)]);
       harness.driver.query.mockRejectedValue(markQueryNotSent(failure));
 
       const outcome = await harness.tools.runQuery({
         connectionId: `${type}-1`,
+        query: "SELECT 1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({
+        error: `Connection "${type} connection" cannot reach its database. ${summary} Ask the user to check network access to the database before retrying.`,
+      });
+      expect(outcome.text).not.toContain("db.internal");
+      expect(outcome.text).not.toContain("10.20.30.40");
+      expect(logs.at(-1)?.message).toContain("connection lost: ");
+    });
+
+    it("describes a login failure before the query was sent generically", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockRejectedValue(
+        markQueryNotSent(
+          pgError(
+            'password authentication failed for user "app_user"',
+            "28P01",
+            "FATAL",
+          ),
+        ),
+      );
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
         query: "SELECT 1",
       });
 
@@ -2817,7 +2865,7 @@ describe("McpToolService", () => {
         pgError('permission denied for schema "audit"', "42501"),
       );
       harness.reader.getPage.mockRejectedValue(
-        new Error("read ECONNRESET db.internal.example"),
+        new Error("read EHOSTUNREACH db.internal.example"),
       );
 
       const schemas = await harness.tools.listSchemas({
@@ -2837,12 +2885,12 @@ describe("McpToolService", () => {
       });
 
       expect(schemas.text).not.toContain("10.20.30.40");
-      expect(parse(schemas).error).toContain("could not be completed");
+      expect(parse(schemas).error).toContain("cannot reach its database");
       expect(parse(objects)).toEqual({
         error: 'permission denied for schema "audit"',
       });
       expect(page.text).not.toContain("db.internal");
-      expect(parse(page).error).toContain("could not be completed");
+      expect(parse(page).error).toContain("cannot reach its database");
     });
 
     it("answers a script that failed part-way with a fixed text, not the driver's", async () => {
@@ -3890,28 +3938,36 @@ describe("McpToolService", () => {
         expect(describeDatabaseReportedError(refusal)).toBeUndefined();
       });
 
+      const lostConnection = (summary: string) =>
+        `Connection "pg connection" cannot reach its database. ${summary} Ask the user to check network access to the database before retrying.`;
+
       it.each([
         [
           "a driver error that names the host and the password",
           new Error(
             `connect ECONNREFUSED 10.20.30.40:5432 (user app_user, password ${PASSWORD})`,
           ),
+          lostConnection("The database server refused the connection."),
         ],
         [
           "an error worded like a refusal that carries a driver's text",
           new Error(
             `[RapiDB Filter] Column value failed: getaddrinfo ENOTFOUND db.internal.example password=${PASSWORD}`,
           ),
+          MCP_GENERIC_ERROR_MESSAGE,
         ],
         [
           "a refusal wrapped in a driver error",
-          new Error("read ECONNRESET db.internal.example", {
+          new Error("read EHOSTUNREACH db.internal.example", {
             cause: markRequestRefusal(
               new Error("[RapiDB Filter] Column value expects a number."),
             ),
           }),
+          lostConnection(
+            "The database server is unreachable: the network path to it is unavailable.",
+          ),
         ],
-      ])("still hides %s", async (_label, failure) => {
+      ])("still hides %s", async (_label, failure, message) => {
         const harness = createHarness([connection("pg")]);
         harness.reader.getPage.mockRejectedValue(failure);
 
@@ -3922,10 +3978,7 @@ describe("McpToolService", () => {
           table: "users",
         });
 
-        expect(parse(outcome)).toEqual({
-          error:
-            "The request could not be completed because of a connection, driver or internal error. The details are in the extension host log on the machine that runs RapiDB.",
-        });
+        expect(parse(outcome)).toEqual({ error: message });
         for (const detail of ["10.20.30.40", "db.internal", PASSWORD]) {
           expect(outcome.text).not.toContain(detail);
         }
@@ -4212,6 +4265,285 @@ describe("McpToolService", () => {
       expect(parse(described).ddl).toBe("CREATE TABLE users (id int);");
       expect(parse(page).rows).toEqual([[7]]);
       expect(harness.driver.query).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("lost connections", () => {
+    const UNREACHABLE =
+      "The database server is unreachable: the network path to it is unavailable.";
+    const lostMessage = (summary: string) =>
+      `Connection "pg connection" cannot reach its database. ${summary} Ask the user to check network access to the database before retrying.`;
+    const networkGone = () =>
+      Object.assign(new Error("read EADDRNOTAVAIL"), {
+        code: "EADDRNOTAVAIL",
+      });
+
+    it("says the database cannot be reached when a query loses the network", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockRejectedValue(networkGone());
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toEqual({ error: lostMessage(UNREACHABLE) });
+    });
+
+    it("says the database cannot be reached when a table read was stopped by a failed connection check", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.reader.getColumns.mockResolvedValue([column("id", ["eq"])]);
+      harness.reader.getPage.mockRejectedValue(
+        new ConnectionLossError(
+          "The database server is not responding: a new connection could not be opened within 5 seconds.",
+        ),
+      );
+
+      const outcome = await harness.tools.readTable({
+        connectionId: "pg-1",
+        database: "app",
+        schema: "public",
+        table: "users",
+      });
+
+      expect(parse(outcome)).toEqual({
+        error: lostMessage(
+          "The database server is not responding: a new connection could not be opened within 5 seconds.",
+        ),
+      });
+    });
+
+    it("prefers the lost connection over the session-changed message once RapiDB has disconnected", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockImplementation(async () => {
+        harness.connected.delete("pg-1");
+        throw networkGone();
+      });
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(parse(outcome)).toEqual({ error: lostMessage(UNREACHABLE) });
+    });
+
+    it("reports a connection lost during a call that ran into the time limit", async () => {
+      const harness = createHarness([connection("pg")], {
+        operationTimeoutMs: 40,
+      });
+      harness.driver.query.mockImplementation(() => {
+        harness.manager.getConnectionLoss = () => ({
+          at: Date.now(),
+          summary: UNREACHABLE,
+          detail: "read EADDRNOTAVAIL",
+        });
+        return new Promise(() => {});
+      });
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(parse(outcome)).toEqual({ error: lostMessage(UNREACHABLE) });
+    });
+
+    it("checks the connection when the time limit runs out with no loss recorded yet", async () => {
+      const harness = createHarness([connection("pg")], {
+        operationTimeoutMs: 40,
+      });
+      harness.driver.query.mockImplementation(() => new Promise(() => {}));
+      harness.manager.checkConnection = vi.fn(async () => {
+        const loss = {
+          at: Date.now(),
+          summary: UNREACHABLE,
+          detail: "connect EADDRNOTAVAIL 10.0.0.5:5432",
+        };
+        harness.manager.getConnectionLoss = () => loss;
+        return loss;
+      });
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(harness.manager.checkConnection).toHaveBeenCalledWith("pg-1");
+      expect(parse(outcome)).toEqual({ error: lostMessage(UNREACHABLE) });
+    });
+
+    it("does not name a connection whose MCP access ended during the call", async () => {
+      const harness = createHarness([connection("pg")], {
+        operationTimeoutMs: 40,
+      });
+      harness.driver.query.mockImplementation(() => {
+        harness.source.value = "workspace";
+        harness.manager.getConnectionLoss = () => ({
+          at: Date.now(),
+          summary: UNREACHABLE,
+          detail: "read EADDRNOTAVAIL",
+        });
+        return new Promise(() => {});
+      });
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(outcome.text).not.toContain("pg connection");
+      expect(parse(outcome).error).toContain("exceeded the MCP time limit");
+      expect(harness.manager.checkConnection).not.toHaveBeenCalled();
+    });
+
+    it("blames the network for a closed session only when a connection check fails", async () => {
+      const harness = createHarness([connection("pg")]);
+      const reset = () =>
+        Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      harness.driver.query.mockRejectedValue(reset());
+
+      const healthy = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(harness.manager.checkConnection).toHaveBeenCalledWith("pg-1");
+      expect(parse(healthy)).toEqual({ error: MCP_GENERIC_ERROR_MESSAGE });
+
+      harness.manager.checkConnection = vi.fn(async () => {
+        const loss = {
+          at: Date.now(),
+          summary: UNREACHABLE,
+          detail: "connect EADDRNOTAVAIL 10.0.0.5:5432",
+        };
+        harness.manager.getConnectionLoss = () => loss;
+        return loss;
+      });
+      const gone = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(parse(gone)).toEqual({ error: lostMessage(UNREACHABLE) });
+    });
+
+    it("does not name a connection whose MCP access ended while its connection was checked", async () => {
+      const harness = createHarness([connection("pg")], {
+        operationTimeoutMs: 40,
+      });
+      harness.driver.query.mockImplementation(() => new Promise(() => {}));
+      harness.manager.checkConnection = vi.fn(async () => {
+        harness.source.value = "workspace";
+        const loss = {
+          at: Date.now(),
+          summary: UNREACHABLE,
+          detail: "connect EADDRNOTAVAIL 10.0.0.5:5432",
+        };
+        harness.manager.getConnectionLoss = () => loss;
+        return loss;
+      });
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(harness.manager.checkConnection).toHaveBeenCalled();
+      expect(outcome.text).not.toContain("pg connection");
+      expect(parse(outcome).error).toContain("exceeded the MCP time limit");
+    });
+
+    it("waits for a connection check that uses its whole time limit", async () => {
+      vi.useFakeTimers();
+      try {
+        const harness = createHarness([connection("pg")]);
+        harness.driver.query.mockRejectedValue(
+          Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+        );
+        harness.manager.checkConnection = vi.fn(
+          () =>
+            new Promise<ConnectionLoss>((resolve) => {
+              setTimeout(() => {
+                const loss = {
+                  at: Date.now(),
+                  summary: UNREACHABLE,
+                  detail: "connect EADDRNOTAVAIL 10.0.0.5:5432",
+                };
+                harness.manager.getConnectionLoss = () => loss;
+                resolve(loss);
+              }, 10_500);
+            }),
+        );
+
+        const pending = harness.tools.runQuery({
+          connectionId: "pg-1",
+          query: "SELECT 1",
+        });
+        await vi.advanceTimersByTimeAsync(11_000);
+
+        expect(parse(await pending)).toEqual({
+          error: lostMessage(UNREACHABLE),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not check the connection for a call the client cancelled", async () => {
+      const harness = createHarness([connection("pg")]);
+      const controller = new AbortController();
+      harness.driver.query.mockImplementation(async () => {
+        controller.abort();
+        throw Object.assign(new Error("read ECONNRESET"), {
+          code: "ECONNRESET",
+        });
+      });
+
+      await harness.tools.runQuery(
+        { connectionId: "pg-1", query: "SELECT 1" },
+        controller.signal,
+      );
+
+      expect(harness.manager.checkConnection).not.toHaveBeenCalled();
+    });
+
+    it("keeps the time limit message when the connection was lost before the call", async () => {
+      const harness = createHarness([connection("pg")], {
+        operationTimeoutMs: 40,
+      });
+      harness.manager.getConnectionLoss = () => ({
+        at: Date.now() - 60_000,
+        summary: UNREACHABLE,
+        detail: "read EADDRNOTAVAIL",
+      });
+      harness.driver.query.mockImplementation(() => new Promise(() => {}));
+
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+
+      expect(parse(outcome).error).toContain("exceeded the MCP time limit");
+    });
+
+    it.each([
+      "EADDRNOTAVAIL",
+      "ENETDOWN",
+    ])("explains a connection that cannot be opened with code %s", async (code) => {
+      const harness = createHarness([connection("pg")]);
+      harness.manager.getDriverForQuery.mockRejectedValue(
+        Object.assign(new Error(`connect ${code} 10.1.2.3:5432`), { code }),
+      );
+
+      const outcome = await harness.tools.listDatabases({
+        connectionId: "pg-1",
+      });
+
+      expect(parse(outcome)).toEqual({
+        error: `Connection "pg connection" could not be opened. The endpoint is unreachable (${code}). Check network access and whether a VPN is required.`,
+      });
     });
   });
 

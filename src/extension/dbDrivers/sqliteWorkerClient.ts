@@ -2,6 +2,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { join } from "node:path";
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
 import { ensureSQLiteRuntimeInstalled } from "../utils/sqliteInstaller";
+import { ConnectionLossSignal } from "./connectionLossSignal";
 import {
   markQueryNoEffect,
   markQueryNotSent,
@@ -20,6 +21,7 @@ import {
 } from "./sqliteWorkerProtocol";
 import { DriverTimeoutError } from "./timeout";
 import { TransactionVerificationError } from "./transactionVerification";
+import type { ConnectionLossListener, DriverSubscription } from "./types";
 
 function markQueryNoEffectIf(error: Error, reason: string | undefined) {
   return reason === undefined ? error : markQueryNoEffect(error, reason);
@@ -128,6 +130,7 @@ export class SQLiteWorkerClient {
   private nextId = 0;
   private stopping: Promise<void> = Promise.resolve();
   connected = false;
+  private readonly unexpectedStop = new ConnectionLossSignal();
   private memoryLost = false;
   private epoch = 0;
   private opening?: AbortController;
@@ -459,11 +462,11 @@ export class SQLiteWorkerClient {
       this.dispatch();
     });
     child.on("error", (error) => {
-      if (this.child === child) void this.stop(error);
+      if (this.child === child) this.stopUnexpectedly(error);
     });
     child.on("exit", (code, signal) => {
       if (this.child === child)
-        void this.stop(
+        this.stopUnexpectedly(
           new Error(
             `[RapiDB] SQLite execution process exited (${signal ?? code}).`,
           ),
@@ -557,6 +560,17 @@ export class SQLiteWorkerClient {
       this.cancelPending(pending, error);
     }
     await this.stopping;
+  }
+
+  onDidStopUnexpectedly(listener: ConnectionLossListener): DriverSubscription {
+    return this.unexpectedStop.subscribe(listener);
+  }
+
+  private stopUnexpectedly(error: Error): void {
+    const wasConnected = this.connected;
+    void this.stop(error);
+    if (!wasConnected) return;
+    this.unexpectedStop.report(error);
   }
 
   private stop(

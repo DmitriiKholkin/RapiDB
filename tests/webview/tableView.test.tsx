@@ -833,6 +833,223 @@ describe("TableView", () => {
     expect(screen.queryByText(/Waiting for metadata/)).toBeNull();
   });
 
+  it("explains a lost connection instead of waiting for a new session", async () => {
+    await initializeCommittedTableData();
+    const message =
+      "The database server is unreachable: the network path to it is unavailable. Press Refresh to reconnect.";
+
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", { message }),
+    );
+
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.queryByText(/Waiting for metadata/)).toBeNull();
+  });
+
+  it.each([
+    ["reconnect", "Reconnect"],
+    ["refresh", "Refresh"],
+  ] as const)("re-reads with unsaved edits kept when the connection banner offers %s", async (action, label) => {
+    const user = userEvent.setup();
+    await initializeCommittedTableData();
+    await user.dblClick(getBodyCell("name"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Changed" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeTruthy();
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: 'Connection "PG" is disconnected.',
+        action,
+      }),
+    );
+    const banner = screen.getByText('Connection "PG" is disconnected.');
+    expect(banner).toBeTruthy();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Apply Changes" })
+        .disabled,
+    ).toBe(true);
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Export CSV" })
+        .disabled,
+    ).toBe(true);
+    clearPostedMessages();
+
+    const bannerButtons = within(
+      banner.closest('[role="alert"]') as HTMLElement,
+    ).getAllByRole("button");
+    expect(bannerButtons.map((button) => button.textContent)).toEqual([label]);
+    fireEvent.click(bannerButtons[0]);
+
+    expect(postedMessagesOfType("ready")).toHaveLength(1);
+    expect(screen.queryByText(/unsaved changes.*(Apply|Revert)/i)).toBeNull();
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "connectionRefresh",
+      }),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    expect(screen.queryByText('Connection "PG" is disconnected.')).toBeNull();
+    expect(getBodyCell("name").textContent).toContain("Changed");
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Export CSV" })
+        .disabled,
+    ).toBe(false);
+  });
+
+  it("lets toolbar Refresh reconnect a disconnected tab that has unsaved edits", async () => {
+    const user = userEvent.setup();
+    await initializeCommittedTableData();
+    await user.dblClick(getBodyCell("name"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Changed" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: 'Connection "PG" is disconnected.',
+        action: "reconnect",
+      }),
+    );
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(postedMessagesOfType("ready")).toHaveLength(1);
+  });
+
+  it("reconnects a disconnected tab when the sort changes", async () => {
+    await initializeCommittedTableData();
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: 'Connection "PG" is disconnected.',
+        action: "reconnect",
+      }),
+    );
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("columnheader", { name: "name" }));
+    await waitFor(() => expect(postedMessagesOfType("ready")).toHaveLength(1));
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "connectionRefresh",
+      }),
+    );
+    await waitFor(() =>
+      expect(lastFetchPayload().sort).toEqual({
+        column: "name",
+        direction: "asc",
+      }),
+    );
+  });
+
+  it("shows the connection banner instead of endless loading when the first page never arrived", async () => {
+    renderTableView();
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+    await waitFor(() =>
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: 'Connection "PG" is disconnected.',
+        action: "reconnect",
+      }),
+    );
+    expect(screen.getByText('Connection "PG" is disconnected.')).toBeTruthy();
+    expect(screen.queryByText("Loading data...")).toBeNull();
+    clearPostedMessages();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(postedMessagesOfType("ready")).toHaveLength(1);
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "connectionRefresh",
+      }),
+    );
+    await waitFor(() =>
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("table")).toBeTruthy());
+    expect(screen.queryByText('Connection "PG" is disconnected.')).toBeNull();
+  });
+
+  it("offers Retry when the table could not be opened", async () => {
+    renderTableView();
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        error: 'Connection "PG" is disconnected.',
+      }),
+    );
+    expect(screen.getByText('Connection "PG" is disconnected.')).toBeTruthy();
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(getPostedMessages()).toEqual([{ type: "ready" }]);
+    expect(screen.queryByText('Connection "PG" is disconnected.')).toBeNull();
+  });
+
+  it("offers no Retry when the host says retrying cannot help", async () => {
+    renderTableView();
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        error: "The connection this table belongs to no longer exists.",
+        retryable: false,
+      }),
+    );
+    expect(
+      screen.getByText(
+        "The connection this table belongs to no longer exists.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("asks the host to reload a tab whose connection settings changed", async () => {
+    await initializeCommittedTableData();
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: "Settings changed.",
+        action: "reload",
+      }),
+    );
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(getPostedMessages()).toEqual([{ type: "reloadTable" }]);
+  });
+
+  it("shows no banner action when the host offers none", async () => {
+    await initializeCommittedTableData();
+    await act(async () =>
+      dispatchIncomingMessage("tableConnectionInvalidated", {
+        message: 'Connection "PG" was removed.',
+      }),
+    );
+    const banner = screen
+      .getByText('Connection "PG" was removed.')
+      .closest('[role="alert"]') as HTMLElement;
+    expect(within(banner).queryAllByRole("button")).toEqual([]);
+  });
+
   it("keeps unsortable columns from changing the active sort", async () => {
     const blocked = {
       ...columns[1],

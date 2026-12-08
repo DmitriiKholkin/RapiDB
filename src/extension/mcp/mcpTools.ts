@@ -78,6 +78,11 @@ import {
 import { loadConnectionRootCatalog } from "../schema/schemaLoaders";
 import { validateFilterExpressions } from "../table/filterSql";
 import { TableReadService } from "../table/tableReadService";
+import {
+  CONNECTION_CHECK_TIMEOUT_SECONDS,
+  classifyConnectionLoss,
+  connectionLossSummary,
+} from "../utils/connectionLoss";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
@@ -162,6 +167,8 @@ export type McpConnectionManager = Pick<
   | "getConnectionDiagnosticContext"
   | "addToHistory"
   | "refreshSchemaCache"
+  | "getConnectionLoss"
+  | "checkConnection"
 > &
   Partial<
     Pick<
@@ -247,8 +254,24 @@ export interface McpWriteAuthority {
   isCurrent(): boolean;
 }
 
+interface McpFailureContext {
+  error: unknown;
+  timeoutMessage: string | undefined;
+  cancelled: boolean;
+  connectionId: string | undefined;
+  sessionEnded: boolean;
+  startedAt: number;
+}
+
+interface LostConnectionLookup {
+  since: number;
+  cancelled: boolean;
+  driverDidNotAnswer: boolean;
+}
+
 interface McpCall {
   signal: AbortSignal;
+  cancelledByClient(): boolean;
   deadline: number;
   acquireSlot(): Promise<void>;
   session?: McpSession;
@@ -607,6 +630,9 @@ const WRITE_AUTHORITY_CHANGED =
   "the MCP server stopped, its access token changed, or the workspace is no longer trusted";
 const WRITE_CONNECTION_CHANGED = "the connection or its MCP access changed";
 const WRITE_SESSION_CHANGED = "the connection's session changed";
+const CONNECTION_CHECK_WAIT_MS = (CONNECTION_CHECK_TIMEOUT_SECONDS + 2) * 1000;
+const CHECK_NETWORK_ACCESS =
+  "Ask the user to check network access to the database before retrying.";
 const WRITE_NOT_SENT =
   "The statement was not sent: RapiDB could not prepare the execution session or request.";
 const WRITE_TEXT_WOULD_CHANGE =
@@ -729,19 +755,44 @@ function separateSelectCount(
 const WRITE_CHECK_BEFORE_RETRY =
   "Check what took effect (with read_table or run_query) before any retry, and do not send the script again as it is.";
 
+interface WriteOutcomeUnknown {
+  sending: "certain" | "possible";
+  cause: string;
+  unreachableSummary: string | undefined;
+}
+
+function writeOutcomeUnknownMessage({
+  sending,
+  cause,
+  unreachableSummary,
+}: WriteOutcomeUnknown): string {
+  const sent = sending === "certain" ? "was sent" : "may have been sent";
+  const network =
+    unreachableSummary === undefined
+      ? ""
+      : ` ${unreachableSummary} ${CHECK_NETWORK_ACCESS}`;
+  return `Outcome unknown: check the database. The statement ${sent}, but RapiDB cannot tell whether it took effect: ${cause}.${network} Do not simply run it again.`;
+}
+
 function writeOutcomeUnknown(
   error: unknown,
   driver: Pick<IDBDriver, "isConnected">,
+  unreachableSummary: string | undefined,
 ): string {
   const cause =
     error instanceof DriverTimeoutError
       ? "the driver's own time limit ran out before the database answered"
-      : error !== undefined && driver.isConnected() === false
+      : unreachableSummary !== undefined ||
+          (error !== undefined && driver.isConnected() === false)
         ? "the connection was lost"
         : error === undefined
           ? "RapiDB could not read the driver's answer"
           : "the driver ended with an error the database did not report for the statement itself (for example a lost connection, a cancellation, or a failed cleanup of the session)";
-  return `Outcome unknown: check the database. The statement may have been sent, but RapiDB cannot tell whether it took effect: ${cause}. Do not simply run it again.`;
+  return writeOutcomeUnknownMessage({
+    sending: "possible",
+    cause,
+    unreachableSummary,
+  });
 }
 
 function describeOpenTransactionRollback({
@@ -2963,13 +3014,14 @@ export class McpToolService {
         },
       );
     } catch (error) {
-      const failure = this.describeFailure(
+      const failure = await this.describeFailure({
         error,
-        undefined,
-        signal.aborted,
+        timeoutMessage: undefined,
+        cancelled: signal.aborted,
         connectionId,
-        false,
-      );
+        sessionEnded: false,
+        startedAt,
+      });
       progress.reason ??= failure.message;
       return notRun(failure.message, failure.logMessage);
     } finally {
@@ -2988,6 +3040,7 @@ export class McpToolService {
     sessionKey: string,
     changesSchema: boolean,
     driver: IDBDriver,
+    call: McpCall,
   ): Promise<McpCallResult> {
     const { connectionId, statement, database } = input;
     const manager = this.connectionManager;
@@ -3001,6 +3054,7 @@ export class McpToolService {
     let execution:
       | { result: QueryResult }
       | { error: unknown; notSent: boolean };
+    const sentAt = Date.now();
     try {
       execution = {
         result: await driver.query(statement, undefined, {
@@ -3045,10 +3099,21 @@ export class McpToolService {
     const schema = changesSchema
       ? { schemaRefreshed, ...(schemaNote ? { schemaNote } : {}) }
       : {};
-    const unknown = (cause: string, error?: unknown): McpCallResult =>
+    const unknown = async (
+      cause: string,
+      error?: unknown,
+    ): Promise<McpCallResult> =>
       this.encodeWriteResult({
         payload: {
-          error: writeOutcomeUnknown(error, driver),
+          error: writeOutcomeUnknown(
+            error,
+            driver,
+            await this.lostConnectionSummary(error, connectionId, {
+              since: sentAt,
+              cancelled: call.cancelledByClient(),
+              driverDidNotAnswer: false,
+            }),
+          ),
           outcome: "unknown",
           ...schema,
         },
@@ -3058,11 +3123,14 @@ export class McpToolService {
     if ("error" in execution) {
       const { error } = execution;
       if (notSent) {
+        const lost = connectionLossSummary(error);
         return this.encodeWriteResult({
           payload: {
             error: isRequestRefusal(error)
               ? `The statement was not sent: ${requestRefusalMessage(error)}`
-              : WRITE_NOT_SENT,
+              : lost
+                ? `The statement was not sent: ${lost} ${CHECK_NETWORK_ACCESS}`
+                : WRITE_NOT_SENT,
             outcome: "failed",
             ...schema,
           },
@@ -3657,6 +3725,7 @@ export class McpToolService {
           sessionKey,
           write.changesSchema,
           driver,
+          call,
         );
       } finally {
         try {
@@ -3703,6 +3772,7 @@ export class McpToolService {
       sessionKey,
       write.changesSchema,
       acquired,
+      call,
     );
   }
 
@@ -4387,6 +4457,7 @@ export class McpToolService {
     let release: (() => void) | undefined;
     const call: McpCall = {
       signal,
+      cancelledByClient: () => clientSignal?.aborted === true,
       deadline: startedAt + this.limits.operationTimeoutMs,
       acquireSlot: async () => {
         release = await this.limiter.acquire(signal);
@@ -4436,30 +4507,44 @@ export class McpToolService {
         logger.warn(
           `MCP ${label}: failed after ${Date.now() - startedAt} ms, after the write was sent: ${errorKind(error)}`,
         );
+        const lost = await this.lostConnectionSummary(error, connectionId, {
+          since: startedAt,
+          cancelled: call.cancelledByClient(),
+          driverDidNotAnswer: true,
+        });
         return {
           isError: true,
           text: encodeResponse(
             {
-              error:
-                "Outcome unknown: check the database. The statement was sent, but RapiDB cannot tell whether it took effect: the call ended before the driver answered. Do not simply run it again.",
+              error: writeOutcomeUnknownMessage({
+                sending: "certain",
+                cause:
+                  lost === undefined
+                    ? "the call ended before the driver answered"
+                    : "the connection was lost",
+                unreachableSummary: lost,
+              }),
               outcome: "unknown",
             },
             this.limits,
           ),
         };
       }
-      const failure = this.describeFailure(
+      const failure = await this.describeFailure({
         error,
-        timeout.signal.aborted ||
+        timeoutMessage:
+          timeout.signal.aborted ||
           Date.now() >= call.deadline ||
           (call.leases.length > 0 && error instanceof DriverTimeoutError)
-          ? timeoutMessage
-          : undefined,
-        clientSignal?.aborted === true,
+            ? timeoutMessage
+            : undefined,
+        cancelled: call.cancelledByClient(),
         connectionId,
-        call.session?.isCurrent() === false ||
+        sessionEnded:
+          call.session?.isCurrent() === false ||
           call.leases.some((lease) => !lease.isCurrent()),
-      );
+        startedAt,
+      });
       logger.warn(
         `MCP ${label}: failed after ${Date.now() - startedAt} ms: ${failure.logMessage}`,
       );
@@ -4483,15 +4568,27 @@ export class McpToolService {
     }
   }
 
-  private describeFailure(
-    error: unknown,
-    timeoutMessage: string | undefined,
-    cancelled: boolean,
-    connectionId: string | undefined,
-    sessionEnded: boolean,
-  ): { message: string; logMessage: string; hint?: string } {
+  private async describeFailure({
+    error,
+    timeoutMessage,
+    cancelled,
+    connectionId,
+    sessionEnded,
+    startedAt,
+  }: McpFailureContext): Promise<{
+    message: string;
+    logMessage: string;
+    hint?: string;
+  }> {
     if (timeoutMessage !== undefined) {
-      return { message: timeoutMessage, logMessage: "time limit" };
+      const lost = await this.lostConnectionSummary(error, connectionId, {
+        since: startedAt,
+        cancelled,
+        driverDidNotAnswer: true,
+      });
+      return connectionId === undefined || lost === undefined
+        ? { message: timeoutMessage, logMessage: "time limit" }
+        : this.describeLostConnection(error, connectionId, lost);
     }
     if (cancelled) {
       return {
@@ -4499,15 +4596,20 @@ export class McpToolService {
         logMessage: "cancelled by the client",
       };
     }
-    if (
-      connectionId !== undefined &&
-      !this.isExposed(this.connectionManager.getConnection(connectionId))
-    ) {
+    const lost = await this.lostConnectionSummary(error, connectionId, {
+      since: startedAt,
+      cancelled,
+      driverDidNotAnswer: false,
+    });
+    if (connectionId !== undefined && !this.isConnectionExposed(connectionId)) {
       const unavailable = connectionNotAvailable(connectionId);
       return {
         message: unavailable.message,
         logMessage: unavailable.logMessage,
       };
+    }
+    if (connectionId !== undefined && lost !== undefined) {
+      return this.describeLostConnection(error, connectionId, lost);
     }
     if (sessionEnded) {
       return { message: SESSION_CHANGED_MESSAGE, logMessage: "session ended" };
@@ -4552,6 +4654,76 @@ export class McpToolService {
     return {
       message: MCP_GENERIC_ERROR_MESSAGE,
       logMessage: `driver or connection error: ${detail}`,
+    };
+  }
+
+  private recentConnectionLoss(
+    connectionId: string,
+    since: number,
+  ): string | undefined {
+    const recorded = this.connectionManager.getConnectionLoss(connectionId);
+    return recorded && recorded.at >= since ? recorded.summary : undefined;
+  }
+
+  private isConnectionExposed(connectionId: string): boolean {
+    return this.isExposed(this.connectionManager.getConnection(connectionId));
+  }
+
+  private async lostConnectionSummary(
+    error: unknown,
+    connectionId: string | undefined,
+    { since, cancelled, driverDidNotAnswer }: LostConnectionLookup,
+  ): Promise<string | undefined> {
+    if (connectionId === undefined || !this.isConnectionExposed(connectionId)) {
+      return undefined;
+    }
+    const loss = classifyConnectionLoss(error);
+    const known =
+      loss?.confirmed || (loss?.explained && isQueryNotSent(error))
+        ? loss.summary
+        : this.recentConnectionLoss(connectionId, since);
+    if (known !== undefined) return known;
+    if (cancelled || (loss === undefined && !driverDidNotAnswer)) {
+      return undefined;
+    }
+    await this.awaitConnectionCheck(connectionId);
+    return this.isConnectionExposed(connectionId)
+      ? this.recentConnectionLoss(connectionId, since)
+      : undefined;
+  }
+
+  private async awaitConnectionCheck(connectionId: string): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const gaveUp = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), CONNECTION_CHECK_WAIT_MS);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([
+        this.connectionManager
+          .checkConnection(connectionId)
+          .catch(() => undefined),
+        gaveUp,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private describeLostConnection(
+    error: unknown,
+    connectionId: string,
+    summary: string,
+  ): { message: string; logMessage: string } {
+    const name =
+      this.connectionManager.getConnection(connectionId)?.name ?? connectionId;
+    return {
+      message: `Connection "${name}" cannot reach its database. ${summary} ${CHECK_NETWORK_ACCESS}`,
+      logMessage: `connection lost: ${summary} ${this.logDetail(
+        error,
+        this.connectionManager.getConnectionDiagnosticContext(connectionId) ??
+          this.connectionManager.getConnection(connectionId),
+      )}`,
     };
   }
 

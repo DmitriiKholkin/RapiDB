@@ -34,6 +34,7 @@ import {
 } from "../utils/jsonWriteSafety";
 import { logger } from "../utils/logger";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
+import { ConnectionLossSignal } from "./connectionLossSignal";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
   assertFilterBetweenOrder,
@@ -78,6 +79,7 @@ import type {
   ColumnMeta,
   ColumnTypeMeta,
   ColumnTypeMetaList,
+  ConnectionLossListener,
   DatabaseExecutionScope,
   DatabaseInfoList,
   DriverDeleteRowsRequest,
@@ -86,6 +88,7 @@ import type {
   DriverMutationResult,
   DriverOperationContext,
   DriverQueryResultSet,
+  DriverSubscription,
   DriverTableExportChunk,
   DriverTableExportRequest,
   DriverTablePageRequest,
@@ -2056,6 +2059,7 @@ function decideRedisReadOnlyQuery(queryText: string) {
 export class RedisDriver implements IDBDriver {
   private client: RedisClient | null = null;
   private connected = false;
+  private readonly connectionLoss = new ConnectionLossSignal();
   private tlsSettings: ResolvedConnectionTlsSettings | undefined;
   private epoch = 0;
   private connecting?: Promise<void>;
@@ -2267,7 +2271,10 @@ export class RedisDriver implements IDBDriver {
       }
       this.releaseClientEntry(entry);
     });
-    client.on("error", () => {
+    client.on("error", (error: unknown) => {
+      if (this.client === client && this.connected) {
+        this.connectionLoss.reportIfLost(error);
+      }
       queueMicrotask(() => this.releaseClientEntry(entry));
     });
     const epoch = this.epoch;
@@ -2338,6 +2345,10 @@ export class RedisDriver implements IDBDriver {
 
   isConnected(): boolean {
     return this.connected && this.client?.isReady === true;
+  }
+
+  onDidLoseConnection(listener: ConnectionLossListener): DriverSubscription {
+    return this.connectionLoss.subscribe(listener);
   }
 
   getEntityManifest(): DriverEntityManifest {

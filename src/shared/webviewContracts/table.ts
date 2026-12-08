@@ -184,8 +184,24 @@ export function parseTableInitialState(
   };
 }
 
+const TABLE_CONNECTION_ACTIONS = ["reconnect", "refresh", "reload"] as const;
+
+export type TableConnectionAction = (typeof TABLE_CONNECTION_ACTIONS)[number];
+
+export function isTableConnectionAction(
+  value: unknown,
+): value is TableConnectionAction {
+  return (TABLE_CONNECTION_ACTIONS as readonly unknown[]).includes(value);
+}
+
+export interface TableConnectionNotice {
+  message: string;
+  action?: TableConnectionAction;
+}
+
 export type TablePanelMessage =
   | WebviewMessageEnvelope<"ready">
+  | WebviewMessageEnvelope<"reloadTable">
   | WebviewMessageEnvelope<
       "fetchPage",
       {
@@ -359,6 +375,7 @@ export function parseTablePanelMessage(
 
   switch (envelope.type) {
     case "ready":
+    case "reloadTable":
       return { type: envelope.type };
 
     case "fetchPage": {

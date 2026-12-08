@@ -188,6 +188,14 @@ export function getDefaultDriverTimeoutSettings(): DriverTimeoutSettingsSnapshot
   return createDriverTimeoutSettingsSnapshot();
 }
 
+export function isDbOperationMethod(property: string): boolean {
+  return DB_OPERATION_METHODS.has(property);
+}
+
+export function isCancellableMutationMethod(property: string): boolean {
+  return CANCELLABLE_MUTATION_METHODS.has(property);
+}
+
 function resolveTimeoutKind(property: string): DriverTimeoutKind | null {
   if (CONNECT_METHODS.has(property)) {
     return "connection";

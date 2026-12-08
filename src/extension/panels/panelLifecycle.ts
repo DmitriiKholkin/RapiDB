@@ -49,7 +49,7 @@ export function attachConnectionScopedPanelLifecycle(
   connectionManager: ConnectionLifecycleManager,
   connectionId: string,
   onConnectionsConfigurationChange: () => void,
-  keepOpenOnDisconnect?: () => boolean,
+  { closeOnDisconnect = true }: { closeOnDisconnect?: boolean } = {},
 ): void {
   const configSubscription = vscode.workspace.onDidChangeConfiguration(
     (event) => {
@@ -59,10 +59,12 @@ export function attachConnectionScopedPanelLifecycle(
     },
   );
 
+  if (!closeOnDisconnect) {
+    attachPanelDisposables(panel, configSubscription);
+    return;
+  }
   const disconnectSubscription = connectionManager.onDidDisconnect((id) => {
-    if (id === connectionId && keepOpenOnDisconnect?.() !== true) {
-      panel.dispose();
-    }
+    if (id === connectionId) panel.dispose();
   });
 
   attachPanelDisposables(panel, configSubscription, disconnectSubscription);

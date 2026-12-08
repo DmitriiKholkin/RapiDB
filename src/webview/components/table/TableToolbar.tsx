@@ -15,6 +15,7 @@ interface TableToolbarProps {
   awaitingConfirmation?: boolean;
   executionTimeMs?: number;
   mutationBusy: boolean;
+  exportBlocked?: boolean;
   schemaBlocked?: boolean;
   draftRowCount: number;
   readOnlyTable: boolean;
@@ -34,6 +35,7 @@ export function TableToolbar({
   awaitingConfirmation = false,
   executionTimeMs,
   mutationBusy,
+  exportBlocked = false,
   schemaBlocked = false,
   draftRowCount,
   readOnlyTable,
@@ -103,7 +105,7 @@ export function TableToolbar({
         Refresh
       </button>
       <TableExportActions
-        disabled={mutationBusy}
+        disabled={mutationBusy || exportBlocked}
         onExport={(format) => onExport(format, committedFilters)}
       />
       <div style={{ flex: 1 }} />

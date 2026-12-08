@@ -1,3 +1,4 @@
+import { toConnectionLossError } from "./connectionLoss";
 import {
   redactDiagnosticText,
   redactDiagnosticValue,
@@ -72,6 +73,11 @@ export function normalizeUnknownError(
   secretContext?: unknown,
 ): Error {
   error = redactDiagnosticValue(error, secretContext);
+  const explained = toConnectionLossError(
+    error,
+    formatUnknownErrorMessage(error),
+  );
+  if (explained) return explained;
   if (error instanceof Error) {
     const message = formatUnknownErrorMessage(error);
     if (message === error.message && message.trim().length > 0) {

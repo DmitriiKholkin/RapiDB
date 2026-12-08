@@ -59,6 +59,9 @@ vi.mock("mongodb", async (importOriginal) => {
       async close() {
         mocks.mongoClose();
       }
+      on() {
+        return this;
+      }
     },
   };
 });

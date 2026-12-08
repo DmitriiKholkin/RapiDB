@@ -1,4 +1,5 @@
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
+import { ConnectionLossError } from "../utils/connectionLoss";
 import { sqlReadOnlyQueryGuard } from "../utils/readOnlyGuards";
 import { SQLiteCoreDriver } from "./sqliteCore";
 import { SQLiteWorkerClient } from "./sqliteWorkerClient";
@@ -15,6 +16,9 @@ import type {
   TransactionOptions,
 } from "./types";
 
+const SQLITE_PROCESS_STOPPED =
+  "The SQLite execution process stopped unexpectedly.";
+
 export class SQLiteDriver extends SQLiteCoreDriver {
   readonly driverTimeoutsManagedInternally = true;
   private readonly worker = new SQLiteWorkerClient();
@@ -23,6 +27,15 @@ export class SQLiteDriver extends SQLiteCoreDriver {
     settings?: DriverTimeoutSettingsProvider,
   ) {
     super(connectionConfig, settings);
+    this.worker.onDidStopUnexpectedly((error) =>
+      this.connectionLoss.report(
+        new ConnectionLossError(
+          SQLITE_PROCESS_STOPPED,
+          error instanceof Error ? error.message : String(error),
+          { cause: error },
+        ),
+      ),
+    );
   }
   override connect(): Promise<void> {
     if (!this.connectionConfig.filePath)

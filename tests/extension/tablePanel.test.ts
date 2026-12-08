@@ -398,6 +398,7 @@ describe("TablePanel", () => {
     let refreshListener: ((connectionId?: string) => void) | undefined;
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main", type: "pg" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(
         (listener: (connectionId?: string) => void) => {
@@ -554,6 +555,9 @@ describe("TablePanel", () => {
         invalidationListeners.add(listener);
         return { dispose: () => invalidationListeners.delete(listener) };
       },
+      getConnectionLoss: vi.fn<
+        () => { at: number; summary: string; detail?: string } | undefined
+      >(() => undefined),
       onDidDisconnect: (listener: (id: string) => void) => {
         disconnectListeners.add(listener);
         return { dispose: () => disconnectListeners.delete(listener) };
@@ -614,6 +618,7 @@ describe("TablePanel", () => {
       refreshListeners,
       invalidationListeners,
       disconnectListeners,
+      connectionManager,
     };
   }
 
@@ -662,7 +667,11 @@ describe("TablePanel", () => {
     for (const panel of [fresh, first.panel, second.panel]) {
       expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
         type: "tableConnectionInvalidated",
-        payload: {},
+        payload: {
+          message:
+            'Connection "Main" is connected again. Refresh to load the current data.',
+          action: "refresh",
+        },
       });
     }
     expect(first.state).toEqual(first.snapshot);
@@ -743,6 +752,34 @@ describe("TablePanel", () => {
     TablePanel.disposeAll();
   });
 
+  it("keeps a clean panel open without a notification after a lost connection and after a manual disconnect", async () => {
+    const fixture = lazyRestoreRegistryFixture();
+    fixture.open();
+    const panel = createdPanel();
+    const onDispose = vi.fn();
+    panel.onDidDispose(onDispose);
+    const warnings = vscodeMock.module.window.showWarningMessage as ReturnType<
+      typeof vi.fn
+    >;
+    warnings.mockClear();
+
+    fixture.connectionManager.getConnectionLoss.mockReturnValue({
+      at: Date.now(),
+      summary: "The database server refused the connection.",
+    });
+    fixture.disconnect();
+
+    expect(onDispose).not.toHaveBeenCalled();
+    expect(warnings).not.toHaveBeenCalled();
+
+    fixture.connectionManager.getConnectionLoss.mockReturnValue(undefined);
+    fixture.disconnect();
+
+    expect(onDispose).not.toHaveBeenCalled();
+    expect(warnings).not.toHaveBeenCalled();
+    TablePanel.disposeAll();
+  });
+
   it("disconnect closes indexed and late-restored same-table panels", async () => {
     const fixture = lazyRestoreRegistryFixture();
     fixture.open();
@@ -788,6 +825,7 @@ describe("TablePanel", () => {
         connectListeners.add(listener);
         return { dispose: vi.fn(() => connectListeners.delete(listener)) };
       }),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn((listener: (id: string) => void) => {
         disconnectListeners.add(listener);
         return { dispose: vi.fn(() => disconnectListeners.delete(listener)) };
@@ -984,23 +1022,34 @@ describe("TablePanel", () => {
     expect(getColumnsMock).not.toHaveBeenCalled();
     expect(panel.webview.postMessage).toHaveBeenCalledExactlyOnceWith({
       type: "tableError",
-      payload: { error: "[RapiDB] Not connected: conn-1" },
+      payload: { error: 'Connection "Restored" is disconnected.' },
     });
   });
 
-  it("does not read metadata or revive the panel after manual disconnect during connect", async () => {
-    const { panel, connectionManager, disconnect, connectListeners } =
+  it("keeps a panel open after a manual disconnect during its first connect and loads it on the next connect", async () => {
+    const { panel, connectionManager, disconnect } =
       await restoreDisconnectedPanel();
+    const onDispose = vi.fn();
+    panel.onDidDispose(onDispose);
     const pending = deferred<void>();
     connectionManager.connectTo.mockImplementationOnce(() => pending.promise);
     const ready = panel.webview.dispatchMessage({ type: "ready" });
     disconnect();
-    expect(connectListeners.size).toBe(0);
     pending.resolve();
     await ready;
-    await connectionManager.connectTo("conn-1", "explicit");
+    expect(onDispose).not.toHaveBeenCalled();
     expect(getColumnsMock).not.toHaveBeenCalled();
-    expect(panel.webview.postMessage).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenCalledExactlyOnceWith({
+      type: "tableError",
+      payload: { error: 'Connection "Restored" is disconnected.' },
+    });
+    await connectionManager.connectTo("conn-1", "explicit");
+    await vi.waitFor(() =>
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "tableInit",
+        payload: expect.objectContaining({ intent: "initialize" }),
+      }),
+    );
   });
 
   it("does not publish late initialization metadata after dispose", async () => {
@@ -1064,6 +1113,9 @@ describe("TablePanel", () => {
           await disconnectDelay;
         }),
         isConnected: vi.fn(() => connected),
+        onDidLoseConnection: vi.fn((_listener: (error: unknown) => void) => ({
+          dispose: vi.fn(),
+        })),
         describeColumns: vi.fn(async () => driverColumns),
         query,
         qualifiedTableName: vi.fn(() => "restored_items"),
@@ -1177,7 +1229,7 @@ describe("TablePanel", () => {
       });
       cleanup.resolve();
       await disconnect;
-      expect(onDispose).toHaveBeenCalledOnce();
+      expect(onDispose).not.toHaveBeenCalled();
       expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("conn-1");
       expect(onConnect).not.toHaveBeenCalled();
       expect(manager.getDriver("conn-1")).toBeUndefined();
@@ -1229,7 +1281,14 @@ describe("TablePanel", () => {
       setDisconnectDelay();
       await manager.disconnectFrom("conn-1");
       expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("conn-1");
-      expect(onDispose).toHaveBeenCalledOnce();
+      expect(onDispose).not.toHaveBeenCalled();
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "tableConnectionInvalidated",
+        payload: {
+          message: 'Connection "Restored" is disconnected.',
+          action: "reconnect",
+        },
+      });
     } finally {
       cleanup.resolve();
       setDisconnectDelay();
@@ -1238,7 +1297,7 @@ describe("TablePanel", () => {
     }
   });
 
-  it("still closes the restored panel for manual Disconnect during stale-driver replacement", async () => {
+  it("keeps the restored panel open without loading it for manual Disconnect during stale-driver replacement", async () => {
     const {
       manager,
       panel,
@@ -1264,7 +1323,7 @@ describe("TablePanel", () => {
       cleanup.resolve();
       await Promise.all([ready, disconnect]);
       expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("conn-1");
-      expect(onDispose).toHaveBeenCalledOnce();
+      expect(onDispose).not.toHaveBeenCalled();
       expect(onConnect).not.toHaveBeenCalled();
       expect(manager.getDriver("conn-1")).toBeUndefined();
       expect(driverFactory).toHaveBeenCalledOnce();
@@ -1277,6 +1336,33 @@ describe("TablePanel", () => {
       cleanup.resolve();
       setDisconnectDelay();
       await Promise.all([ready, disconnect]);
+      await manager.dispose();
+    }
+  });
+
+  it("tells an open table that the connection was lost and how to get it back", async () => {
+    const { manager, panel, driver } = await restoreWithRealConnectionManager();
+    await panel.webview.dispatchMessage({ type: "ready" });
+    try {
+      const reportLoss = driver.onDidLoseConnection.mock.calls[0]?.[0];
+      reportLoss?.(
+        Object.assign(new Error("read EADDRNOTAVAIL"), {
+          code: "EADDRNOTAVAIL",
+        }),
+      );
+
+      await vi.waitFor(() =>
+        expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+          type: "tableConnectionInvalidated",
+          payload: {
+            message:
+              "The database server is unreachable: the network path to it is unavailable. Details: read EADDRNOTAVAIL",
+            action: "reconnect",
+          },
+        }),
+      );
+      expect(manager.isConnected("conn-1")).toBe(false);
+    } finally {
       await manager.dispose();
     }
   });
@@ -1303,6 +1389,7 @@ describe("TablePanel", () => {
       await driver.disconnect();
       setNextColumns(newColumns);
       await manager.connectTo("conn-1");
+      await panel.webview.dispatchMessage({ type: "ready" });
       await vi.waitFor(() =>
         expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
           type: "tableInit",
@@ -1319,11 +1406,15 @@ describe("TablePanel", () => {
       expect(panel.webview.postMessage).toHaveBeenCalledTimes(4);
       expect(panel.webview.postMessage).toHaveBeenNthCalledWith(2, {
         type: "tableConnectionInvalidated",
-        payload: {},
+        payload: { message: 'Connecting to "Restored"…' },
       });
       expect(panel.webview.postMessage).toHaveBeenNthCalledWith(3, {
         type: "tableConnectionInvalidated",
-        payload: {},
+        payload: {
+          message:
+            'Connection "Restored" is connected again. Refresh to load the current data.',
+          action: "refresh",
+        },
       });
       expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
         type: "tableInit",
@@ -1412,6 +1503,7 @@ describe("TablePanel", () => {
       await vi.waitFor(() => expect(getPageMock).toHaveBeenCalledOnce());
       await driver.disconnect();
       await manager.connectTo("conn-1");
+      await panel.webview.dispatchMessage({ type: "ready" });
       await vi.waitFor(() =>
         expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
           type: "tableInit",
@@ -1466,6 +1558,7 @@ describe("TablePanel", () => {
       await vi.waitFor(() => expect(getPageMock).toHaveBeenCalledOnce());
       await driver.disconnect();
       await manager.connectTo("conn-1");
+      await panel.webview.dispatchMessage({ type: "ready" });
       await vi.waitFor(() =>
         expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
           type: "tableInit",
@@ -2812,6 +2905,7 @@ describe("TablePanel", () => {
       expect(driverB.targetHost).toBe("server-b");
       if (!pendingInstall) {
         await reconnect;
+        await panel.webview.dispatchMessage({ type: "ready" });
         await vi.waitFor(() =>
           expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
             type: "tableInit",
@@ -2851,6 +2945,7 @@ describe("TablePanel", () => {
 
       connecting.resolve();
       await reconnect;
+      await panel.webview.dispatchMessage({ type: "ready" });
       await vi.waitFor(() =>
         expect(panel.webview.postMessage).toHaveBeenCalledWith({
           type: "tableInit",
@@ -2934,6 +3029,7 @@ describe("TablePanel", () => {
       await driver.disconnect();
       setServerHost("server-b");
       await manager.connectTo("conn-1", "explicit");
+      await panel.webview.dispatchMessage({ type: "ready" });
       await vi.waitFor(() =>
         expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
           type: "tableInit",
@@ -3347,6 +3443,7 @@ describe("TablePanel", () => {
   it("normalizes fetchPage pagination before querying data service", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -3440,6 +3537,7 @@ describe("TablePanel", () => {
         readOnly: true,
       })),
       getDriver: vi.fn(() => ({})),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 50),
     };
@@ -3521,6 +3619,7 @@ describe("TablePanel", () => {
         readOnly: false,
       })),
       getDriver: vi.fn(() => ({})),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(
         (listener: (connectionId?: string) => void) => {
@@ -3580,6 +3679,7 @@ describe("TablePanel", () => {
         readOnly,
       })),
       getDriver: vi.fn(() => ({})),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -3621,6 +3721,7 @@ describe("TablePanel", () => {
         type: "pg",
         readOnly: false,
       })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -3668,6 +3769,7 @@ describe("TablePanel", () => {
 
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -3731,6 +3833,7 @@ describe("TablePanel", () => {
       getConnection: () => ({ name: "ES", type: "elasticsearch" }),
       getDriver: vi.fn(() => ({})),
       getDefaultPageSize: () => 25,
+      getConnectionLoss: () => undefined,
       onDidDisconnect: () => ({ dispose: vi.fn() }),
     };
     TablePanel.createOrShow(
@@ -3793,6 +3896,7 @@ describe("TablePanel", () => {
   it("routes deleteRows through mutation preview when prepared plan exists", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => false),
@@ -3845,6 +3949,7 @@ describe("TablePanel", () => {
   it("executes deleteRows immediately when preview skipping is enabled", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
@@ -3901,6 +4006,7 @@ describe("TablePanel", () => {
   it("executes insertRow immediately when preview skipping is enabled", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
@@ -3955,6 +4061,7 @@ describe("TablePanel", () => {
   it("executes applyChanges immediately when preview skipping is enabled", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
@@ -4029,6 +4136,7 @@ describe("TablePanel", () => {
   }) => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Mongo", type: "mongodb" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => false),
@@ -4088,6 +4196,7 @@ describe("TablePanel", () => {
     const primaryKeys = elasticsearchKeys(driver, "doc-1");
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Elastic", type: "elasticsearch" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => false),
@@ -4151,6 +4260,7 @@ describe("TablePanel", () => {
   it("returns immediate success when prepared delete plan is empty", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -4193,6 +4303,7 @@ describe("TablePanel", () => {
   it("returns delete failure when preparing delete preview plan throws", async () => {
     const connectionManager = {
       getConnection: vi.fn(() => ({ name: "Main" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -4244,6 +4355,7 @@ describe("TablePanel", () => {
   it("uses connection-specific object labels in the tab title", () => {
     const redisManager = {
       getConnection: vi.fn(() => ({ name: "Cache", type: "redis" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -4293,6 +4405,7 @@ describe("TablePanel", () => {
 
     const mongoManager = {
       getConnection: vi.fn(() => ({ name: "Docs", type: "mongodb" })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -4326,6 +4439,7 @@ describe("TablePanel", () => {
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionDiagnosticContext: () => ({ password }),
       getDriverCapabilities: vi.fn(() => ({ isTableFilterError })),
+      getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
     };
@@ -4378,6 +4492,7 @@ describe("TablePanel", () => {
         getDriver: () => {
           throw failure;
         },
+        getConnectionLoss: () => undefined,
         onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       };
       TablePanel.createOrShow(

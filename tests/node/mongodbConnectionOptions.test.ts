@@ -21,6 +21,7 @@ vi.mock("mongodb", async (importOriginal) => {
     connect = mongoClientMocks.connect;
     close = mongoClientMocks.close;
     db = mongoClientMocks.db;
+    on = vi.fn(() => this);
   }
 
   return {
