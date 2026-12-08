@@ -138,12 +138,12 @@ describe("connection icon files", () => {
     ]);
   });
 
-  it("marks a connected connection with a dot at the end of its description", async () => {
+  it("announces a connected connection without a marker in its description", async () => {
     const connected = await connectionNode(undefined, undefined, true);
     const disconnected = await connectionNode(undefined, undefined, false);
 
     expect(connected.label).toBe("Colored");
-    expect(connected.description).toBe("pg ●");
+    expect(connected.description).toBe("pg");
     expect(connected.accessibilityInformation).toEqual({
       label: "Colored, pg, connected",
     });
@@ -151,21 +151,50 @@ describe("connection icon files", () => {
     expect(disconnected.accessibilityInformation).toBeUndefined();
   });
 
-  it("keeps the outline icon in the chosen color once connected", async () => {
+  it("adds a green dot to the icon in the chosen color once connected", async () => {
     const storage = fs.mkdtempSync(
       path.join(os.tmpdir(), "rapidb-icons-test-"),
     );
     directories.push(storage);
 
     const connected = (await connectionNode(storage, "#336791", true))
-      .iconPath as { light: { fsPath: string } };
+      .iconPath as { light: { fsPath: string }; dark: { fsPath: string } };
     const disconnected = (await connectionNode(storage, "#336791", false))
       .iconPath as { light: { fsPath: string } };
 
-    expect(connected.light.fsPath).toBe(disconnected.light.fsPath);
-    expect(fs.readFileSync(connected.light.fsPath, "utf8")).not.toContain(
-      "mask",
+    expect(connected.light.fsPath).not.toBe(disconnected.light.fsPath);
+    expect(connected.dark.fsPath).toBe(connected.light.fsPath);
+    const connectedSvg = fs.readFileSync(connected.light.fsPath, "utf8");
+    expect(connectedSvg).toContain('fill="#336791"');
+    expect(connectedSvg).toContain('fill="#3FB950"');
+    expect(fs.readFileSync(disconnected.light.fsPath, "utf8")).not.toContain(
+      "<circle",
     );
+  });
+
+  it("adds a green dot to the theme-colored icon once connected", async () => {
+    const storage = fs.mkdtempSync(
+      path.join(os.tmpdir(), "rapidb-icons-test-"),
+    );
+    directories.push(storage);
+
+    const disconnected = await connectionNode(storage, undefined, false);
+    expect(disconnected.iconPath).toMatchObject({ id: "server" });
+
+    const connected = (await connectionNode(storage, undefined, true))
+      .iconPath as { light: { fsPath: string }; dark: { fsPath: string } };
+    expect(connected.light.fsPath).not.toBe(connected.dark.fsPath);
+    for (const file of [connected.light.fsPath, connected.dark.fsPath]) {
+      expect(fs.readFileSync(file, "utf8")).toContain('fill="#3FB950"');
+    }
+  });
+
+  it("colors the whole server icon green without extension storage", async () => {
+    const node = await connectionNode(undefined, undefined, true);
+    expect(node.iconPath).toMatchObject({
+      id: "server",
+      color: { id: "charts.green" },
+    });
   });
 
   it("does not write to the shared temp directory without extension storage", async () => {

@@ -148,29 +148,45 @@ function writePrivateIconFile(
   return filePath;
 }
 
+const CONNECTED_DOT_COLOR = "#3FB950";
+const THEME_ICON_FOREGROUND = { light: "#424242", dark: "#C5C5C5" };
+
+function serverIconSvg(fill: string, connected: boolean): string {
+  const serverPath = `<path transform="translate(0,0.5)" fill="${fill}" d="M12 11.5a.5.5 0 1 1-1 0a.5.5 0 0 1 1 0M11.5 8a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1M14 4.5c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5zm-11 0a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5zM12.5 6h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5m.5 4.5a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5zM11.5 4a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1"/>`;
+  if (!connected) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+    ${serverPath}
+  </svg>`;
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+    <mask id="dot-cutout"><rect width="16" height="16" fill="white"/><circle cx="12.5" cy="12.5" r="4" fill="black"/></mask>
+    <g mask="url(#dot-cutout)">${serverPath}</g>
+    <circle cx="12.5" cy="12.5" r="3" fill="${CONNECTED_DOT_COLOR}"/>
+  </svg>`;
+}
+
 function getColoredServerIconUri(
   storageDir: string | undefined,
   hexColor: string,
+  connected: boolean,
 ): vscode.Uri | undefined {
   if (!storageDir) {
     return undefined;
   }
   const safeHex = /^#[0-9a-fA-F]{3,8}$/.test(hexColor) ? hexColor : "#888888";
-  const cacheKey = `${storageDir}:${safeHex}`;
+  const stateSuffix = connected ? "-connected" : "";
+  const cacheKey = `${storageDir}:${safeHex}${stateSuffix}`;
   const cached = _coloredIconCache.get(cacheKey);
   if (cached) {
     return cached;
   }
   const safeKey = safeHex.replace("#", "");
-  const svgIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-    <path transform="translate(0,0.5)" fill="${safeHex}" d="M12 11.5a.5.5 0 1 1-1 0a.5.5 0 0 1 1 0M11.5 8a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1M14 4.5c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5zm-11 0a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5zM12.5 6h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5m.5 4.5a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5zM11.5 4a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1"/>
-  </svg>`;
   try {
     const uri = vscode.Uri.file(
       writePrivateIconFile(
         path.join(storageDir, "icons"),
-        `conn-${safeKey}.svg`,
-        svgIcon,
+        `conn-${safeKey}${stateSuffix}.svg`,
+        serverIconSvg(safeHex, connected),
       ),
     );
     _coloredIconCache.set(cacheKey, uri);
@@ -314,7 +330,10 @@ export class RapiDBNode extends vscode.TreeItem {
 
     this.contextValue = kind;
     if (kind === "connectionNode_connected") {
-      this.iconPath = new vscode.ThemeIcon("server");
+      this.iconPath = new vscode.ThemeIcon(
+        "server",
+        new vscode.ThemeColor("charts.green"),
+      );
     } else {
       this.iconPath = new vscode.ThemeIcon(ICON_MAP[kind] ?? "circle-outline");
     }
@@ -1819,7 +1838,7 @@ export class ConnectionProvider
 
     this._connectionNodes.set(config.id, node);
 
-    node.description = connected ? `${config.type} ●` : config.type;
+    node.description = config.type;
     if (connected) {
       node.accessibilityInformation = {
         label: `${config.name}, ${config.type}, connected`,
@@ -1830,9 +1849,24 @@ export class ConnectionProvider
       const iconUri = getColoredServerIconUri(
         this.iconStorageDir,
         config.color,
+        connected,
       );
       if (iconUri) {
         node.iconPath = { light: iconUri, dark: iconUri };
+      }
+    } else if (connected) {
+      const light = getColoredServerIconUri(
+        this.iconStorageDir,
+        THEME_ICON_FOREGROUND.light,
+        true,
+      );
+      const dark = getColoredServerIconUri(
+        this.iconStorageDir,
+        THEME_ICON_FOREGROUND.dark,
+        true,
+      );
+      if (light && dark) {
+        node.iconPath = { light, dark };
       }
     }
     node.tooltip = this.buildConnectionTooltip(config);
