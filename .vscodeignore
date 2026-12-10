@@ -11,6 +11,7 @@
 !dist/webview.css
 !media/icon-app.png
 !media/icon-market.png
+!media/rapidb-icons.woff
 
 # Preserve the existing external dependency/runtime closure, including any
 # package-owned certificates or keys. These are trusted dependency roots, not

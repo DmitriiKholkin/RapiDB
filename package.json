@@ -216,6 +216,15 @@
         "label": "RapiDB"
       }
     ],
+    "icons": {
+      "rapidb-server-connected": {
+        "description": "Connected database server",
+        "default": {
+          "fontPath": "./media/rapidb-icons.woff",
+          "fontCharacter": "\\E001"
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {

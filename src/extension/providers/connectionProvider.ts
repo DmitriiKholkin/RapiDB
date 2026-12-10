@@ -148,9 +148,6 @@ function writePrivateIconFile(
   return filePath;
 }
 
-const CONNECTED_DOT_COLOR = "#3FB950";
-const THEME_ICON_FOREGROUND = { light: "#424242", dark: "#C5C5C5" };
-
 function serverIconSvg(fill: string, connected: boolean): string {
   const serverPath = `<path transform="translate(0,0.5)" fill="${fill}" d="M12 11.5a.5.5 0 1 1-1 0a.5.5 0 0 1 1 0M11.5 8a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1M14 4.5c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2c-.001.37-.14.727-.39 1c.25.273.389.63.39 1v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2c.001-.37.14-.727.39-1a1.5 1.5 0 0 1-.39-1v-2A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5zm-11 0a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5zM12.5 6h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-2a.5.5 0 0 0-.5-.5m.5 4.5a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5v2a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5zM11.5 4a.5.5 0 1 0 0-1a.5.5 0 0 0 0 1"/>`;
   if (!connected) {
@@ -159,9 +156,9 @@ function serverIconSvg(fill: string, connected: boolean): string {
   </svg>`;
   }
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-    <mask id="dot-cutout"><rect width="16" height="16" fill="white"/><circle cx="12.5" cy="12.5" r="4" fill="black"/></mask>
+    <mask id="dot-cutout"><rect width="16" height="16" fill="white"/><circle cx="12.5" cy="13" r="4" fill="black"/></mask>
     <g mask="url(#dot-cutout)">${serverPath}</g>
-    <circle cx="12.5" cy="12.5" r="3" fill="${CONNECTED_DOT_COLOR}"/>
+    <circle cx="12.5" cy="13" r="3" fill="${fill}"/>
   </svg>`;
 }
 
@@ -199,7 +196,7 @@ function getColoredServerIconUri(
 const ICON_MAP: Record<NodeKind, string> = {
   connectionNode_disconnected: "server",
   connectionNode_connecting: "sync~spin",
-  connectionNode_connected: "server",
+  connectionNode_connected: "rapidb-server-connected",
   status_loading: "sync~spin",
   status_error: "error",
   folder: "folder",
@@ -329,14 +326,7 @@ export class RapiDBNode extends vscode.TreeItem {
     ]);
 
     this.contextValue = kind;
-    if (kind === "connectionNode_connected") {
-      this.iconPath = new vscode.ThemeIcon(
-        "server",
-        new vscode.ThemeColor("charts.green"),
-      );
-    } else {
-      this.iconPath = new vscode.ThemeIcon(ICON_MAP[kind] ?? "circle-outline");
-    }
+    this.iconPath = new vscode.ThemeIcon(ICON_MAP[kind] ?? "circle-outline");
     this.tooltip = label;
   }
 }
@@ -1853,20 +1843,6 @@ export class ConnectionProvider
       );
       if (iconUri) {
         node.iconPath = { light: iconUri, dark: iconUri };
-      }
-    } else if (connected) {
-      const light = getColoredServerIconUri(
-        this.iconStorageDir,
-        THEME_ICON_FOREGROUND.light,
-        true,
-      );
-      const dark = getColoredServerIconUri(
-        this.iconStorageDir,
-        THEME_ICON_FOREGROUND.dark,
-        true,
-      );
-      if (light && dark) {
-        node.iconPath = { light, dark };
       }
     }
     node.tooltip = this.buildConnectionTooltip(config);

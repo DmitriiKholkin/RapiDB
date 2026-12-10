@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("vscode", () => {
@@ -151,7 +152,7 @@ describe("connection icon files", () => {
     expect(disconnected.accessibilityInformation).toBeUndefined();
   });
 
-  it("adds a green dot to the icon in the chosen color once connected", async () => {
+  it("adds a dot in the chosen color to the icon once connected", async () => {
     const storage = fs.mkdtempSync(
       path.join(os.tmpdir(), "rapidb-icons-test-"),
     );
@@ -165,36 +166,52 @@ describe("connection icon files", () => {
     expect(connected.light.fsPath).not.toBe(disconnected.light.fsPath);
     expect(connected.dark.fsPath).toBe(connected.light.fsPath);
     const connectedSvg = fs.readFileSync(connected.light.fsPath, "utf8");
-    expect(connectedSvg).toContain('fill="#336791"');
-    expect(connectedSvg).toContain('fill="#3FB950"');
+    expect(connectedSvg).toMatch(/<circle[^>]*fill="#336791"/);
+    expect(connectedSvg).not.toMatch(/fill="#(?!336791)/);
     expect(fs.readFileSync(disconnected.light.fsPath, "utf8")).not.toContain(
       "<circle",
     );
   });
 
-  it("adds a green dot to the theme-colored icon once connected", async () => {
+  it("uses the contributed theme icon with a dot once connected without a chosen color", async () => {
     const storage = fs.mkdtempSync(
       path.join(os.tmpdir(), "rapidb-icons-test-"),
     );
     directories.push(storage);
 
     const disconnected = await connectionNode(storage, undefined, false);
-    expect(disconnected.iconPath).toMatchObject({ id: "server" });
+    const connected = await connectionNode(storage, undefined, true);
+    const colorWithoutStorage = await connectionNode(
+      undefined,
+      "#336791",
+      true,
+    );
 
-    const connected = (await connectionNode(storage, undefined, true))
-      .iconPath as { light: { fsPath: string }; dark: { fsPath: string } };
-    expect(connected.light.fsPath).not.toBe(connected.dark.fsPath);
-    for (const file of [connected.light.fsPath, connected.dark.fsPath]) {
-      expect(fs.readFileSync(file, "utf8")).toContain('fill="#3FB950"');
-    }
+    expect(disconnected.iconPath).toEqual({ id: "server" });
+    expect(connected.iconPath).toEqual({ id: "rapidb-server-connected" });
+    expect(colorWithoutStorage.iconPath).toEqual({
+      id: "rapidb-server-connected",
+    });
+    expect(fs.existsSync(path.join(storage, "icons"))).toBe(false);
   });
 
-  it("colors the whole server icon green without extension storage", async () => {
-    const node = await connectionNode(undefined, undefined, true);
-    expect(node.iconPath).toMatchObject({
-      id: "server",
-      color: { id: "charts.green" },
-    });
+  it("contributes and ships the font of the connected icon", () => {
+    const root = fileURLToPath(new URL("../..", import.meta.url));
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(root, "package.json"), "utf8"),
+    ) as {
+      contributes: {
+        icons: Record<string, { default: { fontPath: string } }>;
+      };
+    };
+    const fontPath =
+      manifest.contributes.icons["rapidb-server-connected"]?.default.fontPath;
+
+    expect(fontPath).toBe("./media/rapidb-icons.woff");
+    expect(fs.existsSync(path.join(root, fontPath ?? ""))).toBe(true);
+    expect(
+      fs.readFileSync(path.join(root, ".vscodeignore"), "utf8").split(/\r?\n/),
+    ).toContain("!media/rapidb-icons.woff");
   });
 
   it("does not write to the shared temp directory without extension storage", async () => {
