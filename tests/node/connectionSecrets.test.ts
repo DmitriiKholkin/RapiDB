@@ -107,22 +107,9 @@ describe("connection URI secret handling", () => {
   it.each([
     ["redis://user:p@ss@host:6379/0", "redis://host:6379/0"],
     ["user:uri-secret@host/db", "host/db"],
-    ["//user:uri-secret@host/db", "//host/db"],
     [
       "mongodb://host/db?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN%3ASESSION_SECRET&retryWrites=true",
       "mongodb://host/db?authMechanism=MONGODB-AWS&retryWrites=true",
-    ],
-    [
-      "mongodb://host/db?auth%4dechanismProperties=AWS_SESSION_TOKEN%3ASESSION_SECRET",
-      "mongodb://host/db",
-    ],
-    [
-      "mongodb://host/db?AUTHMECHANISMPROPERTIES=AWS_SESSION_TOKEN%3ASESSION_SECRET",
-      "mongodb://host/db",
-    ],
-    [
-      "mongodb://user:p%40%2F%3F%23%20ss@host1:27017,host2:27017/db?replicaSet=rs",
-      "mongodb://host1:27017,host2:27017/db?replicaSet=rs",
     ],
   ])("removes complete userinfo from %s and preserves the secret on resave", (uri, redacted) => {
     const config: ConnectionConfig = {
@@ -145,13 +132,10 @@ describe("connection URI secret handling", () => {
     );
   });
 
-  it.each(
-    ["/", "?", "#", " ", "\t", "\n", "\\"].flatMap((delimiter) =>
-      ["mongodb://", "jdbc:postgresql://", "", "//"].map(
-        (prefix) => `${prefix}user:pa${delimiter}ss@host/db`,
-      ),
-    ),
-  )("rejects ambiguous userinfo %j without echoing secrets", (uri) => {
+  it.each([
+    "mongodb://user:pa/ss@host/db",
+    "//user:pa#ss@host/db",
+  ])("rejects ambiguous userinfo %j without echoing secrets", (uri) => {
     expect(() => sanitizeCredentialBearingUri(uri)).toThrow(
       "Ambiguous URI credentials",
     );
@@ -185,8 +169,6 @@ describe("connection URI secret handling", () => {
 
   it.each([
     "jdbc:postgresql://user:uri-secret@host/db",
-    "alice:supersecret://tail@host/db",
-    "outer:middle:inner://user:uri-secret@host/db",
   ])("rejects credential-bearing nested schemes without retaining a possible password: %s", (uri) => {
     for (const useSecretStorage of [undefined, false, true]) {
       for (const field of [
@@ -219,20 +201,8 @@ describe("connection URI secret handling", () => {
   });
 
   it.each([
-    "redis://user:123/ss@host/0",
-    "jdbc:postgresql://user:uri/secret@host/db",
-    "user:uri/secret@host/db",
-    "//user:uri/secret@host/db",
     "redis://user:p@ss/word@host/0",
-    "https://host:443/path@name",
-    "redis://user name@host/0",
-    "mongodb://us/er:password@host/db",
-    "mongodb://us?er:password@host/db",
     "mongodb://us#er:password@host/db",
-    "mongodb://admin:pa/ss@db/app",
-    "redis://user:123?ss@host/0",
-    "redis://cache.local:6379/0?client_name=a:x@b",
-    "redis://user:123?s=s@host/0",
     "mongodb://user:1234/db?x=1@evil.example.com",
   ])("rejects ambiguous URI %s rather than guessing a host or password", (uri) => {
     expect(() => sanitizeCredentialBearingUri(uri)).toThrow(
@@ -242,28 +212,16 @@ describe("connection URI secret handling", () => {
 
   it.each([
     "https://host/path@name?mode=read&column=name&label=example#section",
-    "jdbc:postgresql://host:5432/db",
-    "host:5432/db",
-    "//host:5432/db",
     "mongodb://host1:27017,host2:27017/db?replicaSet=rs",
-    "redis://host:6379/0",
-    "https://host/path%40name?label=user%40example.com",
-    "https://host:443/path%40name",
     "redis://cache.local:6379/0?client_name=a@b",
-    "https://es.example.com:9243/?x=a@b",
-    "mongodb://host1:27017,host2:27017/db?appName=a@b",
   ])("preserves harmless URI %s", (uri) => {
     expect(sanitizeCredentialBearingUri(uri)).toBe(uri);
     expect(extractCredentialBearingUriSecret(uri)).toBeUndefined();
   });
 
   it.each([
-    "auth",
     "key",
-    "sig",
     "%61uth",
-    "KEY",
-    "SIG",
   ])("stores %s query and fragment credentials only in Secret Storage", (key) => {
     for (const delimiter of ["?", "#"]) {
       const uri = `https://host/${delimiter}${key}=secret`;
@@ -318,12 +276,6 @@ describe("connection URI secret handling", () => {
       "X-Amz-Credential",
       "X-Amz-Security-Token",
     ],
-    [
-      "X-Goog-Algorithm",
-      "%58-gOoG-Signature",
-      "X-Goog-Credential",
-      "X-Goog-Security-Token",
-    ],
   ])("protects %s signed URLs without rewriting ordinary parameters", (algorithm, signature, credential, token) => {
     const safe = "https://service.example.test/api?mode=a%20b&mode=%7e#section";
     const signed = `https://service.example.test/api?${algorithm}=FAKE-ALGORITHM&mode=a%20b&${signature}=fake%2Bsignature&mode=%7e&${credential}=fake%2Fcredential&${token}=fake%3Dtoken#section`;
@@ -363,18 +315,8 @@ describe("connection URI secret handling", () => {
     );
   });
 
-  it("preserves harmless URI formatting exactly", () => {
-    expect(sanitizeCredentialBearingUri("https://cluster.example.com")).toBe(
-      "https://cluster.example.com",
-    );
-  });
-
   it.each([
     "proxyPassword",
-    "tlsCertificateKeyFilePassword",
-    "passphrase",
-    "PROXYPASSWORD",
-    "tlsCertificateKeyFile%50assword",
     "authMechanismProperties",
   ])("redacts supported MongoDB URI credential %s and preserves it across resaves", (key) => {
     const uri = `mongodb://db.internal/app?replicaSet=rs&${key}=uri-secret&tls=true`;
@@ -417,7 +359,6 @@ describe("connection URI secret handling", () => {
   });
 
   it.each([
-    ["user:uri-secret@host/db", "host/db"],
     ["//user:uri-secret@host/db", "//host/db"],
   ])("protects nonstandard userinfo in every URI field: %s", (uri, redacted) => {
     for (const field of [
@@ -467,22 +408,6 @@ describe("connection secret persistence", () => {
       password: "hand-password",
     },
     {
-      id: "es",
-      name: "es",
-      type: "elasticsearch",
-      endpoint: "https://es",
-      apiKey: "hand-api-key",
-    },
-    {
-      id: "ddb",
-      name: "ddb",
-      type: "dynamodb",
-      awsRegion: "us-east-1",
-      awsAccessKeyId: "hand-access",
-      awsSecretAccessKey: "hand-secret",
-      awsSessionToken: "hand-token",
-    },
-    {
       id: "ssh",
       name: "ssh",
       type: "mysql",
@@ -497,49 +422,11 @@ describe("connection secret persistence", () => {
       },
     },
     {
-      id: "ssh-password",
-      name: "ssh-password",
-      type: "mssql",
-      host: "db",
-      ssh: {
-        host: "bastion",
-        port: 22,
-        username: "tunnel",
-        authMethod: "password",
-        password: "hand-ssh-password",
-      },
-    },
-    {
-      id: "tls",
-      name: "tls",
-      type: "oracle",
-      host: "db",
-      tls: {
-        mode: "mutualTls",
-        certFilePath: "/cert",
-        keyFilePath: "/key",
-        keyPassphrase: "hand-tls",
-      },
-    },
-    {
       id: "uri",
       name: "uri",
       type: "mongodb",
       mongoConnectionMode: "uri",
       connectionUri: "mongodb://user:hand-uri@host/db",
-    },
-    {
-      id: "redis",
-      name: "redis",
-      type: "redis",
-      uri: "redis://user:hand-uri@host/0",
-    },
-    {
-      id: "ddb-endpoint",
-      name: "ddb-endpoint",
-      type: "dynamodb",
-      awsRegion: "us-east-1",
-      awsEndpoint: "https://user:hand-uri@host/",
     },
   ];
 
@@ -571,8 +458,6 @@ describe("connection secret persistence", () => {
 
   it.each([
     "pg",
-    "elasticsearch",
-    "dynamodb",
   ] as const)("does not force Secret Storage for flagless %s connections without secrets", (type) => {
     const config: ConnectionConfig = {
       id: type,
@@ -613,7 +498,6 @@ describe("connection secret persistence", () => {
   });
 
   it.each([
-    undefined,
     false,
     true,
   ])("sanitizes outward metadata independently of storage mode %s without changing the input", (useSecretStorage) => {

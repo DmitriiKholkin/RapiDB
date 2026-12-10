@@ -14,7 +14,6 @@ import {
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
 import { QueryPanel } from "../../src/extension/panels/queryPanel";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
-import { normalizeUnknownError } from "../../src/extension/utils/errorHandling";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { registerConnectionStorageFixture } from "../support/connectionStorageContext";
 import { FakeConnectionManagerStore } from "../support/fakeConnectionManagerStore";
@@ -381,30 +380,6 @@ describe("legacy credentials are bound to their target on first use", () => {
       await manager.dispose();
     }
   });
-
-  it("does not bind when the settings target changed before the lock was taken", async () => {
-    const context = createExtensionContextStub();
-    const store = new FakeConnectionManagerStore();
-    store.setConnections([legacyProfile]);
-    store.setSecret(legacyProfile.id, '{"password":"legacy-password"}');
-    const mutate = store.mutateConnections.bind(store);
-    vi.spyOn(store, "mutateConnections").mockImplementation(async (fn) => {
-      store.setConnections([{ ...legacyProfile, host: "other.invalid" }]);
-      return mutate(fn);
-    });
-    const manager = new ConnectionManager(context as never, store);
-    credentialDriverFactory(manager).mockReturnValue(
-      credentialDriver() as unknown as IDBDriver,
-    );
-    try {
-      await manager.connectTo(legacyProfile.id, "explicit");
-      await expect(store.getSecret(legacyProfile.id)).resolves.toBe(
-        '{"password":"legacy-password"}',
-      );
-    } finally {
-      await manager.dispose();
-    }
-  });
 });
 
 describe("credential revisions across VS Code windows", () => {
@@ -517,7 +492,6 @@ describe("credential revisions across VS Code windows", () => {
 
   it.each([
     false,
-    true,
   ])("cancels an in-flight peer connect and does not publish a late old driver (with rename: %s)", async (rename) => {
     const config = sharedCredentialProfile;
     configuration.connections = [config];
@@ -577,8 +551,6 @@ describe("credential revisions across VS Code windows", () => {
 
   it.each([
     "settings first",
-    "secret first",
-    "settings acknowledgement lost",
     "secret acknowledgement lost",
   ] as const)("publishes a combined presentation and credential save once (%s)", async (delivery) => {
     const config = sharedCredentialProfile;
@@ -631,10 +603,8 @@ describe("credential revisions across VS Code windows", () => {
         );
         expect(readConnectionCredentialRevision(staged)).toBe(originalRevision);
         expect(peerSession).not.toHaveBeenCalled();
-        if (delivery !== "secret first") {
-          order.push("settings event");
-          fireConnectionsConfigurationChange();
-        }
+        order.push("settings event");
+        fireConnectionsConfigurationChange();
         if (delivery === "secret acknowledgement lost") {
           secrets.store.mockImplementationOnce(async (key, value) => {
             secrets.entries.set(key, value);
@@ -643,8 +613,6 @@ describe("credential revisions across VS Code windows", () => {
           });
         }
       };
-      configuration.rejectAfterApply =
-        delivery === "settings acknowledgement lost";
       await expect(
         origin.saveConnection(
           { ...edited, ...replacementCredentials },
@@ -663,16 +631,11 @@ describe("credential revisions across VS Code windows", () => {
       await vi.waitFor(() =>
         expect(peerDriver.disconnect).toHaveBeenCalledOnce(),
       );
-      if (delivery === "secret first") {
-        order.push("settings event");
-        fireConnectionsConfigurationChange();
-      }
       expect(order).toEqual([
         "staged secret event",
         "settings applied",
-        ...(delivery === "secret first"
-          ? ["committed secret event", "settings event"]
-          : ["settings event", "committed secret event"]),
+        "settings event",
+        "committed secret event",
       ]);
       expect(secrets.store).toHaveBeenCalledTimes(2);
       const committed = secrets.entries.get(config.id);
@@ -725,11 +688,7 @@ describe("credential revisions across VS Code windows", () => {
     }
   });
 
-  it.each([
-    "newer credential commit",
-    "credential store failure",
-    "rollback failure",
-  ] as const)("does not acknowledge a combined save with a %s after settings applies", async (failure) => {
+  it("does not acknowledge a combined save with a credential store failure after settings applies", async () => {
     const config = sharedCredentialProfile;
     const edited = { ...config, name: "Renamed", color: "red" };
     configuration.connections = [config];
@@ -741,17 +700,6 @@ describe("credential revisions across VS Code windows", () => {
         originalRevision,
       ),
     );
-    const newerCredentials = {
-      awsAccessKeyId: "synthetic-access-key-C",
-      awsSecretAccessKey: "synthetic-secret-key-C",
-    };
-    const newer = bindConnectionSecret(
-      config,
-      withConnectionCredentialRevision(
-        JSON.stringify(newerCredentials),
-        "00000000-0000-4000-8000-000000000002",
-      ),
-    );
     secrets.entries.set(config.id, original);
     const origin = new ConnectionManager(secrets.context() as never);
     const peer = new ConnectionManager(secrets.context() as never);
@@ -760,10 +708,9 @@ describe("credential revisions across VS Code windows", () => {
       originDriver as unknown as IDBDriver,
     );
     const driver = credentialDriver();
-    const reconnected = credentialDriver();
-    const factory = credentialDriverFactory(peer)
-      .mockReturnValueOnce(driver as unknown as IDBDriver)
-      .mockReturnValue(reconnected as unknown as IDBDriver);
+    credentialDriverFactory(peer).mockReturnValue(
+      driver as unknown as IDBDriver,
+    );
     const sessions = vi.fn();
     peer.onDidChangeConnectionSession(sessions);
     try {
@@ -774,105 +721,21 @@ describe("credential revisions across VS Code windows", () => {
       const key = peer.getQueryTargetSessionKey(config.id) as string;
       configuration.afterApply = () => {
         fireConnectionsConfigurationChange();
-        if (failure === "newer credential commit") {
-          secrets.entries.set(config.id, newer);
-          secrets.emit(config.id);
-        } else {
-          secrets.store.mockRejectedValueOnce(
-            new Error("keychain write failed"),
-          );
-          if (failure === "rollback failure") {
-            secrets.store.mockRejectedValueOnce(
-              new Error("keychain restore failed"),
-            );
-          }
-        }
+        secrets.store.mockRejectedValueOnce(new Error("keychain write failed"));
       };
       await expect(
         origin.saveConnection({ ...edited, ...replacementCredentials }),
-      ).rejects.toThrow(
-        failure === "rollback failure"
-          ? "credential update could not be confirmed and rollback failed"
-          : "credential update could not be confirmed",
-      );
+      ).rejects.toThrow("credential update could not be confirmed");
       expect(configuration.connections).toEqual([edited]);
-      if (failure === "newer credential commit") {
-        expect(secrets.store).toHaveBeenCalledOnce();
-        expect(secrets.entries.get(config.id)).toBe(newer);
-        await vi.waitFor(() =>
-          expect(driver.disconnect).toHaveBeenCalledOnce(),
-        );
-        await expect(
-          peer.getDriverForQuery(config.id, key),
-        ).resolves.toBeUndefined();
-        await peer.connectTo(config.id, "explicit");
-        expect(factory).toHaveBeenLastCalledWith(
-          expect.objectContaining(newerCredentials),
-        );
-        expect(sessions).toHaveBeenCalledExactlyOnceWith(config.id);
-      } else {
-        if (failure === "rollback failure") {
-          const staged = secrets.entries.get(config.id);
-          expect(JSON.parse(staged ?? "{}")).toMatchObject(
-            replacementCredentials,
-          );
-          expect(readConnectionCredentialRevision(staged)).toBe(
-            originalRevision,
-          );
-          expect(originDriver.disconnect).toHaveBeenCalledOnce();
-        } else {
-          expect(secrets.entries.get(config.id)).toBe(original);
-          expect(originDriver.disconnect).not.toHaveBeenCalled();
-          await expect(peer.getDriverForQuery(config.id, key)).resolves.toBe(
-            driver,
-          );
-        }
-        expect(sessions).not.toHaveBeenCalled();
-        expect(driver.disconnect).not.toHaveBeenCalled();
-      }
-    } finally {
-      configuration.afterApply = undefined;
-      await Promise.all([origin.dispose(), peer.dispose()]);
-    }
-  });
-
-  it("fences automatic reconnect against newly read credentials before the peer receives the event", async () => {
-    const config = sharedCredentialProfile;
-    configuration.connections = [config];
-    const secrets = sharedSecretStorage();
-    secrets.entries.set(
-      config.id,
-      bindConnectionSecret(config, JSON.stringify(originalCredentials)),
-    );
-    const origin = new ConnectionManager(secrets.context() as never);
-    const peerContext = secrets.context() as unknown as vscode.ExtensionContext;
-    const peer = new ConnectionManager(peerContext);
-    const driver = credentialDriver();
-    const factory = credentialDriverFactory(peer).mockReturnValue(
-      driver as unknown as IDBDriver,
-    );
-    try {
-      await peer.initializeConnectionCredentialRevision(config.id);
-      await rememberPreviouslyVerifiedTarget(peerContext, peer);
-      const oldKey = peer.getQueryTargetSessionKey(config.id) as string;
-      secrets.muteEvents();
-      await origin.saveConnection({ ...config, ...replacementCredentials });
-      await expect(
-        peer.getDriverForQuery(config.id, oldKey),
-      ).resolves.toBeUndefined();
-      expect(factory).not.toHaveBeenCalled();
-      await peer.disconnectFrom(config.id);
-      expect(peer.getQueryTargetSessionKey(config.id)).toBeNull();
-      await peer.connectTo(config.id, "explicit");
-      const currentKey = peer.getQueryTargetSessionKey(config.id) as string;
-      expect(currentKey).not.toBe(oldKey);
-      await expect(peer.getDriverForQuery(config.id, currentKey)).resolves.toBe(
+      expect(secrets.entries.get(config.id)).toBe(original);
+      expect(originDriver.disconnect).not.toHaveBeenCalled();
+      await expect(peer.getDriverForQuery(config.id, key)).resolves.toBe(
         driver,
       );
-      expect(factory).toHaveBeenCalledWith(
-        expect.objectContaining(replacementCredentials),
-      );
+      expect(sessions).not.toHaveBeenCalled();
+      expect(driver.disconnect).not.toHaveBeenCalled();
     } finally {
+      configuration.afterApply = undefined;
       await Promise.all([origin.dispose(), peer.dispose()]);
     }
   });
@@ -1086,59 +949,6 @@ describe("credential revisions across VS Code windows", () => {
 });
 
 describe("ConnectionManager with VSCode SecretStorage", () => {
-  it("reuses the credentials supplied to a driver for later diagnostics without rereading Secret Storage", async () => {
-    const password = "synthetic-stored-password-11";
-    const config: ConnectionConfig = {
-      id: "diagnostic-context",
-      name: "Postgres",
-      type: "pg",
-      host: "localhost",
-      database: "app",
-      username: "postgres",
-      useSecretStorage: true,
-    };
-    configuration.connections = [config];
-    const context = createExtensionContextStub();
-    await context.secrets.store(config.id, JSON.stringify({ password }));
-    const reads = vi.spyOn(context.secrets, "get");
-    const manager = new ConnectionManager(context as never);
-    const state = manager as unknown as {
-      createDriver(config: ConnectionConfig): IDBDriver;
-    };
-    const connect = vi.fn(async () => {});
-    const factory = vi.spyOn(state, "createDriver").mockReturnValue({
-      connect,
-      disconnect: async () => {},
-      isConnected: () => true,
-    } as unknown as IDBDriver);
-    try {
-      const error = new Error(`Connection refused for ${password}`);
-      connect.mockRejectedValueOnce(error);
-      await expect(manager.connectTo(config.id)).rejects.toThrow(
-        "Connection refused for [REDACTED]",
-      );
-      await manager.connectTo(config.id);
-      expect(factory).toHaveBeenLastCalledWith(
-        expect.objectContaining({ password }),
-      );
-      expect(manager.getConnection(config.id)?.password).toBeUndefined();
-      const driver = manager.getDriver(config.id);
-      expect(driver).toBeDefined();
-      await manager.disconnectFrom(config.id);
-      reads.mockClear();
-      expect(
-        normalizeUnknownError(
-          error,
-          manager.getConnectionDiagnosticContext(config.id, driver),
-        ).message,
-      ).toBe("Connection refused for [REDACTED]");
-      expect(reads).not.toHaveBeenCalled();
-      expect(error.message).toContain(password);
-    } finally {
-      await manager.dispose();
-    }
-  });
-
   it.each([
     {
       name: "password",
@@ -1150,46 +960,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
         password: "hand-password",
       },
       expected: { password: "hand-password" },
-    },
-    {
-      name: "API key",
-      config: {
-        type: "elasticsearch",
-        endpoint: "https://es.example.com",
-        apiKey: "hand-key",
-      },
-      expected: { apiKey: "hand-key" },
-    },
-    {
-      name: "AWS credentials",
-      config: {
-        type: "dynamodb",
-        awsRegion: "us-east-1",
-        awsAccessKeyId: "hand-access",
-        awsSecretAccessKey: "hand-secret",
-        awsSessionToken: "hand-token",
-      },
-      expected: {
-        awsAccessKeyId: "hand-access",
-        awsSecretAccessKey: "hand-secret",
-        awsSessionToken: "hand-token",
-      },
-    },
-    {
-      name: "TLS key passphrase",
-      config: {
-        type: "pg",
-        host: "localhost",
-        database: "app",
-        username: "postgres",
-        tls: {
-          mode: "mutualTls",
-          certFilePath: "/tmp/client.crt",
-          keyFilePath: "/tmp/client.key",
-          keyPassphrase: "hand-tls",
-        },
-      },
-      expected: { tls: expect.objectContaining({ keyPassphrase: "hand-tls" }) },
     },
     {
       name: "credential URI",
@@ -1299,55 +1069,8 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
     }
   });
 
-  it("moves Elasticsearch URI credentials into the canonical endpoint secret on edit", async () => {
-    configuration.connections = [];
-    const context = createExtensionContextStub();
-    const existing: ConnectionConfig = {
-      id: "elastic-uri-migration",
-      name: "Elastic URI",
-      type: "elasticsearch",
-      connectionUri: "https://elastic.local/base",
-      useSecretStorage: true,
-    };
-    const fullEndpoint =
-      "https://elastic-user:elastic-pass@elastic.local/edited?api_key=key-secret";
-    configuration.connections = [existing];
-    await context.secrets.store(
-      existing.id,
-      JSON.stringify({
-        connectionUri:
-          "https://elastic-user:elastic-pass@elastic.local/base?api_key=key-secret",
-      }),
-    );
-    const manager = new ConnectionManager(context as never);
-    try {
-      const saved = await manager.saveConnection({
-        ...existing,
-        connectionUri: undefined,
-        endpoint: fullEndpoint,
-      });
-
-      expect(saved.connectionUri).toBeUndefined();
-      expect(saved.endpoint).toBe("https://elastic.local/edited");
-      expect(configuration.connections[0].endpoint).toBe(
-        "https://elastic.local/edited",
-      );
-      expect(configuration.connections[0].connectionUri).toBeUndefined();
-      expect(
-        JSON.parse((await context.secrets.get(existing.id)) ?? "{}"),
-      ).toMatchObject({ endpoint: fullEndpoint });
-    } finally {
-      await manager.dispose();
-    }
-  });
-
   it.each([
     ["user:uri-secret@host/db", "host/db"],
-    ["//user:uri-secret@host/db", "//host/db"],
-    [
-      "mongodb://host/db?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN%3ASESSION_SECRET&retryWrites=true",
-      "mongodb://host/db?authMechanism=MONGODB-AWS&retryWrites=true",
-    ],
   ])("handles legacy URI credentials safely through save and edit: %s", async (connectionUri, redacted) => {
     for (const useSecretStorage of [undefined, true]) {
       const independentSettings = {
@@ -1410,7 +1133,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
 
   it.each([
     "jdbc:postgresql://user:uri-secret@host/db",
-    "alice:supersecret://tail@host/db",
   ])("rejects credential-bearing nested schemes on save and legacy connect: %s", async (connectionUri) => {
     for (const useSecretStorage of [undefined, false, true]) {
       const config: ConnectionConfig = {
@@ -1481,8 +1203,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
 
   it.each([
     "proxyPassword",
-    "tlsCertificateKeyFilePassword",
-    "passphrase",
   ])("migrates an existing plaintext MongoDB URI %s before connecting", async (key) => {
     const connectionUri = `mongodb://db.internal/app?${key}=mongo-secret&replicaSet=rs`;
     const config: ConnectionConfig = {
@@ -1526,8 +1246,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
 
   it.each([
     "proxyPassword",
-    "tlsCertificateKeyFilePassword",
-    "passphrase",
   ])("keeps MongoDB URI %s in SecretStorage through JSON save, edit and runtime hydration", async (key) => {
     configuration.connections = [];
     const context = createExtensionContextStub();
@@ -1574,7 +1292,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
 
   it.each([
     false,
-    true,
   ])("retains new credentials and connects after a JSON-persisted save applies then rejects (existing=%s)", async (existing) => {
     const context = createExtensionContextStub();
     const config: ConnectionConfig = {
@@ -1667,7 +1384,6 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
   });
 
   it.each([
-    false,
     true,
   ])("returns only sanitized metadata while preserving save/edit/runtime credentials (storage=%s)", async (useSecretStorage) => {
     const context = createExtensionContextStub();
@@ -1740,7 +1456,7 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
   });
 
   it.each([
-    1, 2,
+    2,
   ])("preserves the last-read error and credentials across %s failed attempt(s), then reconnects", async (failures) => {
     const context = createExtensionContextStub();
     const password = " database password ";

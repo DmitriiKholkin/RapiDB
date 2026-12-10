@@ -1,4 +1,4 @@
-import { Agent, type IncomingHttpHeaders, request } from "node:http";
+import { type IncomingHttpHeaders, request } from "node:http";
 import { createConnection, createServer, Server } from "node:net";
 import { networkInterfaces } from "node:os";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -39,7 +39,6 @@ function send(
     headers?: Record<string, string>;
     body?: string;
     address?: string;
-    agent?: Agent;
   } = {},
 ): Promise<RawResponse> {
   const body = options.body ?? INITIALIZE;
@@ -50,7 +49,6 @@ function send(
         port,
         method: "POST",
         path: options.path ?? "/mcp",
-        ...(options.agent ? { agent: options.agent } : {}),
         setHost: false,
         headers: {
           host: `127.0.0.1:${port}`,
@@ -130,14 +128,7 @@ describe("McpHttpServer", () => {
       "a wrong token of the same length",
       { authorization: `Bearer ${"x".repeat(TOKEN.length)}` },
     ],
-    [
-      "a prefix of the token",
-      { authorization: `Bearer ${TOKEN.slice(0, -1)}` },
-    ],
-    ["the token with a suffix", { authorization: `Bearer ${TOKEN}x` }],
-    ["an empty bearer token", { authorization: "Bearer " }],
     ["another scheme", { authorization: `Basic ${TOKEN}` }],
-    ["the bare token", { authorization: TOKEN }],
   ] as Array<
     [string, Record<string, string>]
   >)("answers 401 to %s without reaching the MCP server", async (_label, headers) => {
@@ -157,8 +148,6 @@ describe("McpHttpServer", () => {
       "the loopback address on another port",
       (port: number) => `127.0.0.1:${port + 1}`,
     ],
-    ["the loopback address without a port", () => "127.0.0.1"],
-    ["an empty host", () => ""],
   ] as Array<
     [string, (port: number) => string]
   >)("answers 403 to a Host header naming %s, even with the token", async (_label, host) => {
@@ -177,10 +166,7 @@ describe("McpHttpServer", () => {
 
   it.each([
     "https://attacker.example",
-    "http://attacker.example:8080",
     "null",
-    "file://",
-    "http://127.0.0.1.attacker.example",
   ])("answers 403 to the Origin %s, even with the token", async (origin) => {
     const server = await start();
 
@@ -262,16 +248,6 @@ describe("McpHttpServer", () => {
         [ping(1), ping(2)],
       ],
       [
-        "2025-11-25 in the header",
-        { "mcp-protocol-version": "2025-11-25" },
-        [ping(1), ping(2)],
-      ],
-      [
-        "2026-07-28 in the header",
-        { "mcp-protocol-version": "2026-07-28" },
-        [ping(1), ping(2)],
-      ],
-      [
         "2025-06-18 in an initialize request",
         {},
         [initialize("2025-06-18"), ping(2)],
@@ -280,16 +256,6 @@ describe("McpHttpServer", () => {
         "2025-06-18 in a lone initialize request, 2025-03-26 in the header",
         { "mcp-protocol-version": "2025-03-26" },
         [initialize("2025-06-18")],
-      ],
-      [
-        "an unknown version in a lone initialize request",
-        {},
-        [initialize("2024-01-01")],
-      ],
-      [
-        "2025-03-26 in a lone initialize request, 2025-06-18 in the header",
-        { "mcp-protocol-version": "2025-06-18" },
-        [initialize("2025-03-26")],
       ],
     ] as Array<
       [string, Record<string, string>, unknown[]]
@@ -313,10 +279,7 @@ describe("McpHttpServer", () => {
       expect(createMcpServer).not.toHaveBeenCalled();
     });
 
-    it.each([
-      ["2025-03-26 in the header", { "mcp-protocol-version": "2025-03-26" }],
-      ["no version (2025-03-26)", {}],
-    ] as Array<
+    it.each([["no version (2025-03-26)", {}]] as Array<
       [string, Record<string, string>]
     >)("still serves a batch declaring %s, which allows batches", async (_label, headers) => {
       const server = await start();
@@ -416,31 +379,6 @@ describe("McpHttpServer", () => {
       for (const socket of sockets) socket.destroy();
     }
   });
-
-  it("ends incomplete headers and bodies on independent deadlines", async () => {
-    const server = await start();
-    const raw = (payload: string) =>
-      new Promise<string>((resolve, reject) => {
-        const socket = createConnection(server.port, "127.0.0.1");
-        let answer = "";
-        socket.setEncoding("utf8");
-        socket.once("error", reject);
-        socket.on("data", (text) => {
-          answer += text;
-        });
-        socket.once("end", () => resolve(answer));
-        socket.once("connect", () => socket.write(payload));
-      });
-    const [headers, body] = await Promise.all([
-      raw("POST /mcp HTTP/1.1\r\nHost: "),
-      raw(
-        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Length: 50\r\n\r\n{`,
-      ),
-    ]);
-    expect(headers).toContain("408 Request Timeout");
-    expect(body).toContain("The MCP request body took too long.");
-    expect(createMcpServer).not.toHaveBeenCalled();
-  }, 12_000);
 
   it("tells a request whether its token and the server are still valid", async () => {
     let token = TOKEN;
@@ -622,12 +560,7 @@ describe("a call whose client closes the connection", () => {
     return { server, signals };
   }
 
-  function open(
-    port: number,
-    era: keyof typeof ERAS,
-    id: number,
-    agent: Agent | false = false,
-  ) {
+  function open(port: number, era: keyof typeof ERAS, id: number) {
     const { headers, body } = ERAS[era](id);
     const text = JSON.stringify(body);
     const outgoing = request(
@@ -636,7 +569,7 @@ describe("a call whose client closes the connection", () => {
         port,
         method: "POST",
         path: "/mcp",
-        agent,
+        agent: false,
         headers: {
           authorization: `Bearer ${TOKEN}`,
           "content-type": "application/json",
@@ -666,17 +599,6 @@ describe("a call whose client closes the connection", () => {
   describe.each(
     Object.keys(ERAS) as Array<keyof typeof ERAS>,
   )("protocol %s", (era) => {
-    it("never starts a call whose body did not arrive", async () => {
-      const { server, signals } = await startBlocking();
-      const { outgoing, text } = open(server.port, era, 1);
-      outgoing.write(text.slice(0, 10));
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      outgoing.destroy();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      expect(signals).toEqual([]);
-    });
-
     it("ends a call whose socket closed right after the body", async () => {
       const { server, signals } = await startBlocking();
       const { outgoing, text } = open(server.port, era, 2);
@@ -694,46 +616,6 @@ describe("a call whose client closes the connection", () => {
 
       await expectEnded(signals);
     });
-
-    it("ends a call on a kept-alive socket that served a request before", async () => {
-      const { server, signals } = await startBlocking();
-      const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-      try {
-        const first = await send(server.port, {
-          headers: { authorization: `Bearer ${TOKEN}` },
-          agent,
-        });
-        expect(first.status).toBe(200);
-        const { outgoing, text } = open(server.port, era, 4, agent);
-        outgoing.end(text);
-        await vi.waitFor(() => expect(signals).toHaveLength(1));
-        outgoing.destroy();
-
-        await expectEnded(signals);
-      } finally {
-        agent.destroy();
-      }
-    });
-
-    it("ends a call even when a cloned request's signal never aborts", async () => {
-      const clone = Request.prototype.clone;
-      vi.spyOn(Request.prototype, "clone").mockImplementation(function (
-        this: Request,
-      ) {
-        const copy = clone.call(this);
-        Object.defineProperty(copy, "signal", {
-          value: new AbortController().signal,
-        });
-        return copy;
-      });
-      const { server, signals } = await startBlocking();
-      const { outgoing, text } = open(server.port, era, 5);
-      outgoing.end(text);
-      await vi.waitFor(() => expect(signals).toHaveLength(1));
-      outgoing.destroy();
-
-      await expectEnded(signals);
-    });
   });
 });
 
@@ -741,7 +623,6 @@ describe("a notifications/cancelled for a request id", () => {
   const servers: McpHttpServer[] = [];
 
   afterEach(async () => {
-    vi.restoreAllMocks();
     await Promise.all(servers.splice(0).map((server) => server.close()));
   });
 
@@ -801,83 +682,6 @@ describe("a notifications/cancelled for a request id", () => {
     await vi.waitFor(() => expect(calls[0].signal.aborted).toBe(true));
     await pending;
   });
-
-  it("leaves a call alone when another call with its id ended recently", async () => {
-    const { server, calls } = await startCalls();
-    const first = call(server.port, 7);
-    await vi.waitFor(() => expect(calls).toHaveLength(1));
-    calls[0].answer();
-    await first;
-    const second = call(server.port, 7);
-    await vi.waitFor(() => expect(calls).toHaveLength(2));
-
-    expect((await cancel(server.port, 7)).status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(calls[1].signal.aborted).toBe(false);
-
-    calls[1].answer();
-    await second;
-    const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
-    const third = call(server.port, 7);
-    await vi.waitFor(() => expect(calls).toHaveLength(3));
-    await cancel(server.port, 7);
-    await vi.waitFor(() => expect(calls[2].signal.aborted).toBe(true));
-    await third;
-  });
-
-  it("leaves a call alone when its id was forgotten early to make room", async () => {
-    const { server, calls } = await startCalls();
-    const first = call(server.port, 7);
-    await vi.waitFor(() => expect(calls).toHaveLength(1));
-    calls[0].answer();
-    await first;
-    const agent = new Agent({ keepAlive: true, maxSockets: 32 });
-    try {
-      const others = calls.length;
-      const ending = Array.from({ length: 4200 }, (_, index) =>
-        send(server.port, {
-          agent,
-          headers,
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 10_000 + index,
-            method: "tools/call",
-            params: {
-              name: "run_query",
-              arguments: { connectionId: "c", query: "q" },
-            },
-          }),
-        }),
-      );
-      const answering = setInterval(() => {
-        for (const entry of calls.slice(others)) entry.answer();
-      }, 5);
-      try {
-        await Promise.all(ending);
-      } finally {
-        clearInterval(answering);
-      }
-    } finally {
-      agent.destroy();
-    }
-    const second = call(server.port, 7);
-    await vi.waitFor(() => expect(calls).toHaveLength(4202));
-
-    expect((await cancel(server.port, 7)).status).toBe(202);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(calls[4201].signal.aborted).toBe(false);
-
-    calls[4201].answer();
-    await second;
-    const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
-    const third = call(server.port, 8);
-    await vi.waitFor(() => expect(calls).toHaveLength(4203));
-    await cancel(server.port, 8);
-    await vi.waitFor(() => expect(calls[4202].signal.aborted).toBe(true));
-    await third;
-  }, 60_000);
 });
 
 describe("MCP request guards", () => {

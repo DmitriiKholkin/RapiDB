@@ -295,7 +295,7 @@ describe("Table focus management — integration tests", () => {
     });
 
     it("paste event on scroll container does NOT propagate to filter input", async () => {
-      const user = userEvent.setup();
+      const user = userEvent.setup({ delay: null });
 
       const filterInput = screen.getByTestId("filter-col0") as HTMLInputElement;
       await user.click(filterInput);
@@ -390,7 +390,7 @@ describe("Table focus management — integration tests", () => {
 
   describe("Edge case: filter → cell → double-click another cell to edit", () => {
     it("double-clicking a cell after clicking from filter opens EditInput with focus", async () => {
-      const user = userEvent.setup();
+      const user = userEvent.setup({ delay: null });
       const filterInput = screen.getByTestId("filter-col0") as HTMLInputElement;
 
       act(() => {
@@ -541,7 +541,7 @@ describe("Table focus management — integration tests", () => {
 
   describe("Cross-component: EditInput retains focus when clicked directly", () => {
     it("clicking on an active EditInput does NOT blur it or prevent default", async () => {
-      const user = userEvent.setup();
+      const user = userEvent.setup({ delay: null });
 
       const cell00 = screen.getByTestId("cell-0-0");
       await user.dblClick(cell00);
@@ -653,7 +653,7 @@ describe("Table focus management — integration tests", () => {
 
   describe("Filter inputs remain functional after cell interactions", () => {
     it("filter input can still be typed into after cell click cycle", async () => {
-      const user = userEvent.setup();
+      const user = userEvent.setup({ delay: null });
       const filterInput = screen.getByTestId("filter-col0") as HTMLInputElement;
 
       await user.click(filterInput);
@@ -671,7 +671,7 @@ describe("Table focus management — integration tests", () => {
     });
 
     it("both filter inputs can be used independently after cell interactions", async () => {
-      const user = userEvent.setup();
+      const user = userEvent.setup({ delay: null });
       const filterCol0 = screen.getByTestId("filter-col0") as HTMLInputElement;
       const filterCol1 = screen.getByTestId("filter-col1") as HTMLInputElement;
 

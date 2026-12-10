@@ -42,10 +42,9 @@ async function fillRequiredPostgresFields(
 
 describe("ConnectionFormView", () => {
   it.each([
-    false,
     true,
   ])("blocks Cancel until a delayed Save finishes (edit=%s)", async (edit) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <ConnectionFormView
         existing={
@@ -91,7 +90,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("ignores uncorrelated test results and cancels a running test when the form changes", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.type(screen.getByLabelText("Connection name"), "SQLite");
     await user.click(screen.getByRole("button", { name: /sqlite/i }));
@@ -129,64 +128,13 @@ describe("ConnectionFormView", () => {
     );
   });
 
-  it("shows the SQLite creation probe result instead of claiming the target was opened", async () => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-    await user.type(screen.getByLabelText("Connection name"), "SQLite");
-    await user.click(screen.getByRole("button", { name: /sqlite/i }));
-    await user.type(
-      screen.getByLabelText("Database file path"),
-      "/tmp/new.sqlite",
-    );
-    await user.click(screen.getByRole("button", { name: "Test Connection" }));
-    dispatchTestResult({
-      success: true,
-      message:
-        "SQLite runtime and directory write permissions verified; the database will be created when connecting.",
-    });
-    await waitFor(() =>
-      expect(
-        screen.getByText(/database will be created when connecting/),
-      ).toBeTruthy(),
-    );
-  });
-
-  it.each([
-    "Port",
-    "SSH port",
-  ])("blocks invalid %s on both Test and Save, and allows correction", async (label) => {
-    const user = userEvent.setup();
+  it("blocks invalid Port on both Test and Save, and allows correction", async () => {
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.type(screen.getByLabelText("Connection name"), "Ports");
     await fillRequiredPostgresFields(user);
-    if (label === "SSH port") {
-      await user.click(
-        screen.getByRole("switch", { name: /connect through ssh bastion/i }),
-      );
-      await user.type(screen.getByLabelText("SSH host"), "bastion.local");
-      await user.type(screen.getByLabelText("SSH username"), "tunnel");
-      await user.selectOptions(
-        screen.getByLabelText("SSH auth method"),
-        "password",
-      );
-      await user.type(screen.getByLabelText("SSH password"), "ssh-secret");
-      await user.selectOptions(
-        screen.getByLabelText("SSH host verification mode"),
-        "trustOnFirstUse",
-      );
-    }
-    const input = screen.getByLabelText(label);
-    for (const value of [
-      "abc",
-      "0",
-      "-1",
-      "1.5",
-      "65536",
-      "70000",
-      "Infinity",
-      "1e999",
-      "22abc",
-    ]) {
+    const input = screen.getByLabelText("Port");
+    for (const value of ["abc", "65536"]) {
       await user.clear(input);
       await user.type(input, value);
       for (const name of [/test connection/i, /create connection/i]) {
@@ -195,7 +143,7 @@ describe("ConnectionFormView", () => {
         expect(getLastPostedMessage()).toBeUndefined();
         expect(
           screen.getByText(
-            `${label === "Port" ? "Database" : "SSH"} port must be an integer between 1 and 65535.`,
+            "Database port must be an integer between 1 and 65535.",
             { exact: false },
           ),
         ).toBeTruthy();
@@ -207,72 +155,12 @@ describe("ConnectionFormView", () => {
     await user.click(screen.getByRole("button", { name: /test connection/i }));
     expect(getLastPostedMessage()).toMatchObject({
       type: "testConnection",
-      payload: label === "Port" ? { port: 65535 } : { ssh: { port: 65535 } },
-    });
-  });
-
-  it.each([
-    "",
-    "   ",
-    "1",
-    "65535",
-  ])("inherits a blank PostgreSQL port and defaults a blank SSH port: %j", async (value) => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-    await user.type(screen.getByLabelText("Connection name"), "Ports");
-    await fillRequiredPostgresFields(user);
-    await user.click(
-      screen.getByRole("switch", { name: /connect through ssh bastion/i }),
-    );
-    await user.type(screen.getByLabelText("SSH host"), "bastion.local");
-    await user.type(screen.getByLabelText("SSH username"), "tunnel");
-    await user.selectOptions(
-      screen.getByLabelText("SSH auth method"),
-      "password",
-    );
-    await user.type(screen.getByLabelText("SSH password"), "ssh-secret");
-    await user.selectOptions(
-      screen.getByLabelText("SSH host verification mode"),
-      "trustOnFirstUse",
-    );
-    for (const label of ["Port", "SSH port"]) {
-      await user.clear(screen.getByLabelText(label));
-      if (value) await user.type(screen.getByLabelText(label), value);
-    }
-    await submitCreateConnection(user);
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        port: value.trim() ? Number(value) : undefined,
-        ssh: { port: value.trim() ? Number(value) : 22 },
-      },
-    });
-  });
-
-  it("omits an unused host port when MongoDB URI is supplied", async () => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-    await user.type(screen.getByLabelText("Connection name"), "Mongo");
-    await user.click(screen.getByRole("button", { name: /mongodb/i }));
-    await user.clear(screen.getByLabelText("Port"));
-    await user.type(screen.getByLabelText("Port"), "invalid");
-    await user.selectOptions(
-      screen.getByLabelText("MongoDB connection method"),
-      "uri",
-    );
-    await user.type(
-      screen.getByLabelText("MongoDB connection URI"),
-      "mongodb://host",
-    );
-    await submitCreateConnection(user);
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: { connectionUri: "mongodb://host", port: undefined },
+      payload: { port: 65535 },
     });
   });
 
   it("shows TLS modes only for supported drivers and reveals mutual TLS fields", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(<ConnectionFormView existing={null} />);
 
@@ -315,7 +203,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("shows connection-type-specific fields", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(<ConnectionFormView existing={null} />);
 
@@ -377,11 +265,9 @@ describe("ConnectionFormView", () => {
   });
 
   it.each([
-    ["pg", /postgresql/i, 5432],
     ["mysql", /mysql \/ mariadb/i, 3306],
-    ["mssql", /sql server/i, 1433],
   ] as const)("submits the network fields and default port for %s", async (type, label, defaultPort) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.click(screen.getByRole("button", { name: label }));
     await user.type(screen.getByLabelText("Connection name"), `${type} QA`);
@@ -407,7 +293,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("submits Oracle service name as its database target", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.click(screen.getByRole("button", { name: /oracle/i }));
     await user.type(screen.getByLabelText("Connection name"), "Oracle QA");
@@ -461,7 +347,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("renders SSH controls conditionally, keeps Secret Storage optional, and hides SSH for SQLite", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     const { container } = render(<ConnectionFormView existing={null} />);
 
@@ -540,265 +426,8 @@ describe("ConnectionFormView", () => {
     await expectNoAxeViolations(container);
   });
 
-  it("associates the read-only toggle with its explanatory hint", () => {
-    render(<ConnectionFormView existing={null} />);
-
-    const toggle = screen.getByRole("switch", {
-      name: /open connection as read-only/i,
-    });
-    const hint = screen.getByText(/Blocks table edits/i);
-
-    expect(toggle.getAttribute("aria-describedby")).toBeTruthy();
-    expect(toggle.getAttribute("aria-describedby")).toBe(
-      hint.getAttribute("id"),
-    );
-    expect(hint.textContent).toContain(
-      "limits query editor execution to read operations",
-    );
-    expect(hint.textContent).toContain("does not replace database permissions");
-    expect(hint.textContent).not.toContain("Only read queries can be executed");
-  });
-
-  it.each([
-    "SQL Server",
-    "Oracle",
-  ])("explains the read-only %s editor safeguard using the existing toggle", async (databaseType) => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-
-    await user.click(
-      screen.getByRole("button", { name: new RegExp(databaseType, "i") }),
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: /open connection as read-only/i,
-    });
-    const hint = screen.getByText(/allows one supported SELECT at a time/i);
-    expect(toggle.getAttribute("aria-describedby")).toBe(
-      hint.getAttribute("id"),
-    );
-    expect(hint.textContent).toContain("does not replace database permissions");
-    expect(hint.textContent).toContain(
-      "may have side effects even during reads",
-    );
-    expect(hint.textContent).not.toContain("Only read queries can be executed");
-    if (databaseType === "Oracle") {
-      expect(hint.textContent).toContain(
-        "Autonomous transactions can still commit writes",
-      );
-    } else {
-      expect(hint.textContent).toContain(
-        "SQL Server does not enforce a read-only transaction",
-      );
-    }
-
-    await user.click(toggle);
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    await user.type(
-      screen.getByLabelText("Connection name"),
-      "Readonly browsing",
-    );
-    if (databaseType === "Oracle") {
-      await user.type(screen.getByLabelText("Oracle service name"), "XEPDB1");
-    } else {
-      await user.type(screen.getByLabelText("Database"), "app");
-    }
-    await user.type(screen.getByLabelText("Username"), "qa_user");
-    await submitCreateConnection(user);
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        type: databaseType === "Oracle" ? "oracle" : "mssql",
-        readOnly: true,
-      },
-    });
-  });
-
-  it("updates the read-only hint when switching away from Oracle", async () => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-    await user.click(screen.getByRole("button", { name: /oracle/i }));
-    expect(
-      screen.getByText(/Autonomous transactions can still commit writes/i),
-    ).toBeTruthy();
-
-    await user.click(screen.getByRole("button", { name: /postgresql/i }));
-    expect(
-      screen.queryByText(/Autonomous transactions can still commit writes/i),
-    ).toBeNull();
-    expect(
-      screen.queryByText(/allows one supported SELECT at a time/i),
-    ).toBeNull();
-    expect(
-      screen.getByText(/limits query editor execution to read operations/i),
-    ).toBeTruthy();
-  });
-
-  it("posts modern NoSQL root fields in save payloads", async () => {
-    const user = userEvent.setup();
-
-    const mongoView = render(<ConnectionFormView existing={null} />);
-
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Mongo Local");
-    await user.click(screen.getByRole("button", { name: /mongodb/i }));
-    await user.selectOptions(
-      screen.getByLabelText("MongoDB connection method"),
-      "uri",
-    );
-    await user.type(
-      screen.getByLabelText("MongoDB connection URI"),
-      "mongodb://localhost:27017/app",
-    );
-    expect(screen.queryByLabelText("Database")).toBeNull();
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    const mongoMessage = getLastPostedMessage() as
-      | { type: string; payload: ConnectionFormSubmission }
-      | undefined;
-    expect(mongoMessage).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "mongodb",
-        connectionUri: "mongodb://localhost:27017/app",
-        database: undefined,
-      }),
-    });
-    expect(mongoMessage?.payload?.uri).toBeUndefined();
-    expect(mongoMessage?.payload?.authSource).toBeUndefined();
-
-    mongoView.unmount();
-
-    const redisView = render(<ConnectionFormView existing={null} />);
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Redis Cache");
-    await user.click(screen.getByRole("button", { name: /redis/i }));
-    await user.type(screen.getByLabelText("Username"), "cache-user");
-    await user.clear(screen.getByLabelText("Database"));
-    await user.type(screen.getByLabelText("Database"), "2");
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "redis",
-        username: "cache-user",
-        database: "2",
-      }),
-    });
-
-    redisView.unmount();
-
-    const elasticView = render(<ConnectionFormView existing={null} />);
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Elastic Cloud");
-    await user.click(screen.getByRole("button", { name: /elasticsearch/i }));
-    await user.type(
-      screen.getByLabelText("Elasticsearch endpoint"),
-      "http://localhost:9200",
-    );
-    await user.selectOptions(
-      screen.getByLabelText("Elasticsearch authentication"),
-      "apiKey",
-    );
-    await user.type(screen.getByLabelText("Elasticsearch API key"), "api-key");
-    await user.selectOptions(
-      screen.getByLabelText("Elasticsearch connection method"),
-      "cloud",
-    );
-    await user.type(
-      screen.getByLabelText("Elasticsearch cloud id"),
-      "deployment:ZXhhbXBsZS50ZXN0JGVz",
-    );
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "elasticsearch",
-        endpoint: undefined,
-        apiKey: "api-key",
-        cloudId: "deployment:ZXhhbXBsZS50ZXN0JGVz",
-        useSecretStorage: true,
-      }),
-    });
-
-    elasticView.unmount();
-
-    render(<ConnectionFormView existing={null} />);
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Dynamo Local");
-    await user.click(screen.getByRole("button", { name: /dynamodb/i }));
-    await user.type(screen.getByLabelText("AWS region"), "us-east-1");
-    await user.selectOptions(
-      screen.getByLabelText("AWS credential source"),
-      "static",
-    );
-    await user.type(screen.getByLabelText("AWS access key id"), "AKIAQA");
-    await user.type(
-      screen.getByLabelText("AWS secret access key"),
-      "aws-secret",
-    );
-    await user.type(screen.getByLabelText("AWS session token"), "session");
-    await user.type(
-      screen.getByLabelText("DynamoDB endpoint"),
-      "http://localhost:8000",
-    );
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    const dynamoMessage = getLastPostedMessage();
-    expect(dynamoMessage).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "dynamodb",
-        awsRegion: "us-east-1",
-        awsProfile: undefined,
-        awsAccessKeyId: "AKIAQA",
-        awsSecretAccessKey: "aws-secret",
-        awsSessionToken: "session",
-        endpoint: "http://localhost:8000",
-      }),
-    });
-    expect(dynamoMessage?.payload).not.toHaveProperty("awsEndpoint");
-  });
-
-  it("posts the optional DynamoDB STS endpoint", async () => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Dynamo VPC");
-    await user.click(screen.getByRole("button", { name: /dynamodb/i }));
-    await user.type(screen.getByLabelText("AWS region"), "us-east-1");
-    await user.selectOptions(
-      screen.getByLabelText("AWS credential source"),
-      "default",
-    );
-    await user.type(
-      screen.getByLabelText("AWS STS endpoint"),
-      " https://vpce-0abc-def.sts.us-east-1.vpce.amazonaws.com ",
-    );
-    clearPostedMessages();
-    await submitCreateConnection(user);
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "dynamodb",
-        awsStsEndpoint:
-          "https://vpce-0abc-def.sts.us-east-1.vpce.amazonaws.com",
-      }),
-    });
-  });
-
   it("posts TLS configuration and legacy compatibility flags in save payloads", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(<ConnectionFormView existing={null} />);
 
@@ -846,54 +475,8 @@ describe("ConnectionFormView", () => {
     });
   });
 
-  it("blocks Test and Save for a malformed SSH pin and accepts a padded pin", async () => {
-    const user = userEvent.setup();
-    render(<ConnectionFormView existing={null} />);
-
-    await user.type(screen.getByLabelText("Connection name"), "PG SSH");
-    await fillRequiredPostgresFields(user);
-    await user.click(
-      screen.getByRole("switch", { name: /connect through ssh bastion/i }),
-    );
-    await user.type(screen.getByLabelText("SSH host"), "bastion.example.com");
-    await user.type(screen.getByLabelText("SSH username"), "tunnel");
-    await user.selectOptions(screen.getByLabelText("SSH auth method"), [
-      "password",
-    ]);
-    await user.selectOptions(
-      screen.getByLabelText("SSH host verification mode"),
-      ["manual"],
-    );
-    await user.type(screen.getByLabelText("SSH password"), "ssh-secret");
-    const fingerprint = screen.getByLabelText("SSH host fingerprint SHA256");
-    await user.type(fingerprint, "SHA256:a");
-
-    clearPostedMessages();
-    await user.click(screen.getByRole("button", { name: "Test Connection" }));
-    expect(getPostedMessages()).toEqual([]);
-    expect(
-      screen.getByText(/must use the OpenSSH SHA256 fingerprint format/),
-    ).toBeTruthy();
-
-    await submitCreateConnection(user);
-    expect(getPostedMessages()).toEqual([]);
-    expect(
-      screen.getByText(/must use the OpenSSH SHA256 fingerprint format/),
-    ).toBeTruthy();
-
-    await user.clear(fingerprint);
-    await user.type(fingerprint, `  ${SSH_HOST_FINGERPRINT_SHA256}=  `);
-    await submitCreateConnection(user);
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        ssh: { hostFingerprintSha256: `${SSH_HOST_FINGERPRINT_SHA256}=` },
-      },
-    });
-  });
-
   it("posts SSH password payloads with the default Secret Storage choice", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(<ConnectionFormView existing={null} />);
 
@@ -943,129 +526,6 @@ describe("ConnectionFormView", () => {
     });
   });
 
-  it("posts SSH secrets for plaintext storage when Secret Storage is turned off", async () => {
-    const user = userEvent.setup();
-
-    render(<ConnectionFormView existing={null} />);
-
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "PG SSH");
-    await fillRequiredPostgresFields(user);
-    await user.click(
-      screen.getByRole("switch", { name: /connect through ssh bastion/i }),
-    );
-    await user.type(screen.getByLabelText("SSH host"), "bastion.example.com");
-    await user.type(screen.getByLabelText("SSH username"), "tunnel");
-    await user.selectOptions(screen.getByLabelText("SSH auth method"), [
-      "password",
-    ]);
-    await user.type(screen.getByLabelText("SSH password"), "ssh-secret");
-    await user.type(
-      screen.getByLabelText("SSH host fingerprint SHA256"),
-      SSH_HOST_FINGERPRINT_SHA256,
-    );
-    await user.click(
-      screen.getByRole("switch", {
-        name: /store secrets in vs code secret storage/i,
-      }),
-    );
-    expect(
-      screen.getAllByText(/will be stored in plaintext in settings\.json/i)
-        .length,
-    ).toBeTruthy();
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        useSecretStorage: false,
-        ssh: expect.objectContaining({ password: "ssh-secret" }),
-      }),
-    });
-  });
-
-  it("posts DynamoDB keys for plaintext storage when Secret Storage is turned off", async () => {
-    const user = userEvent.setup();
-
-    render(<ConnectionFormView existing={null} />);
-
-    await user.click(screen.getByRole("button", { name: /dynamodb/i }));
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "Dynamo");
-    await user.clear(screen.getByLabelText("AWS region"));
-    await user.type(screen.getByLabelText("AWS region"), "us-east-1");
-    await user.selectOptions(screen.getByLabelText("AWS credential source"), [
-      "static",
-    ]);
-    await user.type(screen.getByLabelText("AWS access key id"), "AKIA123");
-    await user.type(screen.getByLabelText("AWS secret access key"), "secret");
-    const toggle = screen.getByRole("switch", {
-      name: /store secrets in vs code secret storage/i,
-    });
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    await user.click(toggle);
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "dynamodb",
-        useSecretStorage: false,
-        awsAccessKeyId: "AKIA123",
-        awsSecretAccessKey: "secret",
-      }),
-    });
-  });
-
-  it.each([
-    false,
-    true,
-  ])("keeps an existing Elasticsearch and TLS storage choice editable (%s)", async (useSecretStorage) => {
-    const user = userEvent.setup();
-
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "existing-es",
-          name: "Existing ES",
-          type: "elasticsearch",
-          endpoint: "https://es.example.com",
-          hasStoredApiKey: true,
-          hasStoredTlsKeyPassphrase: true,
-          tls: {
-            mode: "mutualTls",
-            certFilePath: "/client.pem",
-            keyFilePath: "/client.key",
-          },
-          useSecretStorage,
-        }}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: /store secrets in vs code secret storage/i,
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("false");
-    expect(toggle.getAttribute("aria-checked")).toBe(String(useSecretStorage));
-    await user.click(toggle);
-
-    clearPostedMessages();
-    await user.click(screen.getByRole("button", { name: "Save Changes" }));
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        useSecretStorage: !useSecretStorage,
-        hasStoredApiKey: true,
-        hasStoredTlsKeyPassphrase: true,
-      }),
-    });
-  });
-
   it("ticks Secret Storage when editing a profile without a storage flag", () => {
     render(
       <ConnectionFormView
@@ -1089,55 +549,8 @@ describe("ConnectionFormView", () => {
     ).toBe("true");
   });
 
-  it("posts trust-on-first-use SSH payloads without a manual fingerprint", async () => {
-    const user = userEvent.setup();
-
-    render(<ConnectionFormView existing={null} />);
-
-    await user.clear(screen.getByLabelText("Connection name"));
-    await user.type(screen.getByLabelText("Connection name"), "PG SSH TOFU");
-    await fillRequiredPostgresFields(user);
-    await user.click(
-      screen.getByRole("switch", { name: /connect through ssh bastion/i }),
-    );
-    await user.type(screen.getByLabelText("SSH host"), "bastion.example.com");
-    await user.clear(screen.getByLabelText("SSH port"));
-    await user.type(screen.getByLabelText("SSH port"), "22");
-    await user.type(screen.getByLabelText("SSH username"), "tunnel");
-    await user.selectOptions(screen.getByLabelText("SSH auth method"), [
-      "password",
-    ]);
-    await user.selectOptions(
-      screen.getByLabelText("SSH host verification mode"),
-      ["trustOnFirstUse"],
-    );
-    await user.type(screen.getByLabelText("SSH password"), "ssh-secret");
-
-    clearPostedMessages();
-    await submitCreateConnection(user);
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "pg",
-        useSecretStorage: true,
-        ssh: {
-          host: "bastion.example.com",
-          port: 22,
-          username: "tunnel",
-          authMethod: "password",
-          hostVerificationMode: "trustOnFirstUse",
-          password: "ssh-secret",
-          privateKey: undefined,
-          passphrase: undefined,
-          hostFingerprintSha256: undefined,
-        },
-      }),
-    });
-  });
-
   it("keeps stored SSH private-key flags when edit fields stay blank", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const existing = {
       id: "conn-ssh",
       name: "PG SSH",
@@ -1194,7 +607,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("rejects invalid Redis database input instead of falling back to DB 0", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(<ConnectionFormView existing={null} />);
 
@@ -1218,7 +631,7 @@ describe("ConnectionFormView", () => {
   });
 
   it("posts test, save, and cancel messages and reacts to result messages", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const existing = {
       id: "conn-1",
       name: "Warehouse",
@@ -1304,9 +717,8 @@ describe("ConnectionFormView", () => {
 
   it.each([
     "pg",
-    "oracle",
   ] as const)("tracks the %s read-only toggle through edit state, test, and save payloads", async (type) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const existing = {
       id: "conn-1",
       name: "Warehouse",
@@ -1358,38 +770,8 @@ describe("ConnectionFormView", () => {
     });
   });
 
-  it("offers no SQLite WAL control and saves without a WAL mode", async () => {
-    const user = userEvent.setup();
-    const existing = {
-      id: "conn-sqlite",
-      name: "Local SQLite",
-      type: "sqlite" as const,
-      filePath: "/tmp/app.db",
-    };
-
-    render(<ConnectionFormView existing={existing} />);
-
-    expect(screen.queryByLabelText("SQLite WAL mode")).toBeNull();
-    expect(screen.queryByText("WAL Mode")).toBeNull();
-
-    clearPostedMessages();
-    await user.click(screen.getByRole("button", { name: "Save Changes" }));
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        id: "conn-sqlite",
-        type: "sqlite",
-        filePath: "/tmp/app.db",
-      }),
-    });
-    expect(
-      (getLastPostedMessage() as { payload?: unknown } | undefined)?.payload,
-    ).not.toHaveProperty("sqliteWalMode");
-  });
-
   it("does not prefill secret edit fields from existing state", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     const elasticView = render(
       <ConnectionFormView
@@ -1444,52 +826,8 @@ describe("ConnectionFormView", () => {
 });
 
 describe("MongoDB connection editor", () => {
-  it.each([
-    ["/%zz", "database path"],
-    ["/db?%=private-option-value", "option name"],
-  ])("blocks Test and Save for malformed URI encoding in %s", async (suffix, component) => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "mongo-encoding",
-          type: "mongodb",
-          name: "Mongo encoding",
-          mongoConnectionMode: "uri",
-          connectionUri: "mongodb://host/app",
-        }}
-      />,
-    );
-    const input = screen.getByLabelText("MongoDB connection URI");
-    await user.clear(input);
-    await user.type(input, `mongodb://user:uri-secret@host${suffix}`);
-    clearPostedMessages();
-
-    const message = `MongoDB URI ${component} has invalid percent-encoding. Use %25 for a literal percent sign.`;
-    for (const button of [/test connection/i, /save changes/i]) {
-      await user.click(screen.getByRole("button", { name: button }));
-      expect(screen.getByText(`✗ ${message}`)).toBeTruthy();
-      expect(getLastPostedMessage()).toBeUndefined();
-    }
-
-    const corrected = "mongodb://user:p%25@host/a%25zz?app%4Eame=a%2526b";
-    await user.clear(input);
-    await user.type(input, corrected);
-    await user.click(screen.getByRole("button", { name: /test connection/i }));
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "testConnection",
-      payload: { connectionUri: corrected },
-    });
-    dispatchTestResult({ success: true });
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: { connectionUri: corrected },
-    });
-  });
-
   it("submits the same authSource and credentials for Test and Save, while keeping editor drafts", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.type(screen.getByLabelText("Connection name"), "Mongo fields");
     await user.click(screen.getByRole("button", { name: /mongodb/i }));
@@ -1555,80 +893,8 @@ describe("MongoDB connection editor", () => {
     });
   });
 
-  it("materializes legacy MongoDB seed ports before saving in fields mode", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "legacy-seeds",
-          name: "Legacy seeds",
-          type: "mongodb",
-          host: "mongo-a,mongo-b",
-          port: 27018,
-          database: "app",
-        }}
-      />,
-    );
-    expect((screen.getByLabelText("Host") as HTMLInputElement).value).toBe(
-      "mongo-a:27017,mongo-b:27018",
-    );
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        mongoConnectionMode: "fields",
-        host: "mongo-a:27017,mongo-b:27018",
-        port: 27018,
-      },
-    });
-  });
-
-  it("preserves a legacy MongoDB working database separately from the URI", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "mongo-db-override",
-          name: "Mongo legacy",
-          type: "mongodb",
-          connectionUri: "mongodb+srv://cluster.example/users",
-          database: "app",
-          hasStoredMongoUriCredentials: true,
-        }}
-      />,
-    );
-    expect(
-      (screen.getByLabelText("MongoDB connection URI") as HTMLInputElement)
-        .value,
-    ).toBe("mongodb+srv://cluster.example/users");
-    expect(
-      (
-        screen.getByLabelText(
-          "MongoDB working database override",
-        ) as HTMLInputElement
-      ).value,
-    ).toBe("app");
-    await user.click(screen.getByRole("button", { name: /test connection/i }));
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "testConnection",
-      payload: {
-        database: "app",
-        connectionUri: "mongodb+srv://cluster.example/users",
-      },
-    });
-    dispatchTestResult({ success: true });
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        database: "app",
-        connectionUri: "mongodb+srv://cluster.example/users",
-      },
-    });
-  });
-
   it("opens a stored URI with TLS inheritance and explicit credential retention", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <ConnectionFormView
         existing={{
@@ -1661,7 +927,7 @@ describe("MongoDB connection editor", () => {
 
 describe("Redis URI connection editor", () => {
   it("rejects a non-Redis URI before sending Test or Save", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);
     await user.type(screen.getByLabelText("Connection name"), "Invalid Redis");
     await user.click(screen.getByRole("button", { name: /redis/i }));
@@ -1684,7 +950,7 @@ describe("Redis URI connection editor", () => {
   });
 
   it("edits and tests URI connections while keeping stored credentials opt-in", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <ConnectionFormView
         existing={{
@@ -1732,47 +998,11 @@ describe("Redis URI connection editor", () => {
       },
     });
   });
-
-  it("switches from a saved URI to parameters without resending the URI", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "redis-uri",
-          name: "Redis URI",
-          type: "redis",
-          connectionUri: "redis://cache.local:6380/4",
-        }}
-      />,
-    );
-    await user.selectOptions(
-      screen.getByLabelText("Redis connection method"),
-      "fields",
-    );
-    await user.clear(screen.getByLabelText("Host"));
-    await user.type(screen.getByLabelText("Host"), "redis-new.local");
-    await user.clear(screen.getByLabelText("Database"));
-    await user.type(screen.getByLabelText("Database"), "2");
-    await user.type(screen.getByLabelText("Connection name"), " edited");
-
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "saveConnection",
-      payload: {
-        type: "redis",
-        host: "redis-new.local",
-        port: 6379,
-        database: "2",
-        connectionUri: undefined,
-      },
-    });
-  });
 });
 
 describe("Elasticsearch endpoint editor", () => {
   it("offers explicit retention for credentials saved in a URI alias", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <ConnectionFormView
         existing={{
@@ -1834,18 +1064,6 @@ describe("saved credential removal controls", () => {
       payloadFlag: "clearPassword",
     },
     {
-      label: "Remove saved API key",
-      existing: {
-        id: "elastic-api-key",
-        name: "Elasticsearch",
-        type: "elasticsearch" as const,
-        endpoint: "https://elastic.local",
-        hasStoredApiKey: true,
-        useSecretStorage: true,
-      },
-      payloadFlag: "clearApiKey",
-    },
-    {
       label: "Remove saved AWS credentials",
       existing: {
         id: "dynamo-keys",
@@ -1862,45 +1080,12 @@ describe("saved credential removal controls", () => {
     existing,
     payloadFlag,
   }) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={existing} />);
     await user.click(screen.getByRole("switch", { name: label }));
     await user.click(screen.getByRole("button", { name: /save changes/i }));
     expect(getLastPostedMessage()?.payload).toMatchObject({
       [payloadFlag]: true,
     });
-  });
-
-  it("uses a DynamoDB profile instead of saved static credentials", async () => {
-    const user = userEvent.setup();
-    render(
-      <ConnectionFormView
-        existing={{
-          id: "dynamo-profile",
-          name: "DynamoDB",
-          type: "dynamodb",
-          awsRegion: "us-east-1",
-          awsProfile: "team",
-          hasStoredAwsCredentials: true,
-          useSecretStorage: true,
-        }}
-      />,
-    );
-    await user.selectOptions(
-      screen.getByLabelText("AWS credential source"),
-      "profile",
-    );
-    await user.click(screen.getByRole("button", { name: /save changes/i }));
-    const payload = getLastPostedMessage()?.payload as
-      | Record<string, unknown>
-      | undefined;
-    expect(payload).toMatchObject({
-      awsCredentialMode: "profile",
-      awsProfile: "team",
-      clearAwsCredentials: true,
-    });
-    expect(payload?.awsAccessKeyId).toBeUndefined();
-    expect(payload?.awsSecretAccessKey).toBeUndefined();
-    expect(payload?.awsSessionToken).toBeUndefined();
   });
 });

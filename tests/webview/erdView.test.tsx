@@ -467,7 +467,7 @@ describe("ErdView", () => {
       expect(renderedPosition(USERS)).toEqual(savedPositions[USERS]);
     }
 
-    await userEvent.setup().click(
+    await userEvent.setup({ delay: null }).click(
       screen.getByRole("checkbox", {
         name: filter === "isolated" ? "Hide isolated" : "Hide non-focus",
       }),
@@ -476,7 +476,7 @@ describe("ErdView", () => {
   });
 
   it("restores hidden positions after reload and webview rehydration", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     vscodeStateMock().getState.mockReturnValue({
       nodePositions: savedPositions,
     });
@@ -966,7 +966,7 @@ describe("ErdView", () => {
   });
 
   it("retries the graph load from the error-only screen", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const { container } = render(
       <ErdView connectionId="conn-1" database="app_db" schema="public" />,
     );
@@ -1015,7 +1015,7 @@ describe("ErdView", () => {
   });
 
   it("supports search filter and control actions", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ErdView connectionId="conn-1" database="app_db" schema="public" />);
 
     await act(async () => {
@@ -1063,7 +1063,7 @@ describe("ErdView", () => {
   });
 
   it("opens table data from node actions", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<ErdView connectionId="conn-1" database="app_db" schema="public" />);
 
     await act(async () => {

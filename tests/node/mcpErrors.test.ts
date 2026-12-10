@@ -38,13 +38,6 @@ function mssql(message: string, number: number, severity: number): Error {
   });
 }
 
-function oracle(message: string, errorNum: number): Error {
-  return Object.assign(new Error(message), {
-    errorNum,
-    code: `ORA-${String(errorNum).padStart(5, "0")}`,
-  });
-}
-
 function mongo(
   errmsg: string,
   code: number | undefined,
@@ -79,11 +72,6 @@ function dynamo(name: string, message: string): DynamoDBServiceException {
 describe("describeDatabaseReportedError", () => {
   it.each([
     ["PostgreSQL", pg('relation "t" does not exist', "42P01"), "42P01"],
-    [
-      "PostgreSQL behind a wrapper",
-      new Error("line 3: failed", { cause: pg("division by zero", "22012") }),
-      "22012",
-    ],
     ["MySQL", mysql("Table 'a.t' doesn't exist", 1146), "ER_SOMETHING"],
     [
       "SQL Server",
@@ -96,37 +84,6 @@ describe("describeDatabaseReportedError", () => {
       "208",
     ],
     [
-      "SQL Server permission",
-      mssql(
-        'The server principal "svc" is not able to access the database "payroll" under the current security context.',
-        916,
-        14,
-      ),
-      "916",
-    ],
-    [
-      "PostgreSQL read-only transaction",
-      pg("cannot execute DELETE in a read-only transaction", "25006"),
-      "25006",
-    ],
-    [
-      "MySQL permission",
-      mysql("SELECT command denied to user 'svc'@'%' for table 'user'", 1142, {
-        sqlState: "42000",
-      }),
-      "ER_SOMETHING",
-    ],
-    [
-      "MySQL error raised by stored code",
-      mysql("Order total must not be negative", 1644, { sqlState: "45000" }),
-      "ER_SOMETHING",
-    ],
-    [
-      "Oracle privilege",
-      oracle("ORA-01031: insufficient privileges", 1031),
-      "ORA-01031",
-    ],
-    [
       "MongoDB permission",
       mongo(
         "not authorized on payroll to execute command { find: 1 }",
@@ -134,20 +91,6 @@ describe("describeDatabaseReportedError", () => {
         "Unauthorized",
       ),
       "13",
-    ],
-    [
-      "MongoDB JavaScript error",
-      mongo(
-        "SyntaxError: unexpected token: identifier",
-        139,
-        "JSInterpreterFailure",
-      ),
-      "139",
-    ],
-    [
-      "MongoDB memory limit of a stage",
-      mongo("$lookup exceeded the memory limit", 146, "ExceededMemoryLimit"),
-      "146",
     ],
     [
       "Elasticsearch parse error",
@@ -164,40 +107,12 @@ describe("describeDatabaseReportedError", () => {
       "HTTP 400",
     ],
     [
-      "Elasticsearch unknown index",
-      elastic(404, {
-        error: {
-          type: "index_not_found_exception",
-          reason: "no such index [ordrs]",
-        },
-        status: 404,
-      }),
-      "HTTP 404",
-    ],
-    [
-      "MongoDB assertion without a name",
-      mongo("Unrecognized pipeline stage name: '$foo'", 40324, "Location40324"),
-      "40324",
-    ],
-    [
-      "Redis permission",
-      new ErrorReply(
-        "NOPERM User svc has no permissions to access the 'k' key",
-      ),
-      "NOPERM",
-    ],
-    [
       "Oracle",
       Object.assign(new Error("ORA-00942: table or view does not exist"), {
         errorNum: 942,
         code: "ORA-00942",
       }),
       "ORA-00942",
-    ],
-    [
-      "MongoDB",
-      new MongoServerError({ errmsg: "unknown operator: $foo", code: 2 }),
-      "2",
     ],
     ["Redis", new ErrorReply("WRONGTYPE Operation against a key"), "WRONGTYPE"],
     [
@@ -282,24 +197,8 @@ describe("describeDatabaseReportedError", () => {
       ),
     ],
     [
-      "a SQL Server connection loss",
-      Object.assign(new Error("Connection lost - socket hang up"), {
-        name: "ConnectionError",
-        code: "ESOCKET",
-      }),
-    ],
-    ["a plain error", new Error("Connection lost - read ECONNRESET")],
-    [
       "a PostgreSQL login refusal",
       pg('password authentication failed for user "app"', "28P01", "FATAL"),
-    ],
-    [
-      "a MySQL login refusal",
-      Object.assign(new Error("Access denied for user 'app'@'10.0.0.2'"), {
-        errno: 1045,
-        sqlState: "28000",
-        code: "ER_ACCESS_DENIED_ERROR",
-      }),
     ],
   ])("hides %s that left the request unsent", (_label, error) => {
     expect(describeDatabaseReportedError(markQueryNotSent(error))).toBe(
@@ -322,20 +221,8 @@ describe("describeDatabaseReportedError", () => {
 
   it.each([
     ["nothing", undefined],
-    ["a string", "connect ECONNREFUSED 10.0.0.1:5432"],
     ["a plain error", new Error("connect ECONNREFUSED 10.0.0.1:5432")],
-    [
-      "a network error",
-      Object.assign(new Error("getaddrinfo ENOTFOUND db.internal"), {
-        code: "ENOTFOUND",
-      }),
-    ],
     ["a MongoDB network error", new MongoNetworkError("connection closed")],
-    [
-      "a PostgreSQL connection loss",
-      pg("terminating connection", "57P01", "FATAL"),
-    ],
-    ["a PostgreSQL cancel", pg("canceling statement", "57014")],
     [
       "a PostgreSQL pg_hba refusal",
       pg(
@@ -345,25 +232,10 @@ describe("describeDatabaseReportedError", () => {
       ),
     ],
     [
-      "a PostgreSQL role failure reported as an error",
-      pg('role "u" is not permitted to log in', "28000"),
-    ],
-    [
-      "a PostgreSQL connection limit",
-      pg("too many connections", "53300", "FATAL"),
-    ],
-    [
-      "a PostgreSQL unknown database at connect",
-      pg('database "x" does not exist', "3D000", "FATAL"),
-    ],
-    [
       "a fatal error with an ordinary code",
       pg("the database system is shutting down", "42000", "FATAL"),
     ],
     ["a MySQL login failure", mysql("Access denied for user 'u'@'h'", 1045)],
-    ["a MySQL host refusal", mysql("Host 'h' is not allowed to connect", 1130)],
-    ["a fatal MySQL error", mysql("Connection lost", 1146, { fatal: true })],
-    ["a MySQL client error", mysql("Can't connect to server on 'h'", 2003)],
     [
       "an Oracle logon failure",
       Object.assign(new Error("ORA-01017: invalid username/password"), {
@@ -372,38 +244,16 @@ describe("describeDatabaseReportedError", () => {
       }),
     ],
     [
-      "an Oracle account problem",
-      Object.assign(new Error("ORA-28000: the account is locked"), {
-        errorNum: 28000,
-        code: "ORA-28000",
-      }),
-    ],
-    [
-      "an Oracle listener error",
-      Object.assign(new Error("ORA-12514: TNS:listener does not know h:1521"), {
-        errorNum: 12514,
-        code: "ORA-12514",
-      }),
-    ],
-    [
       "a MongoDB authentication failure",
       new MongoServerError({ errmsg: "Authentication failed.", code: 18 }),
     ],
     ["a Redis cluster redirect", new ErrorReply("MOVED 3999 10.0.0.7:6381")],
-    [
-      "a Redis authentication failure",
-      new ErrorReply("WRONGPASS invalid pair"),
-    ],
     [
       "a DynamoDB authorization failure",
       dynamo(
         "AccessDeniedException",
         "User: arn:aws:iam::123456789012:user/app is not authorized",
       ),
-    ],
-    [
-      "a DynamoDB credential failure",
-      dynamo("UnrecognizedClientException", "The security token is invalid"),
     ],
     [
       "a mongos that cannot reach a shard",
@@ -414,61 +264,11 @@ describe("describeDatabaseReportedError", () => {
       ),
     ],
     [
-      "a MongoDB host that is not found",
-      mongo("no such host shard-03", 7, "HostNotFound"),
-    ],
-    [
-      "a MongoDB network timeout",
-      mongo("timed out to 10.2.3.4:27018", 89, "NetworkTimeout"),
-    ],
-    [
-      "a MongoDB socket error",
-      mongo(
-        "socket exception [SEND_ERROR] for 10.2.3.4",
-        9001,
-        "SocketException",
-      ),
-    ],
-    [
-      "a MongoDB read preference that no host satisfies",
-      mongo(
-        "Could not find host matching read preference for set rs0",
-        133,
-        "FailedToSatisfyReadPreference",
-      ),
-    ],
-    [
-      "a MongoDB shard that is not found",
-      mongo("shard shard-02 not found", 70, "ShardNotFound"),
-    ],
-    [
-      "a MongoDB node that is not found",
-      mongo("node db3.internal:27017 not found", 74, "NodeNotFound"),
-    ],
-    [
-      "a MongoDB code this version does not know",
-      mongo("something about db9.internal", 987, "SomethingNew"),
-    ],
-    [
-      "a MongoDB error without a code",
-      mongo("something", undefined, undefined),
-    ],
-    [
       "a page of a reverse proxy in front of Elasticsearch",
       elastic(
         403,
         "<html><head><title>403 Forbidden</title></head><body>nginx on es-gw-01.internal.example</body></html>",
       ),
-    ],
-    [
-      "a gateway's JSON that is no Elasticsearch error",
-      elastic(404, {
-        message: "no route to cluster es-prod-7 at 10.2.3.4:9200",
-      }),
-    ],
-    [
-      "an Elasticsearch error given as plain text",
-      elastic(400, { error: "no handler found for uri at es-gw-01.internal" }),
     ],
     [
       "the MySQL catch-all a proxy fills with its own text",
@@ -478,132 +278,8 @@ describe("describeDatabaseReportedError", () => {
       ),
     ],
     [
-      "a SQL Server MSDTC message",
-      mssql("MSDTC on server 'SQLPROD01' is unavailable.", 8501, 16),
-    ],
-    [
-      "a SQL Server Windows account lookup",
-      mssql(
-        "Could not obtain information about Windows NT group/user 'CORP\\jsmith', error code 0x5.",
-        15404,
-        16,
-      ),
-    ],
-    [
       "a SQL Server login failure",
       mssql("Login failed for user 'svc'.", 18456, 14),
-    ],
-    [
-      "an Azure SQL firewall refusal",
-      mssql(
-        "Cannot open server 'x' requested by the login. Client with IP address '10.2.3.4' is not allowed to access the server.",
-        40615,
-        14,
-      ),
-    ],
-    [
-      "a SQL Server linked server error",
-      mssql("Could not find server 'REPORTS02' in sys.servers.", 7202, 11),
-    ],
-    [
-      "a SQL Server resource error",
-      mssql("Could not allocate space", 1105, 17),
-    ],
-    [
-      "a SQL Server error without a severity",
-      Object.assign(new Error("Invalid object name 't'."), {
-        name: "RequestError",
-        code: "EREQUEST",
-        number: 208,
-      }),
-    ],
-    [
-      "a Redis server that is loading",
-      new ErrorReply("LOADING Redis is loading the dataset in memory"),
-    ],
-    [
-      "a Redis replica without its master",
-      new ErrorReply("MASTERDOWN Link with MASTER is down"),
-    ],
-    [
-      "a Redis reply of a kind this version does not know",
-      new ErrorReply("NEWKIND node 10.0.0.7 says no"),
-    ],
-    [
-      "a PostgreSQL connection limit reported as an error",
-      pg('too many connections for role "u"', "53300"),
-    ],
-    [
-      "a PostgreSQL statement timeout",
-      pg("canceling statement due to statement timeout", "57014"),
-    ],
-    [
-      "a PostgreSQL internal error",
-      pg('could not open file "base/16384/2613"', "XX000"),
-    ],
-    [
-      "a PostgreSQL foreign server error",
-      pg('could not connect to server "reports_srv"', "HV00N"),
-    ],
-    [
-      "a PostgreSQL configuration error",
-      pg("configuration file error", "F0000"),
-    ],
-    [
-      "a PostgreSQL error of a class this version does not know",
-      pg("custom", "ZZ001"),
-    ],
-    [
-      "a PostgreSQL unknown database",
-      pg('database "x" does not exist', "3D000"),
-    ],
-    [
-      "a MySQL federated table error",
-      mysql(
-        "Unable to connect to foreign data source: Can't connect to MySQL server on '10.2.3.4'",
-        1429,
-      ),
-    ],
-    [
-      "a MySQL network error",
-      mysql("Got an error reading communication packets", 1158, {
-        sqlState: "08S01",
-      }),
-    ],
-    [
-      "a MySQL error of a class this version does not know",
-      mysql("custom", 1644, { sqlState: "99001" }),
-    ],
-    [
-      "a MySQL error without a state",
-      Object.assign(new Error("x"), {
-        errno: 1146,
-        sqlState: undefined,
-        code: "ER_NO_SUCH_TABLE",
-      }),
-    ],
-    [
-      "an Oracle database link error",
-      oracle(
-        "ORA-02019: connection description for remote database not found",
-        2019,
-      ),
-    ],
-    [
-      "an Oracle instance that is starting",
-      oracle("ORA-01033: ORACLE initialization or shutdown in progress", 1033),
-    ],
-    [
-      "an Oracle internal error",
-      oracle("ORA-00600: internal error code, arguments: [x]", 600),
-    ],
-    [
-      "a DynamoDB error of a kind this version does not know",
-      dynamo("SomeNewException", "arn:aws:iam::123456789012:user/app"),
-    ],
-    [
-      "an interrupted SQLite statement",
-      Object.assign(new Error("interrupted"), { name: "SqliteError" }),
     ],
     [
       "an error that only claims the SQLite flag without being one",

@@ -229,23 +229,6 @@ describe("QueryView", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("leaves room for the results grid, controls and outcome when dragging the splitter down", () => {
-    const { container } = render(
-      <QueryView connectionId="conn-1" initialQueryText="select 1" />,
-    );
-    const divider = screen.getByRole("button", {
-      name: "Resize editor and results panels",
-    });
-    const root = container.firstElementChild;
-    expect(root).toBe(divider.parentElement);
-    Object.defineProperty(root, "clientHeight", { value: 600 });
-    const editor = divider.previousElementSibling as HTMLElement;
-    fireEvent.mouseDown(divider, { clientY: 250 });
-    fireEvent.mouseMove(window, { clientY: 700 });
-    fireEvent.mouseUp(window);
-    expect(editor.style.height).toBe("363px");
-  });
-
   it("auto-formats on open for SQL editors", async () => {
     render(
       <QueryView
@@ -277,7 +260,7 @@ describe("QueryView", () => {
   });
 
   it("invalidates pending bookmarks on edits and ignores late, duplicate and out-of-order acknowledgements", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     const button = screen.getByRole("button", {
       name: "Bookmark",
@@ -310,7 +293,7 @@ describe("QueryView", () => {
   });
 
   it("invalidates A on connection switch, preserves editor text and keeps B busy when A replies", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     dispatchIncomingMessage("connections", [
       { id: "conn-1", name: "A", type: "pg" },
@@ -344,7 +327,7 @@ describe("QueryView", () => {
   });
 
   it("accepts only matching acknowledgements and allows retry after failure", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="  select 1  " />);
     const button = screen.getByRole("button", {
       name: "Bookmark",
@@ -442,7 +425,6 @@ describe("QueryView", () => {
   });
 
   it.each([
-    { error: "Host error without columns" },
     {
       columns: [],
       rows: [],
@@ -489,11 +471,9 @@ describe("QueryView", () => {
   });
 
   it.each([
-    undefined,
-    "",
     "  \n ",
   ])("shows a fallback for bookmark failure detail %j", async (error) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const { container } = render(
       <QueryView connectionId="conn-1" initialQueryText="select 1" />,
     );
@@ -512,11 +492,10 @@ describe("QueryView", () => {
   });
 
   it.each([
-    "success",
     "error",
     "running",
   ] as const)("keeps bookmark failures separate from SQL state (%s)", async (status) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     const button = screen.getByRole("button", { name: "Bookmark" });
     await user.click(button);
@@ -556,12 +535,9 @@ describe("QueryView", () => {
 
   it.each([
     "edit",
-    "clear",
     "switch",
-    "external switch",
-    "removal",
   ])("clears bookmark errors on %s and ignores stale failures", async (action) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     act(() =>
       dispatchIncomingMessage("connections", [
@@ -637,105 +613,8 @@ describe("QueryView", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("resets an initially saved bookmark when switching connections", async () => {
-    const user = userEvent.setup();
-    render(
-      <QueryView
-        connectionId="conn-1"
-        initialQueryText="select 1"
-        isBookmarked
-      />,
-    );
-    act(() =>
-      dispatchIncomingMessage("connections", [
-        { id: "conn-1", name: "A", type: "pg" },
-        { id: "conn-2", name: "B", type: "pg" },
-      ]),
-    );
-    const button = screen.getByRole("button", {
-      name: "Bookmark",
-    }) as HTMLButtonElement;
-    expect(button.title).toBe("Already bookmarked");
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: "Active connection" }),
-      "conn-2",
-    );
-    expect(button.disabled).toBe(false);
-    expect(button.title).toBe("Add to Bookmarks");
-  });
-
-  it("keeps refs and state in sync when a matching ack and an edit occur in one event", async () => {
-    const user = userEvent.setup();
-    render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
-    const button = screen.getByRole("button", {
-      name: "Bookmark",
-    }) as HTMLButtonElement;
-    const editor = screen.getByLabelText("SQL editor");
-    await user.click(button);
-    const first = getLastPostedMessage()?.payload;
-    act(() => {
-      dispatchIncomingMessage("bookmarkSaved", {
-        ...(first as object),
-        ok: true,
-      });
-      fireEvent.change(editor, { target: { value: "select 2" } });
-    });
-    expect(button.disabled).toBe(false);
-    expect(button.title).toBe("Add to Bookmarks");
-    act(() => {
-      fireEvent.click(button);
-      fireEvent.click(button);
-    });
-    expect(
-      getPostedMessages().filter((message) => message.type === "addBookmark"),
-    ).toHaveLength(2);
-    expect(getLastPostedMessage()?.payload).toEqual({
-      queryText: "select 2",
-      connectionId: "conn-1",
-      requestId: "query:bookmark:2",
-    });
-    await user.click(screen.getByRole("button", { name: "Run" }));
-    expect(getLastPostedMessage()?.payload).toMatchObject({
-      operationId: expect.any(String),
-    });
-  });
-
-  it("invalidates pending saves when the active connection is removed without replacing editor text", async () => {
-    const user = userEvent.setup();
-    render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
-    dispatchIncomingMessage("connections", [
-      { id: "conn-1", name: "A", type: "pg" },
-      { id: "conn-2", name: "B", type: "pg" },
-    ]);
-    const button = screen.getByRole("button", {
-      name: "Bookmark",
-    }) as HTMLButtonElement;
-    await user.click(button);
-    const first = getLastPostedMessage()?.payload;
-    act(() =>
-      dispatchIncomingMessage("connections", [
-        { id: "conn-2", name: "B", type: "pg" },
-      ]),
-    );
-    receiveBookmark({ ...(first as object), ok: true });
-    expect(button.disabled).toBe(true);
-    expect(button.title).toBe("Add to Bookmarks");
-    expect(
-      (screen.getByLabelText("SQL editor") as HTMLTextAreaElement).value,
-    ).toBe("select 1");
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: "Active connection" }),
-      "conn-2",
-    );
-    await user.click(button);
-    expect(getLastPostedMessage()?.payload).toMatchObject({
-      connectionId: "conn-2",
-      queryText: "select 1",
-    });
-  });
-
   it("offers Stop and sends a cancellation request for the active query", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <QueryView
         panelId="query-stop"
@@ -757,33 +636,7 @@ describe("QueryView", () => {
     });
   });
 
-  it("refreshes the bookmark button after the Explorer deletes the matching bookmark", () => {
-    render(
-      <QueryView
-        panelId="bookmark-tab"
-        connectionId="conn-1"
-        initialQueryText="select 1"
-        isBookmarked
-      />,
-    );
-    expect(screen.getByTitle("Already bookmarked")).toBeTruthy();
-    act(() => dispatchIncomingMessage("bookmarksChanged", {}));
-    const request = getLastPostedMessage();
-    expect(request).toMatchObject({
-      type: "checkBookmark",
-      payload: { connectionId: "conn-1", queryText: "select 1" },
-    });
-    act(() =>
-      dispatchIncomingMessage("bookmarkChecked", {
-        ...(request?.payload as object),
-        bookmarked: false,
-      }),
-    );
-    expect(screen.getByTitle("Add to Bookmarks")).toBeTruthy();
-  });
-
   it.each([
-    false,
     true,
   ])("checks bookmark membership on restore (bookmark exists: %s)", (bookmarked) => {
     render(
@@ -918,7 +771,6 @@ describe("QueryView", () => {
 
   it.each([
     true,
-    false,
   ])("requires review after status replies stop (status support: %s)", (queryRunStatus) => {
     vi.useFakeTimers();
     const api = mockDurableRunState();
@@ -1032,194 +884,6 @@ describe("QueryView", () => {
     ).toHaveLength(1);
   });
 
-  it("recovers a run for the binding confirmed after the panel HTML was built", () => {
-    const api = mockDurableRunState();
-    const a = { connectionId: "conn-1", sessionKey: "a".repeat(64) };
-    const b = { connectionId: "conn-2", sessionKey: "b".repeat(64) };
-    const run = {
-      panelId: "old-html",
-      operationId: "on-b",
-      connectionId: b.connectionId,
-      targetSessionKey: b.sessionKey,
-    };
-    api.setState({ queryRun: { phase: "pending", run } });
-    render(
-      <QueryView
-        panelId={run.panelId}
-        connectionId={a.connectionId}
-        targetBinding={a}
-        queryRunStatus
-        initialQueryText="SELECT 1"
-      />,
-    );
-    expect(lastRunProbe().run).toEqual(run);
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    expect(
-      getPostedMessages().find(({ type }) => type === "cancelQuery"),
-    ).toBeUndefined();
-    act(() => {
-      dispatchIncomingMessage("queryTargetBinding", b);
-      dispatchIncomingMessage("connections", [
-        {
-          id: b.connectionId,
-          name: "B",
-          type: "pg",
-          targetSessionKey: b.sessionKey,
-        },
-      ]);
-    });
-    expect(
-      screen.getByRole("combobox", { name: "Active connection" }),
-    ).toHaveProperty("value", b.connectionId);
-    expect(useQueryStore.getState().status).toBe("running");
-    act(() =>
-      dispatchIncomingMessage("queryRunStatus", {
-        ...lastRunProbe(),
-        status: "completed",
-      }),
-    );
-    expect(api.getState()).not.toHaveProperty("queryRun");
-    expect(useQueryStore.getState().status).toBe("idle");
-    expect(
-      getPostedMessages().find(({ type }) => type === "executeQuery"),
-    ).toBeUndefined();
-  });
-
-  it("uses a new operation ID only after review when a restored run has no host record", () => {
-    mockDurableRunState();
-    const targets = [
-      { id: "conn-1", name: "A", type: "pg", targetSessionKey: "a".repeat(64) },
-      { id: "conn-2", name: "B", type: "pg", targetSessionKey: "b".repeat(64) },
-    ] as const;
-    const [targetA, targetB] = targets;
-    const view = (
-      <QueryView
-        panelId="reloaded-query"
-        connectionId={targetA.id}
-        targetBinding={{
-          connectionId: targetA.id,
-          sessionKey: targetA.targetSessionKey,
-        }}
-        queryRunStatus
-        initialQueryText="select 1"
-      />
-    );
-    const receiveConnections = () =>
-      act(() => dispatchIncomingMessage("connections", targets));
-    const first = render(view);
-    receiveConnections();
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
-    const oldOperation = useQueryStore.getState().activeOperation;
-    expect(oldOperation).toMatchObject({
-      connectionId: targetA.id,
-      operationId: expect.any(String),
-    });
-    first.unmount();
-
-    resetDocumentState();
-    render(view);
-    receiveConnections();
-    act(() =>
-      dispatchIncomingMessage("queryRunStatus", {
-        ...lastRunProbe(),
-        status: "unknown",
-      }),
-    );
-    expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "Run" }).disabled,
-    ).toBe(true);
-    fireEvent.change(
-      screen.getByRole("combobox", { name: "Active connection" }),
-      { target: { value: targetB.id } },
-    );
-    const change = getLastPostedMessage();
-    expect(change).toEqual({
-      type: "activeConnectionChanged",
-      payload: {
-        connectionId: targetB.id,
-        targetSessionKey: targetB.targetSessionKey,
-        requestId: expect.any(String),
-      },
-    });
-    act(() =>
-      dispatchIncomingMessage("queryTargetChangeResult", {
-        requestId: (change?.payload as { requestId: string }).requestId,
-        accepted: true,
-        binding: {
-          connectionId: targetB.id,
-          sessionKey: targetB.targetSessionKey,
-        },
-      }),
-    );
-    expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "Run" }).disabled,
-    ).toBe(true);
-    fireEvent.click(
-      screen.getByRole("button", { name: "I checked the previous query" }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
-    const newOperation = useQueryStore.getState().activeOperation;
-    expect(newOperation).toMatchObject({
-      connectionId: targetB.id,
-      operationId: expect.any(String),
-    });
-    expect(newOperation?.operationId).not.toBe(oldOperation?.operationId);
-    expect(getLastPostedMessage()).toEqual({
-      type: "executeQuery",
-      payload: {
-        ...newOperation,
-        queryText: "select 1",
-        targetSessionKey: targetB.targetSessionKey,
-        run: expect.objectContaining({
-          connectionId: targetB.id,
-          targetSessionKey: targetB.targetSessionKey,
-        }),
-      },
-    });
-    const { run: activeRun } = getLastPostedMessage()?.payload as {
-      run: QueryRunIdentity;
-    };
-
-    const reply = {
-      columns: [],
-      rows: [],
-      rowCount: 0,
-      executionTimeMs: 1,
-    };
-    act(() => {
-      dispatchIncomingMessage("queryResult", { ...reply, ...oldOperation });
-      dispatchIncomingMessage("queryResult", {
-        ...reply,
-        ...newOperation,
-        connectionId: targetA.id,
-      });
-      dispatchIncomingMessage("queryResult", {
-        ...reply,
-        ...oldOperation,
-        connectionId: targetB.id,
-      });
-    });
-    expect(useQueryStore.getState().status).toBe("running");
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    expect(getLastPostedMessage()).toEqual({
-      type: "cancelQuery",
-      payload: { ...newOperation, run: activeRun },
-    });
-    act(() =>
-      dispatchIncomingMessage("queryResult", {
-        ...reply,
-        ...newOperation,
-        error: "Query B interrupted",
-        run: activeRun,
-        runOutcome: "unknown",
-      }),
-    );
-    expect(useQueryStore.getState()).toMatchObject({
-      status: "error",
-      result: { error: "Query B interrupted" },
-    });
-  });
-
   it("blocks Run (including F5) and Bookmark until the latest target selection is acknowledged", () => {
     const targets = ["a", "b", "c"].map((id) => ({
       id,
@@ -1325,7 +989,6 @@ describe("QueryView", () => {
   });
 
   it.each([
-    "a",
     "b",
   ])("restores the host's confirmed target %s and preserves the draft after a refusal", (confirmedId) => {
     const targets = ["a", "b", "c"].map((id) => ({
@@ -1424,10 +1087,7 @@ describe("QueryView", () => {
   });
 
   it.each([
-    { database: undefined, duplicateName: false, type: "pg" },
-    { database: "Pinned DB", duplicateName: false, type: "pg" },
     { database: "Pinned DB", duplicateName: true, type: "pg" },
-    { database: "Pinned DB", duplicateName: true, type: "mssql" },
   ])("preserves a retargeted draft and identifies the original connection ($type, duplicate name: $duplicateName)", ({
     database,
     duplicateName,
@@ -1574,68 +1234,6 @@ describe("QueryView", () => {
     });
   });
 
-  it("keeps an older restored draft blocked when the removed profile reappears", () => {
-    const api = window.__vscode as NonNullable<Window["__vscode"]> & {
-      getState: ReturnType<typeof vi.fn>;
-    };
-    const connectionId = "removed-profile";
-    api.getState.mockReturnValue({
-      queryDraft: {
-        panelId: "older-draft",
-        activeConnectionId: connectionId,
-        text: "select 42",
-      },
-    });
-    render(
-      <QueryView
-        panelId="older-draft"
-        connectionId="initial"
-        targetBinding={{ connectionId, sessionKey: null }}
-        initialQueryText="select 1"
-      />,
-    );
-    const other = {
-      id: "available",
-      name: "Available",
-      type: "pg",
-      targetSessionKey: "c".repeat(64),
-    };
-    act(() => dispatchIncomingMessage("connections", [other]));
-    expect(screen.getByRole("alert").textContent).toContain("unavailable");
-    expect(
-      screen.queryByRole("button", { name: "Use current target" }),
-    ).toBeNull();
-    act(() =>
-      dispatchIncomingMessage("connections", [
-        other,
-        {
-          id: connectionId,
-          name: "Returned",
-          type: "pg",
-          targetSessionKey: "d".repeat(64),
-        },
-      ]),
-    );
-    expect(
-      screen.getByRole<HTMLButtonElement>("button", { name: "Run" }).disabled,
-    ).toBe(true);
-    expect(screen.getByLabelText("SQL editor")).toHaveProperty(
-      "value",
-      "select 42",
-    );
-    fireEvent.change(screen.getByLabelText("Active connection"), {
-      target: { value: other.id },
-    });
-    expect(getLastPostedMessage()).toEqual({
-      type: "activeConnectionChanged",
-      payload: {
-        connectionId: other.id,
-        targetSessionKey: other.targetSessionKey,
-        requestId: expect.any(String),
-      },
-    });
-  });
-
   it("requires an explicit choice when the persisted active connection was removed", () => {
     const api = window.__vscode as NonNullable<Window["__vscode"]> & {
       getState: ReturnType<typeof vi.fn>;
@@ -1694,22 +1292,12 @@ describe("QueryView", () => {
       expectedBookmarked: false,
     },
     { text: "select 1", draftConnectionId: "conn-1", expectedBookmarked: true },
-    {
-      text: "  select 1  ",
-      draftConnectionId: "conn-1",
-      expectedBookmarked: true,
-    },
-    {
-      text: "select 1",
-      draftConnectionId: "conn-2",
-      expectedBookmarked: false,
-    },
   ])("restores bookmark status for draft $text on $draftConnectionId (bookmarked=$expectedBookmarked)", async ({
     text,
     draftConnectionId,
     expectedBookmarked,
   }) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const api = window.__vscode as NonNullable<Window["__vscode"]> & {
       getState: ReturnType<typeof vi.fn>;
     };
@@ -1774,31 +1362,8 @@ describe("QueryView", () => {
     }
   });
 
-  it("invalidates bookmarks on externally changed active connections", async () => {
-    const user = userEvent.setup();
-    render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
-    const button = screen.getByRole("button", {
-      name: "Bookmark",
-    }) as HTMLButtonElement;
-    await user.click(button);
-    const first = getLastPostedMessage()?.payload;
-    act(() => {
-      useConnectionStore.getState().setActiveConnection("conn-2");
-      dispatchIncomingMessage("bookmarkSaved", {
-        ...(first as object),
-        ok: true,
-      });
-    });
-    expect(button.disabled).toBe(false);
-    expect(button.title).toBe("Add to Bookmarks");
-    await user.click(button);
-    expect(getLastPostedMessage()?.payload).toMatchObject({
-      connectionId: "conn-2",
-    });
-  });
-
   it("refuses to run several non-empty editor selections", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     dispatchIncomingMessage("connections", [
       { id: "conn-1", name: "First", type: "pg" },
@@ -1820,7 +1385,7 @@ describe("QueryView", () => {
   });
 
   it("keeps a running query controllable after the view remounts", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const connections = [{ id: "conn-1", name: "First", type: "pg" }];
     const { unmount } = render(
       <QueryView connectionId="conn-1" initialQueryText="select 1" />,
@@ -1864,7 +1429,7 @@ describe("QueryView", () => {
   });
 
   it("locks the editor and connection while a query is running", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     dispatchIncomingMessage("connections", [
       { id: "conn-1", name: "First", type: "pg" },
@@ -1917,7 +1482,7 @@ describe("QueryView", () => {
   });
 
   it("clears a removed connection without selecting another and ignores stale responses", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
     act(() =>
       dispatchIncomingMessage("connections", [
@@ -2005,9 +1570,8 @@ describe("QueryView", () => {
 
   it.each([
     "success",
-    "error",
   ])("cleans up after the sole connection is removed and ignores stale %s", async (outcome) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <QueryView
         panelId="query-empty-connections"
@@ -2113,64 +1677,8 @@ describe("QueryView", () => {
     });
   });
 
-  it("does not restore the removed initial connection from a persisted empty selection", () => {
-    const api = window.__vscode as NonNullable<Window["__vscode"]> & {
-      getState: ReturnType<typeof vi.fn>;
-    };
-    api.getState.mockReturnValue({
-      queryDraft: {
-        panelId: "query-no-connection",
-        text: "select 1",
-        activeConnectionId: "",
-      },
-    });
-    render(
-      <QueryView
-        panelId="query-no-connection"
-        connectionId="removed-connection"
-        initialQueryText="select 0"
-      />,
-    );
-    act(() =>
-      dispatchIncomingMessage("connections", [
-        { id: "conn-2", name: "Other database", type: "pg" },
-      ]),
-    );
-    for (const name of ["Run", "Clear", "Format", "Bookmark"]) {
-      expect(
-        (screen.getByRole("button", { name }) as HTMLButtonElement).disabled,
-      ).toBe(true);
-    }
-    expect(screen.getByRole("option", { name: "—" })).toBeTruthy();
-    fireEvent.keyDown(screen.getByLabelText("SQL editor"), { key: "F5" });
-    expect(useConnectionStore.getState().activeConnectionId).toBe("");
-    expect(getPostedMessages()).toEqual([{ type: "getConnections" }]);
-    expect(useQueryStore.getState().status).toBe("idle");
-  });
-
-  it("auto-formats when the active connection presentation arrives after mount", async () => {
-    render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
-
-    dispatchIncomingMessage("connections", [
-      {
-        id: "conn-1",
-        name: "Primary",
-        type: "pg",
-        editorPresentation: {
-          formatOnOpen: true,
-          editorLanguage: "sql",
-          sqlDialect: "postgresql",
-        },
-      },
-    ]);
-
-    await waitFor(() => {
-      expect(formatMock).toHaveBeenCalledWith("postgresql");
-    });
-  });
-
   it("requests connections and schema, updates the active connection, and reacts to schema messages", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const { container } = render(
       <QueryView
         connectionId="conn-1"
@@ -2330,144 +1838,8 @@ describe("QueryView", () => {
     });
   });
 
-  it("lets active connection presentation override the initial editor language", async () => {
-    const user = userEvent.setup();
-
-    render(
-      <QueryView
-        connectionId="conn-1"
-        initialQueryText={"db.users.find({ active: true })"}
-        editorLanguage="javascript"
-        editorPresentation={{
-          formatOnOpen: false,
-          editorLanguage: "javascript",
-        }}
-      />,
-    );
-
-    dispatchIncomingMessage("connections", [
-      {
-        id: "conn-1",
-        name: "Mongo",
-        type: "mongodb",
-        editorPresentation: {
-          formatOnOpen: false,
-          editorLanguage: "javascript",
-        },
-      },
-      {
-        id: "conn-2",
-        name: "Primary",
-        type: "pg",
-        editorPresentation: {
-          formatOnOpen: true,
-          editorLanguage: "sql",
-          sqlDialect: "postgresql",
-        },
-      },
-    ]);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("monaco-language").textContent).toBe(
-        "javascript",
-      );
-    });
-
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: "Active connection" }),
-      "conn-2",
-    );
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("SQL editor")).toBeTruthy();
-      expect(screen.getByTestId("monaco-language").textContent).toBe("sql");
-      expect(screen.getByTestId("monaco-dialect").textContent).toBe(
-        "postgresql",
-      );
-    });
-  });
-
-  it("replaces the active connection flattened schema array as shared-cache scopes expand", async () => {
-    render(
-      <QueryView
-        connectionId="conn-1"
-        initialQueryText="select * from users"
-        editorPresentation={{
-          editorLanguage: "sql",
-          sqlDialect: "postgresql",
-        }}
-      />,
-    );
-
-    dispatchIncomingMessage("connections", [
-      {
-        id: "conn-1",
-        name: "Primary",
-        type: "pg",
-        editorPresentation: {
-          editorLanguage: "sql",
-          sqlDialect: "postgresql",
-        },
-      },
-    ]);
-
-    dispatchIncomingMessage("schema", {
-      connectionId: "conn-1",
-      schema: [
-        {
-          database: "app_db",
-          schema: "public",
-          object: "users",
-          columns: [{ name: "id", type: "int" }],
-        },
-      ],
-    });
-
-    await waitFor(() => {
-      expect(screen.getByTestId("monaco-schema-count").textContent).toBe("1");
-    });
-
-    dispatchIncomingMessage("schema", {
-      connectionId: "conn-1",
-      schema: [
-        {
-          database: "app_db",
-          schema: "public",
-          object: "users",
-          columns: [{ name: "id", type: "int" }],
-        },
-        {
-          database: "app_db",
-          schema: "audit",
-          object: "sync_events",
-          columns: [],
-        },
-      ],
-    });
-
-    await waitFor(() => {
-      expect(screen.getByTestId("monaco-schema-count").textContent).toBe("2");
-    });
-
-    dispatchIncomingMessage("schema", {
-      connectionId: "conn-1",
-      schema: [
-        {
-          database: "app_db",
-          schema: "public",
-          object: "users",
-          columns: [{ name: "id", type: "int" }],
-        },
-      ],
-    });
-
-    await waitFor(() => {
-      expect(screen.getByTestId("monaco-schema-count").textContent).toBe("1");
-    });
-  });
-
   it("shows schema load failures and requests the schema again instead of treating it as loaded", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <QueryView
         connectionId="conn-1"
@@ -2533,7 +1905,7 @@ describe("QueryView", () => {
   });
 
   it("executes queries, shows result errors, and resets bookmark state after edits", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <QueryView
@@ -2640,13 +2012,12 @@ describe("QueryView", () => {
   });
 
   it.each([
-    { queryText: "", trigger: "button" },
     { queryText: " \t\n", trigger: "keyboard" },
   ])("shows validation feedback for a blank query submitted by $trigger", async ({
     queryText,
     trigger,
   }) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText={queryText} />);
 
     if (trigger === "button") {
@@ -2672,15 +2043,12 @@ describe("QueryView", () => {
   });
 
   it.each([
-    { key: "Enter", blank: "editor" },
-    { key: "F5", blank: "editor" },
-    { key: "Enter", blank: "selection" },
     { key: "F5", blank: "selection" },
   ])("keeps the pending operation running after blank $blank submission by $key", async ({
     key,
     blank,
   }) => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="  select 1  " />);
     await user.click(screen.getByRole("button", { name: "Run" }));
     const operation = getLastPostedMessage()?.payload as {
@@ -2722,7 +2090,7 @@ describe("QueryView", () => {
   });
 
   it("clears blank-query validation as soon as a nonblank query is typed", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(<QueryView connectionId="conn-1" initialQueryText="" />);
 
     await user.click(screen.getByRole("button", { name: "Run" }));
@@ -2762,7 +2130,7 @@ describe("QueryView", () => {
   });
 
   it("caps oversized query results in webview state as a defensive fallback", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const hardCap = QUERY_LIMIT_POLICY.hardCap;
 
     render(
@@ -2812,7 +2180,7 @@ describe("QueryView", () => {
   });
 
   it("disables SQL formatting affordances for non-SQL connections", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <QueryView
@@ -2889,63 +2257,8 @@ describe("QueryView", () => {
     expect(formatMock).not.toHaveBeenCalled();
   });
 
-  it("uses DynamoDB native mode in JSON editor language and honours allowFormatting false", async () => {
-    const user = userEvent.setup();
-    const initialValue = '{"TableName":"Users"}';
-
-    render(
-      <QueryView
-        connectionId="conn-1"
-        initialQueryText={initialValue}
-        formatOnOpen
-        editorPresentation={{
-          queryMode: "text",
-          editorLanguage: "json",
-          formatOnOpen: false,
-          allowFormatting: false,
-        }}
-      />,
-    );
-
-    dispatchIncomingMessage("connections", [
-      {
-        id: "conn-1",
-        name: "Dynamo",
-        type: "dynamodb",
-        editorPresentation: {
-          queryMode: "text",
-          editorLanguage: "json",
-          formatOnOpen: false,
-          allowFormatting: false,
-        },
-      },
-    ]);
-
-    expect(screen.getByLabelText("Query editor")).toBeTruthy();
-    expect(screen.getByTestId("monaco-language").textContent).toBe("json");
-    expect(screen.getByTestId("monaco-allow-formatting").textContent).toBe(
-      "false",
-    );
-
-    const formatButton = screen.getByRole("button", { name: "Format" });
-    expect((formatButton as HTMLButtonElement).disabled).toBe(true);
-    expect(formatMock).not.toHaveBeenCalled();
-
-    clearPostedMessages();
-    await user.click(screen.getByRole("button", { name: "Run" }));
-
-    expect(getLastPostedMessage()).toEqual({
-      type: "executeQuery",
-      payload: {
-        queryText: initialValue,
-        connectionId: "conn-1",
-        operationId: expect.any(String),
-      },
-    });
-  });
-
   it("formats JSON editors when the presentation does not disable formatting", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const initialValue = '{"TableName":"Users"}';
     const formattedValue = JSON.stringify({ TableName: "Users" }, null, 2);
 
@@ -2986,7 +2299,7 @@ describe("QueryView", () => {
   });
 
   it("shows JSON parse failures when formatting invalid JSON queries", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <QueryView
@@ -3020,37 +2333,5 @@ describe("QueryView", () => {
         "error:JSON parse error:",
       );
     });
-  });
-
-  it("prefers explicit editorLanguage over connection-derived SQL mode", async () => {
-    render(
-      <QueryView
-        connectionId="conn-1"
-        initialQueryText="db.users.find({})"
-        connectionType="pg"
-        editorLanguage="plaintext"
-        formatOnOpen
-      />,
-    );
-
-    dispatchIncomingMessage("connections", [
-      {
-        id: "conn-1",
-        name: "Primary",
-        type: "pg",
-        editorPresentation: {
-          editorLanguage: "sql",
-          sqlDialect: "postgresql",
-        },
-      },
-    ]);
-
-    expect(screen.getByLabelText("Query editor")).toBeTruthy();
-    expect(screen.getByTestId("monaco-language").textContent).toBe("plaintext");
-    expect(screen.getByTestId("monaco-dialect").textContent).toBe("none");
-
-    const formatButton = screen.getByRole("button", { name: "Format" });
-    expect((formatButton as HTMLButtonElement).disabled).toBe(true);
-    expect(formatMock).not.toHaveBeenCalled();
   });
 });

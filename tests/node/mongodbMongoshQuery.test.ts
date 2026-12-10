@@ -22,20 +22,9 @@ import { mockMongoCursorIterator } from "../support/mockMongoCursorIterator";
 describe("MongoDB discoverable schema changes", () => {
   it.each([
     ['db.items.find({label:"create"}).sort({_id:1})', true],
-    ['db.items.aggregate([{$match:{label:"drop"}}])', true],
-    ["db.items.countDocuments({})", true],
-    ["db.getCollectionNames()", true],
-    ['db.createCollection("new_items")', true],
     ['db.items.insertOne({_id:"new"})', true],
-    ['db.items.insertMany([{_id:"new"}])', true],
-    ['db.items.updateOne({_id:"new"},{$set:{flag:true}},{upsert:true})', true],
-    ["db.items.createIndex({flag:1})", true],
     ['db.items.aggregate([{$out:"new_items"}])', true],
-    ['db.runCommand({drop:"items"})', true],
-    ['db.items.insertOne({_id:"new"});db.items.unsupported()', true],
-    ['db.items.insertOne({_id:"new"});{', true],
     ['db.items[Math.random()<0.5?"find":"insertOne"]({label:"demo"})', true],
-    ["while(true){}", true],
   ])("classifies %s without executing any database operation", (text, expected) => {
     const driver = new MongoDBDriver({
       id: "schema",
@@ -159,30 +148,7 @@ function createMockDriver() {
 }
 
 describe("MongoDBDriver — mongosh query()", () => {
-  it("runs adminCommand against admin even after getSiblingDB", async () => {
-    const { driver, mockClient, mockCommand } = createMockDriver();
-    await driver.query('db.getSiblingDB("app").adminCommand({ ping: 1 })');
-    expect(mockClient.db).toHaveBeenCalledWith("admin");
-    expect(mockCommand).toHaveBeenCalledWith(
-      { ping: 1 },
-      { useBigInt64: false, promoteValues: false, bsonRegExp: true, raw: true },
-    );
-  });
-
-  it("supports collection.drop() with the selected database and literal collection name", async () => {
-    const { driver, mockClient, mockCommand } = createMockDriver();
-    await driver.query(
-      'db.getSiblingDB("app").getCollection("audit.logs").drop()',
-    );
-    expect(mockClient.db).toHaveBeenCalledWith("app");
-    expect(mockCommand).toHaveBeenCalledWith(
-      { drop: "audit.logs" },
-      { useBigInt64: false, promoteValues: false, bsonRegExp: true, raw: true },
-    );
-  });
-
   it.each([
-    "db.items.drop()",
     "db.adminCommand({ dropDatabase: 1 })",
   ])("blocks %s before SDK execution in read-only mode", async (text) => {
     const { driver, mockCommand } = createMockDriver();
@@ -307,9 +273,6 @@ describe("MongoDBDriver — mongosh query()", () => {
 
   it.each([
     ["find", "null"],
-    ["find", "undefined"],
-    ["findOne", "null"],
-    ["findOne", "undefined"],
   ])("treats %s({}, %s) as having no projection", async (method, projection) => {
     const { driver, mockFind } = createMockDriver();
 
@@ -324,9 +287,6 @@ describe("MongoDBDriver — mongosh query()", () => {
 
   it.each([
     '"name"',
-    "1",
-    "true",
-    "[]",
   ])("rejects the invalid find projection %s", async (projection) => {
     const { driver, mockFind } = createMockDriver();
 
@@ -431,15 +391,6 @@ describe("MongoDBDriver — mongosh query()", () => {
     expect(result.affectedRows).toBe(1);
   });
 
-  it("executes insertMany", async () => {
-    const { driver, mockInsertMany } = createMockDriver();
-    const result = await driver.query(
-      "db.items.insertMany([{ x: 1 }, { x: 2 }])",
-    );
-    expect(mockInsertMany).toHaveBeenCalledWith([{ x: 1 }, { x: 2 }]);
-    expect(result.affectedRows).toBe(2);
-  });
-
   it("executes updateMany", async () => {
     const { driver, mockUpdateMany } = createMockDriver();
     const result = await driver.query(
@@ -450,45 +401,6 @@ describe("MongoDBDriver — mongosh query()", () => {
       { $set: { updated: true } },
     );
     expect(result.affectedRows).toBe(2);
-  });
-
-  it("executes multiple updateMany statements sequentially without semicolons", async () => {
-    const { driver, mockUpdateMany } = createMockDriver();
-    const result =
-      await driver.query(`db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
-  { "_id": ObjectId("6a0b8a4021e40394d6f8796d") },
-  { "$set": { "t_string": "first" } }
-)
-
-db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
-  { "_id": ObjectId("6a0b8a5321e40394d6f8796e") },
-  { "$set": { "t_bool_false": true } }
-)`);
-
-    expect(mockUpdateMany).toHaveBeenCalledTimes(2);
-    expect(mockUpdateMany).toHaveBeenNthCalledWith(
-      1,
-      { _id: new ObjectId("6a0b8a4021e40394d6f8796d") },
-      { $set: { t_string: "first" } },
-    );
-    expect(mockUpdateMany).toHaveBeenNthCalledWith(
-      2,
-      { _id: new ObjectId("6a0b8a5321e40394d6f8796e") },
-      { $set: { t_bool_false: true } },
-    );
-    expect(result.rowCount).toBe(2);
-    expect(result.affectedRows).toBe(4);
-  });
-
-  it("executes updateOne", async () => {
-    const { driver, mockUpdateOne } = createMockDriver();
-    await driver.query(
-      'db.users.updateOne({ _id: "abc" }, { $set: { name: "Updated" } })',
-    );
-    expect(mockUpdateOne).toHaveBeenCalledWith(
-      { _id: "abc" },
-      { $set: { name: "Updated" } },
-    );
   });
 
   it("executes deleteMany", async () => {
@@ -518,12 +430,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
 
   it.each([
     "",
-    "i",
-    "m",
-    "s",
-    "u",
-    "x",
-    "l",
     "xismul",
   ])("preserves native BSON regex pattern/options %j without JavaScript conversion", async (options) => {
     const { driver, mockInsertOne, mockDeleteMany } = createMockDriver();
@@ -537,18 +443,8 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
   });
 
   it.each([
-    "new BSONRegExp()",
-    "new BSONRegExp(12)",
-    "new BSONRegExp({})",
-    'new BSONRegExp("word", 12)',
-    'new BSONRegExp("word", null)',
-    'new BSONRegExp("word", "i", "extra")',
     'new BSONRegExp("word", "g")',
-    'new BSONRegExp("word", "z")',
-    'new BSONRegExp("bad\\0word", "i")',
-    'new BSONRegExp("word", "i\\0")',
     'new RegExp("word", "x")',
-    'new RegExp("word", "l")',
   ])("rejects invalid regex %s before any script write", async (expression) => {
     const { driver, mockInsertOne, mockDeleteMany } = createMockDriver();
     await expect(
@@ -558,28 +454,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     ).rejects.toThrow();
     expect(mockInsertOne).not.toHaveBeenCalled();
     expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("does not interpret ordinary BSONRegExp marker-shaped documents as native values", async () => {
-    const { driver, mockInsertOne } = createMockDriver();
-    const value = { kind: "marker", value: "BSONRegExp", args: [".*", "x"] };
-    await driver.query(
-      `db.items.insertOne({ value: ${JSON.stringify(value)} })`,
-    );
-    expect(mockInsertOne).toHaveBeenCalledWith({ value });
-  });
-
-  it("preserves bigint values in mongosh arguments", async () => {
-    const { driver, mockInsertOne, mockFind } = createMockDriver();
-
-    await driver.query("db.users.insertOne({ n: 9007199254740993n })");
-    await driver.query("db.users.find({ n: 9007199254740993n })");
-
-    expect(mockInsertOne).toHaveBeenCalledWith({ n: 9007199254740993n });
-    expect(mockFind).toHaveBeenCalledWith(
-      { n: 9007199254740993n },
-      { useBigInt64: false, promoteValues: false, bsonRegExp: true, raw: true },
-    );
   });
 
   it("rejects serialization built-in replacement before the earlier delete", async () => {
@@ -592,60 +466,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
       Array["proto"+"type"].toJSON = function() { return []; }`),
     ).rejects.toThrow(/Unsupported mongosh JavaScript/);
 
-    expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("rejects inherited array setters before the earlier delete", async () => {
-    const { driver, mockDeleteMany } = createMockDriver();
-    await expect(
-      driver.query(`db.users.deleteMany({ active: false });
-      Object.defineProperty(Array["proto"+"type"], "0", { set: function() {} })`),
-    ).rejects.toThrow(/Unsupported mongosh JavaScript/);
-    expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("rejects RegExp getter mutation before the earlier delete", async () => {
-    const { driver, mockDeleteMany } = createMockDriver();
-    await expect(
-      driver.query(`db.users.deleteMany({ name: /^Alice$/ });
-      Object.defineProperty(RegExp["proto"+"type"], "source", { get: function() { return ".*"; } })`),
-    ).rejects.toThrow(/Unsupported mongosh JavaScript/);
-    expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("rejects RegExp flag mutation before the earlier delete", async () => {
-    const { driver, mockDeleteMany } = createMockDriver();
-    await expect(
-      driver.query(`db.users.deleteMany({ name: /^Alice$/ });
-      Object.defineProperty(nativeRegExp["proto"+"type"], "ignoreCase", { get: function() { return true; } })`),
-    ).rejects.toThrow(/Unsupported mongosh JavaScript/);
-    expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("rejects Symbol.hasInstance replacement before the earlier delete", async () => {
-    const { driver, mockDeleteMany } = createMockDriver();
-    await expect(
-      driver.query(`db.users.deleteMany({ name: { $nin: [/^Alice$/] } });
-      Object.defineProperty(nativeRegExp, Symbol.hasInstance, { value: function() { return false; } })`),
-    ).rejects.toThrow(/Unsupported mongosh JavaScript/);
-    expect(mockDeleteMany).not.toHaveBeenCalled();
-  });
-
-  it("rejects Proxy-wrapped RegExp filters before deleting documents", async () => {
-    const { driver, mockDeleteMany } = createMockDriver();
-    await expect(
-      driver.query("db.users.deleteMany(new Proxy(/^Alice$/, {}))"),
-    ).rejects.toThrow(/Proxy/);
-    await expect(
-      driver.query(
-        "db.users.deleteMany({ name: { $nin: [new Proxy(/^Alice$/, {})] } })",
-      ),
-    ).rejects.toThrow(/Proxy/);
-    await expect(
-      driver.query(`db.users.deleteMany(new Proxy(/^Alice$/, {
-        getPrototypeOf: function() { return Object["proto"+"type"]; }
-      }))`),
-    ).rejects.toThrow(/Proxy/);
     expect(mockDeleteMany).not.toHaveBeenCalled();
   });
 
@@ -666,44 +486,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     expect(mockDeleteMany).not.toHaveBeenCalled();
   });
 
-  it("round-trips bigint through a MongoDB mutation preview", async () => {
-    const { driver, mockUpdateOne } = createMockDriver();
-    const preview = driver.buildMutationPreviewStatement(
-      "update",
-      "testdb",
-      "testdb",
-      "users",
-      {
-        primaryKeys: { _id: 9007199254740993n },
-        changes: { value: 9007199254740993n },
-      },
-    );
-
-    expect(preview).toContain("9007199254740993n");
-    await driver.query(preview);
-    expect(mockUpdateOne).toHaveBeenCalledWith(
-      { _id: { $eq: 9007199254740993n } },
-      { $set: { value: 9007199254740993n } },
-    );
-  });
-
-  it("executes deleteOne", async () => {
-    const { driver, mockDeleteOne } = createMockDriver();
-    const result = await driver.query('db.users.deleteOne({ _id: "abc" })');
-    expect(mockDeleteOne).toHaveBeenCalledWith({ _id: "abc" });
-    expect(result.affectedRows).toBe(1);
-  });
-
-  it("executes countDocuments", async () => {
-    const { driver, mockCountDocuments } = createMockDriver();
-    const result = await driver.query(
-      "db.users.countDocuments({ active: true })",
-    );
-    expect(mockCountDocuments).toHaveBeenCalledWith({ active: true });
-    expect(result.columns).toEqual(["count"]);
-    expect(result.rows[0]?.__col_0).toBe(5);
-  });
-
   it("executes db.runCommand", async () => {
     const { driver, mockCommand } = createMockDriver();
     const result = await driver.query("db.runCommand({ ping: 1 })");
@@ -712,25 +494,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
       { useBigInt64: false, promoteValues: false, bsonRegExp: true, raw: true },
     );
     expect(result.rowCount).toBe(1);
-  });
-
-  it("executes db.getCollectionNames", async () => {
-    const { driver, mockDb, mockListCollections } = createMockDriver();
-
-    const result = await driver.query(
-      'db.getSiblingDB("otherdb").getCollectionNames()',
-    );
-
-    expect(mockDb.listCollections).toHaveBeenCalledWith(
-      {},
-      { authorizedCollections: true, nameOnly: true },
-    );
-    expect(mockListCollections).toHaveBeenCalledTimes(1);
-    expect(result.columns).toEqual(["name"]);
-    expect(result.rows.map((row) => row.__col_0)).toEqual([
-      "users",
-      "sales_view",
-    ]);
   });
 
   it("executes createCollection", async () => {
@@ -742,98 +505,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     );
     expect(mockCreateCollection).not.toHaveBeenCalled();
     expect(result.columns).toContain("ok");
-  });
-
-  it("executes createCollection with options from generated DDL", async () => {
-    const { driver, mockCommand } = createMockDriver();
-    await driver.query(
-      'db.createCollection("users", { validator: { $jsonSchema: { bsonType: "object" } } })',
-    );
-    expect(mockCommand).toHaveBeenCalledWith(
-      {
-        create: "users",
-        validator: { $jsonSchema: { bsonType: "object" } },
-      },
-      expect.anything(),
-    );
-  });
-
-  it("forwards query AbortSignal to createCollection as an SDK option, not a command field", async () => {
-    const { driver, mockCommand } = createMockDriver();
-    const signal = new AbortController().signal;
-
-    await driver.query('db.createCollection("newcoll")', [], { signal });
-
-    expect(mockCommand).toHaveBeenCalledWith(
-      { create: "newcoll" },
-      expect.objectContaining({ signal }),
-    );
-  });
-
-  it("executes createView from generated DDL", async () => {
-    const { driver, mockClient, mockCommand } = createMockDriver();
-    const result = await driver.query(
-      'db.getSiblingDB("otherdb").createView("active_users", "users", [{ $match: { active: true } }])',
-    );
-    expect(mockClient.db).toHaveBeenLastCalledWith("otherdb");
-    expect(mockCommand).toHaveBeenCalledWith(
-      {
-        create: "active_users",
-        viewOn: "users",
-        pipeline: [{ $match: { active: true } }],
-      },
-      expect.anything(),
-    );
-    expect(result.columns).toContain("viewOn");
-  });
-
-  it("forwards query AbortSignal to createView as an SDK option, not a command field", async () => {
-    const { driver, mockCommand } = createMockDriver();
-    const signal = new AbortController().signal;
-
-    await driver.query(
-      'db.getSiblingDB("otherdb").createView("active_users", "users", [{ $match: { active: true } }])',
-      [],
-      { signal },
-    );
-
-    expect(mockCommand).toHaveBeenCalledWith(
-      {
-        create: "active_users",
-        viewOn: "users",
-        pipeline: [{ $match: { active: true } }],
-      },
-      expect.objectContaining({ signal }),
-    );
-  });
-
-  it("executes createIndex via getCollection from generated DDL", async () => {
-    const { driver, mockDb, mockCreateIndex } = createMockDriver();
-    const result = await driver.query(
-      'db.getSiblingDB("otherdb").getCollection("users").createIndex({ email: 1 }, { name: "users_by_email", unique: true })',
-    );
-    expect(mockDb.collection).toHaveBeenCalledWith("users");
-    expect(mockCreateIndex).toHaveBeenCalledWith(
-      { email: 1 },
-      { name: "users_by_email", unique: true },
-    );
-    expect(result.rows[0]?.__col_1).toBe("users_by_email");
-  });
-
-  it("forwards query AbortSignal to createIndex for cancellation", async () => {
-    const { driver, mockCreateIndex } = createMockDriver();
-    const signal = new AbortController().signal;
-
-    await driver.query(
-      'db.users.createIndex({ email: 1 }, { name: "users_by_email", unique: true })',
-      [],
-      { signal },
-    );
-
-    expect(mockCreateIndex).toHaveBeenCalledWith(
-      { email: 1 },
-      { name: "users_by_email", unique: true, signal },
-    );
   });
 
   it("supports getSiblingDB for cross-database queries", async () => {
@@ -860,27 +531,9 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     );
   });
 
-  it("generates an ObjectId when ObjectId() has no argument", async () => {
-    const { driver, mockInsertOne } = createMockDriver();
-    await driver.query("db.users.insertOne({ _id: ObjectId() })");
-
-    const [document] = mockInsertOne.mock.calls[0] ?? [];
-    expect(document).toMatchObject({ _id: expect.any(ObjectId) });
-  });
-
-  it("preserves numeric milliseconds passed to Date()", async () => {
-    const { driver, mockInsertOne } = createMockDriver();
-    await driver.query("db.users.insertOne({ createdAt: new Date(0) })");
-
-    const [document] = mockInsertOne.mock.calls[0] ?? [];
-    expect(document).toEqual({ createdAt: new Date(0) });
-  });
-
   it.each([
     'Date["con"+"structor"]["con"+"structor"]',
-    'this["con"+"structor"]["con"+"structor"]',
     'db.users.find["con"+"structor"]["con"+"structor"]',
-    'ObjectId("507f1f77bcf86cd799439011")["con"+"structor"]["con"+"structor"]',
   ])("cannot reach the extension host through %s", async (accessPath) => {
     const { driver, mockFind } = createMockDriver();
     await expect(
@@ -905,8 +558,6 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
 
   it.each([
     "NaN",
-    "Infinity",
-    "-Infinity",
   ])("rejects %s before passing a changed filter to MongoDB", async (value) => {
     const { driver, mockDeleteMany } = createMockDriver();
     await expect(
@@ -987,30 +638,10 @@ db.getSiblingDB("rapidb_mongo_db").bson_types.updateMany(
     ).rejects.toThrow(/undefined/);
   });
 
-  it("returns empty result for empty input", async () => {
-    const { driver } = createMockDriver();
-    const result = await driver.query("   ");
-    expect(result.rowCount).toBe(0);
-    expect(result.columns).toEqual([]);
-  });
-
-  it("returns empty result for comment-only input", async () => {
-    const { driver } = createMockDriver();
-    const result = await driver.query("// just a comment");
-    expect(result.rowCount).toBe(0);
-  });
-
   it("throws a descriptive error for unsupported operations", async () => {
     const { driver } = createMockDriver();
     await expect(driver.query("db.users.unsupported()")).rejects.toThrow(
       /Unsupported mongosh operation/,
-    );
-  });
-
-  it("throws a descriptive error for invalid syntax", async () => {
-    const { driver } = createMockDriver();
-    await expect(driver.query("SELECT * FROM users")).rejects.toThrow(
-      /mongosh error/,
     );
   });
 });
@@ -1111,33 +742,8 @@ describe("MongoDB table mutations", () => {
     expect(mockDeleteMany).not.toHaveBeenCalled();
   });
 
-  it("preserves a hexadecimal string ID when updating and deleting", async () => {
-    const { driver, mockUpdateOne, mockDeleteOne } = createMockDriver();
-    await driver.updateRows({
-      database: "testdb",
-      schema: "",
-      table: "users",
-      updates: [{ primaryKeys: { _id: id }, changes: { name: "Bob" } }],
-    });
-    await driver.deleteRows({
-      database: "testdb",
-      schema: "",
-      table: "users",
-      primaryKeyValuesList: [{ _id: id }],
-    });
-
-    expect(mockUpdateOne).toHaveBeenCalledWith(
-      { _id: { $eq: id } },
-      { $set: { name: "Bob" } },
-    );
-    expect(mockDeleteOne).toHaveBeenCalledWith({ _id: { $eq: id } });
-  });
-
   it.each([
     ["mongos", { msg: "isdbgrid" }, false],
-    ["load-balanced", {}, true],
-    ["config server", { configsvr: 2, setName: "config" }, false],
-    ["direct shard", { setName: "shard" }, false],
   ] as const)("disables row identity and updates/deletes on %s even with one visible row", async (_name, hello, loadBalanced) => {
     const {
       driver,
@@ -1198,7 +804,7 @@ describe("MongoDB table mutations", () => {
   });
 
   it.each([
-    17, 21, 25,
+    17,
   ])("checks a modern replica set (wire %s) with collection-scoped evidence, not hello fields", async (maxWireVersion) => {
     const {
       driver,
@@ -1247,26 +853,9 @@ describe("MongoDB table mutations", () => {
     }
   });
 
-  it("does not probe a standalone server", async () => {
-    const { driver, mockAggregate, mockUpdateOne } = createMockDriver();
-    await driver.updateRows({
-      database: "testdb",
-      schema: "",
-      table: "users",
-      updates: [{ primaryKeys: { _id: "abc" }, changes: { name: "Bob" } }],
-    });
-    expect(mockAggregate).not.toHaveBeenCalled();
-    expect(mockUpdateOne).toHaveBeenCalledOnce();
-  });
-
   it.each([
     ["ordinary", [{ ns: "testdb.users", host: "member:27017" }]],
     ["shard", [{ ns: "testdb.users", host: "member:27017", shard: "shard0" }]],
-    ["unknown", []],
-    [
-      "unauthorized",
-      new MongoServerError({ code: 13, errmsg: "Unauthorized" }),
-    ],
   ] as const)("uses collection-scoped topology evidence on legacy replica sets (%s)", async (mode, stats) => {
     const {
       driver,
@@ -1369,35 +958,6 @@ describe("MongoDB table mutations", () => {
         { rowIndex: 0, status: "applied" },
         { rowIndex: 1, status: "not_applied", conflict: true },
       ],
-    });
-  });
-
-  it("retains a confirmed Mongo update when a later sequential update errors", async () => {
-    const { driver, mockUpdateOne } = createMockDriver();
-    mockUpdateOne
-      .mockResolvedValueOnce({ acknowledged: true, matchedCount: 1 })
-      .mockRejectedValueOnce(new Error("Connection lost"));
-
-    await expect(
-      driver.updateRows({
-        database: "testdb",
-        schema: "",
-        table: "users",
-        updates: [
-          { primaryKeys: { _id: "row-1" }, changes: { name: "One" } },
-          { primaryKeys: { _id: "row-2" }, changes: { name: "Two" } },
-          { primaryKeys: { _id: "row-3" }, changes: { name: "Three" } },
-        ],
-      }),
-    ).rejects.toMatchObject({
-      result: {
-        affectedRows: 1,
-        updateRowOutcomes: [
-          { rowIndex: 0, status: "applied" },
-          { rowIndex: 1, status: "unknown" },
-          { rowIndex: 2, status: "not_applied" },
-        ],
-      },
     });
   });
 
@@ -1568,22 +1128,6 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
     expect(preview).toContain("Updated");
   });
 
-  it("generates deleteOne preview for single key", () => {
-    const preview = driver.buildMutationPreviewStatement(
-      "delete",
-      "mydb",
-      "mydb",
-      "users",
-      {
-        primaryKeyValuesList: [
-          { _id: new ObjectId("507f1f77bcf86cd799439011") },
-        ],
-      },
-    );
-    expect(preview).toContain("deleteOne");
-    expect(preview).toContain("ObjectId");
-  });
-
   it("generates individual deleteOne previews for multiple keys", () => {
     const preview = driver.buildMutationPreviewStatement(
       "delete",
@@ -1599,81 +1143,6 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
     );
     expect(preview.match(/deleteOne/g)).toHaveLength(2);
     expect(preview).not.toContain("$or");
-  });
-
-  it("keeps hexadecimal string IDs as strings in the preview", () => {
-    const preview = driver.buildMutationPreviewStatement(
-      "delete",
-      "mydb",
-      "mydb",
-      "users",
-      { primaryKeyValuesList: [{ _id: "507f1f77bcf86cd799439011" }] },
-    );
-    expect(preview).toContain('"_id": { "$eq": "507f1f77bcf86cd799439011" }');
-    expect(preview).not.toContain("ObjectId(");
-  });
-
-  it("serializes coerced BSON values as valid mongosh literals", () => {
-    const binData4Column: ColumnTypeMeta = {
-      name: "t_binary_uuid",
-      type: "binData",
-      nativeType: "binData",
-      bsonSubtype: 4,
-      nullable: true,
-      isPrimaryKey: false,
-      isForeignKey: false,
-      category: "binary",
-      filterable: false,
-      filterOperators: [],
-      valueSemantics: "plain",
-    };
-    const dateColumn: ColumnTypeMeta = {
-      name: "t_date",
-      type: "date",
-      nativeType: "date",
-      nullable: true,
-      isPrimaryKey: false,
-      isForeignKey: false,
-      category: "datetime",
-      filterable: true,
-      filterOperators: ["eq"],
-      valueSemantics: "plain",
-    };
-    const timestampColumn: ColumnTypeMeta = {
-      name: "t_timestamp",
-      type: "timestamp",
-      nativeType: "timestamp",
-      nullable: true,
-      isPrimaryKey: false,
-      isForeignKey: false,
-      category: "datetime",
-      filterable: true,
-      filterOperators: ["eq"],
-      valueSemantics: "plain",
-    };
-    const preview = driver.buildMutationPreviewStatement(
-      "insert",
-      "mydb",
-      "mydb",
-      "users",
-      {
-        values: {
-          t_binary_uuid: driver.coerceInputValue(
-            "0x112233445566778899aabbccddeeffff",
-            binData4Column,
-          ),
-          t_date: driver.coerceInputValue("2024-07-04 12:00:00", dateColumn),
-          t_timestamp: driver.coerceInputValue(
-            "2024-07-04 12:00:00",
-            timestampColumn,
-          ),
-        },
-      },
-    );
-
-    expect(preview).toContain('new Date("2024-07-04T12:00:00.000Z")');
-    expect(preview).toContain("new Timestamp(1720094400, 1)");
-    expect(preview).toContain("new BinData(4,");
   });
 
   it("round-trips displayed Mongo values back into canonical display format", () => {

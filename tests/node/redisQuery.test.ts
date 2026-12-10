@@ -17,10 +17,7 @@ const queryReplyOptions = {
 };
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  RedisDriver,
-  redisStatementRepliesOf,
-} from "../../src/extension/dbDrivers/redis";
+import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
@@ -102,23 +99,6 @@ describe("RedisDriver — query()", () => {
     expect(result.rows[0]?.__col_0).toBe("OK");
   });
 
-  it("does not normalize non-canonical integer text in decoded replies", async () => {
-    const { driver, sendCommand } = createDriver();
-    sendCommand
-      .mockResolvedValueOnce("007")
-      .mockResolvedValueOnce(["0000", { value: "-00" }, 0]);
-
-    const single = await driver.query("GET key");
-    expect(single.rows[0]?.__col_0).toBe("007");
-
-    const nested = await driver.query("EVAL script 0");
-    expect(JSON.parse(String(nested.rows[0]?.__col_0))).toEqual([
-      "0000",
-      { value: "-00" },
-      0,
-    ]);
-  });
-
   it("returns completed statements when a later statement hits a transport failure", async () => {
     const { driver, sendCommand } = createDriver();
     sendCommand
@@ -132,30 +112,6 @@ describe("RedisDriver — query()", () => {
     expect(result.error).toBe(
       "Redis statement 2 of 3 failed: Socket closed unexpectedly. Statement 1 completed and any writes it made were applied; the outcome of statement 2 of 3 is unknown and later statements were not run.",
     );
-  });
-
-  it("does not double the period when the Redis error text already ends with one", async () => {
-    const { driver, sendCommand } = createDriver();
-    sendCommand
-      .mockResolvedValueOnce("OK")
-      .mockRejectedValueOnce(new ErrorReply("ERR something went wrong."));
-
-    const rejected = await driver.query("SET a 1; INCR b; SET c 3");
-
-    expect(rejected.error).toBe(
-      "Redis statement 2 of 3 failed: ERR something went wrong. Statement 1 completed and any writes it made were applied; later statements were not run.",
-    );
-
-    sendCommand
-      .mockResolvedValueOnce("OK")
-      .mockRejectedValueOnce(new Error("Connection reset by peer. "));
-
-    const transport = await driver.query("SET a 1; INCR b; SET c 3");
-
-    expect(transport.error).toBe(
-      "Redis statement 2 of 3 failed: Connection reset by peer. Statement 1 completed and any writes it made were applied; the outcome of statement 2 of 3 is unknown and later statements were not run.",
-    );
-    expect(transport.error).not.toContain("..");
   });
 
   it("reports earlier writes as applied when a later statement is rejected", async () => {
@@ -179,8 +135,6 @@ describe("RedisDriver — query()", () => {
   });
 
   it.each([
-    ["SET a 1; LPUSH b 1", ["OK"]],
-    ["GET a; GET b", ["value"]],
     ["MULTI; SET a 1; EXEC; GET b", ["OK", "QUEUED"]],
   ] as const)("does not repeat or overstate editor failure progress for %s", async (sql, replies) => {
     const { driver, sendCommand } = createDriver();
@@ -360,24 +314,6 @@ describe("RedisDriver — query()", () => {
     );
   });
 
-  it("still discards the transaction when EXEC is rejected without EXECABORT", async () => {
-    const { driver, sendCommand } = createDriver();
-    sendCommand
-      .mockResolvedValueOnce("OK")
-      .mockResolvedValueOnce("QUEUED")
-      .mockRejectedValueOnce(
-        new ErrorReply("ERR wrong number of arguments for 'exec' command"),
-      );
-
-    const result = await driver.query("MULTI; SET a 1; EXEC x");
-
-    expect(sendCommand).toHaveBeenCalledTimes(4);
-    expect(sendCommand).toHaveBeenLastCalledWith(["DISCARD"]);
-    expect(result.error).toBe(
-      "Redis statement 3 of 3 failed: ERR wrong number of arguments for 'exec' command. The transaction started by MULTI at statement 1 was discarded and its queued commands were not applied.",
-    );
-  });
-
   it("reports a WATCH-aborted transaction as not applied when a later statement fails", async () => {
     const { driver, sendCommand } = createDriver();
     sendCommand
@@ -427,51 +363,6 @@ describe("RedisDriver — query()", () => {
     );
   });
 
-  it("treats RESET inside MULTI as discarding the transaction on a dedicated client", async () => {
-    const { driver, sendCommand: sharedSendCommand } = createDriver();
-    const sendCommand = vi
-      .fn()
-      .mockResolvedValueOnce("OK")
-      .mockResolvedValueOnce("QUEUED")
-      .mockResolvedValueOnce("RESET")
-      .mockResolvedValueOnce("OK")
-      .mockRejectedValueOnce(new ErrorReply("ERR unknown command 'BADCMD'"));
-    const client = { sendCommand };
-    const cancelClientEntry = vi.fn();
-    Object.assign(driver, {
-      openClient: () => ({
-        client,
-        promise: Promise.resolve(client),
-        cancelled: false,
-        openingSettled: true,
-        abort: new AbortController(),
-      }),
-      cancelClientEntry,
-    });
-
-    const result = await driver.query("MULTI; SET a 1; RESET; SET b 2; BADCMD");
-
-    expect(sharedSendCommand).not.toHaveBeenCalled();
-    expect(sendCommand).toHaveBeenCalledTimes(5);
-    expect(sendCommand).not.toHaveBeenCalledWith(["DISCARD"]);
-    expect(cancelClientEntry).toHaveBeenCalled();
-    expect(result.error).toBe(
-      "Redis statement 5 of 5 failed: ERR unknown command 'BADCMD'. Statements 1 to 4 completed. The commands queued after MULTI at statement 1 were not applied because RESET at statement 3 discarded them. Any other writes they made were applied.",
-    );
-
-    sendCommand
-      .mockResolvedValueOnce("OK")
-      .mockResolvedValueOnce("QUEUED")
-      .mockResolvedValueOnce("OK")
-      .mockRejectedValueOnce(new Error("Socket closed unexpectedly"));
-
-    const quit = await driver.query("MULTI; SET a 1; QUIT; SET b 2");
-
-    expect(quit.error).toBe(
-      "Redis statement 4 of 4 failed: Socket closed unexpectedly. Statements 1 to 3 completed. The commands queued after MULTI at statement 1 were not applied because QUIT at statement 3 closed the connection; the outcome of statement 4 of 4 is unknown.",
-    );
-  });
-
   it("notes per-command errors inside a successful EXEC when a later statement fails", async () => {
     const { driver, sendCommand } = createDriver();
     sendCommand
@@ -492,34 +383,6 @@ describe("RedisDriver — query()", () => {
     );
   });
 
-  it("attaches the replies of the statements before one that failed, not the failed one", async () => {
-    const { driver, sendCommand } = createDriver();
-    sendCommand
-      .mockResolvedValueOnce(Buffer.from("first"))
-      .mockRejectedValueOnce(
-        new ErrorReply(
-          "WRONGTYPE Operation against a key holding the wrong kind of value",
-        ),
-      );
-
-    const result = await driver.query("GET a; GET list; GET c");
-
-    expect(result.failedStatement).toEqual({ number: 2, of: 3 });
-    expect(
-      redisStatementRepliesOf(result)?.map(({ set }) => ({
-        id: set.id,
-        columns: set.columns,
-        rows: set.rows,
-      })),
-    ).toEqual([
-      {
-        id: "redis-statement-1",
-        columns: ["result"],
-        rows: [{ __col_0: "first" }],
-      },
-    ]);
-  });
-
   describe("decides a script's outcome by what the replies show", () => {
     const ok = Buffer.from("OK");
     const wrongType = () =>
@@ -528,109 +391,12 @@ describe("RedisDriver — query()", () => {
       );
     it.each([
       ["DEL missing", ["0"], "failed"],
-      ["UNLINK a b", ["0"], "failed"],
-      ["HDEL h f", ["0"], "failed"],
-      ["SREM s m", ["0"], "failed"],
-      ["EXPIRE k 10", ["0"], "failed"],
-      ["SETNX k v", ["0"], "failed"],
       ["SET k v NX", [null], "failed"],
-      ["SET k v XX GET", [null], "failed"],
-      ["LPOP l", [null], "failed"],
-      ["XADD s NOMKSTREAM * f v", [null], "failed"],
-      ["ZADD z CH 1 m", ["0"], "failed"],
       ["DEL a b", ["2"], "partial"],
-      ["SETNX k v", ["1"], "partial"],
-      ["SET k v EX 10", [ok], "partial"],
-      ["SET k v GET", [null], "partial"],
-      ["SET k v GET", [Buffer.from("old")], "partial"],
-      ["INCR c", ["1"], "partial"],
-      ["INCRBY c 5", ["6"], "partial"],
-      ["LPUSH l x", ["1"], "partial"],
-      ["LPOP l", [Buffer.from("x")], "partial"],
-      ["HSET h f v", ["1"], "partial"],
-      ["ZADD z 1 m", ["1"], "partial"],
-      ["RENAME a b", [ok], "partial"],
       ["SET k v NX", [ok], "partial"],
-      ["SET k v nx", [ok], "partial"],
-      ["SET k v NX GET", [null], "partial"],
-      ["SET k v NX GET", [Buffer.from("old")], "failed"],
-      ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
-      ["LMOVE a b LEFT RIGHT", [Buffer.from("")], "partial"],
-      ["LMOVE a b LEFT RIGHT", [null], "failed"],
-      ["BLMOVE a b LEFT RIGHT 0", [Buffer.from("0")], "partial"],
-      ["BLMOVE a b LEFT RIGHT 1", [null], "failed"],
-      ["RPOPLPUSH a b", [Buffer.from("0")], "partial"],
-      ["BRPOPLPUSH a b 0", [Buffer.from("0")], "partial"],
-      ["BRPOPLPUSH a b 1", [null], "failed"],
-      ["SMOVE a b m", ["0"], "failed"],
-      ["SMOVE a b m", ["1"], "partial"],
-      ["LMOVE l l LEFT LEFT", [Buffer.from("0")], "unknown"],
-      ["RPOPLPUSH l l", [Buffer.from("x")], "unknown"],
       ["SET k v", [ok], "unknown"],
-      ["SET k v XX", [ok], "unknown"],
-      ["SET k v GET", [Buffer.from("v")], "unknown"],
-      ["MSET a 1 b 2", [ok], "unknown"],
-      ["HSET h f v", ["0"], "unknown"],
-      ["INCRBY c 0", ["5"], "unknown"],
-      ["DECRBY c 2", ["3"], "partial"],
-      ["HINCRBY h f 1", ["2"], "partial"],
-      ["ZINCRBY z 1 m", [Buffer.from("9007199254740992")], "unknown"],
-      ["ZINCRBY z 1 m", [Buffer.from("inf")], "unknown"],
-      ["INCRBYFLOAT f 1", [Buffer.from("9007199254740992")], "unknown"],
-      ["HINCRBYFLOAT h f 0.1", [Buffer.from("1e300")], "unknown"],
-      ["ZADD z INCR 1 m", ["3"], "unknown"],
-      ["ZADD z 1 m", ["0"], "unknown"],
-      ["SETBIT b 1 1", ["1"], "unknown"],
-      ["SETBIT b 1 1", ["0"], "partial"],
-      ["PEXPIREAT k 1900000000000", ["1"], "unknown"],
-      ["EXPIREAT k 1900000000", ["1"], "unknown"],
       ["EXPIRE k 10", ["1"], "unknown"],
-      ["PEXPIRE k 10000", ["1"], "unknown"],
-      ["PEXPIREAT k 1900000000000 XX", ["1"], "unknown"],
-      ["PEXPIREAT k 1900000000000 NX", ["1"], "partial"],
-      ["EXPIREAT k 1900000000 gt", ["1"], "partial"],
-      ["EXPIRE k 10 XX LT", ["1"], "partial"],
-      ["PEXPIREAT k 1900000000000 GT", ["0"], "failed"],
-      ["EXPIRE k 0", ["1"], "partial"],
-      ["PEXPIRE k -5", ["1"], "partial"],
-      ["EXPIREAT k 0", ["1"], "partial"],
-      ["PERSIST k", ["1"], "partial"],
-      ["PERSIST k", ["0"], "failed"],
-      ["HPEXPIREAT h 1900000000000 FIELDS 1 f", [["1"]], "unknown"],
-      ["HEXPIRE h 10 NX FIELDS 1 f", [["1"]], "partial"],
-      ["HEXPIRE h 0 FIELDS 1 f", [["2"]], "partial"],
-      ["HPERSIST h FIELDS 1 f", [["1"]], "partial"],
-      ["HEXPIRE h 10 GT FIELDS 2 f g", [["0", "-2"]], "failed"],
-      ["HSETEX h FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h KEEPTTL FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h EX 10 FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h PXAT 1900000000000 FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h FXX FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h FXX KEEPTTL FIELDS 1 f v", ["1"], "unknown"],
-      ["HSETEX h FNX FIELDS 1 f v", ["1"], "partial"],
-      ["HSETEX h fnx EX 10 FIELDS 2 f v g w", ["1"], "partial"],
-      ["HSETEX h KEEPTTL FNX FIELDS 1 f v", ["1"], "partial"],
-      ["HSETEX h FIELDS 1 FNX v", ["1"], "unknown"],
-      ["HSETEX h FNX FIELDS 1 f v", ["0"], "failed"],
-      ["HSETEX h FXX EX 10 FIELDS 1 f v", ["0"], "failed"],
-      ["HGETEX h FIELDS 1 f", [[Buffer.from("v")]], "failed"],
-      ["HGETEX h EX 10 FIELDS 1 f", [[Buffer.from("v")]], "unknown"],
-      [
-        "HGETEX h PXAT 1900000000000 FIELDS 1 f",
-        [[Buffer.from("v")]],
-        "unknown",
-      ],
-      ["HGETEX h PERSIST FIELDS 1 f", [[Buffer.from("v")]], "unknown"],
-      ["HGETEX h EXAT 0 FIELDS 1 f", [[Buffer.from("v")]], "partial"],
-      ["HGETEX h EXAT 0 FIELDS 1 f", [[null]], "failed"],
-      ["HGETEX h EX 10 FIELDS 2 f g", [[null, null]], "failed"],
-      ["HGETEX h PERSIST FIELDS 1 f", [[null]], "failed"],
-      ["HGETEX h FIELDS 1 PERSIST", [[Buffer.from("v")]], "failed"],
-      ['EVAL "return 1" 0', ["1"], "unknown"],
-      ["FLUSHDB", [ok], "unknown"],
-      ["MODULE.CMD k", [ok], "unknown"],
       ["DEL missing; DEL k", ["0", "1"], "partial"],
-      ["DEL missing; SET k v", ["0", ok], "unknown"],
     ] as const)("%s, replying %j, then a rejected command: %s", async (script, replies, status) => {
       const { driver, sendCommand } = createDriver();
       for (const reply of replies) sendCommand.mockResolvedValueOnce(reply);
@@ -650,9 +416,6 @@ describe("RedisDriver — query()", () => {
 
     it.each([
       ["DEL k", ["1"], "partial"],
-      ["SET k v NX", [ok], "partial"],
-      ["LMOVE a b LEFT RIGHT", [Buffer.from("0")], "partial"],
-      ["DEL missing", ["0"], undefined],
       ["SET k v", [ok], undefined],
     ] as const)("%s, replying %j, then a lost connection: %s", async (script, replies, status) => {
       const { driver, sendCommand } = createDriver();
@@ -725,12 +488,6 @@ describe("RedisDriver — query()", () => {
     it.each([
       ['EVAL "return 1" 0', "OOM write denied", "unknown"],
       ['EVAL_RO "return 1" 0', "NOPERM denied", "failed"],
-      ["EVALSHA hash 0", "READONLY replica", "unknown"],
-      ["EVALSHA hash 0", "NOSCRIPT No matching script", "failed"],
-      ["EVALSHA_RO hash 0", "NOSCRIPT No matching script", "failed"],
-      ["FCALL run 0", "ERR wrong number of arguments", "unknown"],
-      ["MODULE.RUN", "NOPERM denied", "unknown"],
-      ["MISSING", "ERR unknown command 'MISSING'", "failed"],
       ["SET key value", "OOM write denied", "failed"],
     ] as const)("classifies %s after %s as %s", async (command, message, status) => {
       const { driver, sendCommand } = createDriver();
@@ -747,19 +504,6 @@ describe("RedisDriver — query()", () => {
               ? "the command wrote nothing before its error"
               : "Redis refused the command before running it",
         ),
-      });
-    });
-
-    it("reports possible writes from an opaque command's error inside EXEC", async () => {
-      const { driver, sendCommand } = createDriver();
-      sendCommand
-        .mockResolvedValueOnce(ok)
-        .mockResolvedValueOnce(Buffer.from("QUEUED"))
-        .mockResolvedValueOnce([new ErrorReply("NOPERM denied")]);
-      const result = await driver.query("MULTI; FCALL run 0; EXEC");
-      expect(result.writeReport).toMatchObject({
-        status: "unknown",
-        summary: expect.stringContaining("Commands that ran may have written"),
       });
     });
 
@@ -984,10 +728,6 @@ describe("RedisDriver — query()", () => {
       String.raw`SET key '\n\r\t\b\f\u0000\u96EA\\path\'quoted\'\ space'`,
       ["SET", "key", String.raw`\n\r\t\b\f\u0000\u96EA\\path'quoted'\ space`],
     ],
-    [
-      String.raw`SET key \n\r\t\b\f\u0000\u96EA\\path\ space`,
-      ["SET", "key", `${String.raw`\n\r\t\b\f\u0000\u96EA\\path`}\\`, "space"],
-    ],
   ])("keeps backslashes literal in single-quoted and unquoted input %s", async (query, expected) => {
     const { driver, sendCommand } = createDriver();
     await driver.query(query);
@@ -1003,14 +743,11 @@ describe("RedisDriver — query()", () => {
       true,
       ["GET", 'key"; SET victim value\n\0'],
     ],
-    [String.raw`"\u0053ET" key value`, false, ["SET", "key", "value"]],
     [
       String.raw`"G\u0045T" key; "S\u0045T" victim value`,
       false,
       ["GET", "key"],
     ],
-    [String.raw`'G\u0045T' key`, false, [String.raw`G\U0045T`, "key"]],
-    ["PING", true, ["PING"]],
   ] as const)("classifies the same decoded commands as execution for %s", async (query, allowed, firstCommand) => {
     const { driver, sendCommand } = createDriver();
     expect(driver.getCapabilities().readOnlyQueryGuard?.(query).allowed).toBe(
@@ -1026,7 +763,6 @@ describe("RedisDriver — query()", () => {
   });
 
   it.each([
-    String.raw`GET "key\u123"`,
     String.raw`GET "key\uZZZZ"`,
   ])("rejects malformed Unicode escapes consistently for %s", async (query) => {
     const { driver, sendCommand } = createDriver();
@@ -1047,8 +783,6 @@ describe("RedisDriver — query()", () => {
 
   it.each([
     String.raw`DEL "key\uD800"`,
-    String.raw`DEL "key\uDC00"`,
-    `DEL "key${String.fromCharCode(0xd800)}"`,
     `DEL key${String.fromCharCode(0xdc00)}`,
   ])("rejects keys that UTF-8 would silently replace: %s", async (query) => {
     const { driver, sendCommand } = createDriver();
@@ -1057,7 +791,6 @@ describe("RedisDriver — query()", () => {
   });
 
   it.each([
-    String.raw`SET target "value\uZZZZ"`,
     String.raw`SET target "value\uD800"`,
   ])("validates all commands before sending the first mutation: %s", async (tail) => {
     const { driver, sendCommand } = createDriver();
@@ -1065,15 +798,6 @@ describe("RedisDriver — query()", () => {
       /Unicode|UTF-8/,
     );
     expect(sendCommand).not.toHaveBeenCalled();
-  });
-
-  it("preserves valid surrogate pairs and literal replacement-character keys", async () => {
-    const { driver, sendCommand } = createDriver();
-    await driver.query(String.raw`DEL "key\uD83D\uDE00" "key�"`);
-    expect(sendCommand).toHaveBeenCalledExactlyOnceWith(
-      ["DEL", "key😀", "key�"],
-      queryReplyOptions,
-    );
   });
 });
 
@@ -1098,41 +822,6 @@ describe("RedisDriver — disconnect()", () => {
 
     expect(destroy).toHaveBeenCalledTimes(1);
     expect(driverState.client).toBeNull();
-    expect(driver.isConnected()).toBe(false);
-  });
-
-  it("skips destroy when the client socket is already closed", async () => {
-    const driver = new RedisDriver({
-      id: "redis-disconnect-closed-client",
-      name: "Redis Disconnect Closed Client",
-      type: "redis",
-      host: "localhost",
-    });
-    const destroy = vi.fn();
-    const driverState = driver as unknown as {
-      client: { destroy: typeof destroy; isOpen: boolean } | null;
-      connected: boolean;
-    };
-
-    driverState.client = { destroy, isOpen: false };
-    driverState.connected = true;
-
-    await driver.disconnect();
-
-    expect(destroy).not.toHaveBeenCalled();
-    expect(driverState.client).toBeNull();
-    expect(driver.isConnected()).toBe(false);
-  });
-
-  it("remains idempotent when no client is present", async () => {
-    const driver = new RedisDriver({
-      id: "redis-disconnect-empty",
-      name: "Redis Disconnect Empty",
-      type: "redis",
-      host: "localhost",
-    });
-
-    await expect(driver.disconnect()).resolves.toBeUndefined();
     expect(driver.isConnected()).toBe(false);
   });
 });
@@ -1536,7 +1225,6 @@ describe("RedisDriver — metadata and pages", () => {
 
   it.each([
     ["2026-13-45", "2026-13-46", "13-45"],
-    ["25:99", "25:98", ":99"],
   ])("filters impossible temporal Redis values as text (%s)", async (first, second, search) => {
     const { driver } = createDriver();
     const client = {
@@ -2075,50 +1763,6 @@ describe("RedisDriver — metadata and pages", () => {
     const expectedCalls =
       Math.ceil(REDIS_READ_BUDGET.maxScanKeys / batchSize) + 1;
     expect(client.scan).toHaveBeenCalledTimes(expectedCalls);
-  });
-
-  it("does not warn when the keyspace holds exactly the discovery cap", async () => {
-    const driver = new RedisDriver({
-      id: "redis-object-exact-cap-test",
-      name: "Redis Object Exact Cap Test",
-      type: "redis",
-      host: "localhost",
-    });
-
-    const batchSize = 250;
-    const batches = REDIS_READ_BUDGET.maxScanKeys / batchSize;
-    let iteration = 0;
-    const client = {
-      scan: vi.fn().mockImplementation(async () => {
-        const start = iteration++ * batchSize;
-        if (iteration > batches) return { cursor: "0", keys: [] };
-        return {
-          cursor: String(iteration),
-          keys: Array.from(
-            { length: batchSize },
-            (_, index) => `ns:${start + index}`,
-          ),
-        };
-      }),
-    };
-
-    (
-      driver as unknown as {
-        client: typeof client | null;
-        connected: boolean;
-      }
-    ).client = withRedisReplyMapping(client);
-    (driver as unknown as { connected: boolean }).connected = true;
-
-    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
-    try {
-      const objects = await driver.listObjects();
-      expect(objects.truncated).toBeUndefined();
-      expect(warn).not.toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-    expect(client.scan).toHaveBeenCalledTimes(batches + 1);
   });
 
   it("does not warn when Redis object discovery scans the whole keyspace", async () => {

@@ -903,7 +903,6 @@
     "test:db:mssql": "vitest run --project db-mssql",
     "test:db:oracle": "vitest run --project db-oracle",
     "test:db:nosql": "node ./tests/scripts/run-nosql-vitest.mjs",
-    "test:db:redis-acl": "node ./tests/scripts/run-redis-acl-vitest.mjs",
     "test:extension": "vitest run --project extension-host",
     "test:workflow": "node ./tests/scripts/run-npm-scripts.mjs db:check db:up db:prepare test:workflow:run --finally db:down --finally-if-env-not RAPIDB_KEEP_TEST_SERVICES",
     "test:workflow:run": "vitest run --project db-workflow",

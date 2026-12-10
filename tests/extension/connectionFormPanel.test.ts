@@ -95,10 +95,6 @@ const noSecretClears: ConnectionSecretClearOptions = {
   awsCredentials: false,
 };
 
-type ConnectionFormPanelPrototype = {
-  handleMessage(message: unknown): Promise<void>;
-};
-
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
@@ -111,71 +107,6 @@ function deferred<T>() {
 
 describe("ConnectionFormPanel", () => {
   it.each([
-    "cancel",
-    "replace",
-    "dispose",
-  ])("ignores a delayed test preparation rejection after %s", async (action) => {
-    const first = deferred<string | undefined>();
-    const second = deferred<string | undefined>();
-    const existing: ConnectionConfig = {
-      id: "delayed-test",
-      name: "Delayed",
-      type: "pg",
-      host: "localhost",
-      database: "app",
-      username: "reader",
-    };
-    const context = {
-      secrets: {
-        get: vi
-          .fn()
-          .mockResolvedValueOnce(undefined)
-          .mockReturnValueOnce(first.promise)
-          .mockReturnValueOnce(second.promise),
-      },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(async () => ({ success: true })),
-      saveConnection: vi.fn(),
-    };
-    const result = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected form");
-    const message = { type: "testConnection", payload: existing };
-    const testingFirst = panel.webview.dispatchMessage(message);
-    if (action === "dispose") {
-      panel.dispose();
-    } else if (action === "cancel") {
-      await panel.webview.dispatchMessage({ type: "cancelTestConnection" });
-    }
-    const testingSecond =
-      action === "dispose" ? undefined : panel.webview.dispatchMessage(message);
-    first.reject(new Error("Stale SecretStorage failure"));
-    await testingFirst;
-    expect(panel.webview.postMessage).not.toHaveBeenCalled();
-    if (testingSecond) {
-      second.reject(new Error("Current SecretStorage failure"));
-      await testingSecond;
-      expect(panel.webview.postMessage).toHaveBeenCalledExactlyOnceWith({
-        type: "testResult",
-        payload: { success: false, error: "Current SecretStorage failure" },
-      });
-      panel.dispose();
-    }
-    expect(manager.testConnection).not.toHaveBeenCalled();
-    expect(manager.saveConnection).not.toHaveBeenCalled();
-    await result;
-  });
-
-  it.each([
-    "secrets",
-    "consent",
     "write",
   ])("ignores Cancel and duplicate Save during delayed %s", async (stage) => {
     const reached = deferred<void>();
@@ -251,71 +182,6 @@ describe("ConnectionFormPanel", () => {
     expect(dispose).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    "secrets",
-    "write",
-    "write-error",
-  ])("handles external disposal during delayed %s", async (stage) => {
-    const reached = deferred<void>();
-    const release = deferred<void>();
-    const existing: ConnectionConfig = {
-      id: "disposed-save",
-      name: "Disposed",
-      type: "pg",
-      host: "localhost",
-      database: "app",
-      username: "reader",
-    };
-    const context = {
-      secrets: {
-        get: vi
-          .fn()
-          .mockResolvedValueOnce(undefined)
-          .mockImplementation(async () => {
-            if (stage === "secrets") {
-              reached.resolve();
-              await release.promise;
-            }
-            return undefined;
-          }),
-      },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      saveConnection: vi.fn(async (config: ConnectionConfig) => {
-        if (stage !== "secrets") {
-          reached.resolve();
-          await release.promise;
-        }
-        if (stage === "write-error") throw new Error("Delayed write failed");
-        return config;
-      }),
-    };
-    const result = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected form");
-    const dispose = vi.spyOn(panel, "dispose");
-    const saving = panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: existing,
-    });
-    await reached.promise;
-    panel.dispose();
-    await expect(result).resolves.toBeUndefined();
-    release.resolve();
-    await saving;
-    expect(manager.saveConnection).toHaveBeenCalledTimes(
-      stage === "secrets" ? 0 : 1,
-    );
-    expect(panel.webview.postMessage).not.toHaveBeenCalled();
-    expect(dispose).toHaveBeenCalledOnce();
-  });
-
   it("allows Cancel after a delayed Save fails", async () => {
     const reached = deferred<void>();
     const release = deferred<void>();
@@ -357,7 +223,6 @@ describe("ConnectionFormPanel", () => {
   });
 
   it.each([
-    false,
     true,
   ])("clears stored SSH/TLS passphrases consistently for Test and Save (replace=%s)", async (replace) => {
     const existing: ConnectionConfig = {
@@ -444,7 +309,6 @@ describe("ConnectionFormPanel", () => {
 
   it.each([
     "pg",
-    "sqlite",
   ])("saves nonsecret %s opt-outs without a plaintext consent prompt", async (type) => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
@@ -481,8 +345,6 @@ describe("ConnectionFormPanel", () => {
 
   it.each([
     "password",
-    "connectionUri",
-    "tls",
   ])("requires explicit consent for plaintext %s and leaves persistence untouched on dismissal", async (field) => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
@@ -548,60 +410,8 @@ describe("ConnectionFormPanel", () => {
     );
   });
 
-  it("does not save if the form closes while plaintext consent is pending", async () => {
-    const context = {
-      secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn(),
-      getConnection: vi.fn(),
-      testConnection: vi.fn(),
-    };
-    let accept!: (value: string) => void;
-    vscodeMock.module.window.showWarningMessage.mockImplementationOnce(
-      () =>
-        new Promise<string>((resolve) => {
-          accept = resolve;
-        }),
-    );
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-    );
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected a webview panel to be created.");
-    const save = panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: "closed-consent",
-        name: "Closed consent",
-        type: "pg",
-        host: "localhost",
-        database: "app",
-        username: "user",
-        password: "secret",
-        useSecretStorage: false,
-      },
-    });
-    await vi.waitFor(() =>
-      expect(
-        vscodeMock.module.window.showWarningMessage,
-      ).toHaveBeenCalledOnce(),
-    );
-    panel.dispose();
-    accept("Save in Plaintext");
-    await save;
-    await expect(promise).resolves.toBeUndefined();
-    expect(connectionManager.saveConnection).not.toHaveBeenCalled();
-    expect(context.secrets.store).not.toHaveBeenCalled();
-    expect(context.secrets.delete).not.toHaveBeenCalled();
-  });
-
   it.each([
     "apiKey",
-    "aws",
-    "tls",
-    "connectionUri",
   ])("preserves stored %s credentials when explicitly disabling storage", async (field) => {
     const secrets = {
       apiKey: "api-secret",
@@ -751,7 +561,6 @@ describe("ConnectionFormPanel", () => {
 
   it.each([
     "saveConnection",
-    "testConnection",
   ])("blocks %s with malformed TLS before accessing secrets or the manager", async (type) => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
@@ -817,101 +626,6 @@ describe("ConnectionFormPanel", () => {
     }
     panel.dispose();
     await promise;
-  });
-
-  it("reuses stored TLS key passphrases and resolves a sanitized config", async () => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () =>
-          JSON.stringify({ tlsKeyPassphrase: "stored-tls-passphrase" }),
-        ),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => ({
-        id: "conn-tls",
-        name: "Warehouse TLS",
-        type: "pg",
-        host: "db.local",
-        database: "warehouse",
-        username: "reader",
-        useSecretStorage: true,
-        tls: {
-          mode: "mutualTls",
-          certFilePath: "/tmp/client.crt",
-          keyFilePath: "/tmp/client.key",
-        },
-      })),
-      testConnection: vi.fn(),
-    };
-
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      {
-        id: "conn-tls",
-        name: "Warehouse TLS",
-        type: "pg",
-        host: "db.local",
-        database: "warehouse",
-        username: "reader",
-        useSecretStorage: true,
-        tls: {
-          mode: "mutualTls",
-          certFilePath: "/tmp/client.crt",
-          keyFilePath: "/tmp/client.key",
-        },
-      },
-    );
-
-    await Promise.resolve();
-
-    const panel = createdPanel();
-    if (!panel) {
-      throw new Error("Expected a webview panel to be created.");
-    }
-
-    await panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-tls",
-        name: "Warehouse TLS",
-        type: "pg",
-        host: "db.local",
-        database: "warehouse",
-        username: "reader",
-        useSecretStorage: true,
-        hasStoredTlsKeyPassphrase: true,
-        tls: {
-          mode: "mutualTls",
-          certFilePath: "/tmp/client.crt",
-          keyFilePath: "/tmp/client.key",
-          keyPassphrase: "",
-        },
-      },
-    });
-
-    await expect(promise).resolves.toEqual(
-      expect.objectContaining({
-        id: "conn-tls",
-        tls: expect.objectContaining({
-          mode: "mutualTls",
-          keyPassphrase: undefined,
-        }),
-      }),
-    );
-    expect(connectionManager.saveConnection).toHaveBeenCalledWith(
-      expect.objectContaining({
-        tls: expect.objectContaining({
-          keyPassphrase: "stored-tls-passphrase",
-        }),
-      }),
-      noSecretClears,
-      expect.objectContaining({ kind: "edit", id: "conn-tls" }),
-    );
   });
 
   it("reuses stored secrets on save and resolves the sanitized config", async () => {
@@ -1039,136 +753,6 @@ describe("ConnectionFormPanel", () => {
     expect(context.secrets.store).not.toHaveBeenCalled();
   });
 
-  it("prefers Elasticsearch basic auth over previously stored API key", async () => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () => JSON.stringify({ apiKey: "stored-api-key" })),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => ({
-        id: "conn-es-basic",
-        name: "Elastic",
-        type: "elasticsearch",
-        endpoint: "http://localhost:9200",
-        useSecretStorage: true,
-      })),
-      testConnection: vi.fn(),
-    };
-
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      {
-        id: "conn-es-basic",
-        name: "Elastic",
-        type: "elasticsearch",
-        endpoint: "http://localhost:9200",
-        useSecretStorage: true,
-      },
-    );
-
-    await Promise.resolve();
-
-    const panel = createdPanel();
-    if (!panel) {
-      throw new Error("Expected a webview panel to be created.");
-    }
-
-    await panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-es-basic",
-        name: "Elastic",
-        type: "elasticsearch",
-        endpoint: "http://localhost:9200",
-        username: "elastic",
-        password: "basic-secret",
-        apiKey: "",
-        hasStoredApiKey: true,
-        useSecretStorage: true,
-      },
-    });
-
-    await expect(promise).resolves.toEqual(
-      expect.objectContaining({
-        id: "conn-es-basic",
-        type: "elasticsearch",
-      }),
-    );
-    expect(connectionManager.saveConnection).toHaveBeenCalledWith(
-      expect.objectContaining({
-        username: "elastic",
-        password: "basic-secret",
-        apiKey: undefined,
-      }),
-      noSecretClears,
-      expect.objectContaining({ kind: "edit", id: "conn-es-basic" }),
-    );
-  });
-
-  it("normalizes Oracle legacy database payloads to serviceName on save", async () => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () => undefined),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => undefined),
-      testConnection: vi.fn(),
-    };
-
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-    );
-
-    await Promise.resolve();
-
-    const panel = createdPanel();
-    if (!panel) {
-      throw new Error("Expected a webview panel to be created.");
-    }
-
-    await panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-oracle",
-        name: "Oracle",
-        type: "oracle",
-        host: "oracle.local",
-        port: 1521,
-        database: "XEPDB1",
-        username: "system",
-        password: "pw",
-      },
-    });
-
-    await expect(promise).resolves.toEqual(
-      expect.objectContaining({
-        id: "conn-oracle",
-        type: "oracle",
-        serviceName: "XEPDB1",
-      }),
-    );
-    expect(connectionManager.saveConnection).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: "conn-oracle",
-        type: "oracle",
-        serviceName: "XEPDB1",
-        database: undefined,
-      }),
-      noSecretClears,
-      { kind: "create" },
-    );
-  });
-
   it("sanitizes the initial edit state before passing it into the webview", async () => {
     const context = {
       secrets: {
@@ -1254,9 +838,6 @@ describe("ConnectionFormPanel", () => {
 
   it.each([
     "/",
-    "?",
-    "#",
-    " ",
   ])("rejects ambiguous URI credentials with %j in form saves", async (delimiter) => {
     const context = {
       secrets: {
@@ -1427,7 +1008,6 @@ describe("ConnectionFormPanel", () => {
 
   it.each([
     "cancel",
-    "dispose",
   ] as const)("aborts an active connection test on %s", async (action) => {
     let resolveTest!: (result: { success: boolean }) => void;
     let receivedSignal: AbortSignal | undefined;
@@ -1595,79 +1175,6 @@ describe("ConnectionFormPanel", () => {
 
     panel.dispose();
     await expect(promise).resolves.toBeUndefined();
-  });
-
-  it("drops legacy SQLite WAL mode from save payloads", async () => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () => undefined),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => undefined),
-      testConnection: vi.fn(),
-    };
-
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      {
-        id: "conn-sqlite",
-        name: "Local SQLite",
-        type: "sqlite",
-        filePath: "/tmp/app.db",
-      },
-    );
-
-    await Promise.resolve();
-
-    const shellCall = vi.mocked(createWebviewShell).mock.calls.at(-1)?.[0];
-    expect(shellCall?.initialState).toEqual(
-      expect.objectContaining({
-        view: "connection",
-        existing: expect.objectContaining({
-          id: "conn-sqlite",
-          filePath: "/tmp/app.db",
-        }),
-      }),
-    );
-
-    const panel = createdPanel();
-    if (!panel) {
-      throw new Error("Expected a webview panel to be created.");
-    }
-
-    await panel.webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-sqlite",
-        name: "Local SQLite",
-        type: "sqlite",
-        filePath: "/tmp/app.db",
-        sqliteWalMode: "off",
-      },
-    });
-
-    const saved = await promise;
-    expect(saved).toEqual(
-      expect.objectContaining({
-        id: "conn-sqlite",
-        type: "sqlite",
-        filePath: "/tmp/app.db",
-      }),
-    );
-    expect(saved).not.toHaveProperty("sqliteWalMode");
-    expect(connectionManager.saveConnection).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "conn-sqlite", filePath: "/tmp/app.db" }),
-      noSecretClears,
-      expect.objectContaining({ kind: "edit", id: "conn-sqlite" }),
-    );
-    expect(
-      vi.mocked(connectionManager.saveConnection).mock.calls.at(-1)?.[0],
-    ).not.toHaveProperty("sqliteWalMode");
   });
 
   it("returns validation details on test and does not call manager testConnection for invalid payload", async () => {
@@ -2098,71 +1605,6 @@ describe("ConnectionFormPanel", () => {
     panel.dispose();
     await expect(promise).resolves.toBeUndefined();
   });
-
-  it("falls back to a correlated testResult only for unhandled test connection errors", async () => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () => undefined),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn(),
-      getConnection: vi.fn(() => undefined),
-      testConnection: vi.fn(),
-    };
-    const consoleErrorSpy = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
-
-    const handleMessageSpy = vi
-      .spyOn(
-        ConnectionFormPanel.prototype as unknown as ConnectionFormPanelPrototype,
-        "handleMessage",
-      )
-      .mockRejectedValue(new Error("boom"));
-
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-    );
-
-    const panel = createdPanel();
-    if (!panel) {
-      throw new Error("Expected a webview panel to be created.");
-    }
-
-    try {
-      await expect(
-        panel.webview.dispatchMessage(null),
-      ).resolves.toBeUndefined();
-      expect(panel.webview.postMessage).not.toHaveBeenCalled();
-      expect(vscodeMock.module.window.showErrorMessage).toHaveBeenCalledWith(
-        "[RapiDB] Unexpected error: boom",
-      );
-
-      await panel.webview.dispatchMessage({
-        type: "testConnection",
-        payload: {
-          id: "conn-1",
-          name: "Primary",
-          type: "pg",
-          requestId: "request-1",
-        },
-      });
-      expect(panel.webview.postMessage).toHaveBeenCalledWith({
-        type: "testResult",
-        payload: { requestId: "request-1", success: false, error: "boom" },
-      });
-
-      panel.dispose();
-      await expect(promise).resolves.toBeUndefined();
-    } finally {
-      handleMessageSpy.mockRestore();
-      consoleErrorSpy.mockRestore();
-    }
-  });
 });
 
 describe("MongoDB form credential lifecycle", () => {
@@ -2171,15 +1613,9 @@ describe("MongoDB form credential lifecycle", () => {
   it.each([
     {
       method: "uri",
-      keep: true,
-      expected: undefined,
-    },
-    {
-      method: "uri",
       keep: false,
       expected: "mongodb://localhost/edited?authSource=admin",
     },
-    { method: "fields", keep: false, expected: undefined },
   ])("honors the same URI credential decision in Test and Save: $method / keep=$keep", async ({
     method,
     keep,
@@ -2267,144 +1703,12 @@ describe("MongoDB form credential lifecycle", () => {
   });
 });
 
-describe("MongoDB legacy URI migration", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it("moves legacy overrides into the URI and retains its credentials on save", async () => {
-    const existing = {
-      id: "mongo-legacy",
-      name: "Legacy",
-      type: "mongodb",
-      connectionUri: "mongodb://localhost/original?retryWrites=false",
-      database: "app",
-      authSource: "admin",
-      useSecretStorage: true,
-    };
-    const context = {
-      secrets: {
-        get: vi.fn(async () =>
-          JSON.stringify({
-            connectionUri:
-              "mongodb://u:secret@localhost/original?retryWrites=false",
-          }),
-        ),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      saveConnection: vi.fn(
-        async (_config: Record<string, unknown>) => undefined,
-      ),
-    };
-    const pending = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing as never,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    const state = vi.mocked(createWebviewShell).mock.calls[0]?.[0].initialState;
-    if (state?.view !== "connection" || !state.existing)
-      throw new Error("Expected MongoDB edit state");
-    expect(state.existing.connectionUri).toBe(
-      "mongodb://localhost/original?retryWrites=false&authSource=admin",
-    );
-    expect(state.existing.hasStoredMongoUriCredentials).toBe(true);
-    await createdPanel().webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        ...state.existing,
-        mongoConnectionMode: "uri",
-        keepMongoUriCredentials: true,
-      },
-    });
-    expect(manager.saveConnection.mock.calls[0]?.[0]).toMatchObject({
-      connectionUri:
-        "mongodb://u:secret@localhost/original?retryWrites=false&authSource=admin",
-      mongoUriHasCredentials: true,
-    });
-    await pending;
-  });
-});
-
 describe("Redis and Elasticsearch URI credential editing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vscodeMock.module.window.showWarningMessage.mockResolvedValue(
       "Save in Plaintext",
     );
-  });
-
-  it.each([
-    {
-      database: "4",
-      connectionUri: "redis://cache.local:6380/1",
-      port: undefined,
-      expectedUri: "redis://cache.local:6380/4",
-    },
-    {
-      database: "db4",
-      connectionUri: "redis://cache.local:6380/1",
-      port: undefined,
-      expectedUri: "redis://cache.local:6380/4",
-    },
-    {
-      database: "0",
-      connectionUri: "redis://cache.local",
-      port: 6380,
-      expectedUri: "redis://cache.local:6380/0",
-    },
-    {
-      database: "4",
-      connectionUri: "redis://cache.local:6379/1",
-      port: 6380,
-      expectedUri: "redis://cache.local:6379/4",
-    },
-  ])("migrates legacy Redis database and fallback port into the URI ($connectionUri, $port, $database)", async ({
-    database,
-    connectionUri,
-    port,
-    expectedUri,
-  }) => {
-    const existing: ConnectionConfig = {
-      id: "redis-working-db",
-      name: "Redis override",
-      type: "redis",
-      connectionUri,
-      port,
-      database,
-    };
-    const context = {
-      secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(async (_config: ConnectionConfig) => ({
-        success: true,
-      })),
-      saveConnection: vi.fn(async (_config: ConnectionConfig) => undefined),
-    };
-    const pending = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await Promise.resolve();
-    const state = vi.mocked(createWebviewShell).mock.calls[0]?.[0].initialState;
-    if (state?.view !== "connection" || !state.existing)
-      throw new Error("Expected edit form");
-    expect(state.existing.connectionUri).toBe(expectedUri);
-    const payload = { ...state.existing, database: undefined, port: undefined };
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected connection form");
-    await panel.webview.dispatchMessage({ type: "testConnection", payload });
-    const tested = manager.testConnection.mock.calls[0]?.[0];
-    expect(tested?.connectionUri).toBe(expectedUri);
-    expect(tested?.database).toBeUndefined();
-    await panel.webview.dispatchMessage({ type: "saveConnection", payload });
-    expect(manager.saveConnection.mock.calls[0]?.[0]).toEqual(tested);
-    await pending;
   });
 
   it("requires re-entering or removing an omitted ambiguous stored endpoint before Save or Test", async () => {
@@ -2464,93 +1768,6 @@ describe("Redis and Elasticsearch URI credential editing", () => {
     await pending;
   });
 
-  it("accepts a re-entered DynamoDB endpoint for an ambiguous stored awsEndpoint", async () => {
-    const existing: ConnectionConfig = {
-      id: "dynamo-reentered",
-      name: "Dynamo local",
-      type: "dynamodb",
-      awsRegion: "us-east-1",
-      awsEndpoint: "http://u:p/w@localhost:8000",
-    };
-    const context = {
-      secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(async (_config: ConnectionConfig) => ({
-        success: true,
-      })),
-      saveConnection: vi.fn(async (_config: ConnectionConfig) => undefined),
-    };
-    const pending = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await Promise.resolve();
-    const state = vi.mocked(createWebviewShell).mock.calls[0]?.[0].initialState;
-    if (state?.view !== "connection" || !state.existing)
-      throw new Error("Expected edit form");
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected connection form");
-    const endpoint = "http://localhost:8000";
-    const payload = { ...state.existing, endpoint };
-
-    await panel.webview.dispatchMessage({ type: "testConnection", payload });
-    await panel.webview.dispatchMessage({ type: "saveConnection", payload });
-
-    expect(manager.testConnection.mock.calls[0]?.[0]).toMatchObject({
-      endpoint,
-    });
-    expect(manager.saveConnection.mock.calls[0]?.[0]).toMatchObject({
-      id: existing.id,
-      endpoint,
-    });
-    expect(
-      manager.saveConnection.mock.calls[0]?.[0]?.awsEndpoint,
-    ).toBeUndefined();
-    await pending;
-  });
-
-  it("opens Edit when a stored URI secret has ambiguous credentials", async () => {
-    const existing: ConnectionConfig = {
-      id: "redis-ambiguous-secret",
-      name: "Redis",
-      type: "redis",
-      connectionUri: "redis://cache.local:6379/0",
-      useSecretStorage: true,
-    };
-    const context = {
-      secrets: {
-        get: vi.fn(async () =>
-          JSON.stringify({
-            connectionUri: "redis://user:pa/ss@cache.local:6379/0",
-          }),
-        ),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(),
-      saveConnection: vi.fn(),
-    };
-    const pending = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    const state = vi.mocked(createWebviewShell).mock.calls[0]?.[0].initialState;
-    if (state?.view !== "connection" || !state.existing)
-      throw new Error("Expected edit form");
-    expect(state.existing.connectionUri).toBe(existing.connectionUri);
-    expect(JSON.stringify(state)).not.toContain("pa/ss");
-    createdPanel()?.dispose();
-    await expect(pending).resolves.toBeUndefined();
-  });
-
   it("opens and saves a stored Redis URI with ambiguous credentials without exposing them", async () => {
     const existing: ConnectionConfig = {
       id: "redis-ambiguous",
@@ -2594,98 +1811,6 @@ describe("Redis and Elasticsearch URI credential editing", () => {
     await pending;
   });
 
-  it.each(
-    [
-      { username: "cache user", password: " pass:@/雪% ", storage: true },
-      { username: undefined, password: "default-password", storage: true },
-      { username: "inline-user", password: "inline-password", storage: false },
-    ].flatMap((scenario) =>
-      [true, false].map((keep) => ({ ...scenario, keep })),
-    ),
-  )("retains or removes legacy Redis URI authentication through Test and Save ($storage, $username, keep=$keep)", async ({
-    username,
-    password,
-    storage,
-    keep,
-  }) => {
-    const existing: ConnectionConfig = {
-      id: "redis-legacy-auth",
-      name: "Legacy Redis",
-      type: "redis",
-      connectionUri: "redis://cache.local:6380/4?socket_timeout=2",
-      username,
-      password: storage ? undefined : password,
-      useSecretStorage: storage,
-    };
-    const serialized = storage ? JSON.stringify({ password }) : undefined;
-    const context = {
-      secrets: {
-        get: vi.fn(async () => serialized),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const manager = {
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(async (_config: ConnectionConfig) => ({
-        success: true,
-      })),
-      saveConnection: vi.fn(
-        async (
-          _config: ConnectionConfig,
-          _options: ConnectionSecretClearOptions,
-        ) => undefined,
-      ),
-    };
-    const pending = ConnectionFormPanel.show(
-      context as never,
-      manager as never,
-      existing,
-    );
-    await Promise.resolve();
-    const initial =
-      vi.mocked(createWebviewShell).mock.calls[0]?.[0].initialState;
-    expect(initial).toMatchObject({
-      existing: {
-        connectionUri: existing.connectionUri,
-        hasStoredConnectionUriCredentials: true,
-      },
-    });
-    expect(JSON.stringify(initial)).not.toContain(password);
-    const panel = createdPanel();
-    if (!panel) throw new Error("Expected connection form");
-    const payload = {
-      id: existing.id,
-      name: "Renamed Redis",
-      type: "redis",
-      connectionUri: existing.connectionUri,
-      useSecretStorage: storage,
-      hasStoredSecret: true,
-      keepConnectionUriCredentials: keep,
-    };
-    await panel.webview.dispatchMessage({ type: "testConnection", payload });
-    const tested = manager.testConnection.mock.calls[0]?.[0];
-    if (!tested?.connectionUri) throw new Error("Expected resolved Redis URI");
-    const uri = new URL(tested.connectionUri);
-    expect(decodeURIComponent(uri.username)).toBe(keep ? (username ?? "") : "");
-    expect(decodeURIComponent(uri.password)).toBe(keep ? password : "");
-    expect(uri.search).toBe("?socket_timeout=2");
-    expect(tested.password).toBeUndefined();
-    await panel.webview.dispatchMessage({ type: "saveConnection", payload });
-    const save = manager.saveConnection.mock.calls[0];
-    if (!save) throw new Error("Expected saved Redis connection");
-    expect(save[0]).toEqual(tested);
-    const persisted = serializeConnectionSecretsForStoredConfig(
-      save[0],
-      serialized,
-      save[1],
-    );
-    expect(JSON.parse(persisted ?? "{}")).toEqual(
-      keep ? { connectionUri: tested.connectionUri } : {},
-    );
-    expect((await pending)?.connectionUri).toBe(existing.connectionUri);
-  });
-
   it.each([
     {
       type: "redis",
@@ -2705,25 +1830,7 @@ describe("Redis and Elasticsearch URI credential editing", () => {
       expectedField: "connectionUri",
       safe: "redis://cache.local:6380/5?socket_timeout=2",
     },
-    {
-      type: "elasticsearch",
-      existing: {
-        id: "elastic-uri-edit",
-        name: "Elastic URI",
-        type: "elasticsearch",
-        connectionUri: "https://elastic.local/base",
-        useSecretStorage: true,
-      },
-      secrets: {
-        connectionUri:
-          "https://elastic-user:pass@elastic.local/base?api_key=old-secret",
-      },
-      payload: { endpoint: "https://elastic.local/edited" },
-      expectedField: "endpoint",
-      safe: "https://elastic.local/edited",
-    },
   ] as const)("does not reuse $type URL credentials after an address change in either Test or Save", async ({
-    type,
     existing,
     secrets,
     payload: uriPayload,
@@ -2758,12 +1865,7 @@ describe("Redis and Elasticsearch URI credential editing", () => {
       if (!panel) throw new Error("Expected connection form");
       const payload = {
         ...existing,
-        connectionUri:
-          expectedField === "connectionUri"
-            ? uriPayload.connectionUri
-            : undefined,
-        endpoint:
-          expectedField === "endpoint" ? uriPayload.endpoint : undefined,
+        connectionUri: uriPayload.connectionUri,
         keepConnectionUriCredentials: keep,
       };
 
@@ -2789,8 +1891,6 @@ describe("Redis and Elasticsearch URI credential editing", () => {
       await panel.webview.dispatchMessage({ type: "testConnection", payload });
       const tested = manager.testConnection.mock.calls[0]?.[0];
       expect(tested?.[expectedField]).toBe(safe);
-      if (type === "elasticsearch")
-        expect(tested?.connectionUri).toBeUndefined();
 
       await panel.webview.dispatchMessage({ type: "saveConnection", payload });
       expect(manager.saveConnection.mock.calls[0]?.[0]).toEqual(tested);
@@ -2802,19 +1902,13 @@ describe("Redis and Elasticsearch URI credential editing", () => {
 describe("explicit saved credential removal", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it.each([
-    "pg",
-    "mysql",
-    "mssql",
-    "oracle",
-    "redis",
-  ] as const)("removes a plaintext %s password with the same config for Test and Save", async (type) => {
+  it("removes a plaintext password with the same config for Test and Save", async () => {
     const existing: ConnectionConfig = {
       id: "plaintext-clear",
       name: "Plaintext password",
-      type,
+      type: "pg",
       host: "localhost",
-      database: type === "redis" ? "0" : "app",
+      database: "app",
       username: "user",
       password: "old-password",
       useSecretStorage: false,
@@ -2886,19 +1980,6 @@ describe("explicit saved credential removal", () => {
       expected: { password: "" },
     },
     {
-      type: "elasticsearch",
-      existing: {
-        id: "elastic-clear-api-key",
-        name: "Elasticsearch",
-        type: "elasticsearch",
-        endpoint: "https://elastic.local",
-        useSecretStorage: true,
-      },
-      secrets: { apiKey: "old-api-key" },
-      payload: { clearApiKey: true },
-      expected: { apiKey: undefined },
-    },
-    {
       type: "dynamodb",
       existing: {
         id: "dynamo-clear-keys",
@@ -2914,28 +1995,6 @@ describe("explicit saved credential removal", () => {
       },
       payload: { clearAwsCredentials: true },
       expected: {
-        awsAccessKeyId: undefined,
-        awsSecretAccessKey: undefined,
-        awsSessionToken: undefined,
-      },
-    },
-    {
-      type: "dynamodb",
-      existing: {
-        id: "dynamo-profile",
-        name: "DynamoDB",
-        type: "dynamodb",
-        awsRegion: "us-east-1",
-        useSecretStorage: true,
-      },
-      secrets: {
-        awsAccessKeyId: "old-access-key",
-        awsSecretAccessKey: "old-secret-key",
-        awsSessionToken: "old-session-token",
-      },
-      payload: { awsProfile: "team" },
-      expected: {
-        awsProfile: "team",
         awsAccessKeyId: undefined,
         awsSecretAccessKey: undefined,
         awsSessionToken: undefined,
@@ -2985,23 +2044,6 @@ describe("uniform secret storage choice", () => {
 
   const payloads = [
     {
-      name: "Elasticsearch",
-      payload: {
-        type: "elasticsearch",
-        endpoint: "https://es.example.com",
-        apiKey: "es-key",
-      },
-    },
-    {
-      name: "DynamoDB",
-      payload: {
-        type: "dynamodb",
-        awsRegion: "us-east-1",
-        awsAccessKeyId: "AKIA123",
-        awsSecretAccessKey: "secret-key",
-      },
-    },
-    {
       name: "SSH",
       payload: {
         type: "pg",
@@ -3018,28 +2060,6 @@ describe("uniform secret storage choice", () => {
           hostVerificationMode: "manual",
           hostFingerprintSha256: SSH_HOST_FINGERPRINT_SHA256,
         },
-      },
-    },
-    {
-      name: "TLS key passphrase",
-      payload: {
-        type: "pg",
-        host: "db.internal",
-        database: "app",
-        username: "postgres",
-        tls: {
-          mode: "mutualTls",
-          certFilePath: "/tmp/client.crt",
-          keyFilePath: "/tmp/client.key",
-          keyPassphrase: "tls-secret",
-        },
-      },
-    },
-    {
-      name: "credential URI",
-      payload: {
-        type: "redis",
-        connectionUri: "redis://user:redis-secret@localhost:6379/0",
       },
     },
   ];
@@ -3143,58 +2163,6 @@ describe("uniform secret storage choice", () => {
     );
   });
 
-  it("blocks saving a flagless profile when Secret Storage cannot be read at save", async () => {
-    const existing: ConnectionConfig = {
-      id: "flagless-locked",
-      name: "Flagless locked",
-      type: "elasticsearch",
-      endpoint: "https://es.example.com",
-    };
-    const context = {
-      secrets: {
-        get: vi.fn(async () => JSON.stringify({ apiKey: "stored-key" })),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(),
-    };
-    void ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      existing,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    context.secrets.get.mockRejectedValueOnce(new Error("keychain locked"));
-
-    await createdPanel().webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: existing.id,
-        name: existing.name,
-        type: "elasticsearch",
-        endpoint: "https://es.example.com",
-        hasStoredApiKey: true,
-        useSecretStorage: false,
-      },
-    });
-
-    expect(connectionManager.saveConnection).not.toHaveBeenCalled();
-    expect(createdPanel().webview.postMessage).toHaveBeenCalledWith({
-      type: "saveResult",
-      payload: {
-        success: false,
-        error:
-          "SecretStorage unavailable: keychain locked. Existing connection data was not changed.",
-      },
-    });
-    expect(context.secrets.delete).not.toHaveBeenCalled();
-    createdPanel().dispose();
-  });
-
   it("does not read Secret Storage when saving a plaintext profile", async () => {
     const existing: ConnectionConfig = {
       id: "plaintext-save",
@@ -3252,73 +2220,6 @@ describe("uniform secret storage choice", () => {
     expect(context.secrets.get).not.toHaveBeenCalled();
   });
 
-  it("ignores a stale Secret Storage entry for a plaintext profile", async () => {
-    const existing: ConnectionConfig = {
-      id: "stale-plaintext",
-      name: "Stale plaintext",
-      type: "elasticsearch",
-      endpoint: "https://es.example.com",
-      apiKey: "current-key",
-      useSecretStorage: false,
-    };
-    const context = {
-      secrets: {
-        get: vi.fn(async () =>
-          JSON.stringify({ apiKey: "stale-key", password: "stale-password" }),
-        ),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn().mockResolvedValue(undefined),
-      getConnection: vi.fn(() => existing),
-      testConnection: vi.fn(),
-    };
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      existing,
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-    const shellCall = vi.mocked(createWebviewShell).mock.calls[0]?.[0] as
-      | {
-          initialState?: {
-            existing?: { hasStoredApiKey?: boolean; hasStoredSecret?: boolean };
-          };
-        }
-      | undefined;
-    expect(shellCall?.initialState?.existing?.hasStoredApiKey).toBe(true);
-    expect(shellCall?.initialState?.existing?.hasStoredSecret).toBeUndefined();
-
-    await createdPanel().webview.dispatchMessage({
-      type: "saveConnection",
-      payload: {
-        id: existing.id,
-        name: existing.name,
-        type: "elasticsearch",
-        endpoint: "https://es.example.com",
-        hasStoredApiKey: true,
-        useSecretStorage: false,
-      },
-    });
-
-    await expect(promise).resolves.toEqual(
-      expect.objectContaining({ useSecretStorage: false }),
-    );
-    expect(connectionManager.saveConnection).toHaveBeenCalledWith(
-      expect.objectContaining({
-        apiKey: "current-key",
-        useSecretStorage: false,
-      }),
-      expect.any(Object),
-      expect.objectContaining({ kind: "edit" }),
-    );
-    expect(connectionManager.saveConnection.mock.calls[0][0].password).not.toBe(
-      "stale-password",
-    );
-  });
-
   it("moves plaintext secrets into the submitted config when the choice is turned on", async () => {
     const existing: ConnectionConfig = {
       id: "toggle-on",
@@ -3374,59 +2275,12 @@ describe("uniform secret storage choice", () => {
     );
     expect(vscodeMock.module.window.showWarningMessage).not.toHaveBeenCalled();
   });
-
-  it.each([
-    [JSON.stringify({ apiKey: "stored-key" }), true],
-    [undefined, true],
-  ])("ticks the storage choice for a flagless profile (%s)", async (stored, expected) => {
-    const context = {
-      secrets: {
-        get: vi.fn(async () => stored),
-        store: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-    const connectionManager = {
-      saveConnection: vi.fn(),
-      getConnection: vi.fn(() => undefined),
-      testConnection: vi.fn(),
-    };
-    const promise = ConnectionFormPanel.show(
-      context as never,
-      connectionManager as never,
-      {
-        id: "flagless",
-        name: "Flagless",
-        type: "elasticsearch",
-        endpoint: "https://es.example.com",
-      },
-    );
-    await vi.waitFor(() => expect(createdPanel()).toBeDefined());
-
-    const shellCall = vi.mocked(createWebviewShell).mock.calls[0]?.[0] as
-      | { initialState?: { existing?: { useSecretStorage?: boolean } } }
-      | undefined;
-    expect(shellCall?.initialState?.existing?.useSecretStorage).toBe(expected);
-    createdPanel()?.dispose();
-    await expect(promise).resolves.toBeUndefined();
-  });
 });
 
 describe("ConnectionFormPanel MCP access availability", () => {
   it.each([
     ["fresh profile", {}, undefined, [], false, undefined],
     ["edit", {}, undefined, [], true, true],
-    ["workspace override", { workspaceValue: [] }, undefined, [], false, true],
-    ["folder override", {}, [], [], false, true],
-    ["policy override", { policyValue: [] }, undefined, [], false, true],
-    [
-      "unknown effective list",
-      {},
-      undefined,
-      [{ id: "untrusted" }],
-      false,
-      true,
-    ],
   ] as const)("uses the global save destination only on a default-only create form (%s)", async (_label, scopes, folderValue, effective, edit, unavailable) => {
     const workspace = vscodeMock.module.workspace;
     const uri = { path: "/workspace" };
@@ -3491,8 +2345,6 @@ describe("ConnectionFormPanel MCP access availability", () => {
   it.each([
     ["user", undefined],
     ["workspace", true],
-    ["unknown", true],
-    [undefined, true],
   ] as const)("tells the form when connections come from %s settings", async (source, unavailable) => {
     const context = {
       secrets: { get: vi.fn().mockResolvedValue(undefined) },

@@ -1,0 +1,1155 @@
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import { DEBOUNCE } from "../../src/webview/components/table/tableViewHelpers";
+import {
+  autoIncrementColumns,
+  autoIncrementRows,
+  clearPostedMessages,
+  columns,
+  dispatchIncomingMessage,
+  getBodyCell,
+  getLastPostedMessage,
+  initializeCommittedTableData,
+  lastFetchPayload,
+  noPkColumns,
+  noPkRows,
+  postedMessagesOfType,
+  renderTableView,
+  rows,
+} from "./tableViewTestKit";
+import {
+  dispatchIncomingMessage as dispatchRawIncomingMessage,
+  getPostedMessages,
+  getLastPostedMessage as getRawLastPostedMessage,
+} from "./testUtils";
+
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: ({ count }: { count: number }) => ({
+    getVirtualItems: () =>
+      Array.from({ length: count }, (_, index) => ({
+        index,
+        key: index,
+        start: index * 26,
+        end: (index + 1) * 26,
+      })),
+    getTotalSize: () => count * 26,
+  }),
+}));
+
+vi.mock("../../src/webview/components/MonacoEditor", async () => {
+  const React = await import("react");
+
+  interface MockMonacoEditorProps {
+    initialValue?: string;
+    ariaLabel?: string;
+    readOnly?: boolean;
+    language?: string;
+    onChange?: (value: string) => void;
+  }
+
+  const MonacoEditor = React.forwardRef(function MonacoEditor(
+    props: MockMonacoEditorProps,
+    ref: React.ForwardedRef<{
+      placeCursor: (options?: {
+        reveal?: boolean;
+        preserveViewport?: boolean;
+      }) => void;
+      selectAllKeepCursorEndScrollTop: () => void;
+    }>,
+  ) {
+    const [value, setValue] = React.useState(props.initialValue ?? "");
+    const textAreaRef = React.useRef<HTMLTextAreaElement>(null);
+
+    React.useEffect(() => {
+      setValue(props.initialValue ?? "");
+    }, [props.initialValue]);
+
+    React.useImperativeHandle(ref, () => ({
+      placeCursor: () => {
+        const textArea = textAreaRef.current;
+        if (!textArea) {
+          return;
+        }
+
+        const end = textArea.value.length;
+        textArea.focus();
+        textArea.setSelectionRange(end, end);
+        textArea.scrollTop = 0;
+        textArea.scrollLeft = 0;
+      },
+      selectAllKeepCursorEndScrollTop: () => {
+        const textArea = textAreaRef.current;
+        if (!textArea) {
+          return;
+        }
+
+        textArea.focus();
+        const end = textArea.value.length;
+        textArea.setSelectionRange(end, end);
+        textArea.scrollTop = 0;
+        textArea.scrollLeft = 0;
+      },
+    }));
+
+    return (
+      <div>
+        <div data-testid="monaco-language">{props.language ?? "sql"}</div>
+        <textarea
+          ref={textAreaRef}
+          aria-label={props.ariaLabel ?? "SQL editor"}
+          readOnly={props.readOnly}
+          value={value}
+          onChange={(event) => {
+            setValue(event.target.value);
+            props.onChange?.(event.target.value);
+          }}
+        />
+      </div>
+    );
+  });
+
+  return { MonacoEditor };
+});
+
+describe("TableView", () => {
+  it("requests pages, debounces filter application, and renders filter errors", async () => {
+    renderTableView();
+
+    expect(getPostedMessages()).toEqual([
+      { type: "ready" },
+      { type: "unsavedChangesState", payload: { hasUnsavedChanges: false } },
+    ]);
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({
+          page: 1,
+          pageSize: 25,
+          filters: [],
+          sort: null,
+        }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    expect(screen.getByText("51 rows total")).toBeTruthy();
+
+    clearPostedMessages();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next →" }));
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(getLastPostedMessage()).toEqual({
+      type: "fetchPage",
+      payload: expect.objectContaining({ page: 2, pageSize: 25 }),
+    });
+
+    expect(
+      screen.getByRole("status", { name: "Loading data..." }),
+    ).toBeTruthy();
+    expect(screen.getByText("51 rows total")).toBeTruthy();
+    expect(screen.getByText("Page 1 of 3")).toBeTruthy();
+    expect(screen.getByText("Alice")).toBeTruthy();
+
+    const nextPageFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: nextPageFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Page 2 of 3")).toBeTruthy();
+    });
+
+    clearPostedMessages();
+
+    fireEvent.change(screen.getByLabelText("name filter value"), {
+      target: { value: "ali" },
+    });
+
+    expect(getPostedMessages()).toHaveLength(0);
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, DEBOUNCE + 50));
+    });
+
+    expect(getLastPostedMessage()).toEqual({
+      type: "fetchPage",
+      payload: expect.objectContaining({
+        page: 1,
+        filters: [{ column: "name", operator: "like", value: "ali" }],
+      }),
+    });
+
+    expect(
+      screen.getByRole("status", { name: "Loading data..." }),
+    ).toBeTruthy();
+    expect(screen.getByText("51 rows total")).toBeTruthy();
+    expect(screen.getByText("Page 2 of 3")).toBeTruthy();
+    expect(screen.getByText("Alice")).toBeTruthy();
+
+    const filteredFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableError", {
+        fetchId: filteredFetch.fetchId,
+        error: "Bad filter expression",
+        isFilterError: true,
+      });
+    });
+
+    expect(screen.getByText(/Bad filter expression/)).toBeTruthy();
+    expect(screen.getByText("0 rows total")).toBeTruthy();
+    expect(screen.getByText("Page 1 of 1")).toBeTruthy();
+    expect(screen.queryByText("Alice")).toBeNull();
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    expect(
+      screen.queryByRole("status", { name: "Loading data..." }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByTitle("Dismiss"));
+
+    expect(screen.queryByText("Bad filter expression")).toBeNull();
+  });
+  it("does not reapply an immediate filter and clear its server error in Strict Mode", async () => {
+    await initializeCommittedTableData({
+      columnDefs: [
+        columns[0],
+        {
+          ...columns[1],
+          filterOperators: [...columns[1].filterOperators, "is_null"],
+        },
+      ],
+      renderOverrides: { strictMode: true },
+    });
+    vi.useFakeTimers();
+    clearPostedMessages();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "name filter operator" }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Is NULL/ }));
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    act(() => {
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Server rejected the filter",
+        isFilterError: true,
+      });
+    });
+    expect(screen.getByText("Server rejected the filter")).toBeTruthy();
+
+    act(() => vi.advanceTimersByTime(DEBOUNCE));
+
+    expect(screen.getByText("Server rejected the filter")).toBeTruthy();
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+  });
+  it("combines immediate edits to different filters in the same batch", async () => {
+    await initializeCommittedTableData({
+      columnDefs: columns.map((column) => ({
+        ...column,
+        filterOperators: [...column.filterOperators, "is_null"],
+      })),
+    });
+    clearPostedMessages();
+
+    fireEvent.click(screen.getByRole("button", { name: "id filter operator" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "name filter operator" }),
+    );
+    const selectNull = (column: string) =>
+      within(
+        screen.getByRole("menu", { name: `${column} filter operators` }),
+      ).getByRole("menuitemradio", { name: /Is NULL/ });
+    const id = selectNull("id");
+    const name = selectNull("name");
+    act(() => {
+      fireEvent.click(id);
+      fireEvent.click(name);
+    });
+
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "id", operator: "is_null" },
+      { column: "name", operator: "is_null" },
+    ]);
+  });
+  it("offers exact text operators beside Contains and sends Equals as typed", async () => {
+    const textColumn: ColumnTypeMeta = {
+      ...columns[1],
+      filterOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
+    };
+    await initializeCommittedTableData({
+      columnDefs: [columns[0], textColumn],
+    });
+    const trigger = screen.getByRole("button", {
+      name: "name filter operator",
+    });
+    expect(trigger.textContent).toBe("~");
+    fireEvent.click(trigger);
+    expect(
+      within(screen.getByRole("menu", { name: "name filter operators" }))
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "xNo filter",
+      "~Contains",
+      "=Equals",
+      "!=Not equal",
+      "inIn list",
+      "NIs NULL",
+      "!NIs NOT NULL",
+    ]);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Equals/ }));
+    clearPostedMessages();
+    const input = screen.getByLabelText("name filter value");
+    fireEvent.change(input, { target: { value: " 100 " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "eq", value: " 100 " },
+    ]);
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+      });
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "name filter operator" }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /In list/ }));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("name filter value").getAttribute("placeholder"),
+      ).toBe("filter, filter"),
+    );
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "in", value: "100" },
+    ]);
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [],
+        totalCount: 0,
+      });
+    });
+    fireEvent.change(screen.getByLabelText("name filter value"), {
+      target: { value: "100, 2100" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("name filter value"), {
+      key: "Enter",
+    });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "name", operator: "in", value: "100, 2100" },
+    ]);
+  });
+  it("shows validation for incomplete Between filters and recovers when completed", async () => {
+    const filterColumns: ColumnTypeMeta[] = [
+      {
+        ...columns[0],
+        filterOperators: [...columns[0].filterOperators, "between", "in"],
+      },
+      columns[1],
+    ];
+    await initializeCommittedTableData({ columnDefs: filterColumns });
+    clearPostedMessages();
+
+    fireEvent.click(screen.getByRole("button", { name: "id filter operator" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Between/ }));
+    const start = screen.getByRole("textbox", { name: "id filter start" });
+    const end = screen.getByRole("textbox", { name: "id filter end" });
+    fireEvent.change(start, { target: { value: "25" } });
+    fireEvent.keyDown(start, { key: "Enter" });
+
+    expect(screen.getByText(/requires both bounds/)).toBeTruthy();
+    expect(screen.getByText("2 rows total")).toBeTruthy();
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+
+    fireEvent.change(end, { target: { value: "35" } });
+    fireEvent.keyDown(end, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(lastFetchPayload()).toMatchObject({
+        filters: [{ column: "id", operator: "between", value: ["25", "35"] }],
+      });
+    });
+    expect(screen.queryByText(/requires both bounds/)).toBeNull();
+  });
+  it("does not refetch on duplicate tableInit and preserves committed data", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows,
+        totalCount: rows.length,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Alice")).toBeTruthy();
+    });
+
+    clearPostedMessages();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(screen.getByRole("table")).toBeTruthy();
+    expect(
+      screen.queryByRole("status", { name: "Loading data..." }),
+    ).toBeNull();
+  });
+  it("emits exactly one fetchPage message per paging and sorting action", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    });
+
+    let currentFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: currentFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("table")).toBeTruthy();
+    });
+
+    clearPostedMessages();
+    fireEvent.click(screen.getByRole("button", { name: "Next →" }));
+
+    await waitFor(() => {
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 2, pageSize: 25 }),
+      });
+    });
+
+    currentFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: currentFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    clearPostedMessages();
+    fireEvent.change(screen.getByLabelText("Rows per page"), {
+      target: { value: "100" },
+    });
+
+    await waitFor(() => {
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 100 }),
+      });
+    });
+
+    currentFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: currentFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    clearPostedMessages();
+    fireEvent.click(screen.getByText("id"));
+
+    await waitFor(() => {
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({
+          page: 1,
+          pageSize: 100,
+          sort: { column: "id", direction: "asc" },
+        }),
+      });
+    });
+  });
+  it("preserves committed rows when a refetch fails with a read error", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({
+          page: 1,
+          pageSize: 25,
+          filters: [],
+          sort: null,
+        }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows,
+        totalCount: 51,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Page 1 of 3")).toBeTruthy();
+    });
+
+    clearPostedMessages();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next →" }));
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 2, pageSize: 25 }),
+      });
+    });
+
+    expect(
+      screen.getByRole("status", { name: "Loading data..." }),
+    ).toBeTruthy();
+    expect(screen.getByText("51 rows total")).toBeTruthy();
+    expect(screen.getByText("Page 1 of 3")).toBeTruthy();
+    expect(screen.getByText("Alice")).toBeTruthy();
+
+    const nextPageFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableError", {
+        fetchId: nextPageFetch.fetchId,
+        error: "Read failed",
+      });
+    });
+
+    expect(screen.getByText("Read failed")).toBeTruthy();
+    expect(screen.getByText("51 rows total")).toBeTruthy();
+    expect(screen.getByText("Page 1 of 3")).toBeTruthy();
+    expect(screen.getByText("Alice")).toBeTruthy();
+    expect(
+      screen.queryByRole("status", { name: "Loading data..." }),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByTitle("Dismiss"));
+
+    expect(screen.queryByText("Read failed")).toBeNull();
+  });
+  it("preserves a reopened NULL cell when editing is untouched", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows: [{ id: 1, name: null }],
+        totalCount: 1,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("NULL")).toBeTruthy();
+    });
+
+    const nullCell = screen.getByText("NULL").closest("td");
+    if (!(nullCell instanceof HTMLTableCellElement)) {
+      throw new Error("Expected NULL cell to be rendered");
+    }
+
+    fireEvent.doubleClick(nullCell);
+    const editInput = screen.getByLabelText("Cell value");
+    fireEvent.blur(editInput);
+
+    expect(screen.getByText("NULL")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+  });
+  it("blocks undo and redo during refetch and preserves history if the read fails", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData();
+    await user.dblClick(getBodyCell("name"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Edited" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      fireEvent.keyDown(document.body, {
+        key: "z",
+        code: "KeyZ",
+        ctrlKey: true,
+        metaKey: true,
+        shiftKey: true,
+      });
+    });
+    expect(getBodyCell("name").textContent).toBe("Alice");
+    fireEvent.keyDown(document.body, {
+      key: "z",
+      code: "KeyZ",
+      ctrlKey: true,
+      metaKey: true,
+      shiftKey: true,
+    });
+    expect(getBodyCell("name").textContent).toBe("Alice");
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Read failed",
+      }),
+    );
+    fireEvent.keyDown(document.body, {
+      key: "z",
+      code: "KeyZ",
+      ctrlKey: true,
+      metaKey: true,
+      shiftKey: true,
+    });
+    expect(getBodyCell("name").textContent).toBe("Edited");
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(getBodyCell("name").textContent).toBe("Alice");
+  });
+  it.each([
+    "keyboard",
+  ])("uses the correct paste target inside a selection (%s)", async (source) => {
+    const user = userEvent.setup({ delay: null });
+    renderTableView();
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+    await waitFor(() => expect(getLastPostedMessage()?.type).toBe("fetchPage"));
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    const first = screen.getByText("Alice").closest("td");
+    const second = screen.getByText("Bob").closest("td");
+    if (!first || !second) throw new Error("Expected table cells");
+    fireEvent.mouseDown(first, { button: 0 });
+    fireEvent.mouseUp(first);
+    fireEvent.mouseDown(second, { button: 0, shiftKey: true });
+    fireEvent.mouseUp(second);
+    fireEvent.mouseDown(second, { button: 2 });
+    if (source === "context") {
+      fireEvent.contextMenu(second);
+      await user.click(screen.getByRole("menuitem", { name: "Paste" }));
+    } else {
+      fireEvent.paste(window);
+    }
+    const request = getLastPostedMessage();
+    expect(request?.type).toBe("readClipboard");
+    await act(async () =>
+      dispatchIncomingMessage("clipboardText", {
+        ...(request?.payload as object),
+        text: "Pasted",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(getLastPostedMessage()).toMatchObject({
+      type: "applyChanges",
+      payload: {
+        updates: [
+          {
+            primaryKeys: { id: source === "context" ? 2 : 1 },
+            changes: { name: "Pasted" },
+            originalValues: { name: source === "context" ? "Bob" : "Alice" },
+          },
+        ],
+      },
+    });
+  });
+  it("copies and pastes a multiline cell as one cell", async () => {
+    const user = userEvent.setup({ delay: null });
+    const multilineText = 'first line\nsecond\tline with "quotes"';
+
+    await initializeCommittedTableData({
+      dataRows: [
+        { id: 1, name: multilineText },
+        { id: 2, name: "Target" },
+      ],
+    });
+
+    const sourceCell = screen.getByText(/first line.*second/).closest("td");
+    if (!sourceCell) throw new Error("Expected multiline source cell");
+
+    fireEvent.mouseDown(sourceCell, { button: 0 });
+    fireEvent.mouseUp(sourceCell);
+    fireEvent.contextMenu(sourceCell);
+    await user.click(screen.getByRole("menuitem", { name: "Copy" }));
+
+    const copyMessage = getLastPostedMessage();
+    expect(copyMessage).toEqual({
+      type: "writeClipboard",
+      payload: {
+        text: '"first line\nsecond\tline with ""quotes"""',
+      },
+    });
+    const clipboardText = (copyMessage?.payload as { text: string }).text;
+
+    const targetCell = screen.getByText("Target").closest("td");
+    if (!targetCell) throw new Error("Expected paste target cell");
+    fireEvent.mouseDown(targetCell, { button: 0 });
+    fireEvent.mouseUp(targetCell);
+    clearPostedMessages();
+    fireEvent.paste(window);
+
+    const pasteRequest = getLastPostedMessage();
+    expect(pasteRequest?.type).toBe("readClipboard");
+    await act(async () =>
+      dispatchIncomingMessage("clipboardText", {
+        ...(pasteRequest?.payload as object),
+        text: clipboardText,
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(getLastPostedMessage()).toMatchObject({
+      type: "applyChanges",
+      payload: {
+        updates: [
+          {
+            primaryKeys: { id: 2 },
+            changes: { name: multilineText },
+            originalValues: { name: "Target" },
+          },
+        ],
+      },
+    });
+  });
+  it("preserves a confirmed rejected draft on Refresh", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData();
+
+    fireEvent.doubleClick(getBodyCell("name", 1));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Alice" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(getBodyCell("name", 1).textContent).toBe("Alice");
+    expect(screen.getByText(/1 row with unsaved changes/)).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await act(async () =>
+      dispatchIncomingMessage("applyResult", {
+        success: false,
+        error:
+          "Transaction was not executed; no changes were made. UNIQUE constraint failed: users.name",
+        changesPossible: false,
+        outcomeUnknown: false,
+        rowOutcomes: [
+          {
+            rowIndex: 0,
+            success: false,
+            status: "skipped",
+            message: "Transaction was not executed; no changes were made.",
+          },
+        ],
+      }),
+    );
+
+    expect(
+      screen.getByText(/UNIQUE constraint failed: users\.name/),
+    ).toBeTruthy();
+    expect(getBodyCell("name", 1).textContent).toBe("Alice");
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Apply Changes",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+
+    clearPostedMessages();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(getLastPostedMessage()).toBeUndefined();
+    expect(screen.getByText(/1 row with unsaved changes/)).toBeTruthy();
+    expect(getBodyCell("name", 1).textContent).toBe("Alice");
+  });
+  it("retains failed edits across previewed apply flows", async () => {
+    const user = userEvent.setup({ delay: null });
+
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns,
+      primaryKeyColumns: ["id"],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows,
+        totalCount: rows.length,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Alice")).toBeTruthy();
+    });
+
+    const aliceCell = screen.getByText("Alice").closest("td");
+    if (!(aliceCell instanceof HTMLTableCellElement)) {
+      throw new Error("Expected Alice cell to be rendered");
+    }
+
+    fireEvent.doubleClick(aliceCell);
+
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Alicia" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+
+    expect(screen.getByText(/1 row with unsaved changes/)).toBeTruthy();
+    expect(screen.getByText("Alicia")).toBeTruthy();
+
+    clearPostedMessages();
+
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(getLastPostedMessage()).toEqual({
+      type: "applyChanges",
+      payload: {
+        updates: [
+          {
+            primaryKeys: { id: 1 },
+            changes: { name: "Alicia" },
+            originalValues: { name: "Alice" },
+          },
+        ],
+      },
+    });
+
+    dispatchIncomingMessage("tableMutationPreview", {
+      previewToken: "preview-1",
+      kind: "applyChanges",
+      title: "Preview changes",
+      text: "update users set name = 'Alicia' where id = 1;",
+      contentType: "application/sql",
+      sql: "update users set name = 'Alicia' where id = 1;",
+      statementCount: 1,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeTruthy();
+    });
+    expect(screen.getByText("Waiting for confirmation…")).toBeTruthy();
+    expect(screen.queryByText("Applying…")).toBeNull();
+
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "cancelMutationPreview",
+        payload: { previewToken: "preview-1" },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    clearPostedMessages();
+
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    dispatchIncomingMessage("tableMutationPreview", {
+      previewToken: "preview-2",
+      kind: "applyChanges",
+      title: "Preview changes",
+      text: "update users set name = 'Alicia' where id = 1;",
+      contentType: "application/sql",
+      sql: "update users set name = 'Alicia' where id = 1;",
+      statementCount: 1,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeTruthy();
+    });
+
+    const dialog = screen.getByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Apply Changes" }),
+    );
+
+    expect(getLastPostedMessage()).toEqual({
+      type: "confirmMutationPreview",
+      payload: { previewToken: "preview-2" },
+    });
+
+    clearPostedMessages();
+
+    dispatchRawIncomingMessage("applyResult", {
+      operationId: "table-mutation:stale",
+      success: true,
+    });
+    expect(getRawLastPostedMessage()).toBeUndefined();
+
+    dispatchIncomingMessage("applyResult", {
+      success: true,
+      rowOutcomes: [
+        {
+          rowIndex: 0,
+          success: false,
+          status: "verification_failed",
+          message: "Concurrent update detected",
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+
+    const refetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: refetch.fetchId,
+        rows: [
+          { id: 1, name: "Alice" },
+          { id: 2, name: "Bob" },
+        ],
+        totalCount: 2,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 row with unsaved changes/)).toBeTruthy();
+    });
+
+    expect(screen.getByText("Alicia")).toBeTruthy();
+  });
+  it("hides selection and delete for tables without primary key and opens read-only cell editor", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns: noPkColumns,
+      primaryKeyColumns: [],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows: noPkRows,
+        totalCount: noPkRows.length,
+      });
+    });
+
+    expect(screen.getByRole("button", { name: "Add Row" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Delete \(/ })).toBeNull();
+    expect(screen.queryByLabelText("Select all rows")).toBeNull();
+    expect(screen.queryByLabelText("Select row 1")).toBeNull();
+
+    const aliceCell = screen.getByText("Alice").closest("td");
+    if (!(aliceCell instanceof HTMLTableCellElement)) {
+      throw new Error("Expected readable cell");
+    }
+
+    fireEvent.doubleClick(aliceCell);
+
+    const editInput = screen.getByLabelText("Cell data");
+    expect((editInput as HTMLTextAreaElement).readOnly).toBe(true);
+    expect(screen.queryByRole("button", { name: "NULL" })).toBeNull();
+  });
+  it("opens auto-increment cells in read-only mode when table has no primary key", async () => {
+    renderTableView();
+
+    dispatchIncomingMessage("tableInit", {
+      columns: autoIncrementColumns,
+      primaryKeyColumns: [],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+
+    const initialFetch = lastFetchPayload();
+
+    await act(async () => {
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows: autoIncrementRows,
+        totalCount: autoIncrementRows.length,
+      });
+    });
+
+    const seqCell = screen.getByText("10").closest("td");
+    if (!(seqCell instanceof HTMLTableCellElement)) {
+      throw new Error("Expected auto-increment cell");
+    }
+
+    fireEvent.doubleClick(seqCell);
+
+    const editInput = await waitFor(() => screen.getByLabelText("Cell value"));
+    expect((editInput as HTMLInputElement).readOnly).toBe(true);
+  });
+  it("keeps generated columns read-only in persisted rows and insert drafts", async () => {
+    const user = userEvent.setup({ delay: null });
+    renderTableView();
+    const generatedColumns: ColumnTypeMeta[] = [
+      ...noPkColumns,
+      {
+        name: "name_lower",
+        type: "TEXT",
+        nativeType: "TEXT",
+        nullable: true,
+        isPrimaryKey: false,
+        isForeignKey: false,
+        isComputed: true,
+        generatedKind: "stored",
+        computedExpression: "lower(name)",
+        category: "text",
+        filterable: true,
+        filterOperators: ["eq", "like"],
+        valueSemantics: "plain",
+      },
+    ];
+    dispatchIncomingMessage("tableInit", {
+      columns: generatedColumns,
+      primaryKeyColumns: [],
+    });
+
+    await waitFor(() => {
+      expect(getLastPostedMessage()).toEqual({
+        type: "fetchPage",
+        payload: expect.objectContaining({ page: 1, pageSize: 25 }),
+      });
+    });
+    const initialFetch = lastFetchPayload();
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: initialFetch.fetchId,
+        rows: [{ code: "A-1", name: "Alice", name_lower: "alice" }],
+        totalCount: 1,
+      }),
+    );
+
+    fireEvent.doubleClick(getBodyCell("name_lower"));
+    expect(
+      (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+    expect(
+      (screen.getByLabelText("Cell data") as HTMLTextAreaElement).value,
+    ).toBe("alice");
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+
+    await user.click(screen.getByRole("button", { name: "Add Row" }));
+    expect(getBodyCell("name_lower", 0).textContent).toContain("DEFAULT");
+    fireEvent.doubleClick(getBodyCell("name_lower", 0));
+    expect(screen.queryByLabelText("Cell data")).toBeNull();
+  });
+});

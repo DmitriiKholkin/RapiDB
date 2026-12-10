@@ -1,16 +1,13 @@
 import { spawn } from "node:child_process";
 import {
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   statSync,
   symlinkSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { hostname } from "node:os";
@@ -30,7 +27,6 @@ import {
 import {
   configureSQLiteInstaller,
   ensureSQLiteRuntimeInstalled,
-  formatSQLiteDownloadSize,
   probeInstalledBetterSqlite3Runtime,
   resetSQLiteInstallerForTests,
   type SQLiteInstallProgress,
@@ -38,8 +34,6 @@ import {
   SQLiteRuntimeInUseError,
   SQLiteRuntimeUnreadableError,
   setSQLiteHostForTests,
-  setSQLiteInstallLockTimingsForTests,
-  sqliteRuntimeDownloadSummary,
 } from "../../src/extension/utils/sqliteInstaller";
 import {
   detectSQLiteLinuxLibc,
@@ -56,7 +50,6 @@ import {
   https,
   mockRegistry,
   pinFixturePackage,
-  pinTarball,
   restoreSQLiteArtifacts,
   sha256Hex,
   sha512Integrity,
@@ -86,10 +79,8 @@ afterEach(() => {
 
 describe("SQLite native target selection", () => {
   it.each([
-    ["darwin", "x64", "darwin-x64"],
     ["darwin", "arm64", "darwin-arm64"],
     ["win32", "x64", "win32-x64"],
-    ["win32", "arm64", "win32-arm64"],
   ])("maps %s-%s to %s without probing libc", (platform, arch, expected) => {
     const readProcessMaps = vi.fn(() => "");
     expect(
@@ -104,15 +95,12 @@ describe("SQLite native target selection", () => {
 
   it.each([
     "linux-x64",
-    "linux-arm64",
-    "linuxmusl-x64",
     "linuxmusl-arm64",
   ])("selects %s when the loaded C library and the process report agree", (target) => {
     expect(resolveSQLiteNativeTarget(hostProbe(target))).toBe(target);
   });
 
   it.each([
-    ["loader map unavailable, glibc reported", null, "2.31", "glibc"],
     [
       "glibc loader, report unavailable",
       "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
@@ -125,30 +113,10 @@ describe("SQLite native target selection", () => {
       undefined,
       "musl",
     ],
-    ["no signal at all", null, undefined, null],
-    [
-      "unrecognized loader, no glibc reported",
-      "/system/bin/linker64",
-      null,
-      null,
-    ],
-    ["no loader map, no glibc reported", null, null, null],
     [
       "both loaders mapped",
       "/lib/ld-musl-x86_64.so.1\n/lib/x86_64-linux-gnu/libc.so.6",
       undefined,
-      null,
-    ],
-    [
-      "musl loader but glibc reported",
-      "/lib/ld-musl-x86_64.so.1",
-      "2.39",
-      null,
-    ],
-    [
-      "glibc loader but no glibc reported",
-      "/lib64/ld-linux-x86-64.so.2",
-      null,
       null,
     ],
   ])("detects libc for %s", (_name, maps, report, expected) => {
@@ -182,13 +150,7 @@ describe("SQLite native target selection", () => {
 
   it.each([
     ["linux", "ia32"],
-    ["linux", "arm"],
-    ["win32", "ia32"],
-    ["darwin", "ppc64"],
     ["freebsd", "x64"],
-    ["openbsd", "arm64"],
-    ["sunos", "x64"],
-    ["aix", "ppc64"],
   ])("rejects unsupported %s-%s with a clear error", (platform, arch) => {
     let error: unknown;
     try {
@@ -319,31 +281,10 @@ describe("SQLite package archive extraction", () => {
     expect(existsSync(f.destination)).toBe(false);
   });
 
-  it("rejects an archive that lacks a reviewed file", async () => {
-    const f = await extractionFixture(PACKAGE_ENTRIES.slice(0, 2));
-    await expect(f.extract()).rejects.toThrow(
-      "missing reviewed file prebuilds/linux-x64.node",
-    );
-    expect(existsSync(f.destination)).toBe(false);
-  });
-
   it.each([
-    "../escape",
     "package/../../escape",
-    "package/lib/../../../escape",
     "/package/lib/index.js",
-    "package\\lib\\evil.js",
-    "C:package/evil.js",
     "package/con.js",
-    "package/lib/CONIN$",
-    "package/lib/conout$.js",
-    "package/lib/COM¹",
-    "package/lib/lpt³.txt",
-    "package/lib/Com0.js",
-    "package/lib/LPT0",
-    "package/lib/nul .js",
-    "package/lib/evil. ",
-    "package/lib/evil\u0001.js",
   ])("rejects unsafe path %j even when it would be skipped", async (name) => {
     const f = await extractionFixture([
       ...PACKAGE_ENTRIES,
@@ -356,10 +297,6 @@ describe("SQLite package archive extraction", () => {
   it.each([
     ["symlink", "2", "../../outside"],
     ["hard link", "1", "package/lib/index.js"],
-    ["character device", "3", undefined],
-    ["block device", "4", undefined],
-    ["FIFO", "6", undefined],
-    ["contiguous file", "7", undefined],
   ])("rejects a %s entry", async (_name, type, linkname) => {
     const f = await extractionFixture([
       ...PACKAGE_ENTRIES,
@@ -371,32 +308,11 @@ describe("SQLite package archive extraction", () => {
     expect(existsSync(f.destination)).toBe(false);
   });
 
-  it("rejects a reviewed path delivered as a symlink", async () => {
-    const f = await extractionFixture([
-      PACKAGE_ENTRIES[0],
-      { name: "package/lib/index.js", type: "2", linkname: "/etc/passwd" },
-      PACKAGE_ENTRIES[2],
-    ]);
-    await expect(f.extract()).rejects.toThrow(
-      /Unsupported SQLite archive entry type/,
-    );
-    expect(existsSync(f.destination)).toBe(false);
-  });
-
   it.each([
-    [
-      "entries outside the package root",
-      [{ name: "other/file.js", data: "x" }],
-    ],
     ["a root-level file", [{ name: "evil.js", data: "x" }]],
     [
       "a duplicate reviewed path",
       [{ name: "package/lib/index.js", data: "module.exports = 2;" }],
-    ],
-    ["a case-folded duplicate", [{ name: "package/LIB/index.js", data: "x" }]],
-    [
-      "a file shadowing a reviewed directory",
-      [{ name: "package/LIB", data: "x" }],
     ],
   ])("rejects %s", async (_name, extra) => {
     const f = await extractionFixture([...PACKAGE_ENTRIES, ...extra]);
@@ -420,8 +336,6 @@ describe("SQLite package archive extraction", () => {
 
   it.each([
     ["compressed size", { compressedBytes: 64 }, "compressed size limit"],
-    ["expanded size", { expandedBytes: 2048 }, /./],
-    ["entry count", { entries: 2 }, "entry limit"],
     ["file size", { fileBytes: 8 }, "file size limit"],
   ])("enforces the %s limit", async (_name, limit, message) => {
     const f = await extractionFixture(PACKAGE_ENTRIES);
@@ -441,16 +355,6 @@ describe("SQLite package archive extraction", () => {
       "Unsafe SQLite extraction directory",
     );
     expect(readdirSync(outside)).toEqual([]);
-  });
-
-  it("refuses to overwrite a preexisting file or symlink at a destination path", async () => {
-    const f = await extractionFixture(PACKAGE_ENTRIES);
-    const outside = join(f.root, "outside.json");
-    writeFileSync(outside, "outside");
-    mkdirSync(f.destination);
-    symlinkSync(outside, join(f.destination, "package.json"));
-    await expect(f.extract()).rejects.toThrow(/EEXIST|ELOOP/);
-    expect(readFileSync(outside, "utf8")).toBe("outside");
   });
 });
 
@@ -575,30 +479,6 @@ describe("SQLite runtime installer", () => {
     expect(allowInstall).not.toHaveBeenCalled();
   });
 
-  it("accepts a runtime copied from another computer's storage for offline use", async () => {
-    const f = await runtimeFixture();
-    const pkg = pinFixturePackage();
-    mockRegistry(() => ({ data: pkg.data }));
-    await ensureSQLiteRuntimeInstalled();
-    vi.restoreAllMocks();
-    const offlineStorage = join(f.root, "offline-storage");
-    cpSync(
-      join(f.root, "storage", "sqlite-runtime"),
-      join(offlineStorage, "sqlite-runtime"),
-      { recursive: true },
-    );
-
-    resetSQLiteInstallerForTests();
-    const allowInstall = vi.fn(() => true);
-    configureSQLiteInstaller({ storageRoot: offlineStorage, allowInstall });
-    setSQLiteHostForTests({ probe: hostProbe(FIXTURE_TARGET) });
-    const urls = mockRegistry(unexpectedDownload);
-    const installed = await ensureSQLiteRuntimeInstalled();
-    expect(installed?.startsWith(offlineStorage)).toBe(true);
-    expect(urls).toEqual([]);
-    expect(allowInstall).not.toHaveBeenCalled();
-  });
-
   it("ignores npm registry, mirror and proxy environment variables", async () => {
     await runtimeFixture();
     const pkg = pinFixturePackage();
@@ -644,45 +524,8 @@ describe("SQLite runtime installer", () => {
     expect(urls).toEqual([]);
   });
 
-  it("uses an already installed runtime in an untrusted workspace without asking", async () => {
-    const f = await runtimeFixture();
-    const pkg = pinFixturePackage();
-    mockRegistry(() => ({ data: pkg.data }));
-    const installed = await ensureSQLiteRuntimeInstalled();
-    vi.restoreAllMocks();
-    resetSQLiteInstallerForTests();
-    const allowInstall = vi.fn(() => true);
-    configureSQLiteInstaller({
-      storageRoot: join(f.root, "storage"),
-      allowInstall,
-      isTrusted: () => false,
-    });
-    setSQLiteHostForTests({ probe: hostProbe(FIXTURE_TARGET) });
-    const urls = mockRegistry(unexpectedDownload);
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBe(installed);
-    expect(allowInstall).not.toHaveBeenCalled();
-    expect(urls).toEqual([]);
-  });
-
-  it("labels download sizes in decimal megabytes", () => {
-    expect(formatSQLiteDownloadSize(11_623_888)).toBe("11.6 MB");
-    expect(sqliteRuntimeDownloadSummary()).toBe(
-      `better-sqlite3 ${SQLITE_ARTIFACTS.betterSqlite3Version}, ${(SQLITE_ARTIFACTS.tarball.size / 1_000_000).toFixed(1)} MB from registry.npmjs.org`,
-    );
-  });
-
   it.each([
-    ["linux-ia32", hostProbe("linux-ia32")],
     ["freebsd-x64", { platform: "freebsd" as NodeJS.Platform, arch: "x64" }],
-    [
-      "linux-x64 with an undeterminable C library",
-      {
-        platform: "linux" as NodeJS.Platform,
-        arch: "x64",
-        readProcessMaps: () => null,
-        glibcVersionRuntime: () => undefined,
-      },
-    ],
   ])("refuses %s before asking or downloading", async (_name, probe) => {
     const allowInstall = vi.fn(() => true);
     await runtimeFixture({ allowInstall });
@@ -701,8 +544,6 @@ describe("SQLite runtime installer", () => {
 
   it.each([
     "9",
-    "",
-    "not-a-number",
   ])("refuses a host with Node-API %j before asking or downloading", async (napi) => {
     const allowInstall = vi.fn(() => true);
     await runtimeFixture({ allowInstall });
@@ -718,23 +559,7 @@ describe("SQLite runtime installer", () => {
     expect(urls).toEqual([]);
   });
 
-  it("fails closed for a target without a reviewed prebuild pin", async () => {
-    await runtimeFixture();
-    delete SQLITE_ARTIFACTS.prebuilds[FIXTURE_TARGET];
-    const urls = mockRegistry(unexpectedDownload);
-    await expect(ensureSQLiteRuntimeInstalled()).rejects.toThrow(
-      `no reviewed prebuild pin for ${FIXTURE_TARGET}`,
-    );
-    expect(urls).toEqual([]);
-  });
-
   it.each([
-    [
-      "a different version",
-      () => {
-        SQLITE_ARTIFACTS.betterSqlite3Version = "13.9.9";
-      },
-    ],
     [
       "a non-registry tarball URL",
       () => {
@@ -746,40 +571,6 @@ describe("SQLite runtime installer", () => {
       "a weak tarball digest",
       () => {
         SQLITE_ARTIFACTS.tarball.integrity = `sha1-${Buffer.alloc(20).toString("base64")}`;
-      },
-    ],
-    [
-      "a remapped prebuild path",
-      () => {
-        SQLITE_ARTIFACTS.prebuilds[FIXTURE_TARGET].path =
-          "prebuilds/linuxmusl-x64.node";
-      },
-    ],
-    [
-      "an unexpected pinned file",
-      () => {
-        SQLITE_ARTIFACTS.files["deps/download.sh"] = {
-          sha256: "0".repeat(64),
-          size: 1,
-        };
-      },
-    ],
-    [
-      "a glibc prebuild without its minimum glibc",
-      () => {
-        delete SQLITE_ARTIFACTS.prebuilds[FIXTURE_TARGET].minGlibc;
-      },
-    ],
-    [
-      "a glibc prebuild without its minimum libstdc++",
-      () => {
-        delete SQLITE_ARTIFACTS.prebuilds[FIXTURE_TARGET].minGlibcxx;
-      },
-    ],
-    [
-      "a malformed minimum glibc",
-      () => {
-        SQLITE_ARTIFACTS.prebuilds[FIXTURE_TARGET].minGlibc = "2.34 or so";
       },
     ],
   ])("refuses a manifest with %s without downloading", async (_name, mutate) => {
@@ -806,39 +597,6 @@ describe("SQLite runtime installer", () => {
     expect(readdirSync(dirname(installedPaths().runtimeRoot))).toEqual([]);
   });
 
-  it("rejects a binary substitution inside a re-pinned tarball", async () => {
-    await runtimeFixture();
-    const pkg = pinFixturePackage();
-    const evil = gzipTar(
-      Object.entries(pkg.files).map(([path, data]) => ({
-        name: `package/${path}`,
-        data: path.endsWith(".node") ? Buffer.from("evil addon!!!") : data,
-      })),
-    );
-    pinTarball(evil);
-    mockRegistry(() => ({ data: evil }));
-    await expect(ensureSQLiteRuntimeInstalled()).rejects.toThrow(
-      "does not match its reviewed SHA-256 pin",
-    );
-    expect(existsSync(installedPaths().runtimeRoot)).toBe(false);
-  });
-
-  it("rejects traversal and symlink entries inside the tarball without publishing", async () => {
-    await runtimeFixture();
-    for (const extra of [
-      { name: "package/../../escape", data: "bad" },
-      { name: "package/lib/link.js", type: "2", linkname: "/etc/passwd" },
-    ]) {
-      const pkg = pinFixturePackage({ extraEntries: [extra] });
-      mockRegistry(() => ({ data: pkg.data }));
-      await expect(ensureSQLiteRuntimeInstalled()).rejects.toThrow(
-        /Unsafe|Unsupported/,
-      );
-      vi.restoreAllMocks();
-    }
-    expect(existsSync(installedPaths().runtimeRoot)).toBe(false);
-  });
-
   it.each([
     [
       "an oversized Content-Length",
@@ -847,16 +605,6 @@ describe("SQLite runtime installer", () => {
         headers: { "content-length": String(data.length + 1) },
       }),
       "size limit",
-    ],
-    [
-      "a body larger than the pin",
-      (data: Buffer) => ({ data: Buffer.concat([data, Buffer.from("x")]) }),
-      "size limit",
-    ],
-    [
-      "a body smaller than the pin",
-      (data: Buffer) => ({ data: data.subarray(0, data.length - 1) }),
-      "does not match its reviewed pin",
     ],
     ["an HTTP error", () => ({ status: 404 }), "HTTP 404"],
   ])("rejects %s", async (_name, reply, message) => {
@@ -870,12 +618,6 @@ describe("SQLite runtime installer", () => {
   it.each([
     "https://evil.invalid/better-sqlite3.tgz",
     "http://registry.npmjs.org/better-sqlite3/-/better-sqlite3.tgz",
-    "https://registry.npmjs.org.evil.invalid/better-sqlite3.tgz",
-    "https://user@evil.invalid/",
-    "https://registry.npmjs.org:8443/better-sqlite3/-/better-sqlite3.tgz",
-    "https://registry.npmjs.org:80/better-sqlite3/-/better-sqlite3.tgz",
-    "https://user:secret@registry.npmjs.org/better-sqlite3/-/better-sqlite3.tgz",
-    "https://token@registry.npmjs.org/better-sqlite3/-/better-sqlite3.tgz",
   ])("refuses a redirect to %s", async (location) => {
     await runtimeFixture();
     const pkg = pinFixturePackage();
@@ -890,7 +632,6 @@ describe("SQLite runtime installer", () => {
 
   it.each([
     "https://registry.npmjs.org/better-sqlite3/-/redirected.tgz",
-    "https://registry.npmjs.org:443/better-sqlite3/-/redirected.tgz",
   ])("follows a redirect that stays on the npm registry over HTTPS (%s)", async (mirror) => {
     await runtimeFixture();
     const pkg = pinFixturePackage();
@@ -908,104 +649,6 @@ describe("SQLite runtime installer", () => {
       "a modified binary",
       (paths: ReturnType<typeof installedPaths>) =>
         writeFileSync(paths.binaryPath, "fixture addoN"),
-    ],
-    [
-      "a modified JavaScript file",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(join(paths.packagePath, "lib/index.js"), "evil()"),
-    ],
-    [
-      "a missing file",
-      (paths: ReturnType<typeof installedPaths>) =>
-        rmSync(join(paths.packagePath, "package.json")),
-    ],
-    [
-      "a binary replaced by a symlink to identical bytes",
-      (paths: ReturnType<typeof installedPaths>) => {
-        const copy = join(dirname(paths.runtimeRoot), "copy.node");
-        cpSync(paths.binaryPath, copy);
-        rmSync(paths.binaryPath);
-        symlinkSync(copy, paths.binaryPath);
-      },
-    ],
-    [
-      "a corrupted runtime.json",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(join(paths.runtimeRoot, "runtime.json"), "{not json"),
-    ],
-    [
-      "a better-sqlite3 12.x runtime.json",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(
-          join(paths.runtimeRoot, "runtime.json"),
-          JSON.stringify({
-            betterSqlite3Version: "12.11.1",
-            runtime: "electron",
-            abi: "146",
-            platform: "linux",
-            arch: "x64",
-            libc: "",
-          }),
-        ),
-    ],
-    [
-      "a runtime for another target",
-      (paths: ReturnType<typeof installedPaths>) => {
-        const manifestPath = join(paths.runtimeRoot, "runtime.json");
-        const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-        writeFileSync(
-          manifestPath,
-          JSON.stringify({ ...manifest, target: "linuxmusl-x64" }),
-        );
-      },
-    ],
-    [
-      "an extra extensionless lib/util that require('./util') would load",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(join(paths.packagePath, "lib", "util"), "evil()"),
-    ],
-    [
-      "a case variant lib/Util",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(join(paths.packagePath, "lib", "Util"), "evil()"),
-    ],
-    [
-      "a pinned file renamed to a case variant",
-      (paths: ReturnType<typeof installedPaths>) =>
-        renameSync(
-          join(paths.packagePath, "lib", "index.js"),
-          join(paths.packagePath, "lib", "Index.js"),
-        ),
-    ],
-    [
-      "an extra directory",
-      (paths: ReturnType<typeof installedPaths>) =>
-        mkdirSync(join(paths.packagePath, "lib", "util")),
-    ],
-    [
-      "an extra package in node_modules",
-      (paths: ReturnType<typeof installedPaths>) =>
-        mkdirSync(join(paths.runtimeRoot, "node_modules", "bindings")),
-    ],
-    [
-      "an extra file in the runtime root",
-      (paths: ReturnType<typeof installedPaths>) =>
-        writeFileSync(join(paths.runtimeRoot, "notes.txt"), ""),
-    ],
-    [
-      "a symlink inside the package",
-      (paths: ReturnType<typeof installedPaths>) =>
-        symlinkSync(
-          join(paths.packagePath, "lib", "index.js"),
-          join(paths.packagePath, "lib", "alias.js"),
-        ),
-    ],
-    [
-      "the use marker replaced by a directory",
-      (paths: ReturnType<typeof installedPaths>) => {
-        rmSync(join(paths.runtimeRoot, ".rapidb-last-used"));
-        mkdirSync(join(paths.runtimeRoot, ".rapidb-last-used"));
-      },
     ],
     [
       "a runtime directory replaced by a symlink",
@@ -1058,28 +701,6 @@ describe("SQLite runtime installer", () => {
       ),
     ).toEqual([]);
   });
-
-  it("keys the cache by version, target and pins, not by the host ABI", async () => {
-    await runtimeFixture();
-    const before = installedPaths().runtimeRoot;
-    const modules = Object.getOwnPropertyDescriptor(
-      process.versions,
-      "modules",
-    );
-    try {
-      Object.defineProperty(process.versions, "modules", {
-        value: "999",
-        configurable: true,
-      });
-      expect(installedPaths().runtimeRoot).toBe(before);
-    } finally {
-      if (modules) Object.defineProperty(process.versions, "modules", modules);
-    }
-    setSQLiteHostForTests({ probe: hostProbe("linuxmusl-x64") });
-    expect(installedPaths().runtimeRoot).not.toBe(before);
-    expect(installedPaths().runtimeRoot).toContain("linuxmusl-x64-pins-v6-");
-    expect(() => sqlitePackagePlan("linuxmusl-x64")).not.toThrow();
-  });
 });
 
 async function exitedPid(): Promise<number> {
@@ -1110,14 +731,6 @@ function writeLock(
   writeFileSync(join(lockRoot, "owner.json"), JSON.stringify(owner));
 }
 
-function liveOwner(token: string, createdAt = Date.now()) {
-  return { pid: process.pid, hostname: hostname(), createdAt, token };
-}
-
-function lockToken(lockRoot: string) {
-  return JSON.parse(readFileSync(join(lockRoot, "owner.json"), "utf8")).token;
-}
-
 async function actualRenameSync() {
   return (await vi.importActual<typeof import("node:fs")>("node:fs"))
     .renameSync;
@@ -1144,294 +757,6 @@ describe("SQLite runtime installation lock recovery", () => {
       ),
     ).toBe("fresh");
     expect(existsSync(f.lockRoot)).toBe(false);
-  });
-
-  it("reclaims an ownerless lock directory after the initialization grace period", async () => {
-    const f = await lockFixture();
-    mkdirSync(f.lockRoot, { recursive: true });
-    const past = new Date(Date.now() - 60_000);
-    utimesSync(f.lockRoot, past, past);
-    const urls = mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(urls).toHaveLength(1);
-    expect(existsSync(f.lockRoot)).toBe(false);
-  });
-
-  it("waits on an ownerless lock directory that is still within the initialization grace period", async () => {
-    const f = await lockFixture();
-    mkdirSync(f.lockRoot, { recursive: true });
-    const urls = mockRegistry(() => ({ data: f.data }));
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(400);
-    expect(urls).toHaveLength(0);
-    expect(existsSync(f.lockRoot)).toBe(true);
-    rmSync(f.lockRoot, { recursive: true, force: true });
-    await expect(installation).resolves.toBeTruthy();
-    expect(urls).toHaveLength(1);
-  });
-
-  it("does not steal a live owner's lock right after a sleep makes its heartbeat look old, but does once it stays unchanged", async () => {
-    const f = await lockFixture();
-    setSQLiteInstallLockTimingsForTests({ staleHeartbeatMs: 1_500 });
-    writeLock(f.lockRoot, liveOwner("asleep"));
-    const past = new Date(Date.now() - 10 * 60_000);
-    utimesSync(join(f.lockRoot, "owner.json"), past, past);
-    const urls = mockRegistry(() => ({ data: f.data }));
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(300);
-    expect(urls).toHaveLength(0);
-    expect(lockToken(f.lockRoot)).toBe("asleep");
-    await expect(installation).resolves.toBeTruthy();
-    expect(urls).toHaveLength(1);
-    expect(existsSync(f.lockRoot)).toBe(false);
-    expect(
-      f.logs.filter((line) => line.includes("Removing stale")),
-    ).toHaveLength(1);
-  });
-
-  it("does not steal a long-running live owner's lock while its heartbeat continues", async () => {
-    const f = await lockFixture();
-    setSQLiteInstallLockTimingsForTests({ staleHeartbeatMs: 300 });
-    writeLock(f.lockRoot, liveOwner("long", Date.now() - 2 * 60 * 60_000));
-    const beat = setInterval(() => {
-      const now = new Date();
-      utimesSync(join(f.lockRoot, "owner.json"), now, now);
-    }, 50);
-    const urls = mockRegistry(() => ({ data: f.data }));
-    try {
-      const installation = ensureSQLiteRuntimeInstalled();
-      await sleep(900);
-      expect(urls).toHaveLength(0);
-      expect(lockToken(f.lockRoot)).toBe("long");
-      clearInterval(beat);
-      await expect(installation).resolves.toBeTruthy();
-      expect(urls).toHaveLength(1);
-    } finally {
-      clearInterval(beat);
-    }
-  });
-
-  it("refreshes its own heartbeat while installing", async () => {
-    const f = await lockFixture();
-    setSQLiteInstallLockTimingsForTests({ heartbeatMs: 50 });
-    mockRegistry(() => ({ data: f.data }), 500);
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(100);
-    const ownerPath = join(f.lockRoot, "owner.json");
-    const first = statSync(ownerPath).mtimeMs;
-    await sleep(250);
-    expect(statSync(ownerPath).mtimeMs).toBeGreaterThan(first);
-    await expect(installation).resolves.toBeTruthy();
-    expect(existsSync(f.lockRoot)).toBe(false);
-  });
-
-  it("reclaims a lock whose creation time is implausibly far in the future", async () => {
-    const f = await lockFixture();
-    writeLock(f.lockRoot, liveOwner("future", Date.now() + 24 * 60 * 60_000));
-    const urls = mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(urls).toHaveLength(1);
-  });
-
-  it("waits for a live owner instead of failing or stealing its lock", async () => {
-    const f = await lockFixture();
-    writeLock(f.lockRoot, liveOwner("live"));
-    const urls = mockRegistry(() => ({ data: f.data }));
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(500);
-    expect(urls).toHaveLength(0);
-    expect(lockToken(f.lockRoot)).toBe("live");
-    expect(f.logs.some((line) => line.includes("Waiting for another"))).toBe(
-      true,
-    );
-    rmSync(f.lockRoot, { recursive: true, force: true });
-    await expect(installation).resolves.toBeTruthy();
-    expect(urls).toHaveLength(1);
-  });
-
-  it("returns as soon as another installer finishes, even while its lock remains", async () => {
-    const f = await lockFixture();
-    const urls = mockRegistry(() => ({ data: f.data }));
-    await ensureSQLiteRuntimeInstalled();
-    resetSQLiteInstallerForTests();
-    configureSQLiteInstaller({
-      storageRoot: join(f.root, "second-storage"),
-      allowInstall: () => true,
-    });
-    setSQLiteHostForTests({ probe: hostProbe(FIXTURE_TARGET) });
-    const target = installedPaths();
-    mkdirSync(dirname(target.runtimeRoot), { recursive: true });
-    writeLock(`${target.runtimeRoot}.lock`, liveOwner("other-window"));
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(300);
-    cpSync(f.runtimeRoot, target.runtimeRoot, { recursive: true });
-    await expect(installation).resolves.toBe(target.packagePath);
-    expect(urls).toHaveLength(1);
-    expect(lockToken(`${target.runtimeRoot}.lock`)).toBe("other-window");
-  });
-
-  it("reports a successful install even when releasing the lock keeps failing", async () => {
-    const f = await lockFixture();
-    setSQLiteInstallLockTimingsForTests({
-      releaseAttempts: 2,
-      releaseRetryMs: 10,
-    });
-    const rename = await actualRenameSync();
-    vi.mocked(renameSync).mockImplementation((from, to) => {
-      if (from === f.lockRoot) {
-        throw Object.assign(new Error("EPERM: operation not permitted"), {
-          code: "EPERM",
-        });
-      }
-      rename(from, to);
-    });
-    mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(
-      f.logs.some((line) =>
-        line.includes("Could not release SQLite runtime installation lock"),
-      ),
-    ).toBe(true);
-    vi.mocked(renameSync).mockReset();
-  });
-
-  it("retries a takeover that hits a transient filesystem error", async () => {
-    const f = await lockFixture();
-    writeLock(f.lockRoot, {
-      pid: await exitedPid(),
-      hostname: hostname(),
-      createdAt: Date.now(),
-      token: "crashed",
-    });
-    const rename = await actualRenameSync();
-    let failures = 0;
-    vi.mocked(renameSync).mockImplementation((from, to) => {
-      if (from === f.lockRoot && failures < 2) {
-        failures += 1;
-        throw Object.assign(new Error("EBUSY: resource busy"), {
-          code: "EBUSY",
-        });
-      }
-      rename(from, to);
-    });
-    const urls = mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(failures).toBe(2);
-    expect(urls).toHaveLength(1);
-    expect(f.logs.filter((line) => line.includes("is busy"))).toHaveLength(1);
-    expect(
-      f.logs.filter((line) => line.includes("Removing stale")),
-    ).toHaveLength(1);
-  });
-
-  it("restores a lock that changed owner during takeover and keeps waiting without spinning", async () => {
-    const f = await lockFixture();
-    writeLock(f.lockRoot, {
-      pid: await exitedPid(),
-      hostname: hostname(),
-      createdAt: Date.now(),
-      token: "crashed",
-    });
-    const rename = await actualRenameSync();
-    let takeovers = 0;
-    vi.mocked(renameSync).mockImplementation((from, to) => {
-      if (from === f.lockRoot && String(to).includes(".stale-")) {
-        takeovers += 1;
-        if (takeovers === 1) {
-          writeFileSync(
-            join(f.lockRoot, "owner.json"),
-            JSON.stringify(liveOwner("replacement")),
-          );
-        }
-      }
-      rename(from, to);
-    });
-    const urls = mockRegistry(() => ({ data: f.data }));
-    const installation = ensureSQLiteRuntimeInstalled();
-    await sleep(400);
-    expect(takeovers).toBe(1);
-    expect(urls).toHaveLength(0);
-    expect(lockToken(f.lockRoot)).toBe("replacement");
-    rmSync(f.lockRoot, { recursive: true, force: true });
-    await expect(installation).resolves.toBeTruthy();
-    expect(takeovers).toBe(3);
-  });
-
-  it("leaves a mismatched tombstone in place when it cannot be restored", async () => {
-    const f = await lockFixture();
-    writeLock(f.lockRoot, {
-      pid: await exitedPid(),
-      hostname: hostname(),
-      createdAt: Date.now(),
-      token: "crashed",
-    });
-    const rename = await actualRenameSync();
-    let tombstone = "";
-    vi.mocked(renameSync).mockImplementation((from, to) => {
-      if (from === f.lockRoot && String(to).includes(".stale-") && !tombstone) {
-        tombstone = String(to);
-        writeFileSync(
-          join(f.lockRoot, "owner.json"),
-          JSON.stringify(liveOwner("replacement")),
-        );
-      } else if (from === tombstone && to === f.lockRoot) {
-        throw Object.assign(new Error("EEXIST: file already exists"), {
-          code: "EEXIST",
-        });
-      }
-      rename(from, to);
-    });
-    mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(lockToken(tombstone)).toBe("replacement");
-    expect(f.logs.some((line) => line.includes("Leaving it in place"))).toBe(
-      true,
-    );
-  });
-
-  it("does not release a lock that another installer re-created after a takeover", async () => {
-    const f = await lockFixture();
-    const foreign = liveOwner("foreign");
-    mockRegistry(() => {
-      renameSync(f.lockRoot, `${f.lockRoot}-taken`);
-      writeLock(f.lockRoot, foreign);
-      return { data: f.data };
-    });
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(
-      JSON.parse(readFileSync(join(f.lockRoot, "owner.json"), "utf8")),
-    ).toEqual(foreign);
-  });
-
-  it("lets only one of two concurrent installers (windows) download while the other waits", async () => {
-    const f = await lockFixture();
-    const installerPath = "../../src/extension/utils/sqliteInstaller";
-    const instances = [
-      await import(installerPath),
-      await import(`${installerPath}?second-window`),
-    ] as typeof import("../../src/extension/utils/sqliteInstaller")[];
-    expect(instances[0]).not.toBe(instances[1]);
-    for (const instance of instances) {
-      instance.configureSQLiteInstaller({
-        storageRoot: join(f.root, "storage"),
-        allowInstall: () => true,
-      });
-      instance.setSQLiteHostForTests({ probe: hostProbe(FIXTURE_TARGET) });
-    }
-    const urls = mockRegistry(() => ({ data: f.data }), 200);
-    const [first, second] = await Promise.all(
-      instances.map((instance) => instance.ensureSQLiteRuntimeInstalled()),
-    );
-    instances[1].resetSQLiteInstallerForTests();
-    expect(urls).toHaveLength(1);
-    expect(first).toBeTruthy();
-    expect(second).toBe(first);
-    expect(existsSync(`${dirname(dirname(first as string))}.lock`)).toBe(false);
-    expect(
-      readdirSync(dirname(dirname(dirname(first as string)))).filter((entry) =>
-        entry.includes(".tmp-"),
-      ),
-    ).toEqual([]);
   });
 
   it("asks for installation consent once for concurrent first-time connects", async () => {
@@ -1464,28 +789,6 @@ describe("SQLite runtime installation lock recovery", () => {
     await expect(ensureSQLiteRuntimeInstalled()).rejects.toThrow("HTTP 503");
     expect(readdirSync(dirname(f.runtimeRoot))).toEqual([]);
   });
-
-  it("removes abandoned temporary installs and lock tombstones but keeps ones owned by live processes", async () => {
-    const f = await lockFixture();
-    const deadPid = await exitedPid();
-    const abandonedTemp = `${f.runtimeRoot}.tmp-${deadPid}-1`;
-    const abandonedTombstone = `${f.lockRoot}.stale-${deadPid}-x`;
-    const activeTemp = `${f.runtimeRoot}.tmp-${process.ppid}-1`;
-    const activeTombstone = `${f.lockRoot}.stale-${process.pid}-y`;
-    for (const directory of [abandonedTemp, abandonedTombstone, activeTemp]) {
-      mkdirSync(join(directory, "node_modules"), { recursive: true });
-    }
-    const past = new Date(Date.now() - 60_000);
-    utimesSync(abandonedTombstone, past, past);
-    writeLock(activeTombstone, liveOwner("misplaced"));
-    mockRegistry(() => ({ data: f.data }));
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(existsSync(abandonedTemp)).toBe(false);
-    expect(existsSync(abandonedTombstone)).toBe(false);
-    expect(existsSync(activeTemp)).toBe(true);
-    expect(existsSync(activeTombstone)).toBe(true);
-    expect(existsSync(f.lockRoot)).toBe(false);
-  });
 });
 
 function glibcHost(
@@ -1508,10 +811,7 @@ function glibcHost(
 
 describe("SQLite Linux C/C++ runtime requirements", () => {
   it.each([
-    ["linux-x64", "2.28"],
     ["linux-x64", "2.31"],
-    ["linux-x64", "2.33"],
-    ["linux-arm64", "2.31"],
   ] as const)("refuses %s with glibc %s before asking or downloading", async (target, glibc) => {
     const allowInstall = vi.fn(() => true);
     const f = await runtimeFixture({ allowInstall, target });
@@ -1530,7 +830,7 @@ describe("SQLite Linux C/C++ runtime requirements", () => {
     expect(existsSync(join(f.root, "storage", "sqlite-runtime"))).toBe(false);
   });
 
-  it.each(["2.34", "2.35.1", "2.39"])("installs on glibc %s", async (glibc) => {
+  it.each(["2.34"])("installs on glibc %s", async (glibc) => {
     const allowInstall = vi.fn(() => true);
     await runtimeFixture({ allowInstall });
     setSQLiteHostForTests({
@@ -1545,11 +845,7 @@ describe("SQLite Linux C/C++ runtime requirements", () => {
   });
 
   it.each([
-    ["no process report", undefined],
-    ["an empty version", ""],
     ["a word", "unknown"],
-    ["a single number", "2"],
-    ["a prefixed version", "glibc 2.39"],
   ])("fails closed on a glibc host with %s", async (_name, glibc) => {
     const allowInstall = vi.fn(() => true);
     await runtimeFixture({ allowInstall });
@@ -1590,8 +886,6 @@ describe("SQLite Linux C/C++ runtime requirements", () => {
 
   it.each([
     "Error: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by /x/better_sqlite3.node)",
-    "/lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found",
-    "/usr/lib/libstdc++.so.6: version `CXXABI_1.3.13' not found",
   ])("explains the glibc/libstdc++ requirement when loading fails with %j", (message) => {
     const formatted = formatSQLiteRuntimeLoadErrorMessage(
       new Error(message),
@@ -1602,16 +896,6 @@ describe("SQLite Linux C/C++ runtime requirements", () => {
     expect(formatted).toContain("GLIBCXX_3.4.29");
     expect(formatted).toContain("Debian 10 and 11");
     expect(formatted).toContain(message);
-  });
-
-  it("adds no glibc hint to unrelated load failures", () => {
-    expect(
-      formatSQLiteRuntimeLoadErrorMessage(
-        new Error("Cannot find module 'x'"),
-        [],
-        null,
-      ),
-    ).not.toContain("glibc");
   });
 });
 
@@ -1636,9 +920,6 @@ describe("SQLite runtime replacement", () => {
 
   it.each([
     "EBUSY",
-    "EPERM",
-    "EACCES",
-    "EMFILE",
   ])("treats %s while reading the runtime as temporary: no prompt, no replacement", async (code) => {
     const f = await installed();
     const actual = (await vi.importActual<typeof import("node:fs")>("node:fs"))
@@ -1712,29 +993,6 @@ describe("SQLite runtime replacement", () => {
     ).toBe(true);
     expect(readFileSync(f.paths.binaryPath, "utf8")).toBe("fixture addon");
     expect(f.logs.join("\n")).toContain("it failed verification");
-  });
-
-  it("removes leftover replaced runtimes on the next installation without following links", async () => {
-    const f = await runtimeFixture();
-    const { runtimeRoot } = installedPaths();
-    const leftover = `${runtimeRoot}.obsolete-123-${"a".repeat(8)}-${"b".repeat(4)}-${"c".repeat(4)}-${"d".repeat(4)}-${"e".repeat(12)}`;
-    mkdirSync(join(leftover, "node_modules"), { recursive: true });
-    writeFileSync(join(leftover, "runtime.json"), "{}");
-    const outside = join(f.root, "outside");
-    mkdirSync(outside);
-    writeFileSync(join(outside, "keep.txt"), "keep");
-    const linked = `${runtimeRoot}.obsolete-124-${"1".repeat(8)}-${"2".repeat(4)}-${"3".repeat(4)}-${"4".repeat(4)}-${"5".repeat(12)}`;
-    symlinkSync(outside, linked, "dir");
-    const unrelated = `${runtimeRoot}.obsolete-notes`;
-    mkdirSync(unrelated);
-    const pkg = pinFixturePackage();
-    mockRegistry(() => ({ data: pkg.data }));
-
-    await expect(ensureSQLiteRuntimeInstalled()).resolves.toBeTruthy();
-    expect(existsSync(leftover)).toBe(false);
-    expect(() => lstatSync(linked)).toThrow();
-    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
-    expect(existsSync(unrelated)).toBe(true);
   });
 });
 

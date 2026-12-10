@@ -126,7 +126,7 @@ describe("EditInput", () => {
   });
 
   it("preserves typing while a context-menu clipboard read is pending", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onCommit = vi.fn();
     render(
       <EditInput
@@ -556,7 +556,7 @@ describe("EditInput", () => {
   });
 
   it("shows binary placeholders with 0x and preserves 0x hex edits", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const onCommit = vi.fn();
 
     render(

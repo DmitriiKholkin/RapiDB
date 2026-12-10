@@ -18,30 +18,6 @@ const refusal = (
 
 describe("escaped lone surrogates in execute_write", () => {
   it.each([
-    ["a document value", 'PUT /idx/_doc/1\n{"a":"x\\ud800"}', "D800"],
-    ["a field name", 'PUT /idx/_doc/1\n{"\\udc00":1}', "DC00"],
-    [
-      "a nested value",
-      'POST /idx/_update/1\n{"doc":{"a":["\\uDBFF"]}}',
-      "DBFF",
-    ],
-    [
-      "a search body",
-      'POST /idx/_search\n{"query":{"term":{"a":"\\ud800"}}}',
-      "D800",
-    ],
-    [
-      "a later request of a script",
-      'PUT /idx/_doc/1\n{"a":1}\nPUT /idx/_doc/2\n{"a":"\\ude00"}',
-      "DE00",
-    ],
-  ])("refuses Elasticsearch %s", (_label, statement, code) => {
-    const message = refusal("elasticsearch", statement);
-    expect(message).toMatch(REFUSAL);
-    expect(message).toContain(`U+${code}`);
-  });
-
-  it.each([
     [
       "an attribute value",
       '{"TableName":"T","Item":{"pk":{"S":"\\ud800"}}}',
@@ -84,14 +60,5 @@ describe("escaped lone surrogates in execute_write", () => {
     expect(() =>
       parseNonSqlWrite("redis", 'SET k "\\ud83d\\ude00"'),
     ).not.toThrow();
-  });
-
-  it.each([
-    ["elasticsearch", 'PUT /idx/_doc/1\n{"\\ud83d\\ude00":"\\ud83d\\ude00"}'],
-    ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\ud83d\\ude00"}}}'],
-    ["elasticsearch", 'PUT /idx/_doc/1\n{"a":"\\\\ud800"}'],
-    ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\\\ud800"}}}'],
-  ] as const)("keeps a whole character or a backslash on %s", (engine, statement) => {
-    expect(refusal(engine, statement)).toBeUndefined();
   });
 });

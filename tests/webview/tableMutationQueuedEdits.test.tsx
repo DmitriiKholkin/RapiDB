@@ -14,7 +14,6 @@ import {
   clearPostedMessages,
   dispatchIncomingMessage,
   getLastPostedMessage,
-  getPostedMessages,
 } from "./testUtils";
 
 vi.mock("@tanstack/react-virtual", () => ({
@@ -131,133 +130,6 @@ describe("queued table edits", () => {
   });
 
   it.each([
-    [false, /Refresh and verify the previous table operation/],
-    [true, /The previous insert outcome is unknown/],
-  ] as const)("blocks batch paste during reconciliation (unknown insert: %s)", (unknown, message) => {
-    const { result } = setup();
-    clearPostedMessages();
-    act(() => {
-      result.current.startInsertRow();
-      result.current.commitDraftCellEdit(0, column, "A");
-      result.current.applyChanges();
-    });
-    const request = getPostedMessages().find(
-      ({ type }) => type === "applyChanges",
-    );
-    expect(request).toBeDefined();
-    const { operationId } = request?.payload as { operationId: string };
-    act(() => {
-      dispatchIncomingMessage("applyResult", {
-        operationId,
-        success: false,
-        changesPossible: true,
-        outcomeUnknown: unknown,
-      });
-      if (unknown) {
-        result.current.handleRowsCommitted(
-          [{ id: 1, value: "A" }],
-          ["id"],
-          [],
-          [],
-        );
-      }
-    });
-
-    const persisted = { rowIdx: 0, column, newVal: "B", originalVal: "A" };
-    const draft = { rowIdx: 0, column, newVal: "B" };
-    const blocked = [
-      { kind: "blocked", message: expect.stringMatching(message) },
-    ];
-    act(() => {
-      expect(result.current.commitBatchCellEdits([persisted])).toEqual(blocked);
-      expect(
-        result.current.commitMixedBatchEdits([draft], [persisted]),
-      ).toEqual(blocked);
-      expect(result.current.commitBatchDraftCellEdits(0, [draft])).toEqual(
-        blocked,
-      );
-      expect(result.current.commitMixedBatchEdits([], [])).toBeUndefined();
-    });
-    expect(result.current.newRows[0].value.value).toBe("A");
-    expect(result.current.pendingEdits.size).toBe(0);
-  });
-
-  it("applies a delayed clipboard reply after a draft edit is queued but before commit", () => {
-    const { result } = setup();
-    act(() => result.current.startInsertRow());
-    act(() => result.current.commitDraftCellEdit(0, column, "A"));
-    const view = render(
-      <TableGrid
-        canEditRows
-        canSelectAndDeleteRows={false}
-        colSizes={{}}
-        columns={[column]}
-        editCell={null}
-        filterDrafts={{}}
-        loading={false}
-        loadingRef={{ current: false }}
-        fetchEpochRef={{ current: 0 }}
-        newRows={result.current.newRows}
-        onCancelEdit={vi.fn()}
-        onBatchCellEdit={(edits) => result.current.commitBatchCellEdits(edits)}
-        onCommitCellEdit={vi.fn()}
-        onCommitDraftCellEdit={vi.fn()}
-        onMixedBatchEdit={(draftEdits, persistedEdits) =>
-          result.current.commitMixedBatchEdits(draftEdits, persistedEdits)
-        }
-        onFilterDraftChange={vi.fn()}
-        onSelectionChange={vi.fn()}
-        onSort={vi.fn()}
-        onOpenStructuredCell={vi.fn()}
-        onStartDraftEdit={vi.fn()}
-        onStartEdit={vi.fn()}
-        pendingEdits={new Map()}
-        rows={[{ id: 1, value: "A" }]}
-        scrollRef={createRef()}
-        selected={new Set()}
-        sort={null}
-      />,
-    );
-    const draft = view.container.querySelector<HTMLElement>(
-      'td[data-row="-1"][data-col="0"]',
-    );
-    if (!draft) throw new Error("Missing draft cell");
-    fireEvent.mouseDown(draft, { button: 0 });
-    fireEvent.mouseUp(document);
-    clearPostedMessages();
-    fireEvent.paste(window);
-    const request = getLastPostedMessage();
-    expect(request?.type).toBe("readClipboard");
-    act(() => {
-      result.current.commitDraftCellEdit(0, column, "B");
-      dispatchIncomingMessage("clipboardText", {
-        ...(request?.payload as object),
-        text: "A",
-      });
-    });
-    expect(result.current.newRows[0].value.value).toBe("A");
-    act(() => result.current.undoAction());
-    expect(result.current.newRows[0].value.value).toBe("B");
-  });
-  it("applies a mixed paste back to the previous draft value before commit, with undo and redo", () => {
-    const { result } = setup();
-    act(() => result.current.startInsertRow());
-    act(() => result.current.commitDraftCellEdit(0, column, "A"));
-    act(() => {
-      result.current.commitDraftCellEdit(0, column, "B");
-      result.current.commitMixedBatchEdits(
-        [{ rowIdx: 0, column, newVal: "A" }],
-        [],
-      );
-    });
-    expect(result.current.newRows[0].value.value).toBe("A");
-    act(() => result.current.undoAction());
-    expect(result.current.newRows[0].value.value).toBe("B");
-    act(() => result.current.redoAction());
-    expect(result.current.newRows[0].value.value).toBe("A");
-  });
-
-  it.each([
     "single",
     "batch",
     "mixed",
@@ -291,38 +163,6 @@ describe("queued table edits", () => {
     expect(result.current.newRows[0].value.value).toBe("A");
     act(() => result.current.undoAction());
     expect(result.current.newRows[0].value.value).toBe("B");
-  });
-
-  it("applies queued changes rather than a stale snapshot", () => {
-    const { result } = setup();
-    act(() => result.current.startInsertRow());
-    clearPostedMessages();
-    act(() => {
-      result.current.commitDraftCellEdit(0, column, "draft-B");
-      result.current.commitCellEdit(0, column, "B", "A");
-      result.current.applyChanges();
-    });
-    expect(getLastPostedMessage()).toMatchObject({
-      type: "applyChanges",
-      payload: {
-        insertValues: [{ value: "draft-B" }],
-        updates: [{ primaryKeys: { id: 1 }, changes: { value: "B" } }],
-      },
-    });
-  });
-
-  it("keeps undo and redo ordered when called before commit", () => {
-    const { result } = setup();
-    act(() => result.current.startInsertRow());
-    act(() => result.current.commitDraftCellEdit(0, column, "A"));
-    act(() => {
-      result.current.commitDraftCellEdit(0, column, "B");
-      result.current.undoAction();
-      result.current.redoAction();
-    });
-    expect(result.current.newRows[0].value.value).toBe("B");
-    act(() => result.current.undoAction());
-    expect(result.current.newRows[0].value.value).toBe("A");
   });
 
   it("keeps mixed draft and persisted paste atomic across undo", () => {

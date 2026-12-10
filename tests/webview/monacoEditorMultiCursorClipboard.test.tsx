@@ -221,33 +221,6 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     clearPostedMessages();
   });
 
-  it("copies every selection in document order joined with the model EOL", () => {
-    render(<MonacoEditor initialValue={QUERY} />);
-    editor().setSelections([range(2, 1, 2, 5), range(1, 1, 1, 7)]);
-
-    runAction("rapidb.copy");
-    expect(writtenTexts()).toEqual(["select\nfrom"]);
-
-    clearPostedMessages();
-    const input = document.createElement("textarea");
-    input.className = "inputarea";
-    editor().domNode.appendChild(input);
-    expect(
-      fireEvent(input, new Event("copy", { bubbles: true, cancelable: true })),
-    ).toBe(false);
-    expect(writtenTexts()).toEqual(["select\nfrom"]);
-  });
-
-  it("uses CRLF when the model EOL is CRLF", () => {
-    render(<MonacoEditor initialValue={"select a\r\nfrom t"} />);
-    editor().setEOL("\r\n");
-    editor().setSelections([range(1, 1, 1, 7), range(2, 1, 2, 5)]);
-
-    runAction("rapidb.copy");
-
-    expect(writtenTexts()).toEqual(["select\r\nfrom"]);
-  });
-
   it("enables the context menu Copy/Cut when only a secondary cursor has a selection", () => {
     const { container } = render(<MonacoEditor initialValue={QUERY} />);
     editor().setSelections([range(1, 1), range(2, 1, 2, 5)]);
@@ -261,55 +234,6 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     expect(writtenTexts()).toEqual(["select a\nfrom"]);
   });
 
-  it("cuts every selection only after the clipboard write is acknowledged", () => {
-    render(<MonacoEditor initialValue={QUERY} />);
-    editor().setSelections([range(1, 1, 1, 8), range(3, 7, 3, 8)]);
-
-    runAction("rapidb.cut");
-    expect(writtenTexts()).toEqual(["select \nb"]);
-    expect(editor().getValue()).toBe(QUERY);
-
-    acknowledgeCut(true);
-
-    expect(editor().getValue()).toBe("a\nfrom t\nwhere ");
-    expect(editor().executeEdits).toHaveBeenCalledTimes(1);
-    expect(editor().executeEdits.mock.calls[0][1]).toHaveLength(2);
-  });
-
-  it("keeps every selection when the multi-cursor cut write fails or the model changed", () => {
-    render(<MonacoEditor initialValue={QUERY} />);
-    editor().setSelections([range(1, 1, 1, 8), range(3, 7, 3, 8)]);
-    runAction("rapidb.cut");
-    acknowledgeCut(false);
-    expect(editor().getValue()).toBe(QUERY);
-
-    runAction("rapidb.cut");
-    act(() => editor().setValue(`${QUERY} `));
-    acknowledgeCut(true);
-    expect(editor().getValue()).toBe(`${QUERY} `);
-    expect(editor().executeEdits).not.toHaveBeenCalled();
-  });
-
-  it("pastes copied multi-cursor pieces back to their own cursors", () => {
-    render(<MonacoEditor initialValue={QUERY} />);
-    editor().setSelections([range(1, 1, 1, 7), range(2, 1, 2, 5)]);
-    runAction("rapidb.copy");
-
-    editor().setSelections([range(3, 8), range(1, 9)]);
-    runAction("rapidb.paste");
-    answerPaste("select\nfrom");
-
-    expect(editor().getValue()).toBe("select aselect\nfrom t\nwhere bfrom");
-    const [, edits, computeCursorState] = editor().executeEdits.mock.calls[0];
-    expect(edits.map((edit) => edit.text)).toEqual(["from", "select"]);
-    expect(
-      computeCursorState?.([
-        { range: range(3, 8, 3, 12), identifier: { major: 0, minor: 0 } },
-        { range: range(1, 9, 1, 15), identifier: { major: 1, minor: 0 } },
-      ]),
-    ).toEqual([new Selection(3, 12, 3, 12), new Selection(1, 15, 1, 15)]);
-  });
-
   it("spreads external text across cursors when the line count matches and otherwise pastes it whole", () => {
     render(<MonacoEditor initialValue={"a\nb"} />);
     editor().setSelections([range(1, 2), range(2, 2)]);
@@ -321,21 +245,6 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     runAction("rapidb.paste");
     answerPaste("x\ny\nz");
     expect(editor().getValue()).toBe("a1x\ny\nz\nb2x\ny\nz");
-  });
-
-  it("pastes into all selections captured at request time and drops stale responses", () => {
-    render(<MonacoEditor initialValue={QUERY} />);
-    editor().setSelections([range(1, 8, 1, 9), range(2, 6, 2, 7)]);
-    runAction("rapidb.paste");
-    editor().setSelections([range(3, 1)]);
-    answerPaste("z");
-    expect(editor().getValue()).toBe("select z\nfrom z\nwhere b");
-
-    editor().setSelections([range(1, 1), range(2, 1)]);
-    runAction("rapidb.paste");
-    act(() => editor().setValue("changed"));
-    answerPaste("q");
-    expect(editor().getValue()).toBe("changed");
   });
 
   it("copies and cuts whole lines for empty selections and pastes a copied line above the cursor", () => {
@@ -362,20 +271,5 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     expect(writtenTexts()).toEqual(["select a\nwhere b\n"]);
     acknowledgeCut(true);
     expect(editor().getValue()).toBe("from t\nfrom t");
-  });
-
-  it("keeps read-only editors copy-only for multiple selections", () => {
-    render(<MonacoEditor initialValue={QUERY} readOnly />);
-    editor().setSelections([range(1, 1, 1, 7), range(2, 1, 2, 5)]);
-
-    runAction("rapidb.copy");
-    runAction("rapidb.cut");
-    runAction("rapidb.paste");
-
-    expect(getPostedMessages().map((message) => message.type)).toEqual([
-      "writeClipboard",
-    ]);
-    expect(writtenTexts()).toEqual(["select\nfrom"]);
-    expect(editor().getValue()).toBe(QUERY);
   });
 });

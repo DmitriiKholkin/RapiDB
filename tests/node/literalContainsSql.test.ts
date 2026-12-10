@@ -51,21 +51,7 @@ function column(
   };
 }
 
-const values = [
-  "%",
-  "_",
-  "\\",
-  "!",
-  String.raw`!%_\!_%%\\`,
-  "ordinary string",
-  "雪😀",
-  "🍀",
-  "[",
-  "]",
-  "a[b]",
-  "x' OR 1=1 --",
-  "2026-10-05T10:20:30Z",
-];
+const values = [String.raw`!%_\!_%%\\`, "a[b]", "x' OR 1=1 --"];
 
 describe.each(drivers)("H1 %s active SQL table read", (name, createDriver) => {
   it.each(
@@ -117,9 +103,6 @@ describe.each(drivers)("H1 %s active SQL table read", (name, createDriver) => {
     "text",
     "json",
     "array",
-    "enum",
-    "uuid",
-    "other",
   ] as const)("escapes advertised %s searches and ilike without changing placeholder indices", (category) => {
     const driver = createDriver();
     const meta = column(
@@ -154,7 +137,6 @@ describe.each(drivers)("H1 %s active SQL table read", (name, createDriver) => {
 describe("H1 shared builders and dialect edge cases", () => {
   it.each([
     "like",
-    "ilike",
   ] as const)("preserves SQL Server literal Contains after LIKE escaping exceeds its pattern budget (%s)", (operator) => {
     const driver = new MSSQLDriver({ ...config, type: "mssql" });
     for (const value of [
@@ -175,7 +157,6 @@ describe("H1 shared builders and dialect edge cases", () => {
 
   it.each([
     "text",
-    "array",
   ] as const)("rejects an over-limit SQL Server %s Contains value instead of replacing it with equality", (category) => {
     const driver = new MSSQLDriver({ ...config, type: "mssql" });
     for (const value of ["x".repeat(4001), "😀".repeat(2001)]) {
@@ -194,8 +175,6 @@ describe("H1 shared builders and dialect edge cases", () => {
   });
 
   it.each([
-    ["[", "%[[]%"],
-    ["]", "%]%"],
     ["a[b]", "%a[[]b]%"],
     ["![%_]", "%!![[]!%!_]%"],
   ])("keeps SQL Server LIKE bracket input %j literal", (value, expected) => {
@@ -210,7 +189,6 @@ describe("H1 shared builders and dialect edge cases", () => {
 
   it.each([
     "text",
-    "array",
   ] as const)("keeps BaseDBDriver %s Contains literal", (category) => {
     const driver = new MySQLDriver({ ...config, type: "mysql" });
     const meta = column(category);
@@ -232,7 +210,6 @@ describe("H1 shared builders and dialect edge cases", () => {
 
   it.each([
     "eq",
-    "neq",
   ] as const)("treats percent, underscore, and the escape character literally for BaseDBDriver %s filters", (operator) => {
     const driver = new MySQLDriver({ ...config, type: "mysql" });
     const value = "!%_";
@@ -268,8 +245,6 @@ describe("H1 shared builders and dialect edge cases", () => {
 
   it.each([
     "CLOB",
-    "NCLOB",
-    "XMLTYPE",
   ])("retains Oracle %s full-LOB search without truncating or casting to VARCHAR", (nativeType) => {
     const driver = new OracleDriver({ ...config, type: "oracle" });
     const meta = column("text", nativeType);

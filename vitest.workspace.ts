@@ -52,7 +52,6 @@ export default [
     ],
     testTimeout: 60000,
     hookTimeout: 60000,
-    fileParallelism: false,
   }),
   createVitestProject({
     projectId: "db-workflow",

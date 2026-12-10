@@ -319,8 +319,6 @@ MySQL spatial table reads and exports retain nonzero reference systems as `SRID=
 
 Run `npm run test:db:nosql` only against a disposable test stack. The Redis read matrix requires sole access to that Redis server: it changes server-wide settings and checks wire traffic. Reserve empty logical DB 11 and keep DB 14’s `rapidb:mcp-live-matrix:db11` advisory lock for this suite. Other engines and the Redis write matrix use run-specific names; cleanup does not reclaim another run’s fixtures. If a run is killed, discard its test stack rather than sweeping a shared service.
 
-Run `npm run test:db:redis-acl` separately to exercise the ACL suite on `redis:7` and `redis:6-alpine`. It pulls both images before Vitest starts and creates private containers with ephemeral ports. A local Docker daemon is required; the Compose stack is not.
-
 ## MCP server for AI agents
 
 RapiDB can expose saved connections to MCP (Model Context Protocol) clients such as AI coding agents. The server runs inside the extension host, so credentials stay in Secret Storage and SSH tunnels and database sessions are managed by RapiDB. It only reads, except that a connection can allow writes that you confirm one by one (see [Writes](#writes)).

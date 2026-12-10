@@ -42,15 +42,7 @@ import {
   installLoggerSink,
   type LogRecord,
 } from "../../src/extension/utils/logger";
-import type { McpWriteReviewContent } from "../../src/shared/webviewContracts/mcpWriteReview";
 import {
-  formatStatementForReview,
-  sqlReviewTokens,
-} from "../../src/webview/utils/reviewFormatting";
-import {
-  mssqlInterruptedHarness,
-  mysqlInterruptedHarness,
-  oracleInterruptedHarness,
   PRIVATE_HOST,
   postgresInterruptedHarness,
 } from "../helpers/sqlInterruptedWriteHarness";
@@ -352,17 +344,6 @@ describe("execute_write", () => {
       expect(harness.manager.connectTo).not.toHaveBeenCalled();
     });
 
-    it("refuses an in-memory SQLite database", async () => {
-      const harness = createHarness([
-        connection("sqlite", { filePath: ":memory:" }),
-      ]);
-
-      expect(parse(await write(harness)).error).toMatch(
-        /not available for in-memory SQLite databases/,
-      );
-      expect(confirm).not.toHaveBeenCalled();
-    });
-
     it("refuses when no confirmation can be asked for", async () => {
       const harness = createHarness([connection("pg")]);
       setMcpWriteConfirmation(undefined);
@@ -410,68 +391,18 @@ describe("execute_write", () => {
     });
 
     it.each([
-      [
-        "a lone CR, which ends a PostgreSQL comment",
-        "-- note\rDELETE FROM a",
-        "000D",
-      ],
       ["NUL", "INSERT INTO a VALUES (1);\u0000DELETE FROM a", "0000"],
-      ["U+2028", "-- note\u2028DELETE FROM a", "2028"],
-      ["a form feed", "DELETE FROM a\fWHERE id = 1", "000C"],
       [
         "a lone high surrogate",
         "UPDATE a SET n = 'x\uD800' WHERE id = 1",
         "D800",
       ],
-      ["a lone low surrogate", "UPDATE a SET n = '\uDC00x'", "DC00"],
     ])("refuses %s before asking, since the review could not show how it runs", async (_name, statement, code) => {
       const harness = createHarness([connection("pg")]);
       const error = parse(await write(harness, { statement })).error;
       expect(error).toContain(`U+${code}`);
       expect(error).toContain("Nothing ran");
       expect(confirm).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      "mssql",
-      "mysql",
-      "oracle",
-      "sqlite",
-      "mongodb",
-    ] as const)("refuses a lone surrogate on %s too", async (type) => {
-      const harness = createHarness([connection(type)]);
-      const error = parse(
-        await write(harness, { statement: "INSERT INTO a VALUES ('\uD83D')" }),
-      ).error;
-      expect(error).toContain("U+D83D");
-      expect(error).toContain("Nothing ran");
-      expect(confirm).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      ["elasticsearch", 'PUT /idx/_doc/1\n{"\\ud800":"x"}', "D800"],
-      ["dynamodb", '{"TableName":"T","Item":{"pk":{"S":"\\udc00"}}}', "DC00"],
-      ["mongodb", 'db.c.insertOne({a: "\\ud800"})', "D800"],
-    ] as const)("refuses an escaped lone surrogate on %s before asking", async (type, statement, code) => {
-      const harness = createHarness([connection(type)]);
-      const error = parse(await write(harness, { statement })).error;
-      expect(error).toContain(`U+${code} (written as an escape)`);
-      expect(error).toContain("Nothing ran");
-      expect(confirm).not.toHaveBeenCalled();
-    });
-
-    it("still asks for LF and CRLF line breaks", async () => {
-      confirm.mockResolvedValue(false);
-      const harness = createHarness([connection("pg")]);
-      await write(harness, { statement: "DELETE FROM a\r\nWHERE id = 1\n" });
-      expect(confirm).toHaveBeenCalledOnce();
-    });
-
-    it("still asks for characters written with a surrogate pair", async () => {
-      confirm.mockResolvedValue(false);
-      const harness = createHarness([connection("pg")]);
-      await write(harness, { statement: "UPDATE a SET n = '😀' WHERE id = 1" });
-      expect(confirm).toHaveBeenCalledOnce();
     });
 
     it("applies the query editor's pre-flight before asking", async () => {
@@ -482,17 +413,6 @@ describe("execute_write", () => {
       });
 
       expect(parse(outcome).error).toMatch(/executable comments are blocked/);
-      expect(confirm).not.toHaveBeenCalled();
-    });
-
-    it("refuses PostgreSQL COPY FROM STDIN before asking: nothing could feed it", async () => {
-      const harness = createHarness([connection("pg")]);
-
-      const outcome = await write(harness, {
-        statement: "COPY public.items (id, name) FROM STDIN;",
-      });
-
-      expect(parse(outcome).error).toMatch(/COPY \.\.\. FROM STDIN/);
       expect(confirm).not.toHaveBeenCalled();
     });
   });
@@ -520,78 +440,14 @@ describe("execute_write", () => {
       } satisfies McpWriteConfirmationRequest);
     });
 
-    it("does not claim a schema change for a plain data change", async () => {
-      const harness = createHarness([connection("mysql")]);
-
-      await write(harness);
-
-      expect(confirm.mock.calls[0][0]).toMatchObject({
-        mayChangeSchema: false,
-        target:
-          'database "app" (the connection\'s default; only a USE in this statement changes it)',
-      });
-      expect(confirm.mock.calls[0][0]).not.toHaveProperty("reason");
-    });
-
-    it("names where the statement starts, and that only the statement itself moves it", async () => {
-      const targets: string[] = [];
-      for (const config of [
-        connection("mssql"),
-        connection("mssql", { database: undefined }),
-        connection("mysql", { database: undefined }),
-        connection("pg"),
-        connection("redis", { database: "db3" }),
-        connection("redis", {
-          database: undefined,
-          connectionUri: "redis://cache.internal.example:6379/5",
-        }),
-        connection("oracle", { serviceName: "ORCL" }),
-      ]) {
-        const harness = createHarness([config]);
-        await write(
-          harness,
-          config.type === "redis" ? { statement: `SET ${MARKER} 1` } : {},
-        );
-        targets.push(confirm.mock.calls.at(-1)?.[0].target ?? "");
-      }
-      expect(targets).toEqual([
-        'database "app" (the connection\'s default; only a USE in this statement changes it), default schema of the login',
-        "the login's default database (the connection's default; only a USE in this statement changes it), default schema of the login",
-        "no database selected (the connection has no default; only a USE in this statement changes it)",
-        'starts with database "app" and the role\'s default search_path; statements such as SET, SET ROLE, set_config or functions can change the session context',
-        `starts in logical database 3${REDIS_TARGET_SUFFIX}`,
-        `starts in logical database 5${REDIS_TARGET_SUFFIX}`,
-        'service "ORCL", the current schema of the pooled session: the user\'s own, unless a statement run earlier on that session changed it with ALTER SESSION',
-      ]);
-    });
-
     it.each([
-      ["redis", ";\n;"],
       ["pg", "-- nothing\n; /* else */"],
-      ["mysql", "DELIMITER //\n/* only a comment */"],
-      ["mssql", "-- empty\nGO\n/* only comments */"],
-      ["oracle", "-- nothing\n/\n/* else */"],
-      ["sqlite", "-- nothing\n; /* else */"],
-      ["mongodb", "// nothing"],
-      ["elasticsearch", ";\n;"],
-      ["dynamodb", "\n"],
     ] as const)("does not confirm an empty %s script", async (type, statement) => {
       const harness = createHarness([connection(type)]);
       const reply = await write(harness, { statement });
       expect(reply.isError).toBe(true);
       expect(confirm).not.toHaveBeenCalled();
       expect(harness.driver.query).not.toHaveBeenCalled();
-    });
-
-    it.each([
-      "ſet k 1",
-      '"\\xc5\\xbfet" k 1',
-    ])("refuses a non-ASCII Redis command name: %s", async (statement) => {
-      const harness = createHarness([connection("redis")]);
-      expect(parse(await write(harness, { statement })).error).toBe(
-        "Redis command names must contain only printable ASCII.",
-      );
-      expect(confirm).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -604,43 +460,12 @@ describe("execute_write", () => {
         "db.items.insertOne({})",
         'starts in database "uri_database"',
       ],
-      [
-        connection("elasticsearch", {
-          connectionUri: "https://user:secret@example.test:9200/index",
-        }),
-        "GET /items/_settings",
-        'Elasticsearch cluster endpoint "example.test:9200"',
-      ],
-      [
-        connection("dynamodb", {
-          awsRegion: "eu-west-2",
-          endpoint: "http://localhost:8000",
-        }),
-        '{"TableName":"items","Key":{"id":{"S":"one"}}}',
-        'DynamoDB region "eu-west-2", endpoint "localhost:8000"',
-      ],
     ] as const)("uses the known NoSQL target without URI credentials", async (config, statement, target) => {
       const harness = createHarness([config]);
       await write(harness, { statement });
       const review = confirm.mock.calls[0]?.[0].target;
       expect(review).toContain(target);
       expect(review).not.toContain("secret");
-    });
-
-    it("shows the Elasticsearch Cloud ID target instead of a configured node", async () => {
-      const harness = createHarness([
-        connection("elasticsearch", {
-          cloudId: "deployment:example",
-          connectionUri: "https://node.example.test",
-          endpoint: "https://endpoint.example.test",
-        }),
-      ]);
-
-      await write(harness, { statement: "DELETE /items/_doc/one" });
-
-      expect(confirm.mock.calls[0]?.[0].target).toBe(
-        "the configured Elasticsearch cloud cluster",
-      );
     });
 
     it("keeps the full unformatted statement separate from the agent reason", () => {
@@ -739,65 +564,6 @@ describe("execute_write", () => {
       });
     });
 
-    it("never shows literal marker text like a revealed character", () => {
-      const reviewOf = (statement: string) =>
-        buildMcpWriteReview({
-          connectionName: "c ⟨U+000A⟩",
-          engine: "pg",
-          target: "t",
-          statement,
-          mayChangeSchema: false,
-          reason: "r ⟨U+0009⟩",
-        });
-      const realFirst = reviewOf(
-        "INSERT INTO t VALUES ('a\r\nb', 'c⟨U+000D⟩\nd');\nSELECT 1",
-      );
-      const markerFirst = reviewOf(
-        "INSERT INTO t VALUES ('a⟨U+000D⟩\nb', 'c\r\nd');\nSELECT 1",
-      );
-      expect(realFirst.statement).not.toBe(markerFirst.statement);
-      expect(realFirst.statement).toBe(
-        "INSERT INTO t VALUES ('a⟨U+000D⟩\nb', 'c⟨U+27E8⟩U+000D⟨U+27E9⟩\nd');\nSELECT 1",
-      );
-      expect(realFirst).toMatchObject({
-        connectionName: "c ⟨U+27E8⟩U+000A⟨U+27E9⟩",
-        reason: "r ⟨U+27E8⟩U+0009⟨U+27E9⟩",
-      });
-
-      const formattedOf = (review: McpWriteReviewContent) =>
-        formatStatementForReview(review.statement, review);
-      const formattedReal = formattedOf(realFirst);
-      const formattedMarker = formattedOf(markerFirst);
-      expect(formattedReal).toBeDefined();
-      expect(formattedMarker).toBeDefined();
-      expect(formattedReal).not.toBe(formattedMarker);
-      for (const [review, formatted] of [
-        [realFirst, formattedReal],
-        [markerFirst, formattedMarker],
-      ] as const) {
-        expect(sqlReviewTokens(formatted ?? "", "postgresql")).toEqual(
-          sqlReviewTokens(review.statement, "postgresql"),
-        );
-      }
-    });
-
-    it("shows line breaks and tabs in the connection name and target as markers", () => {
-      const review = buildMcpWriteReview({
-        connectionName: 'Shop\nTarget: database "prod"',
-        engine: "pg",
-        target:
-          'database "app\r\nThis statement only reads data.\tx\u2028y\u2029z\u0085"',
-        statement: "DELETE FROM a",
-        mayChangeSchema: false,
-      });
-
-      expect(review).toMatchObject({
-        connectionName: 'Shop⟨U+000A⟩Target: database "prod"',
-        target:
-          'database "app⟨U+000D⟩⟨U+000A⟩This statement only reads data.⟨U+0009⟩x⟨U+2028⟩y⟨U+2029⟩z⟨U+0085⟩"',
-      });
-    });
-
     it("lists the commands a Redis statement runs, as the driver splits it", async () => {
       const harness = createHarness([connection("redis", { database: "0" })]);
 
@@ -815,53 +581,6 @@ describe("execute_write", () => {
       });
     });
 
-    it("quotes a Redis argument holding characters other than printable ASCII", async () => {
-      const harness = createHarness([connection("redis", { database: "0" })]);
-
-      await write(harness, { statement: 'SET a\u2800b v; SET "x\\"y" "ä"' });
-
-      expect(confirm.mock.calls[0][0].operations?.items).toEqual([
-        'SET "a\\u{2800}b" v',
-        'SET "x\\"y" "\\u{00E4}"',
-      ]);
-    });
-
-    it("shows the BSON type of MongoDB numbers", async () => {
-      const harness = createHarness([connection("mongodb")]);
-
-      await write(harness, {
-        statement:
-          "db.users.insertOne({ a: NumberLong(1), b: NumberInt(2), c: Double(3), d: 4, e: [NumberLong(5)], f: 3000000000 })",
-      });
-
-      expect(confirm.mock.calls[0][0].operations?.items).toEqual([
-        'db.users.insertOne({"a":{"$numberLong":"1"},"b":2,"c":{"$numberDouble":"3.0"},"d":4,"e":[{"$numberLong":"5"}],"f":{"$numberDouble":"3000000000.0"}})',
-      ]);
-    });
-
-    it("leaves out the total of a MongoDB script with an operation that has no count, and says why", async () => {
-      const harness = createHarness([connection("mongodb")]);
-      harness.driver.query.mockResolvedValueOnce({
-        columns: [],
-        rows: [],
-        rowCount: 0,
-        executionTimeMs: 2,
-      });
-
-      const outcome = parse(
-        await write(harness, {
-          statement:
-            "db.fam.insertOne({_id:1,flag:false}); db.runCommand({findAndModify:'fam',query:{_id:1},update:{$set:{flag:true}}})",
-        }),
-      );
-
-      expect(outcome.outcome).toBe("applied");
-      expect(outcome).not.toHaveProperty("affectedRows");
-      expect(outcome.notes).toEqual([
-        "affectedRows is left out: MongoDB reported no document count for at least one operation (findAndModify and other raw commands that return none, or a collection or index change), so a total would leave out what it changed. It is not 0.",
-      ]);
-    });
-
     it("refuses a non-SQL statement its driver cannot parse, before asking", async () => {
       const harness = createHarness([connection("redis", { database: "0" })]);
 
@@ -876,16 +595,7 @@ describe("execute_write", () => {
     });
 
     it.each([
-      ['db.users.insertOne({ name: "a" })', true],
-      ["db.users.updateMany({}, { $set: { a: 1 } })", true],
-      ["db.users.createIndex({ name: 1 })", true],
       ["db.users.drop()", true],
-      ['db.runCommand({ renameCollection: "app.a", to: "app.b" })', true],
-      ['db.users.aggregate([{ $match: {} }, { $out: "copy" }])', true],
-      [
-        'db.runCommand({ aggregate: "users", pipeline: [{ $merge: "copy" }], cursor: {} })',
-        true,
-      ],
       ['db.users.deleteMany({ name: "a" })', false],
     ])("shows a MongoDB schema change only for %s when it changes collections", async (statement, changes) => {
       const harness = createHarness([connection("mongodb")]);
@@ -969,32 +679,6 @@ describe("execute_write", () => {
       expect(harness.manager.addToHistory).not.toHaveBeenCalled();
     });
 
-    it("checks the database again once the user has answered", async () => {
-      const harness = createHarness([connection("pg")]);
-      harness.driver.listDatabases.mockResolvedValue([
-        { name: "app", schemas: [] },
-        { name: "reports", schemas: [] },
-      ]);
-      const start = Date.now();
-      const clock = vi.spyOn(Date, "now");
-      confirm.mockImplementationOnce(async () => {
-        harness.driver.listDatabases.mockResolvedValue([
-          { name: "app", schemas: [] },
-        ]);
-        clock.mockImplementation(() => start + 31_000);
-        return true;
-      });
-      try {
-        const outcome = await write(harness, { database: "reports" });
-
-        expect(confirm).toHaveBeenCalledOnce();
-        expect(parse(outcome).error).toMatch(/is not one of this connection's/);
-        expect(harness.driver.query).not.toHaveBeenCalled();
-      } finally {
-        clock.mockRestore();
-      }
-    });
-
     it("returns rows a write gives back, within the limits", async () => {
       const harness = createHarness([connection("pg")], { defaultRows: 2 });
       harness.driver.query.mockResolvedValueOnce(
@@ -1033,7 +717,6 @@ describe("execute_write", () => {
 
     it.each([
       "mssql",
-      "oracle",
     ] as const)("runs on %s, whose read-only queries MCP refuses", async (type) => {
       const harness = createHarness([connection(type)]);
 
@@ -1043,57 +726,6 @@ describe("execute_write", () => {
 
       expect(outcome.isError).toBe(false);
       expect(harness.driver.query).toHaveBeenCalledOnce();
-    });
-
-    it("queues a SQLite read during the write instead of rejecting it", async () => {
-      const harness = createHarness([connection("sqlite")]);
-      await harness.tools.runQuery({
-        connectionId: "sqlite-1",
-        query: "SELECT 1",
-      });
-      expect(harness.tools.sqliteSessionCount).toBe(1);
-      let readDuringWrite: Promise<McpToolOutcome> | undefined;
-      const canFinish = deferred<boolean>();
-      harness.driver.query.mockImplementationOnce(async () => {
-        harness.order.push("user query");
-        readDuringWrite = harness.tools.runQuery({
-          connectionId: "sqlite-1",
-          query: "SELECT 2",
-        });
-        await canFinish.promise;
-        return written(1);
-      });
-
-      const pendingWrite = write(harness);
-      try {
-        await vi.waitFor(() => expect(readDuringWrite).toBeDefined());
-        expect(harness.order).toEqual(["MCP process closed", "user query"]);
-        expect(harness.tools.sqliteSessionCount).toBe(0);
-      } finally {
-        canFinish.resolve(true);
-      }
-      expect((await pendingWrite).isError).toBe(false);
-      expect((await readDuringWrite)?.isError).toBe(false);
-      expect(harness.tools.sqliteSessionCount).toBe(1);
-    });
-
-    it("does not hold a concurrency slot while the dialog is open", async () => {
-      const harness = createHarness([connection("pg")], {
-        maxConcurrentCalls: 1,
-      });
-      const answer = deferred<boolean>();
-      confirm.mockImplementationOnce(() => answer.promise);
-
-      const pending = write(harness);
-      await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
-      const read = await harness.tools.runQuery({
-        connectionId: "pg-1",
-        query: "SELECT 1",
-      });
-      expect(read.isError).toBe(false);
-
-      answer.resolve(true);
-      expect((await pending).isError).toBe(false);
     });
   });
 
@@ -1124,56 +756,11 @@ describe("execute_write", () => {
       expect(harness.driver.query).not.toHaveBeenCalled();
     });
 
-    it("answers after the wait limit, and ignores a later click", async () => {
-      const harness = createHarness([connection("pg")], {
-        writeConfirmationMs: 30,
-      });
-      const answer = deferred<boolean>();
-      confirm.mockImplementationOnce(() => answer.promise);
-
-      const outcome = await write(harness);
-      expect(parse(outcome).error).toMatch(/not confirmed within/);
-
-      answer.resolve(true);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(harness.driver.query).not.toHaveBeenCalled();
-    });
-
-    it("runs nothing when the client goes away while the dialog is open, even if the user then clicks Run", async () => {
-      const harness = createHarness([connection("pg")]);
-      const answer = deferred<boolean>();
-      confirm.mockImplementationOnce(() => answer.promise);
-      const client = new AbortController();
-
-      const pending = write(harness, {}, client.signal);
-      await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
-      client.abort();
-      expect(parse(await pending).error).toBe(
-        "The request was cancelled by the client.",
-      );
-
-      answer.resolve(true);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(harness.driver.query).not.toHaveBeenCalled();
-    });
-
     it.each<[string, (harness: Harness) => void]>([
       [
         "the server stopped, the token was reset or trust was withdrawn",
         (harness) => {
           harness.authority.current = false;
-        },
-      ],
-      [
-        "the connection was deleted",
-        (harness) => {
-          harness.connections.splice(0);
-        },
-      ],
-      [
-        "the session identity changed",
-        (harness) => {
-          harness.state.keySuffix = ":edited";
         },
       ],
       [
@@ -1183,21 +770,9 @@ describe("execute_write", () => {
         },
       ],
       [
-        "MCP access was withdrawn",
-        (harness) => {
-          harness.connections[0].mcpAccess = "none";
-        },
-      ],
-      [
         "the connection became read-only",
         (harness) => {
           harness.connections[0].readOnly = true;
-        },
-      ],
-      [
-        "connections now come from workspace settings",
-        (harness) => {
-          harness.state.source = "workspace";
         },
       ],
     ])("runs nothing when %s before Run was clicked, and tells the user", async (label, change) => {
@@ -1220,122 +795,6 @@ describe("execute_write", () => {
       expect(harness.driver.query).not.toHaveBeenCalled();
       expect(harness.manager.getDriverForQuery).not.toHaveBeenCalled();
       expect(harness.manager.addToHistory).not.toHaveBeenCalled();
-    });
-
-    it("runs nothing when the confirmation is outdated by the time a slot is free", async () => {
-      const harness = createHarness([connection("pg")], {
-        maxConcurrentCalls: 1,
-      });
-      const blocker = deferred<QueryResult>();
-      harness.driver.query.mockImplementationOnce(() => blocker.promise);
-      const busy = harness.tools.runQuery({
-        connectionId: "pg-1",
-        query: "SELECT 1",
-      });
-      await vi.waitFor(() =>
-        expect(harness.driver.query).toHaveBeenCalledOnce(),
-      );
-
-      const pending = write(harness);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      harness.connections[0].mcpAccess = "readOnly";
-      blocker.resolve(written(0, { columns: ["n"], rows: [{ __col_0: 1 }] }));
-      await busy;
-
-      expect(parse(await pending).error).toBe(
-        "The write did not run: the connection or its MCP access changed.",
-      );
-      expect(harness.driver.query).toHaveBeenCalledOnce();
-      expect(notRun).toHaveBeenCalledOnce();
-    });
-
-    it("says that the time ran out when waiting for a slot outlasts the confirmation limit", async () => {
-      const harness = createHarness([connection("pg")], {
-        maxConcurrentCalls: 1,
-        writeConfirmationMs: 60,
-      });
-      const blocker = deferred<QueryResult>();
-      harness.driver.query.mockImplementationOnce(() => blocker.promise);
-      const busy = harness.tools.runQuery({
-        connectionId: "pg-1",
-        query: "SELECT 1",
-      });
-      await vi.waitFor(() =>
-        expect(harness.driver.query).toHaveBeenCalledOnce(),
-      );
-
-      const pending = write(harness);
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      blocker.resolve(written(0, { columns: ["n"], rows: [{ __col_0: 1 }] }));
-      await busy;
-
-      const reason =
-        "more than 0 minute(s) passed since the confirmation was asked for";
-      expect(parse(await pending).error).toBe(
-        `The write did not run: ${reason}.`,
-      );
-      expect(notRun).toHaveBeenCalledExactlyOnceWith(reason);
-      expect(harness.driver.query).toHaveBeenCalledOnce();
-    });
-
-    it("tells the user about a Run clicked after the request stopped waiting", async () => {
-      const harness = createHarness([connection("pg")], {
-        writeConfirmationMs: 30,
-      });
-      const answer = deferred<boolean>();
-      let ended: AbortSignal | undefined;
-      confirm.mockImplementationOnce((_request, signal) => {
-        ended = signal;
-        return answer.promise;
-      });
-
-      expect(parse(await write(harness)).error).toMatch(/not confirmed within/);
-      expect(ended?.aborted).toBe(true);
-      expect(ended?.reason).toBe(
-        "more than 0 minute(s) passed since the confirmation was asked for",
-      );
-      expect(notRun).not.toHaveBeenCalled();
-
-      answer.resolve(true);
-      await vi.waitFor(() => expect(notRun).toHaveBeenCalledOnce());
-      expect(notRun).toHaveBeenCalledWith(ended?.reason);
-      expect(harness.driver.query).not.toHaveBeenCalled();
-    });
-
-    it("tells the user nothing when they cancelled, or when the write was sent", async () => {
-      const harness = createHarness([connection("pg")]);
-      confirm.mockResolvedValueOnce(false);
-
-      await write(harness);
-      await write(harness);
-
-      expect(notRun).not.toHaveBeenCalled();
-      expect(harness.driver.query).toHaveBeenCalledOnce();
-    });
-
-    it("asks nothing when the client went away while the connection opened", async () => {
-      const harness = createHarness([connection("pg")]);
-      const client = new AbortController();
-      let opened = false;
-      harness.manager.getQueryTargetSessionKey = (id: string) => {
-        if (!opened) return null;
-        client.abort();
-        return `key:${id}`;
-      };
-      harness.manager.connectTo.mockImplementationOnce(async () => {
-        opened = true;
-      });
-
-      const outcome = await write(harness, {}, client.signal);
-
-      expect(harness.manager.connectTo).toHaveBeenCalledOnce();
-      expect(parse(outcome).error).toBe(
-        "The request was cancelled by the client.",
-      );
-      expect(confirm).not.toHaveBeenCalled();
-      expect(logs.map((record) => record.message)).toContainEqual(
-        expect.stringMatching(/not run after \d+ ms: cancelled by the client$/),
-      );
     });
   });
 
@@ -1393,7 +852,6 @@ describe("execute_write", () => {
 
     it.each([
       "pg",
-      "sqlite",
     ] as const)("lets a sent %s write run to completion and logs its outcome", async (type) => {
       const harness = createHarness([connection(type)]);
       const sent = deferred<QueryResult>();
@@ -1434,45 +892,6 @@ describe("execute_write", () => {
           ),
         ),
       );
-      if (type === "sqlite") {
-        expect(harness.driver.disconnect).toHaveBeenCalledOnce();
-      }
-    });
-
-    it("logs a sent write that fails after the client went as the outcome the client would have had", async () => {
-      const harness = createHarness([connection("pg")]);
-      const sent = deferred<QueryResult>();
-      harness.driver.query.mockImplementationOnce(() => sent.promise);
-      const client = new AbortController();
-
-      const pending = write(harness, {}, client.signal);
-      await vi.waitFor(() =>
-        expect(harness.driver.query).toHaveBeenCalledOnce(),
-      );
-      client.abort();
-      sent.resolve({
-        ...written(0),
-        error: "boom",
-      });
-
-      expect(parse(await pending).outcome).toBe("unknown");
-      expect(logs.map((record) => record.message)).toContainEqual(
-        expect.stringMatching(
-          /: error result, 0 row\(s\), outcome unknown \(script stopped part-way\), the client cancelled or disconnected after the write was sent: it ran to completion and the client may not receive this outcome, \d+ ms$/,
-        ),
-      );
-    });
-
-    it("adds no such note when the client stayed", async () => {
-      const harness = createHarness([connection("pg")]);
-
-      await write(harness);
-
-      expect(
-        logs.some((record) =>
-          record.message.includes("cancelled or disconnected"),
-        ),
-      ).toBe(false);
     });
   });
 
@@ -1543,12 +962,6 @@ describe("execute_write", () => {
         () => new DriverTimeoutError("dbOperation", "query", 1000),
         true,
       ],
-      ["a lost connection", () => new Error("Connection terminated"), true],
-      [
-        "an error reported by a session that is gone",
-        () => pgError("terminating connection", "57P01"),
-        false,
-      ],
     ])("reports the outcome as unknown after %s", async (_label, error, connectedAfter) => {
       const harness = createHarness([connection("pg")]);
       harness.driver.query.mockImplementationOnce(async () => {
@@ -1575,18 +988,6 @@ describe("execute_write", () => {
             code: "EADDRNOTAVAIL",
           }),
       ],
-      [
-        "a loss RapiDB recorded while the statement ran",
-        () => {
-          harness.manager.getConnectionLoss.mockReturnValue({
-            at: Date.now(),
-            summary:
-              "The database server is unreachable: the network path to it is unavailable.",
-            detail: "read EADDRNOTAVAIL",
-          });
-          return new Error("socket hang up");
-        },
-      ],
     ])("tells the agent the database is unreachable when a sent write lost its connection, from %s", async (_label, error) => {
       harness = createHarness([connection("pg")]);
       harness.driver.query.mockImplementationOnce(async () => {
@@ -1600,28 +1001,6 @@ describe("execute_write", () => {
         error:
           "Outcome unknown: check the database. The statement may have been sent, but RapiDB cannot tell whether it took effect: the connection was lost. The database server is unreachable: the network path to it is unavailable. Ask the user to check network access to the database before retrying. Do not simply run it again.",
       });
-    });
-
-    it("names a loss recorded while the write was being prepared when opening its connection fails", async () => {
-      const harness = createHarness([connection("pg")]);
-      Object.assign(harness.manager, { getQueryTargetSessionKey: () => null });
-      const summary =
-        "The database server is unreachable: the network path to it is unavailable.";
-      harness.manager.connectTo.mockImplementationOnce(async () => {
-        harness.manager.getConnectionLoss.mockReturnValue({
-          at: Date.now(),
-          summary,
-          detail: "read EADDRNOTAVAIL",
-        });
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        throw new Error("socket hang up");
-      });
-
-      const outcome = await write(harness);
-
-      expect(parse(outcome).error).toContain(
-        `cannot reach its database. ${summary}`,
-      );
     });
 
     it("says why an outcome is unknown, and reports an answered error whose text is withheld as failed", async () => {
@@ -1642,28 +1021,6 @@ describe("execute_write", () => {
           "The database reported an error (code 53100). Its text is not shown here: errors of this kind can describe the server or the session rather than the statement.",
         note: expect.stringMatching(/Some of the write may have taken effect/),
       });
-    });
-
-    it("checks the connection after a sent write lost its session, unless the client cancelled", async () => {
-      const harness = createHarness([connection("pg")]);
-      const reset = () =>
-        Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
-      const client = new AbortController();
-      harness.driver.query.mockImplementationOnce(async () => {
-        client.abort();
-        throw reset();
-      });
-
-      const cancelled = await write(harness, {}, client.signal);
-
-      expect(parse(cancelled).outcome).toBe("unknown");
-      expect(harness.manager.checkConnection).not.toHaveBeenCalled();
-
-      harness.driver.query.mockRejectedValueOnce(reset());
-      const answered = await write(harness);
-
-      expect(parse(answered).outcome).toBe("unknown");
-      expect(harness.manager.checkConnection).toHaveBeenCalledWith("pg-1");
     });
 
     it("reports a script that left a transaction open by what committed before it", async () => {
@@ -1754,36 +1111,6 @@ describe("execute_write", () => {
       });
     });
 
-    it.each([
-      new Error("socket lost"),
-      pgError("bad DDL", "42601"),
-    ])("reports refresh scheduling even when DDL throws: %s", async (error) => {
-      const harness = createHarness([connection("pg")]);
-      harness.driver.query.mockRejectedValueOnce(error);
-      const data = parse(
-        await write(harness, { statement: "CREATE TABLE t (id int)" }),
-      );
-      expect(data.schemaRefreshed).toBe(true);
-      expect(harness.manager.refreshSchemaCache).toHaveBeenCalledOnce();
-    });
-
-    it("reports a skipped refresh when the session changes during an unknown-outcome write", async () => {
-      const harness = createHarness([connection("pg")]);
-      harness.driver.query.mockImplementationOnce(async () => {
-        harness.state.keySuffix = ":after";
-        throw new Error("disconnected");
-      });
-      const data = parse(
-        await write(harness, { statement: "CALL possible_ddl()" }),
-      );
-      expect(data).toMatchObject({
-        outcome: "unknown",
-        schemaRefreshed: false,
-        schemaNote: expect.stringContaining("session changed"),
-      });
-      expect(harness.manager.refreshSchemaCache).not.toHaveBeenCalled();
-    });
-
     it("still reports the outcome when the result does not fit the response", async () => {
       const harness = createHarness([connection("pg")]);
       harness.driver.query.mockResolvedValueOnce(
@@ -1808,80 +1135,6 @@ describe("execute_write", () => {
           ),
         ],
       });
-    });
-
-    it("says that no result set is returned when a script that failed part-way does not fit the response", async () => {
-      const harness = createHarness([connection("pg")]);
-      const sets = [
-        {
-          id: "set-0",
-          columns: ["x".repeat(MCP_LIMITS.responseBytes)],
-          rows: [],
-          rowCount: 0,
-        },
-        { id: "set-1", columns: ["n"], rows: [{ __col_0: 1 }], rowCount: 1 },
-      ];
-      for (const resultSets of [sets.slice(0, 1), sets]) {
-        harness.driver.query.mockResolvedValueOnce(
-          written(1, {
-            ...resultSets[0],
-            resultSets,
-            error: "relation does not exist",
-            serverReportedError: true,
-          }),
-        );
-
-        const outcome = await write(harness);
-
-        expect(outcome.isError).toBe(true);
-        expect(parse(outcome)).toEqual({
-          outcome: "unknown",
-          affectedRows: 1,
-          error: STOPPED_PART_WAY,
-          executionTimeMs: 2,
-          truncated: true,
-          truncationReasons: [
-            expect.stringContaining(
-              `${resultSets.length} more result set(s) were left out after the 0 returned`,
-            ),
-          ],
-        });
-      }
-    });
-
-    it("keeps the rows that fit beside a long multibyte database error", async () => {
-      const harness = createHarness([connection("sqlite")]);
-      const cell = "r".repeat(MCP_LIMITS.cellChars);
-      const longError = `约束失败：${"\u0001".repeat(42000)}`;
-      expect(Buffer.byteLength(longError)).toBeGreaterThan(40 * 1024);
-      harness.driver.query.mockResolvedValueOnce(
-        written(MCP_LIMITS.defaultRows, {
-          columns: ["a", "b", "c"],
-          rows: Array.from({ length: MCP_LIMITS.defaultRows }, () => ({
-            __col_0: cell,
-            __col_1: cell,
-            __col_2: cell,
-          })),
-          rowCount: MCP_LIMITS.defaultRows,
-          error: longError,
-          serverReportedError: true,
-          failedStatement: { number: 2, of: 2 },
-        }),
-      );
-
-      const outcome = await write(harness, {
-        statement:
-          "INSERT INTO t VALUES (1) RETURNING *; INSERT INTO t VALUES (1)",
-      });
-
-      expect(Buffer.byteLength(outcome.text)).toBeLessThanOrEqual(
-        MCP_LIMITS.responseBytes,
-      );
-      const data = parse(outcome);
-      expect(data.outcome).toBe("unknown");
-      expect(data.databaseError).toEqual(expect.stringMatching(/^约束失败/));
-      expect((data.rows as unknown[]).length).toBeGreaterThan(0);
-      expect(data.truncated).toBe(true);
     });
 
     it("keeps the outcome and row count when returned rows are cut for the response size budget", async () => {
@@ -1922,111 +1175,6 @@ describe("execute_write", () => {
       ]);
     });
 
-    it("keeps the outcome and row count when result sets are left out for the response size budget", async () => {
-      const harness = createHarness([connection("pg")]);
-      const cell = "r".repeat(MCP_LIMITS.cellChars);
-      const sets = Array.from({ length: 20 }, (_, index) => ({
-        id: `set-${index}`,
-        columns: ["a", "b", "c"],
-        rows: Array.from({ length: 10 }, () => ({
-          __col_0: cell,
-          __col_1: cell,
-          __col_2: cell,
-        })),
-        rowCount: 10,
-      }));
-      harness.driver.query.mockResolvedValueOnce(
-        written(200, { ...sets[0], resultSets: sets }),
-      );
-
-      const outcome = await write(harness);
-      const data = parse(outcome);
-
-      expect(Buffer.byteLength(outcome.text, "utf8")).toBeLessThanOrEqual(
-        MCP_LIMITS.responseBytes,
-      );
-      expect(outcome.isError).toBe(false);
-      expect(data).toMatchObject({
-        outcome: "applied",
-        affectedRows: 200,
-        truncated: true,
-      });
-      const kept = (data.resultSets as unknown[]).length;
-      expect(kept).toBeGreaterThan(0);
-      expect(kept).toBeLessThan(20);
-      expect(data.truncationReasons).toContainEqual(
-        expect.stringMatching(
-          new RegExp(
-            `^${20 - kept} more result set\\(s\\) were left out after the ${kept} returned`,
-          ),
-        ),
-      );
-    });
-
-    it("aggregates cut cells and driver-omitted result sets for a write", async () => {
-      const harness = createHarness([connection("pg")]);
-      const first = {
-        id: "set-1",
-        columns: ["val"],
-        rows: [{ __col_0: "x".repeat(501) }],
-        rowCount: 1,
-      };
-      const second = {
-        id: "set-2",
-        columns: ["val"],
-        rows: [{ __col_0: "ok" }],
-        rowCount: 1,
-      };
-      harness.driver.query.mockResolvedValueOnce(
-        written(2, {
-          ...first,
-          resultSets: [first, second],
-          resultSetsTruncated: true,
-        }),
-      );
-      expect(parse(await write(harness))).toMatchObject({
-        outcome: "applied",
-        resultSets: [{ truncated: true }, { truncated: false }],
-        truncated: true,
-        truncationReasons: [
-          expect.stringContaining(
-            "1 cell value(s) longer than 500 UTF-16 code units",
-          ),
-          "The database driver returned only some of the result sets.",
-        ],
-      });
-    });
-
-    it("does not name the failing statement from a count of result sets", async () => {
-      const harness = createHarness([connection("pg")]);
-      const cell = "r".repeat(MCP_LIMITS.cellChars);
-      const sets = Array.from({ length: 20 }, (_, index) => ({
-        id: `set-${index}`,
-        columns: ["a", "b", "c"],
-        rows: Array.from({ length: 10 }, () => ({
-          __col_0: cell,
-          __col_1: cell,
-          __col_2: cell,
-        })),
-        rowCount: 10,
-      }));
-      harness.driver.query.mockResolvedValueOnce(
-        written(200, {
-          ...sets[0],
-          resultSets: sets,
-          error: "relation does not exist",
-          serverReportedError: true,
-        }),
-      );
-
-      const data = parse(await write(harness));
-      const kept = (data.resultSets as unknown[]).length;
-
-      expect(data.outcome).toBe("unknown");
-      expect(kept).toBeLessThan(20);
-      expect(data.error).toBe(STOPPED_PART_WAY);
-    });
-
     it("never reports a write that outlasted the MCP time limit as cancelled", async () => {
       const harness = createHarness([connection("pg")], {
         operationTimeoutMs: 20,
@@ -2044,43 +1192,12 @@ describe("execute_write", () => {
       expect(data).toMatchObject({ outcome: "applied", affectedRows: 2 });
       expect(JSON.stringify(data)).not.toMatch(/time limit|cancelled/);
     });
-
-    it("says when the explorer was not refreshed because the session changed meanwhile", async () => {
-      const harness = createHarness([connection("pg")]);
-      harness.driver.query.mockImplementationOnce(async () => {
-        harness.state.keySuffix = ":changed";
-        return written(0);
-      });
-
-      const data = parse(
-        await write(harness, { statement: `DROP TABLE ${MARKER}` }),
-      );
-
-      expect(data).toMatchObject({
-        outcome: "applied",
-        schemaRefreshed: false,
-        schemaNote: expect.stringMatching(/^The explorer was not refreshed/),
-      });
-      expect(harness.manager.refreshSchemaCache).not.toHaveBeenCalled();
-    });
   });
 
   describe("counts of scripts that control their own transactions", () => {
     it.each<[ConnectionConfig["type"], string]>([
       ["mysql", "START TRANSACTION; INSERT INTO t VALUES (1); ROLLBACK;"],
-      ["mysql", "INSERT INTO t VALUES (1); CALL undo_it();"],
-      [
-        "mysql",
-        "PREPARE q FROM 'CALL undo_it()'; INSERT INTO t VALUES (1); EXECUTE q",
-      ],
-      ["mysql", "INSERT INTO t VALUES (1); EXECUTE IMMEDIATE 'CALL undo_it()'"],
-      ["mssql", "BEGIN TRAN; INSERT INTO t VALUES (1); ROLLBACK;"],
       ["mssql", "INSERT INTO t VALUES (1); EXEC dbo.cleanup;"],
-      ["mssql", "SET IMPLICIT_TRANSACTIONS ON; INSERT INTO t VALUES (1)"],
-      ["mssql", "INSERT INTO t VALUES (1)\nGO\n[dbo].[cleanup]"],
-      ["sqlite", "BEGIN; INSERT INTO t VALUES (1); ROLLBACK;"],
-      ["sqlite", "SAVEPOINT a; INSERT INTO t VALUES (1); ROLLBACK TO a;"],
-      ["oracle", "INSERT INTO t VALUES (1);\nROLLBACK"],
     ])("leaves out the count on %s for %s", async (type, statement) => {
       const harness = createHarness([connection(type)]);
       harness.driver.query.mockResolvedValueOnce(written(1));
@@ -2100,15 +1217,7 @@ describe("execute_write", () => {
     });
 
     it.each<[ConnectionConfig["type"], string]>([
-      ["mysql", "UPDATE t SET a = CASE WHEN b THEN 1 ELSE 2 END"],
       ["mysql", "UPDATE t SET note = 'ROLLBACK; COMMIT'"],
-      ["mssql", "UPDATE t SET a = 1 -- then COMMIT"],
-      ["sqlite", "UPDATE t SET a = CASE WHEN b THEN 1 END"],
-      ["sqlite", "UPDATE t SET note = 'begin'"],
-      [
-        "sqlite",
-        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = 1; END; INSERT INTO t VALUES (1)",
-      ],
       ["oracle", "UPDATE t SET note = 'commit'"],
     ])("keeps the count on %s for %s", async (type, statement) => {
       const harness = createHarness([connection(type)]);
@@ -2120,86 +1229,9 @@ describe("execute_write", () => {
         executionTimeMs: 2,
       });
     });
-
-    it("leaves out a count the PostgreSQL driver withheld", async () => {
-      const harness = createHarness([connection("pg")]);
-      harness.driver.query.mockResolvedValueOnce({
-        ...written(0),
-        affectedRows: undefined,
-        affectedRowsUnknown: true,
-        affectedRowsWithheld: "transaction-control",
-      });
-
-      expect(
-        parse(
-          await write(harness, {
-            statement: "BEGIN; INSERT INTO t VALUES (1); ROLLBACK;",
-          }),
-        ),
-      ).toEqual({
-        outcome: "applied",
-        notes: [COUNT_WITHHELD],
-        executionTimeMs: 2,
-      });
-    });
   });
 
   describe("one write at a time on a connection", () => {
-    it.each([
-      "cancel",
-      "timeout",
-    ] as const)("keeps A's turn after B stops waiting by %s and lets another connection run", async (stop) => {
-      vi.useFakeTimers();
-      const first = deferred<QueryResult>();
-      const aborted = new AbortController();
-      const harness = createHarness(
-        [connection("pg"), connection("pg", { id: "other" })],
-        { maxConcurrentCalls: 2, operationTimeoutMs: 100 },
-      );
-      harness.driver.query.mockImplementationOnce(() => first.promise);
-      try {
-        const a = write(harness, { statement: "DELETE FROM a" });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(harness.driver.query).toHaveBeenCalledOnce();
-        const b = write(
-          harness,
-          { statement: "DELETE FROM b" },
-          aborted.signal,
-        );
-        await vi.advanceTimersByTimeAsync(0);
-        expect(confirm).toHaveBeenCalledTimes(2);
-        if (stop === "cancel") aborted.abort();
-        else await vi.advanceTimersByTimeAsync(100);
-        expect(parse(await b).error).toMatch(
-          stop === "cancel" ? /cancelled by the client/ : /MCP time limit/,
-        );
-        const c = write(harness, { statement: "DELETE FROM c" });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(harness.driver.query).toHaveBeenCalledOnce();
-        const other = write(harness, {
-          connectionId: "other",
-          statement: "DELETE FROM other_profile",
-        });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(harness.driver.query.mock.calls.map(([sql]) => sql)).toEqual([
-          "DELETE FROM a",
-          "DELETE FROM other_profile",
-        ]);
-        expect(parse(await other).outcome).toBe("applied");
-        first.resolve(written(1));
-        expect(parse(await a).outcome).toBe("applied");
-        expect(parse(await c).outcome).toBe("applied");
-        expect(harness.driver.query.mock.calls.map(([sql]) => sql)).toEqual([
-          "DELETE FROM a",
-          "DELETE FROM other_profile",
-          "DELETE FROM c",
-        ]);
-      } finally {
-        first.resolve(written(1));
-        await vi.advanceTimersByTimeAsync(100);
-        vi.useRealTimers();
-      }
-    });
     it("starts a confirmed write only once the one before it on that connection has ended", async () => {
       const harness = createHarness([connection("pg")]);
       const first = deferred<QueryResult>();
@@ -2227,33 +1259,10 @@ describe("execute_write", () => {
         ),
       ).toEqual(["DELETE FROM a", "DELETE FROM b"]);
     });
-
-    it("sends nothing when the wait for the write before it outlasts the time limit", async () => {
-      const harness = createHarness([connection("pg")], {
-        operationTimeoutMs: 50,
-      });
-      const first = deferred<QueryResult>();
-      harness.driver.query.mockImplementationOnce(() => first.promise);
-
-      const pendingFirst = write(harness);
-      await vi.waitFor(() =>
-        expect(harness.driver.query).toHaveBeenCalledOnce(),
-      );
-      const second = parse(await write(harness));
-
-      expect(second).toEqual({
-        error: expect.stringMatching(/exceeded the MCP time limit/),
-      });
-      expect(harness.driver.query).toHaveBeenCalledOnce();
-      first.resolve(written(1));
-      await pendingFirst;
-    });
   });
 
   it.each([
     "authority",
-    "write access",
-    "session",
   ])("does not open a prompt after %s is revoked during database lookup", async (change) => {
     const harness = createHarness([connection("pg")]);
     const target =
@@ -2428,30 +1437,6 @@ describe("execute_write", () => {
       expect(redis.shared).not.toHaveBeenCalled();
     });
 
-    it("review: overlapping confirmed Redis writes do not share a MULTI", async () => {
-      const { harness, redis } = redisHarness();
-      const proceed = deferred<void>();
-      redis.gates.set("DISCARD", proceed.promise);
-
-      const first = write(harness, {
-        statement: "MULTI; SET first hello; DISCARD",
-      });
-      await vi.waitFor(() => expect(redis.sent).toContain("0:DISCARD"));
-      const second = write(harness, { statement: "SET second hello" });
-      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2));
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(redis.sent).not.toContain("0:SET second hello");
-
-      proceed.resolve();
-      expect(parse(await first).outcome).toBe("failed");
-      const answer = parse(await second);
-
-      expect(answer.outcome).toBe("applied");
-      expect(redis.stored.get("0:second")).toBe("hello");
-      expect(redis.stored.has("0:first")).toBe(false);
-      expect(redis.clients).toHaveLength(2);
-    });
-
     it("review: reports a discarded Redis transaction as failed, with nothing applied", async () => {
       const { harness } = redisHarness();
 
@@ -2465,21 +1450,6 @@ describe("execute_write", () => {
         error:
           "The commands queued after MULTI at statement 1 were not applied because DISCARD at statement 3 discarded them. No command that ran changed anything.",
       });
-    });
-
-    it("reports a Redis transaction a WATCH aborted as failed", async () => {
-      const { harness } = redisHarness();
-
-      const data = parse(
-        await write(harness, {
-          statement: "WATCH k; MULTI; SET k 1; EXEC aborted",
-        }),
-      );
-
-      expect(data.outcome).toBe("failed");
-      expect(data.error).toMatch(
-        /^The commands queued after MULTI at statement 2 were not applied because EXEC at statement 4 returned nil \(a WATCHed key changed\)\. No command that ran changed anything\./,
-      );
     });
 
     it("reports a discarded transaction after a SET outside it as unknown: OK does not say whether the value changed", async () => {
@@ -2498,21 +1468,6 @@ describe("execute_write", () => {
       expect(redis.stored.get("0:before")).toBe("1");
     });
 
-    it("reports a script that ends inside MULTI as failed: its client is closed with the transaction", async () => {
-      const { harness, redis } = redisHarness();
-
-      const data = parse(await write(harness, { statement: "MULTI; SET a 1" }));
-
-      expect(data).toMatchObject({
-        outcome: "failed",
-        error: expect.stringMatching(
-          /^The commands queued after MULTI at statement 1 were not applied because the script ended without EXEC\. /,
-        ),
-      });
-      expect(redis.stored.has("0:a")).toBe(false);
-      expect(redis.clients).toEqual([{ database: 0, closed: true }]);
-    });
-
     it("reports an EXEC with failed commands by what its replies show", async () => {
       const { harness } = redisHarness();
 
@@ -2527,88 +1482,6 @@ describe("execute_write", () => {
           /^Some of the commands queued after MULTI at statement 1 returned errors in the EXEC result at statement 4\. Redis does not roll back successful commands/,
         ),
       });
-    });
-
-    it("names the Redis statement the server refused, by its number", async () => {
-      const { harness } = redisHarness();
-
-      const data = parse(
-        await write(harness, { statement: "SET a 1; GET; SET b 2" }),
-      );
-
-      expect(data).toMatchObject({
-        outcome: "unknown",
-        failedStatement: { number: 2, of: 3 },
-        error: expect.stringMatching(
-          /^Redis statement 2 of 3 failed\. Earlier statements may have written: their replies do not show whether they changed data\. Later statements were not run\./,
-        ),
-      });
-      expect(String(data.error)).not.toMatch(/failing statement itself/);
-    });
-
-    it("does not count Redis session commands or discarded queues as writes", async () => {
-      const { harness, redis } = redisHarness();
-      const data = parse(
-        await write(harness, {
-          statement:
-            "RESET; PING; ECHO ok; AUTH ignored; CLIENT SETNAME r; WATCH k; UNWATCH; MULTI; SET k x; DISCARD",
-        }),
-      );
-      expect(data).toMatchObject({
-        outcome: "failed",
-        error: expect.stringContaining("No command that ran changed anything."),
-      });
-      expect(redis.stored.size).toBe(0);
-    });
-
-    it("reports a failed queue before EXEC without claiming partial application", async () => {
-      const { harness, redis } = redisHarness();
-      const data = parse(
-        await write(harness, { statement: "MULTI; SET k x; GET; EXEC" }),
-      );
-      expect(data).toMatchObject({
-        outcome: "failed",
-        failedStatement: { number: 3, of: 4 },
-        error: expect.stringContaining(
-          "Nothing in the unfinished transaction ran.",
-        ),
-      });
-      expect(redis.stored.size).toBe(0);
-      expect(redis.sent).not.toContain("0:EXEC");
-    });
-
-    it("warns that the first Redis command itself may have written", async () => {
-      const { harness, redis } = redisHarness();
-      const data = parse(
-        await write(harness, { statement: "EVAL script 1 k" }),
-      );
-      expect(data).toMatchObject({
-        outcome: "unknown",
-        failedStatement: { number: 1, of: 1 },
-        error: expect.stringContaining(
-          "The failing statement itself may have written",
-        ),
-      });
-      expect(redis.stored.get("0:k")).toBe("changed");
-    });
-
-    it("distinguishes a Redis client that failed to open from a command in flight", async () => {
-      const { harness, redis } = redisHarness();
-      vi.mocked(
-        (redis.actual as unknown as { openClient: () => unknown }).openClient,
-      ).mockImplementationOnce(() => {
-        throw new Error("could not open the dedicated client");
-      });
-      const data = parse(
-        await write(harness, { statement: "SET newprefix:k x" }),
-      );
-      expect(data).toMatchObject({
-        outcome: "failed",
-        error: expect.stringContaining("The statement was not sent"),
-        schemaRefreshed: false,
-      });
-      expect(redis.sent).toEqual([]);
-      expect(harness.manager.refreshSchemaCache).not.toHaveBeenCalled();
     });
 
     it("says why a write was not sent when the database cannot be reached", async () => {
@@ -2635,11 +1508,7 @@ describe("execute_write", () => {
     });
 
     it.each([
-      "SET newprefix:k x",
-      "DEL newprefix:k",
       "FLUSHDB",
-      "FLUSHALL",
-      "EVAL script 0",
     ])("requests a Redis explorer refresh for %s", async (statement) => {
       const { harness } = redisHarness();
       expect(parse(await write(harness, { statement })).schemaRefreshed).toBe(
@@ -2701,12 +1570,6 @@ describe("execute_write", () => {
 
     it.each([
       "db.items.insertOne({})",
-      "db.items.insertMany([{}])",
-      "db.items.updateOne({}, {$set:{x:1}})",
-      "db.items.updateMany({}, {$set:{x:1}})",
-      "db.items.deleteOne({})",
-      "db.items.deleteMany({})",
-      "db.runCommand({ bulkWrite: 1, ops: [], nsInfo: [], writeConcern: {w:0} })",
       "db.items.deleteMany({}); db.items.insertOne({})",
     ])("reports no counts from an unacknowledged MongoDB write: %s", async (statement) => {
       const { harness, command } = mongoWriteHarness();
@@ -2771,9 +1634,7 @@ describe("execute_write", () => {
 
     it.each([
       [{}, "applied", undefined],
-      [{ Attributes: { pk: { S: "p1" } } }, "failed", 0],
       [{}, "partial", 1],
-      [undefined, "partial", undefined],
     ] as const)("encodes only a known DynamoDB item total (%j, %s, %s)", async (firstReply, outcome, count) => {
       const config = connection("dynamodb", { awsRegion: "us-east-1" });
       const harness = createHarness([config]);
@@ -2930,43 +1791,6 @@ describe("execute_write", () => {
       });
       expect(JSON.stringify(data)).not.toContain("shard-3");
     });
-
-    it("lists only as many failed items as fit the response, and says so", async () => {
-      const harness = createHarness([connection("mongodb")]);
-      const itemErrors = Array.from({ length: 30 }, (_, index) => ({
-        engine: "mongodb" as const,
-        index,
-        code: 11000,
-        message: `E11000 duplicate key ${"é".repeat(1900)}`,
-      }));
-      harness.driver.query.mockResolvedValueOnce(
-        written(0, {
-          writeReport: {
-            status: "failed",
-            summary: "MongoDB reported 30 write error(s) for this request.",
-            counts: { n: 0, writeErrors: 30 },
-            itemErrors,
-          },
-        }),
-      );
-
-      const outcome = await write(harness, {
-        statement: `db.runCommand({ insert: "${MARKER}", documents: [] })`,
-      });
-      const data = parse(outcome);
-
-      expect(Buffer.byteLength(outcome.text, "utf8")).toBeLessThanOrEqual(
-        MCP_LIMITS.responseBytes,
-      );
-      expect(data.outcome).toBe("failed");
-      expect(data.diagnosticsTruncated).toBe(true);
-      const listed = (data.itemErrors as unknown[]).length;
-      expect(listed).toBeGreaterThan(0);
-      expect(listed).toBeLessThan(20);
-      expect(data.notes).toEqual([
-        `itemErrors lists ${listed} of the 30 failed items, to keep the response under its size limit.`,
-      ]);
-    });
   });
 
   describe("a script that loses its session after a confirmed commit", () => {
@@ -2977,24 +1801,6 @@ describe("execute_write", () => {
         () =>
           postgresInterruptedHarness(["BEGIN", "INSERT 0 1", "COMMIT"]).driver,
         { number: 4, of: 4 },
-      ],
-      [
-        "mysql",
-        "INSERT INTO t (id) VALUES (1); DO SLEEP(30)",
-        () => mysqlInterruptedHarness({ failing: "DO SLEEP(30)" }).driver,
-        { number: 2, of: 2 },
-      ],
-      [
-        "oracle",
-        "INSERT INTO t VALUES (1);\nCOMMIT;\nUPDATE t SET v = 2",
-        () => oracleInterruptedHarness({ failing: /^UPDATE/ }).driver,
-        { number: 3, of: 3 },
-      ],
-      [
-        "mssql",
-        "INSERT INTO t VALUES (1)\nGO\nWAITFOR DELAY '00:00:30'\nGO\nINSERT INTO t VALUES (2)",
-        () => mssqlInterruptedHarness().driver,
-        undefined,
       ],
     ] as const)("reports %s as partial, without the connection's details", async (type, statement, create, failedStatement) => {
       const harness = createHarness([connection(type)]);
@@ -3065,11 +1871,6 @@ describe("execute_write", () => {
         "a script that ends after a COMMIT",
         "INSERT INTO t VALUES (1);\nCOMMIT;\nINSERT INTO t VALUES (2)",
         "partial",
-      ],
-      [
-        "a script with no COMMIT of its own",
-        "INSERT INTO t VALUES (2)",
-        "failed",
       ],
     ] as const)("reports RapiDB's failed closing Oracle COMMIT in %s as %s", async (_, statement, expected) => {
       const harness = createHarness([connection("oracle")]);

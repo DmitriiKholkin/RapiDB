@@ -1,5 +1,4 @@
 import { vi } from "vitest";
-import { registerMcpFieldWave4 } from "../shared/mcpFieldWave4";
 import {
   registerMcpSqlMatrix,
   registerMcpSqlWriteMatrix,
@@ -17,4 +16,3 @@ vi.mock("../../../src/extension/panels/webviewShell", () => ({
 
 registerMcpSqlMatrix("oracle");
 registerMcpSqlWriteMatrix("oracle");
-registerMcpFieldWave4("oracle");

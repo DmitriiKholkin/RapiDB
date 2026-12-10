@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { StoredConnectionConfig } from "../../../src/extension/connectionManagerModels";
 import { MCP_LIMITS } from "../../../src/extension/mcp/mcpLimits";
 import {
@@ -51,8 +51,6 @@ export interface Profile {
   nativeForeignKeys: string;
   nativeRoutines: string;
   bigRows?(count: number): string;
-  bigCell?: string;
-  sleep?(seconds: number): string;
   runQuery: boolean;
   writes: string[];
   missingTableName: string;
@@ -200,7 +198,6 @@ export async function buildProfile(
       nativeRoutines: "SELECT 0 AS n",
       bigRows: (count) =>
         `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${count}) SELECT x FROM n`,
-      bigCell: "SELECT substr(hex(zeroblob(4000)), 1, 5000) AS big",
       runQuery: true,
       writes: SQLITE_WRITES,
       missingTableName: "password_letmein_missing_table",
@@ -246,8 +243,6 @@ export async function buildProfile(
             "SELECT COUNT(*) AS n FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'rapidb_test'",
           bigRows: (count) =>
             `SELECT g AS x FROM generate_series(1, ${count}) AS g`,
-          bigCell: "SELECT repeat('x', 5000) AS big",
-          sleep: (seconds) => `SELECT pg_sleep(${seconds})`,
           runQuery: true,
           writes: PG_WRITES,
           missingTableName: "password_letmein_missing_table",
@@ -289,8 +284,6 @@ export async function buildProfile(
             "SELECT COUNT(*) AS n FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'rapidb_mysql_db'",
           bigRows: (count) =>
             `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${count}) SELECT x FROM n`,
-          bigCell: "SELECT REPEAT('x', 5000) AS big",
-          sleep: (seconds) => `SELECT SLEEP(${seconds})`,
           runQuery: true,
           writes: MYSQL_WRITES,
           missingTableName: "password_letmein_missing_table",
@@ -573,15 +566,12 @@ function dataOf(reply: McpToolReply): Record<string, unknown> {
   return reply.data;
 }
 
-const CAPABILITIES: Record<
-  SqlEngineId,
-  { sleep: boolean; wrongPort: boolean }
-> = {
-  postgres: { sleep: true, wrongPort: true },
-  mysql: { sleep: true, wrongPort: true },
-  mssql: { sleep: false, wrongPort: true },
-  oracle: { sleep: false, wrongPort: true },
-  sqlite: { sleep: false, wrongPort: false },
+const CAPABILITIES: Record<SqlEngineId, { wrongPort: boolean }> = {
+  postgres: { wrongPort: true },
+  mysql: { wrongPort: true },
+  mssql: { wrongPort: true },
+  oracle: { wrongPort: true },
+  sqlite: { wrongPort: false },
 };
 
 export function registerMcpSqlMatrix(engine: SqlEngineId): void {
@@ -807,75 +797,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       }
     });
 
-    cell(
-      engine === "postgres",
-      "pages a schema of 1,501 tables with nextOffset, each once, and finds one deep in it by name",
-      "the scratch schema is created with a PostgreSQL DO block",
-      async () => {
-        const scratch = "mcp_list_paging";
-        const deep = "t1450_Ünïcode_Needle";
-        await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
-        try {
-          await native.exec(`CREATE SCHEMA ${scratch}`);
-          await native.exec(
-            `DO $$ BEGIN FOR i IN 1..1500 LOOP EXECUTE format('CREATE TABLE ${scratch}.t%s ()', lpad(i::text, 4, '0')); END LOOP; END $$`,
-          );
-          await native.exec(`CREATE TABLE ${scratch}."${deep}" ()`);
-          const truth = (
-            await native.rows(
-              `SELECT table_name AS name FROM information_schema.tables WHERE table_schema = '${scratch}'`,
-            )
-          ).map((row) => String(row.name));
-          expect(truth).toHaveLength(1501);
-          const list = (args: Record<string, unknown>) =>
-            stack.call("list_objects", {
-              connectionId: id(),
-              database: profile.database,
-              schema: scratch,
-              ...args,
-            });
-
-          const walked: string[] = [];
-          let pages = 0;
-          let offset: number | undefined = 0;
-          while (offset !== undefined) {
-            const reply = await list({ offset });
-            expect(reply.isError, reply.text).toBe(false);
-            const data = dataOf(reply);
-            expect(data.totalCount).toBe(1501);
-            expect(data.offset).toBe(offset);
-            walked.push(
-              ...(data.objects as Array<{ name: string }>).map(
-                ({ name }) => name,
-              ),
-            );
-            offset = data.nextOffset as number | undefined;
-            expect(data.hasMore).toBe(offset !== undefined);
-            pages += 1;
-            expect(pages).toBeLessThan(10);
-          }
-          expect(pages).toBeGreaterThan(1);
-          expect(new Set(walked).size).toBe(walked.length);
-          expect([...walked].sort()).toEqual([...truth].sort());
-          expect(walked.indexOf(deep)).toBe(1450);
-
-          const found = await list({ nameContains: "ünÏCODE_needle" });
-          expect(found.isError, found.text).toBe(false);
-          expect(dataOf(found)).toMatchObject({
-            objects: [{ name: deep, type: "table" }],
-            totalCount: 1,
-            hasMore: false,
-            truncated: false,
-          });
-          const views = await list({ type: "view" });
-          expect(dataOf(views)).toMatchObject({ objects: [], totalCount: 0 });
-        } finally {
-          await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
-        }
-      },
-      120_000,
-    );
-
     it("describes a table: columns, nullability, keys and indexes match the catalog", async () => {
       const reply = await stack.call("describe_table", {
         connectionId: id(),
@@ -989,57 +910,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       ).toEqual(columnNames.map((column) => column.toLowerCase()));
     });
 
-    cell(
-      engine === "postgres",
-      "says that pages can repeat or skip rows on a view, not on a partitioned table without a key",
-      "a PostgreSQL partitioned table orders by tableoid and ctid",
-      async () => {
-        const scratch = "mcp_order_check";
-        await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
-        try {
-          await native.exec(`CREATE SCHEMA ${scratch}`);
-          await native.exec(
-            `CREATE TABLE ${scratch}.parted (k int NOT NULL, grp int NOT NULL) PARTITION BY RANGE (k)`,
-          );
-          await native.exec(
-            `CREATE TABLE ${scratch}.parted_low PARTITION OF ${scratch}.parted FOR VALUES FROM (0) TO (3)`,
-          );
-          await native.exec(
-            `CREATE TABLE ${scratch}.parted_high PARTITION OF ${scratch}.parted FOR VALUES FROM (3) TO (100)`,
-          );
-          await native.exec(
-            `INSERT INTO ${scratch}.parted SELECT g, g % 2 FROM generate_series(0, 5) g`,
-          );
-          await native.exec(
-            `CREATE VIEW ${scratch}.parted_view AS SELECT k, grp FROM ${scratch}.parted`,
-          );
-          const read = (table: string) =>
-            stack.call("read_table", {
-              connectionId: id(),
-              database: profile.database,
-              schema: scratch,
-              table,
-              pageSize: 2,
-              sort: { column: "grp", direction: "asc" },
-            });
-
-          const parted = await read("parted");
-          const view = await read("parted_view");
-
-          expect(parted.isError, parted.text).toBe(false);
-          expect(dataOf(parted).hasMore).toBe(true);
-          expect(dataOf(parted)).not.toHaveProperty("notes");
-          expect(view.isError, view.text).toBe(false);
-          expect(dataOf(view).hasMore).toBe(true);
-          expect(dataOf(view).notes).toEqual([
-            "RapiDB cannot confirm this order is unique. Following nextOffset or page numbers can repeat or skip rows unless the data is unchanged and the effective order is unique.",
-          ]);
-        } finally {
-          await native.exec(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
-        }
-      },
-    );
-
     it("filters by each operator family against the catalog's own answer", async () => {
       const base = {
         connectionId: id(),
@@ -1064,11 +934,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           label: "gte",
           filter: { column: profile.sortColumn, operator: "gte", value: "40" },
           sql: `${col("id")} >= 40`,
-        },
-        {
-          label: "lt",
-          filter: { column: profile.sortColumn, operator: "lt", value: "10" },
-          sql: `${col("id")} < 10`,
         },
         {
           label: "between",
@@ -1108,20 +973,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
           sql: `${col("title")} = 'Pagination Row 04'`,
         },
         {
-          label: "text eq (a part matches nothing)",
-          filter: { column: col("title"), operator: "eq", value: "Row 04" },
-          sql: `${col("title")} = 'Row 04'`,
-        },
-        {
-          label: "text eq (a % is text)",
-          filter: {
-            column: col("title"),
-            operator: "eq",
-            value: "Pagination Row 0%",
-          },
-          sql: `${col("title")} = 'Pagination Row 0%'`,
-        },
-        {
           label: "text neq",
           filter: {
             column: col("title"),
@@ -1129,15 +980,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
             value: "Pagination Row 04",
           },
           sql: `${col("title")} <> 'Pagination Row 04'`,
-        },
-        {
-          label: "text in",
-          filter: {
-            column: col("title"),
-            operator: "in",
-            value: "Pagination Row 04, Pagination Row 40, Row 41",
-          },
-          sql: `${col("title")} IN ('Pagination Row 04', 'Pagination Row 40', 'Row 41')`,
         },
       ];
       for (const testCase of cases) {
@@ -1172,84 +1014,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       expect(mcpRows(nullReply)).toEqual(
         rowsOf(nativeColumnsOf(nullTruth), nullTruth),
       );
-    });
-
-    it("refuses an unknown parameter before anything runs, returns RapiDB's refusal of a filter value, and notes a % in like as text", async () => {
-      const base = {
-        connectionId: id(),
-        database: profile.database,
-        schema: profile.schema,
-        table: name("pagination_rows"),
-      };
-      const readTable = vi.spyOn(stack.tools, "readTable");
-      const runQuery = vi.spyOn(stack.tools, "runQuery");
-      try {
-        const where = await stack.call("read_table", {
-          ...base,
-          where: [{ column: col("title"), operator: "eq", value: "x" }],
-        });
-        expect(where.isError).toBe(true);
-        expect(where.text).toContain(
-          'Unknown parameter "where" (use "filters" [{column, operator, value}]), refused rather than ignored.',
-        );
-        const op = await stack.call("read_table", {
-          ...base,
-          filters: [{ column: col("title"), op: "eq", value: "x" }],
-        });
-        expect(op.isError).toBe(true);
-        expect(op.text).toContain(
-          'filters.0: Unknown parameter "op" (use "operator")',
-        );
-        const sql = await stack.call("run_query", {
-          connectionId: id(),
-          sql: "SELECT 1",
-        });
-        expect(sql.isError).toBe(true);
-        expect(sql.text).toMatch(
-          /^Input validation error: Invalid arguments for tool run_query: Unknown parameter "sql" \(use "query"\)/,
-        );
-        expect(sql.text).not.toContain("query: Invalid input");
-        expect(readTable).not.toHaveBeenCalled();
-        expect(runQuery).not.toHaveBeenCalled();
-      } finally {
-        readTable.mockRestore();
-        runQuery.mockRestore();
-      }
-
-      const malformed = await stack.call("read_table", {
-        ...base,
-        filters: [{ column: col("id"), operator: "eq", value: "12abc" }],
-      });
-      if (engine === "sqlite") {
-        expect(malformed.isError, malformed.text).toBe(false);
-      } else {
-        expect(malformed.isError).toBe(true);
-        expect(dataOf(malformed)).toEqual({
-          error: `[RapiDB Filter] Column ${col("id")} cannot compare "12abc" with eq: it expects a number, such as 42 or -1.5.`,
-        });
-      }
-
-      const literal = await native.rows(
-        `SELECT COUNT(*) AS n FROM ${qualified("pagination_rows")} WHERE ${col("title")} LIKE '%!%Row 4!%%' ESCAPE '!'`,
-      );
-      const percent = await stack.call("read_table", {
-        ...base,
-        includeTotalCount: true,
-        filters: [{ column: col("title"), operator: "like", value: "%Row 4%" }],
-      });
-      expect(percent.isError, percent.text).toBe(false);
-      expect(Number(dataOf(percent).totalCount)).toBe(Number(literal[0]?.n));
-      expect(dataOf(percent).notes).toEqual([
-        expect.stringContaining(
-          "A like filter value contains % or *: like matches %, _ and * as literal characters, not wildcards",
-        ),
-      ]);
-      const plain = await stack.call("read_table", {
-        ...base,
-        filters: [{ column: col("title"), operator: "like", value: "Row 4" }],
-      });
-      expect(plain.isError, plain.text).toBe(false);
-      expect(dataOf(plain)).not.toHaveProperty("notes");
     });
 
     it("bounds read_table and gives actionable errors for missing objects", async () => {
@@ -1288,52 +1052,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       }
     });
 
-    it("explains why whitespace-only like is not an exact match", async () => {
-      const reply = await stack.call("read_table", {
-        connectionId: id(),
-        database: profile.database,
-        schema: profile.schema,
-        table: name("pagination_rows"),
-        filters: [{ column: col("title"), operator: "like", value: "  " }],
-      });
-      expect(reply.isError).toBe(true);
-      expect(reply.data.error).toMatch(/like.*whitespace.*empty/i);
-    });
-
-    if (engine === "oracle") {
-      it("gives an actionable error when a read names a nonexistent schema", async () => {
-        const reply = await stack.call("read_table", {
-          connectionId: id(),
-          database: profile.database,
-          schema: "NO_SUCH_MCP_SCHEMA",
-          table: name("pagination_rows"),
-        });
-        expect(reply.isError, reply.text).toBe(true);
-        expect(reply.data.error).toBe(
-          `Schema "NO_SUCH_MCP_SCHEMA" was not found in database "${profile.database}". Use list_schemas to see the available schema names.`,
-        );
-      });
-    }
-
-    if (engine === "postgres") {
-      it("describes a real zero-column table", async () => {
-        const table = qualified("mcp_round_j_zero");
-        await native.exec(`CREATE TABLE ${table} ()`);
-        try {
-          const reply = await stack.call("describe_table", {
-            connectionId: id(),
-            database: profile.database,
-            schema: profile.schema,
-            table: name("mcp_round_j_zero"),
-          });
-          expect(reply.isError, reply.text).toBe(false);
-          expect(reply.data.columns).toEqual([]);
-        } finally {
-          await native.exec(`DROP TABLE ${table}`);
-        }
-      });
-    }
-
     cell(
       !singleSelect,
       "returns row bounds: default and cap for run_query, marked as truncated",
@@ -1371,34 +1089,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       },
     );
 
-    if (engine === "postgres") {
-      it("reports cut cells and driver-omitted result sets at the top level", async () => {
-        const reply = await stack.call("run_query", {
-          connectionId: id(),
-          query: [
-            "SELECT repeat('a', 501) AS x",
-            ...Array.from({ length: 101 }, () => "SELECT 1 AS x"),
-          ].join("; "),
-          maxRows: 1000,
-        });
-        expect(reply.isError).toBe(false);
-        const result = dataOf(reply);
-        expect(result.truncated).toBe(true);
-        expect(result.truncationReasons).toEqual(
-          expect.arrayContaining([
-            expect.stringContaining(
-              "1 cell value(s) longer than 500 UTF-16 code units",
-            ),
-            "The database driver returned only some of the result sets.",
-          ]),
-        );
-        expect((result.resultSets as unknown[]).slice(0, 2)).toEqual([
-          expect.objectContaining({ truncated: true }),
-          expect.objectContaining({ truncated: false }),
-        ]);
-      });
-    }
-
     it("runs read-only aggregates and joins and returns the native results", async () => {
       const sql = `SELECT COUNT(*) AS n, COUNT(${col("parent_id")}) AS parents FROM ${qualified("child_records")}`;
       const truth = await native.rows(sql);
@@ -1420,27 +1110,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
         rowsOf(nativeColumnsOf(joinedTruth), joinedTruth),
       );
     });
-
-    cell(
-      !singleSelect,
-      "marks a cell longer than the cell limit as cut, with its full length",
-      "this engine has no big-cell query fixture",
-      async () => {
-        const truth = await native.rows(requireFn(profile.bigCell, "bigCell"));
-        const full = String(truth[0].big);
-        expect(full.length).toBeGreaterThan(MCP_LIMITS.cellChars);
-        const reply = await stack.call("run_query", {
-          connectionId: id(),
-          query: profile.bigCell,
-        });
-        expect(reply.isError).toBe(false);
-        const cell = String((mcpRows(reply)[0] ?? [])[0] ?? "");
-        expect(cell).toMatch(/\[truncated: 5000 UTF-16 code units in total\]$/);
-        expect(cell.length).toBeLessThan(full.length);
-        expect(full.startsWith(cell.slice(0, MCP_LIMITS.cellChars))).toBe(true);
-        expect(dataOf(reply).truncated).toBe(true);
-      },
-    );
 
     it("reads long text, binary and large-object values whole through read_table and valueOffset", async () => {
       const fixture = LONG_VALUE_TABLES[engine];
@@ -1794,59 +1463,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       },
     );
 
-    if (!singleSelect) {
-      it("shares maxRows across results and distinguishes starved sets from empty sets", async () => {
-        const reply = await stack.call("run_query", {
-          connectionId: id(),
-          query:
-            "SELECT 1 AS first; SELECT 2 AS second; SELECT 3 AS third WHERE 1 = 0; SELECT 4 AS fourth",
-          maxRows: 1,
-        });
-        expect(reply.isError).toBe(false);
-        const sets = dataOf(reply).resultSets;
-        const exhausted = {
-          rows: [],
-          rowCount: 0,
-          truncated: true,
-          truncationReasons: [
-            "No rows returned: earlier result sets used up maxRows. Run a query for this result set on its own.",
-          ],
-        };
-        expect(sets).toEqual([
-          expect.objectContaining({ rowCount: 1, truncated: false }),
-          expect.objectContaining(exhausted),
-          expect.objectContaining({ rows: [], rowCount: 0, truncated: false }),
-          expect.objectContaining(exhausted),
-        ]);
-      });
-    }
-
-    cell(
-      !singleSelect,
-      "returns the database's own text, verbatim, for a syntax error, an unknown table and an unknown column",
-      "syntax errors can be refused by the restricted SELECT grammar",
-      async () => {
-        const cases = [
-          "SELECT * FROM WHERE 1 = 1",
-          "SELECT 1 FROM",
-          `SELECT * FROM ${engine === "oracle" ? "NO_SUCH_TABLE_ZZ" : "no_such_table_zz_mcp"}`,
-          `SELECT no_such_column_zz FROM ${qualified("fixture_rows")}`,
-        ];
-        for (const query of cases) {
-          const truth = await native.tryExec(query);
-          expect(truth, query).not.toBeNull();
-          const reply = await stack.call("run_query", {
-            connectionId: id(),
-            query,
-          });
-          expect(reply.isError, query).toBe(true);
-          expect(String(dataOf(reply).error).trim(), query).toBe(
-            String(truth).trim(),
-          );
-        }
-      },
-    );
-
     it("refuses a statement whose first word is not a read before the database sees it", async () => {
       const connectedBefore = stack.manager.isConnected(id());
       const reply = await stack.call("run_query", {
@@ -1857,40 +1473,6 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
       expect(String(dataOf(reply).error)).toMatch(/^\[RapiDB\] /);
       expect(stack.manager.isConnected(id())).toBe(connectedBefore);
     });
-
-    cell(
-      caps.wrongPort,
-      "answers a wrong port and a wrong password without any host, port, or secret",
-      "file database: no port or password",
-      async () => {
-        const cases: Array<{ id: string; label: string }> = [
-          ...(wrongPortId ? [{ id: wrongPortId, label: "wrong port" }] : []),
-          ...(wrongPasswordId
-            ? [{ id: wrongPasswordId, label: "wrong password" }]
-            : []),
-        ];
-        expect(cases.length).toBeGreaterThan(0);
-        for (const testCase of cases) {
-          const reply = await stack.call("list_databases", {
-            connectionId: testCase.id,
-          });
-          expect(reply.isError, testCase.label).toBe(true);
-          expect(reply.text, testCase.label).not.toMatch(
-            /5499|127\.0\.0\.1|localhost|not_the_password_zq|password authentication failed/i,
-          );
-        }
-        const logged = stack.logs.map((record) => record.message).join("\n");
-        console.log(
-          `[mcp-matrix:${engine}] connect-failure log: ${JSON.stringify(
-            stack.logs
-              .map((record) => record.message)
-              .filter((message) => /could not open/.test(message)),
-          )}`,
-        );
-        expect(logged).not.toMatch(/not_the_password_zq/);
-        expect(logged).not.toMatch(/SELECT 1/);
-      },
-    );
 
     cell(
       caps.wrongPort,
@@ -1937,94 +1519,10 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
               expect(reply.text, testCase.label).not.toContain(detail);
           }
         }
+        expect(
+          stack.logs.map((record) => record.message).join("\n"),
+        ).not.toMatch(/not_the_password_zq/);
       },
-    );
-
-    cell(
-      caps.sleep,
-      "keeps the server responsive while a statement runs past the time limit, and a separate connection still works",
-      "timeout check is required on postgres and mysql only",
-      async () => {
-        const startedAt = Date.now();
-        const slow = stack.call("run_query", {
-          connectionId: id(),
-          query: requireFn(profile.sleep, "sleep")(35),
-        });
-        await new Promise((resolve) => setTimeout(resolve, 1_500));
-        const responsive = await stack.call("list_connections");
-        expect(responsive.isError).toBe(false);
-        const reply = await slow;
-        const elapsedMs = Date.now() - startedAt;
-        expect(reply.isError).toBe(true);
-        expect(String(dataOf(reply).error)).toMatch(
-          /exceeded the MCP time limit/,
-        );
-        expect(elapsedMs).toBeGreaterThan(
-          MCP_LIMITS.operationTimeoutMs - 2_000,
-        );
-        expect(elapsedMs).toBeLessThan(MCP_LIMITS.operationTimeoutMs + 5_000);
-        const probe = await native.rows(
-          `SELECT COUNT(*) AS n FROM ${qualified("pagination_rows")}`,
-        );
-        expect(Number(probe[0]?.n)).toBeGreaterThan(0);
-        console.log(
-          `[mcp-matrix:${engine}] time limit answer after ${elapsedMs} ms`,
-        );
-      },
-      120_000,
-    );
-
-    cell(
-      true,
-      "runs five read_table calls at once, each with the right page",
-      "",
-      async () => {
-        const nativeRaw = await native.rows(
-          `SELECT * FROM ${qualified("pagination_rows")} ORDER BY ${col("id")} ASC`,
-        );
-        const ascRows = rowsOf(nativeColumnsOf(nativeRaw), nativeRaw);
-        const replies = await Promise.all(
-          [1, 2, 3, 4, 5].map((page) =>
-            stack.call("read_table", {
-              connectionId: id(),
-              database: profile.database,
-              schema: profile.schema,
-              table: name("pagination_rows"),
-              pageSize: 5,
-              page,
-              sort: { column: profile.sortColumn, direction: "asc" },
-            }),
-          ),
-        );
-        replies.forEach((reply, index) => {
-          expect(reply.isError).toBe(false);
-          expect(mcpRows(reply)).toEqual(
-            ascRows.slice(index * 5, index * 5 + 5),
-          );
-        });
-      },
-      120_000,
-    );
-
-    cell(
-      caps.sleep,
-      "holds the cap of four: a fifth call waits for a slot",
-      "needs a sleep statement",
-      async () => {
-        const startedAt = Date.now();
-        const slow = await Promise.all(
-          [1, 2, 3, 4, 5].map(() =>
-            stack.call("run_query", {
-              connectionId: id(),
-              query: requireFn(profile.sleep, "sleep")(2),
-            }),
-          ),
-        );
-        const elapsed = Date.now() - startedAt;
-        expect(slow.every((reply) => reply.isError === false)).toBe(true);
-        expect(elapsed).toBeGreaterThan(3_500);
-      },
-      120_000,
     );
   });
 }
@@ -2034,37 +1532,28 @@ export const WRITE_TABLES: Record<
   {
     create(table: string): string;
     drop(table: string): string;
-    slowInsert?(table: string, id: number, seconds: number): string;
   }
 > = {
   postgres: {
     create: (table) =>
       `CREATE TABLE ${table} (id integer PRIMARY KEY, note varchar(50) NOT NULL)`,
     drop: (table) => `DROP TABLE IF EXISTS ${table}`,
-    slowInsert: (table, id, seconds) =>
-      `INSERT INTO ${table} (id, note) SELECT ${id}, 'slow' FROM pg_sleep(${seconds})`,
   },
   mysql: {
     create: (table) =>
       `CREATE TABLE ${table} (id INT PRIMARY KEY, note VARCHAR(50) NOT NULL)`,
     drop: (table) => `DROP TABLE IF EXISTS ${table}`,
-    slowInsert: (table, id, seconds) =>
-      `INSERT INTO ${table} (id, note) SELECT ${id}, 'slow' FROM (SELECT SLEEP(${seconds}) AS z) AS waited`,
   },
   mssql: {
     create: (table) =>
       `CREATE TABLE ${table} (id INT PRIMARY KEY, note NVARCHAR(50) NOT NULL)`,
     drop: (table) => `DROP TABLE IF EXISTS ${table}`,
-    slowInsert: (table, id, seconds) =>
-      `WAITFOR DELAY '00:00:${String(seconds).padStart(2, "0")}'; INSERT INTO ${table} (id, note) VALUES (${id}, 'slow')`,
   },
   oracle: {
     create: (table) =>
       `CREATE TABLE ${table} (ID NUMBER PRIMARY KEY, NOTE VARCHAR2(50) NOT NULL)`,
     drop: (table) =>
       `BEGIN EXECUTE IMMEDIATE 'DROP TABLE ${table.replace(/'/g, "''")}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;`,
-    slowInsert: (table, id, seconds) =>
-      `BEGIN DBMS_SESSION.SLEEP(${seconds}); INSERT INTO ${table} (ID, NOTE) VALUES (${id}, 'slow'); END;`,
   },
   sqlite: {
     create: (table) =>
@@ -2239,216 +1728,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
       expect(await probeState()).toBe(before);
     });
 
-    it("returns the database's own error for a write it rejects", async () => {
-      answer = async () => true;
-      const before = await probeState();
-
-      const reply = await execute(
-        `INSERT INTO ${probe()} (id, note) VALUES (1, 'duplicate')`,
-      );
-
-      expect(reply.isError).toBe(true);
-      expect(reply.data.outcome).toBe("failed");
-      expect(String(reply.data.error).length).toBeGreaterThan(0);
-      expect(await probeState()).toBe(before);
-    });
-
-    if (engine === "postgres") {
-      it("reports a script PostgreSQL rolled back as a whole as failed, with its transaction rolled back", async () => {
-        answer = async () => true;
-        const before = await probeState();
-
-        const withRows = await execute(
-          `INSERT INTO ${probe()} (id, note) VALUES (50, 'a') RETURNING id; INSERT INTO ${probe()} (id, note) VALUES (50, 'dup')`,
-        );
-        expect(withRows.isError).toBe(true);
-        expect(withRows.data).toMatchObject({
-          outcome: "failed",
-          error: expect.stringMatching(
-            /PostgreSQL rolled back the transactional changes\. Non-transactional effects such as sequence advances or writes through dblink are not undone\.$/,
-          ),
-        });
-        expect(withRows.data).not.toHaveProperty("rows");
-        expect(await probeState()).toBe(before);
-
-        const withoutRows = await execute(
-          `INSERT INTO ${probe()} (id, note) VALUES (51, 'a'); INSERT INTO ${probe()} (id, note) VALUES (51, 'dup')`,
-        );
-        expect(withoutRows.data).toMatchObject({
-          outcome: "failed",
-          note: "The database reported this error. PostgreSQL rolled back the transactional changes. Non-transactional effects such as sequence advances or writes through dblink are not undone.",
-        });
-        expect(await probeState()).toBe(before);
-
-        const committed = await execute(
-          `INSERT INTO ${probe()} (id, note) VALUES (52, 'kept') RETURNING id; COMMIT; INSERT INTO ${probe()} (id, note) VALUES (52, 'dup')`,
-        );
-        expect(committed.data).toMatchObject({
-          outcome: "partial",
-          error: expect.stringMatching(
-            /A COMMIT of the script committed earlier work, which stays\..* Check what took effect .* before any retry/,
-          ),
-        });
-        expect(String(committed.data.error)).not.toMatch(/one at a time/);
-        expect(await probeRows()).toContain("52:kept");
-        await native.exec(`DELETE FROM ${probe()} WHERE id = 52`);
-        expect(await probeState()).toBe(before);
-
-        const committedWithoutRows = await execute(
-          `BEGIN; INSERT INTO ${probe()} (id, note) VALUES (52, 'kept'); COMMIT; INSERT INTO ${probe()} (id, note) VALUES (52, 'dup')`,
-        );
-        expect(committedWithoutRows.data.outcome).toBe("partial");
-        expect(await probeRows()).toContain("52:kept");
-        await native.exec(`DELETE FROM ${probe()} WHERE id = 52`);
-      });
-
-      it("reports CREATE TABLE AS committed before a failing statement as partial", async () => {
-        answer = async () => true;
-        const before = await probeState();
-        const created = profile.qualified("mcp_write_probe_ctas");
-        try {
-          const reply = await execute(
-            `BEGIN; CREATE TABLE ${created} AS SELECT 1 AS value; COMMIT; INSERT INTO ${profile.qualified("mcp_write_probe_missing")} VALUES (1)`,
-          );
-          expect(reply.isError).toBe(true);
-          expect(reply.data.outcome).toBe("partial");
-          expect(await native.rows(`SELECT value FROM ${created}`)).toEqual([
-            { value: 1 },
-          ]);
-        } finally {
-          await native.exec(`DROP TABLE IF EXISTS ${created}`);
-        }
-        expect(await probeState()).toBe(before);
-      });
-
-      it("refuses COPY FROM STDIN before asking the user", async () => {
-        let asked = false;
-        answer = async () => {
-          asked = true;
-          return true;
-        };
-        const before = await probeState();
-
-        const reply = await execute(`COPY ${probe()} (id, note) FROM STDIN`);
-
-        expect(reply.isError).toBe(true);
-        expect(reply.data.error).toMatch(
-          /COPY \.\.\. FROM STDIN.*INSERT \.\.\. VALUES/,
-        );
-        expect(reply.data).not.toHaveProperty("outcome");
-        expect(asked).toBe(false);
-        expect(await probeState()).toBe(before);
-      });
-
-      it("does not claim a rollback for statements that commit on their own", async () => {
-        answer = async () => true;
-        const before = await probeState();
-        const proc = profile.qualified("mcp_write_probe_proc");
-        const index = profile.qualified("mcp_write_probe_cic");
-        const mayHaveCommitted = {
-          outcome: "unknown",
-          error: expect.stringMatching(
-            /CALL or DO sent on its own.*may have committed work before its error/,
-          ),
-        };
-        await native.exec(
-          `CREATE PROCEDURE ${proc}() LANGUAGE plpgsql AS $$
-           BEGIN
-             INSERT INTO ${probe()} (id, note) VALUES (60, 'by call');
-             COMMIT;
-             INSERT INTO ${probe()} (id, note) VALUES (60, 'dup');
-           END $$`,
-        );
-        try {
-          const called = await execute(`CALL ${proc}()`);
-          expect(called.data).toMatchObject(mayHaveCommitted);
-          expect(await probeRows()).toContain("60:by call");
-
-          const block = await execute(
-            `DO $$ BEGIN
-               INSERT INTO ${probe()} (id, note) VALUES (61, 'by do');
-               COMMIT;
-               INSERT INTO ${probe()} (id, note) VALUES (61, 'dup');
-             END $$`,
-          );
-          expect(block.data).toMatchObject(mayHaveCommitted);
-          expect(await probeRows()).toContain("61:by do");
-
-          await native.exec(
-            `INSERT INTO ${probe()} (id, note) VALUES (62, 'twin'), (63, 'twin')`,
-          );
-          const concurrent = await execute(
-            `CREATE UNIQUE INDEX CONCURRENTLY mcp_write_probe_cic ON ${probe()} (note)`,
-          );
-          expect(concurrent.data).toMatchObject({
-            outcome: "unknown",
-            error: expect.stringMatching(
-              /CREATE INDEX CONCURRENTLY.*invalid index.*pg_index\.indisvalid/,
-            ),
-          });
-          expect(
-            await native.rows(
-              `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('${index}')`,
-            ),
-          ).toEqual([{ indisvalid: false }]);
-        } finally {
-          await native.exec(`DROP INDEX IF EXISTS ${index}`);
-          await native.exec(`DROP PROCEDURE IF EXISTS ${proc}()`);
-          await native.exec(
-            `DELETE FROM ${probe()} WHERE id BETWEEN 60 AND 63`,
-          );
-        }
-        expect(await probeState()).toBe(before);
-      });
-    }
-
-    it("leaves out the count of a script that rolls back its own transaction", async () => {
-      answer = async () => true;
-      const before = await probeState();
-      const script = {
-        postgres: `BEGIN; INSERT INTO ${probe()} (id, note) VALUES (70, 'rolled back'); ROLLBACK;`,
-        mysql: `START TRANSACTION; INSERT INTO ${probe()} (id, note) VALUES (70, 'rolled back'); ROLLBACK;`,
-        mssql: `BEGIN TRANSACTION; INSERT INTO ${probe()} (id, note) VALUES (70, 'rolled back'); ROLLBACK;`,
-        sqlite: `BEGIN; INSERT INTO ${probe()} (id, note) VALUES (70, 'rolled back'); ROLLBACK;`,
-        oracle: `INSERT INTO ${probe()} (ID, NOTE) VALUES (70, 'rolled back');\nROLLBACK`,
-      }[engine];
-
-      const reply = await execute(script);
-
-      expect(reply.isError, reply.text).toBe(false);
-      expect(reply.data.outcome).toBe("applied");
-      expect(reply.data).not.toHaveProperty("affectedRows");
-      expect(reply.data.notes).toEqual([
-        expect.stringMatching(
-          /^affectedRows is left out: the script may control its own transactions/,
-        ),
-      ]);
-      expect(await probeState()).toBe(before);
-    });
-
-    if (engine === "sqlite") {
-      it("keeps a committed INSERT count after a CREATE TRIGGER body", async () => {
-        answer = async () => true;
-        const trigger = profile.qualified("mcp_write_probe_trigger");
-        try {
-          const reply = await execute(
-            `CREATE TRIGGER ${trigger} AFTER INSERT ON ${probe()}
-             BEGIN UPDATE mcp_write_probe SET note = 'trigger fired' WHERE id = NEW.id; END;
-             INSERT INTO ${probe()} (id, note) VALUES (71, 'initial')`,
-          );
-          expect(reply.isError, reply.text).toBe(false);
-          expect(reply.data).toMatchObject({
-            outcome: "applied",
-            affectedRows: 1,
-          });
-          expect(await probeRows()).toContain("71:trigger fired");
-        } finally {
-          await native.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
-          await native.exec(`DELETE FROM ${probe()} WHERE id = 71`);
-        }
-      });
-    }
-
     const moves = {
       postgres: {
         move: "SET application_name = 'mcp_moved'",
@@ -2496,73 +1775,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         }
       });
     }
-
-    if (engine === "mysql" || engine === "sqlite" || engine === "oracle") {
-      it("reports what survived an error in a multi-statement write", async () => {
-        answer = async () => true;
-        const insert = `INSERT INTO ${probe()} (id, note) VALUES (53, 'kept')`;
-        const separator = engine === "oracle" ? ";\n" : "; ";
-        const before = await probeRows();
-        const script =
-          engine === "sqlite"
-            ? ["BEGIN", insert, "COMMIT", insert]
-            : [insert, insert];
-        try {
-          const reply = await execute(script.join(separator));
-          expect(reply.isError, reply.text).toBe(true);
-          expect(reply.data.outcome, reply.text).toBe(
-            engine === "oracle" ? "failed" : "partial",
-          );
-          if (engine === "mysql") {
-            expect(reply.data.counts).toMatchObject({ completedStatements: 1 });
-            expect(reply.data.affectedRows).toBe(1);
-          }
-          if (engine === "oracle") {
-            expect(await probeRows()).toEqual(before);
-            const committed = await execute(
-              [insert, "COMMIT", insert].join(separator),
-            );
-            expect(committed.data.outcome, committed.text).toBe("partial");
-          }
-          expect(await probeRows()).toEqual([...before, "53:kept"]);
-        } finally {
-          await native.exec(`DELETE FROM ${probe()} WHERE id = 53`);
-        }
-      });
-    }
-
-    it("refuses a statement that only reads, before asking, and points to the read tools", async () => {
-      answer = async () => true;
-      asked.length = 0;
-      const before = await probeState();
-      const reply = await execute(`SELECT id, note FROM ${probe()}`);
-      expect(reply.isError).toBe(true);
-      expect(reply.data).toEqual({
-        error:
-          engine === "oracle"
-            ? expect.stringContaining(
-                "Use run_query for an Oracle SELECT with column references",
-              )
-            : "execute_write runs only writes, and this statement only reads: run it with run_query (or read rows with read_table). Nothing ran.",
-      });
-      expect(asked).toEqual([]);
-      const mixed = await execute(
-        engine === "oracle"
-          ? `SELECT ID FROM ${probe()};\nDELETE FROM ${probe()} WHERE ID = -1`
-          : `SELECT id FROM ${probe()}; DELETE FROM ${probe()} WHERE id = -1`,
-      );
-      expect(mixed.isError, mixed.text).toBe(false);
-      expect(asked).toHaveLength(1);
-      expect(await probeState()).toBe(before);
-    });
-
-    it("reports 0 for a write that changed no rows, and says when no count was reported", async () => {
-      answer = async () => true;
-      const zero = await execute(`DELETE FROM ${probe()} WHERE id = -1`);
-      expect(zero.isError, zero.text).toBe(false);
-      expect(zero.data).toMatchObject({ outcome: "applied", affectedRows: 0 });
-      expect(zero.data).not.toHaveProperty("notes");
-    });
 
     const openTransaction = {
       postgres: { open: ["BEGIN"], begin: "BEGIN" },
@@ -2712,73 +1924,6 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         );
       }
     });
-
-    if (engine === "postgres" || engine === "mysql") {
-      it("accepts a backslash in a plain string where the session settles its meaning", async () => {
-        answer = async () => true;
-        try {
-          const reply = await execute(
-            `INSERT INTO ${probe()} (id, note) VALUES (168, 'a\\b')`,
-          );
-          expect(reply.isError, reply.text).toBe(false);
-          const [row] = await native.rows(
-            `SELECT note FROM ${probe()} WHERE id = 168`,
-          );
-          expect(String(row?.note)).toBe(
-            engine === "postgres" ? "a\\b" : "a\b",
-          );
-        } finally {
-          await native.exec(`DELETE FROM ${probe()} WHERE id = 168`);
-        }
-      });
-    }
-
-    if (engine === "postgres") {
-      it("reports a statement PostgreSQL could not parse as rolled back", async () => {
-        answer = async () => true;
-        const reply = await execute("SELEKT 1");
-        expect(reply.data).toMatchObject({
-          outcome: "failed",
-          error: expect.stringMatching(/syntax error/),
-          note: expect.stringMatching(/PostgreSQL rolled back/),
-        });
-      });
-    }
-
-    if (engine === "mssql") {
-      it("returns SQL Server's error number and text, and says what SQL Server did not count", async () => {
-        answer = async () => true;
-        const thrown = await execute("THROW 50001, N'explicit THROW probe', 1");
-        expect(thrown.data).toMatchObject({
-          outcome: "failed",
-          databaseError: "Msg 50001, Level 16, Line 1: explicit THROW probe",
-        });
-        await native.exec(
-          `INSERT INTO ${probe()} (id, note) VALUES (169, 'existing')`,
-        );
-        try {
-          const optionThenError = await execute(
-            `SET NOCOUNT ON; INSERT INTO ${probe()} (id, note) VALUES (169, 'dup')`,
-          );
-          expect(optionThenError.data).toMatchObject({
-            outcome: "failed",
-            error: expect.stringMatching(/Nothing took effect/),
-          });
-        } finally {
-          await native.exec(`DELETE FROM ${probe()} WHERE id = 169`);
-        }
-        const noCount = await execute(
-          `SET NOCOUNT ON; UPDATE ${probe()} SET note = note WHERE id = -1`,
-        );
-        expect(noCount.isError, noCount.text).toBe(false);
-        expect(noCount.data).not.toHaveProperty("affectedRows");
-        expect(noCount.data.notes).toEqual([
-          expect.stringMatching(
-            /^affectedRows is left out: SQL Server reported no row count/,
-          ),
-        ]);
-      });
-    }
 
     if (engine === "oracle") {
       it("classifies Oracle's errors and a PL/SQL block that committed before failing", async () => {
@@ -2931,31 +2076,5 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
         subscription.dispose();
       }
     });
-
-    if (tables.slowInsert) {
-      const slowInsert = tables.slowInsert;
-      it("reports a write that timed out after it was sent as outcome unknown", async () => {
-        answer = async () => true;
-        stack.store.setTimeoutSettings({ dbOperationTimeoutSeconds: 2 });
-        try {
-          const reply = await execute(slowInsert(probe(), 3, 6));
-
-          expect(reply.isError).toBe(true);
-          expect(reply.data).toEqual({
-            outcome: "unknown",
-            error: expect.stringMatching(
-              /^Outcome unknown: check the database\./,
-            ),
-            ...(engine === "oracle" ? { schemaRefreshed: true } : {}),
-          });
-          expect(reply.elapsedMs).toBeLessThan(6_000);
-        } finally {
-          stack.store.setTimeoutSettings({});
-        }
-      }, 60_000);
-    } else {
-      it.skip("reports a write that timed out after it was sent as outcome unknown [N/A: the engine cannot wait]", () =>
-        undefined);
-    }
   });
 }

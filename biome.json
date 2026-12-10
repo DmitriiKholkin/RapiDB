@@ -56,12 +56,7 @@
       }
     },
     {
-      "includes": [
-        "tests/node/dynamodbConnectionLifecycle.test.ts",
-        "tests/node/poolConnectLeak.test.ts",
-        "tests/node/postgresCatalogSession.test.ts",
-        "tests/node/postgresConnectionLifecycle.test.ts"
-      ],
+      "includes": ["tests/node/postgresConnectionLifecycle.test.ts"],
       "linter": {
         "rules": {
           "correctness": {
@@ -86,16 +81,6 @@
         "rules": {
           "suspicious": {
             "noExplicitAny": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["tests/node/releaseVersionWorkflow.test.ts"],
-      "linter": {
-        "rules": {
-          "suspicious": {
-            "noTemplateCurlyInString": "off"
           }
         }
       }

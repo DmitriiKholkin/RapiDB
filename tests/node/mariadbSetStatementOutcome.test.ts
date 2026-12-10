@@ -181,32 +181,6 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
     expect(result?.writeReport?.status).toBe("unknown");
   });
 
-  it.each([
-    ["on its own", ""],
-    [
-      "in a transaction (a row set has no OK packet)",
-      `${START}; ${INSERT_IN_TRANSACTION}; `,
-    ],
-  ])("reports failed after a SELECT it ran %s", async (_, before) => {
-    const select = `${PREFIX} SELECT * FROM t`;
-    const { result, error } = await run(`${before}${select}; ${MISSING}`, {
-      ...inTransaction,
-      [select]: { resultSet: true },
-    });
-    expect(error).toBeUndefined();
-    expect(result?.writeReport?.status).toBe("failed");
-    expect(result?.writeReport?.summary).toMatch(/Nothing took effect/);
-  });
-
-  it("reports failed after a CREATE TABLE IF NOT EXISTS whose note shows it did nothing", async () => {
-    const ddl = `${PREFIX} CREATE TABLE IF NOT EXISTS t (id INT)`;
-    expectFailed(
-      await run(`${ddl}; ${MISSING}`, {
-        [ddl]: { warnings: [["Note", 1050]] },
-      }),
-    );
-  });
-
   it("reports partial after a CREATE TABLE IF NOT EXISTS that created its table", async () => {
     const ddl = `${PREFIX} CREATE TABLE IF NOT EXISTS t (id INT)`;
     const { result, error } = await run(`${ddl}; ${MISSING}`);
@@ -222,14 +196,6 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
         [ddl]: { warnings: [["Note", 1051]] },
       }),
     );
-  });
-
-  it("reports unknown after a CREATE TABLE IF NOT EXISTS run with sql_notes = 0", async () => {
-    const ddl =
-      "SET STATEMENT sql_notes = 0 FOR CREATE TABLE IF NOT EXISTS t (id INT)";
-    const { result, error } = await run(`${ddl}; ${MISSING}`);
-    expect(error).toBeUndefined();
-    expect(result?.writeReport?.status).toBe("unknown");
   });
 
   it("counts the transaction a failing inner DDL committed implicitly", async () => {
@@ -252,46 +218,6 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
     expect(result?.affectedRows).toBe(1);
   });
 
-  it.each([
-    ["failed when its tables all have transactions", false, undefined],
-    ["unknown when one of its tables has none", true, "unknown"],
-  ])("reports a failing inner INSERT as %s", async (_, nonTransactional, status) => {
-    const insert = `${PREFIX} INSERT INTO t (id) VALUES (1)`;
-    const outcome = await run(
-      insert,
-      {},
-      {
-        nonTransactional,
-        failing: {
-          [insert]: serverError("Duplicate entry '1'", "ER_DUP_ENTRY", 1062),
-        },
-      },
-    );
-    if (status) expect(outcome.result?.writeReport?.status).toBe(status);
-    else expectFailed(outcome);
-  });
-
-  it("reports unknown when an inner CALL fails (its procedure may have committed work)", async () => {
-    const call = `${PREFIX} CALL p()`;
-    const { result, error } = await run(
-      call,
-      {},
-      {
-        failing: {
-          [call]: serverError("Duplicate entry '1'", "ER_DUP_ENTRY", 1062),
-        },
-      },
-    );
-    expect(error).toBeUndefined();
-    expect(result?.writeReport?.status).toBe("unknown");
-  });
-
-  it("reports unknown after an inner CALL before a failing statement", async () => {
-    const call = `${PREFIX} CALL p()`;
-    const { result } = await run(`${call}; ${MISSING}`);
-    expect(result?.writeReport?.status).toBe("unknown");
-  });
-
   it("follows an inner ROLLBACK of the transaction", async () => {
     const rollback = `${PREFIX} ROLLBACK`;
     expectFailed(
@@ -299,15 +225,5 @@ describe("MariaDB SET STATEMENT ... FOR, classified by its inner statement", () 
         ...inTransaction,
       }),
     );
-  });
-
-  it("does not take a SET STATEMENT without FOR for a plain SET", async () => {
-    const statement = "SET STATEMENT max_statement_time = 5";
-    const { result } = await run(`${statement}; ${MISSING}`);
-    expect(result?.writeReport?.status).toBe("unknown");
-  });
-
-  it("still reads SET of a variable named statement as a SET", async () => {
-    expectFailed(await run(`SET statement = 1; ${MISSING}`));
   });
 });

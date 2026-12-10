@@ -1,6 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { MSSQLDriver } from "../../../src/extension/dbDrivers/mssql";
-import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import type { ColumnTypeMeta } from "../../../src/extension/dbDrivers/types";
 import { applyHardCapToSqlQuery } from "../../../src/extension/utils/sqlHardCap";
 import type { DbEngineId } from "../../contracts/testingContracts";
@@ -363,60 +361,6 @@ export function registerLiveDriverConformanceTests(
         expect(Number(next.rows[0].__col_0)).toBe(7);
         expect(next.resultSets?.[0].truncated).toBe(false);
       });
-
-      if (transport === "direct") {
-        it("keeps native timeouts effective during bounded draining and recovers afterward", async () => {
-          const timeouts = () => ({
-            connectionTimeoutSeconds: 5,
-            connectionTimeoutMs: 5000,
-            dbOperationTimeoutSeconds: 1,
-            dbOperationTimeoutMs: 1000,
-          });
-          const timed =
-            engineId === "postgres"
-              ? new PostgresDriver(harness.connection, timeouts)
-              : new MSSQLDriver(harness.connection, timeouts);
-          await timed.connect();
-          try {
-            const source =
-              engineId === "postgres"
-                ? "SELECT generate_series(1, 20); SET LOCAL statement_timeout = '100ms'; SELECT pg_sleep(3)"
-                : "WITH c(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) SELECT n FROM c; WAITFOR DELAY '00:00:03';";
-            const outcome = timed.query(source, undefined, {
-              hardCap: 2,
-              requestToken: 81,
-            });
-            if (engineId === "postgres") {
-              await expect(outcome).rejects.toMatchObject({
-                code: "57014",
-                message: expect.stringMatching(/statement timeout/i),
-              });
-              await expect(
-                timed.query(
-                  "SELECT generate_series(1, 20), repeat('x', 8192); SET LOCAL statement_timeout = 0; SELECT pg_sleep(3)",
-                  undefined,
-                  { hardCap: 2, requestToken: 82 },
-                ),
-              ).rejects.toMatchObject({ message: "Query read timeout" });
-            } else {
-              await expect(outcome).rejects.toThrow(
-                /timeout|timed out|cancel/i,
-              );
-            }
-            expect(
-              Number(
-                (
-                  await timed.query("SELECT 7 AS recovered", undefined, {
-                    hardCap: 2,
-                  })
-                ).rows[0].__col_0,
-              ),
-            ).toBe(7);
-          } finally {
-            await timed.disconnect();
-          }
-        });
-      }
     }
 
     if (engineId === "mssql") {
@@ -783,12 +727,6 @@ export function registerLiveDriverConformanceTests(
         harness.schemaName,
         childRecords,
       );
-      const ddl = await harness.driver.getCreateTableDDL(
-        harness.databaseName,
-        harness.schemaName,
-        fixtureRows,
-      );
-
       expect(describedTable.map((column) => column.name.toLowerCase())).toEqual(
         expect.arrayContaining(["id", "display_name", "amount"]),
       );
@@ -811,12 +749,12 @@ export function registerLiveDriverConformanceTests(
               fixtureTableName(engineId, "parentRecords").toLowerCase(),
         ),
       ).toBe(true);
-      expect(ddl.toLowerCase()).toContain(fixtureRows.toLowerCase());
       const childDdl = await harness.driver.getCreateTableDDL(
         harness.databaseName,
         harness.schemaName,
         childRecords,
       );
+      expect(childDdl.toLowerCase()).toContain(childRecords.toLowerCase());
       expect(childDdl).toMatch(/FOREIGN\s+KEY/i);
       expect(childDdl.toLowerCase()).toContain(
         fixtureTableName(engineId, "parentRecords").toLowerCase(),

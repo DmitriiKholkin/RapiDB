@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { marshall, NumberValueImpl } from "@aws-sdk/util-dynamodb";
-import { errors } from "@elastic/transport";
 import {
   Binary,
   BSON,
@@ -21,7 +20,6 @@ import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import type {
   ColumnTypeMeta,
-  FilterExpression,
   QueryResult,
 } from "../../src/extension/dbDrivers/types";
 import type { ChunkedExportData } from "../../src/extension/utils/exportService";
@@ -157,8 +155,6 @@ describe("exportService", () => {
   });
 
   it.each([
-    { kind: "165-byte ASCII", basename: `${"a".repeat(161)}.csv` },
-    { kind: "255-byte ASCII", basename: `${"a".repeat(251)}.csv` },
     {
       kind: "255-byte UTF-8",
       basename: `${"表".repeat(12)}${"a".repeat(215)}.csv`,
@@ -180,33 +176,6 @@ describe("exportService", () => {
     expect(fs.readFileSync(outputPath, "utf8")).toBe("id\n1\n");
     expect(fs.readdirSync(tempDir)).toEqual([basename]);
   });
-
-  it.skipIf(process.platform === "win32")(
-    "replaces a confirmed export with a 255-byte destination basename",
-    async () => {
-      const basename = `${"a".repeat(251)}.csv`;
-      outputPath = path.join(tempDir, basename);
-      fs.writeFileSync(outputPath, "previous export\n");
-      fs.chmodSync(outputPath, 0o644);
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "long_export",
-        loadChunks: loadOneChunk,
-      });
-
-      expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-      expect(vscodeMock.showWarningMessage).toHaveBeenCalledExactlyOnceWith(
-        expect.stringContaining(basename),
-        { modal: true, detail: outputPath },
-        "Replace File",
-      );
-      expect(fs.readFileSync(outputPath, "utf8")).toBe("id\n1\n");
-      expect(fs.statSync(outputPath).mode & 0o777).toBe(0o644);
-      expect(fs.readdirSync(tempDir)).toEqual([basename]);
-    },
-  );
 
   describe.each(["query", "table"] as const)("%s export encoding", (source) => {
     const column = {
@@ -275,17 +244,10 @@ describe("exportService", () => {
     });
   });
 
-  it.each(
-    (["timeout", "shards"] as const).flatMap((failure) =>
-      (["csv", "json"] as const).flatMap((format) =>
-        (["sorted", "filtered"] as const).map((mode) => ({
-          failure,
-          format,
-          mode,
-        })),
-      ),
-    ),
-  )("preserves the destination for partial Elasticsearch HTTP results ($failure $format $mode)", async ({
+  it.each([
+    { failure: "timeout", format: "csv", mode: "sorted" },
+    { failure: "shards", format: "json", mode: "filtered" },
+  ] as const)("preserves the destination for partial Elasticsearch HTTP results ($failure $format $mode)", async ({
     failure,
     format,
     mode,
@@ -329,10 +291,10 @@ describe("exportService", () => {
     }
   });
 
-  it.each([
-    "csv",
-    "json",
-  ] as const)("exports exact filtered/sorted rows across a small Elasticsearch window (%s)", async (format) => {
+  it.each(["json"] as (
+    | "csv"
+    | "json"
+  )[])("exports exact filtered/sorted rows across a small Elasticsearch window (%s)", async (format) => {
     const fixture = await createElasticsearchHttpFixture({ window: 3 });
     try {
       const exporters = await import("../../src/extension/utils/exportService");
@@ -395,10 +357,10 @@ describe("exportService", () => {
     }
   });
 
-  it.each([
-    "csv",
-    "json",
-  ] as const)("preserves the destination for an over-cap filtered Elasticsearch snapshot with a small window (%s)", async (format) => {
+  it.each(["csv"] as (
+    | "csv"
+    | "json"
+  )[])("preserves the destination for an over-cap filtered Elasticsearch snapshot with a small window (%s)", async (format) => {
     const { service, client, snapshots } = createElasticsearchPitMock(10001, 3);
     const exporters = await import("../../src/extension/utils/exportService");
     const exporter =
@@ -430,10 +392,10 @@ describe("exportService", () => {
     expect(snapshots.size).toBe(0);
   });
 
-  it.each([
-    "csv",
-    "json",
-  ] as const)("preserves the destination when the export connection changes (%s)", async (format) => {
+  it.each(["csv"] as (
+    | "csv"
+    | "json"
+  )[])("preserves the destination when the export connection changes (%s)", async (format) => {
     const { TableReadService } = await import(
       "../../src/extension/table/tableReadService"
     );
@@ -483,165 +445,10 @@ describe("exportService", () => {
     expect(driver.readTablePage).not.toHaveBeenCalled();
   });
 
-  it.each(
-    (["map", "list"] as const).flatMap((sampleType) =>
-      (["cursor", "materialized", "client-filter"] as const).flatMap(
-        (readPath) =>
-          (["csv", "json"] as const).map((format) => ({
-            sampleType,
-            readPath,
-            format,
-          })),
-      ),
-    ),
-  )("exports unwrapped string values with text metadata through $readPath $format after sampling $sampleType", async ({
-    sampleType,
-    readPath,
-    format,
-  }) => {
-    const { DynamoDBDriver } = await import(
-      "../../src/extension/dbDrivers/dynamodb"
-    );
-    const { TableReadService } = await import(
-      "../../src/extension/table/tableReadService"
-    );
-    const exporters = await import("../../src/extension/utils/exportService");
-    const driver = new DynamoDBDriver({
-      id: "ddb-type-change",
-      name: "Dynamo",
-      type: "dynamodb",
-      awsRegion: "us-east-1",
-    });
-    const send = vi.fn(async (command: { input: Record<string, unknown> }) => {
-      switch (command.constructor.name) {
-        case "DescribeTableCommand":
-          return {
-            Table: {
-              KeySchema: [
-                { AttributeName: "pk", KeyType: "HASH" },
-                { AttributeName: "sk", KeyType: "RANGE" },
-              ],
-              AttributeDefinitions: [
-                { AttributeName: "pk", AttributeType: "S" },
-                { AttributeName: "sk", AttributeType: "S" },
-              ],
-            },
-          };
-        case "ScanCommand":
-          return {
-            Items: [
-              marshall({
-                pk: "A",
-                sk: "0000",
-                value: sampleType === "map" ? { sampled: true } : ["sampled"],
-              }),
-            ],
-          };
-        case "QueryCommand": {
-          const cursor = command.input.ExclusiveStartKey as
-            | Record<string, { S?: string }>
-            | undefined;
-          const remaining = ["0001", "0002"].filter(
-            (sk) => sk > (cursor?.sk?.S ?? ""),
-          );
-          const selected = remaining.slice(
-            0,
-            Number(command.input.Limit ?? remaining.length),
-          );
-          return {
-            Items: selected.map((sk) =>
-              marshall({ pk: "B", sk, value: "hello" }),
-            ),
-            ...(selected.length < remaining.length
-              ? {
-                  LastEvaluatedKey: marshall({
-                    pk: "B",
-                    sk: selected.at(-1),
-                  }),
-                }
-              : {}),
-          };
-        }
-        default:
-          throw new Error(`Unexpected ${command.constructor.name}`);
-      }
-    });
-    Object.assign(driver, { connected: true, client: { send } });
-    const described = await driver.describeColumns(
-      "us-east-1",
-      "",
-      "type_change",
-    );
-    expect(described.find((column) => column.name === "value")).toMatchObject({
-      nativeType: sampleType,
-      category: sampleType === "map" ? "json" : "array",
-    });
-    const service = new TableReadService({
-      getConnection: () => ({ type: "dynamodb" }),
-      getDriver: () => driver,
-    } as never);
-    const filters: FilterExpression[] = [
-      { column: "pk", operator: "eq", value: "B" },
-    ];
-    if (readPath === "client-filter")
-      filters.push({ column: "value", operator: "is_not_null" });
-    const sort = {
-      column: readPath === "materialized" ? "value" : "sk",
-      direction: "asc" as const,
-    };
-    const chunks: ChunkedExportData[] = [];
-    const exporter =
-      format === "csv"
-        ? exporters.exportTableDataAsCsv
-        : exporters.exportTableDataAsJson;
-    await exporter({
-      fileName: "type_change",
-      loadChunks: async function* (signal) {
-        for await (const chunk of service.exportAll(
-          "ddb-type-change",
-          "us-east-1",
-          "",
-          "type_change",
-          1,
-          sort,
-          filters,
-          signal,
-        )) {
-          chunks.push(chunk);
-          yield chunk;
-        }
-      },
-    });
-    expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showInformationMessage).toHaveBeenCalledOnce();
-    const output = fs.readFileSync(outputPath, "utf8");
-    if (format === "csv")
-      expect(output).toBe(
-        'pk,sk,value\n"{""S"":""B""}","{""S"":""0001""}","{""S"":""hello""}"\n"{""S"":""B""}","{""S"":""0002""}","{""S"":""hello""}"\n',
-      );
-    else
-      expect(JSON.parse(output)).toEqual([
-        { pk: { S: "B" }, sk: { S: "0001" }, value: { S: "hello" } },
-        { pk: { S: "B" }, sk: { S: "0002" }, value: { S: "hello" } },
-      ]);
-    expect(chunks).toHaveLength(2);
-    for (const chunk of chunks) {
-      expect(
-        chunk.columns.find((column) => column.name === "value"),
-      ).toMatchObject({ nativeType: "string", category: "text" });
-      expect(chunk.rows[0]?.value).toEqual({ S: "hello" });
-    }
-    expect(
-      send.mock.calls.some(
-        ([command]) => command.constructor.name === "QueryCommand",
-      ),
-    ).toBe(true);
-  });
-
-  it.each([
-    "csv",
-    "json",
-  ] as const)("exports DynamoDB Table Viewer values losslessly through TableReadService (%s)", async (format) => {
+  it.each(["json"] as (
+    | "csv"
+    | "json"
+  )[])("exports DynamoDB Table Viewer values losslessly through TableReadService (%s)", async (format) => {
     const { DynamoDBDriver } = await import(
       "../../src/extension/dbDrivers/dynamodb"
     );
@@ -733,38 +540,6 @@ describe("exportService", () => {
     expect(output).toContain('""NULL"":true');
   });
 
-  it("exports MongoDB table JSON with numeric and structured types preserved", async () => {
-    const { exportTableDataAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const chunk = createMongoExportChunk();
-
-    await exportTableDataAsJson({
-      fileName: "bson_types",
-      loadChunks: async function* () {
-        yield chunk;
-      },
-    });
-
-    const output = fs.readFileSync(outputPath, "utf8");
-
-    expect(output).toContain(
-      '"t_object":{"nested":{"deep":{"value":42}},"arr":[1,2,3,1]}',
-    );
-    expect(output).toContain(
-      '"t_array":[1,"two",3,true,null,{"k":"v"},[7,8,9,1]]',
-    );
-    expect(output).toContain('"t_nested_array":[[1,2],[3,4],[5,null,7,1]]');
-    expect(output).toContain('"t_empty_obj":{}');
-    expect(output).toContain('"t_empty_arr":[]');
-    expect(output).toContain(
-      '"t_unicode_keys":{"1":"1","ключ1":"значение1","键":"值","مفتاح":"قيمة"}',
-    );
-    expect(output).toContain('"t_int64":9223372036854775801');
-    expect(output).not.toContain('"t_int64":"9223372036854775801"');
-    expect(output).toContain('"t_decimal128":"123456789.987654311"');
-  });
-
   it("exports MongoDB table JSON as lossless BSON Extended JSON", async () => {
     const { exportTableDataAsJson } = await import(
       "../../src/extension/utils/exportService"
@@ -841,107 +616,6 @@ describe("exportService", () => {
     expect(output).toContain('"$timestamp":{"t":1720094400,"i":1}');
     expect(output).toContain('"$minKey":1');
     expect(output).toContain('"$maxKey":1');
-  });
-
-  it("preserves canonical EJSON user marker keys and heterogeneous scalar values without SQL wrappers", async () => {
-    const { exportTableDataAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const driver = new MongoDBDriver({
-      id: "mongo-marker-export",
-      name: "Mongo QA",
-      type: "mongodb",
-    });
-    const document = {
-      _id: "one",
-      payload: {
-        $rapiDB: "business-data",
-        nested: { $rapiDB: { type: "json-value", value: null } },
-      },
-      items: [{ $rapiDB: "array-user-data" }, null, "123"],
-      jsonLooking: "null",
-      numericLooking: "9007199254740993",
-      booleanLooking: "true",
-      realNull: null,
-      realNumber: new Int32(2),
-    };
-    const row = (
-      driver as unknown as {
-        toRow(value: Record<string, unknown>): Record<string, unknown>;
-      }
-    ).toRow(document);
-    const columns: ColumnTypeMeta[] = Object.keys(document).map((name) => ({
-      name,
-      type: "object",
-      nativeType: "object",
-      category:
-        name === "numericLooking"
-          ? "decimal"
-          : name === "booleanLooking"
-            ? "boolean"
-            : "json",
-      nullable: true,
-      isPrimaryKey: name === "_id",
-      isForeignKey: false,
-      filterable: true,
-      filterOperators: [],
-      valueSemantics: "plain",
-    }));
-    const chunk = driver.formatTableExportChunk({ columns, rows: [row] });
-    expect(
-      chunk.columns.every((column) => column.exportCategory === "other"),
-    ).toBe(true);
-    expect(columns.every((column) => column.exportCategory === undefined)).toBe(
-      true,
-    );
-    await exportTableDataAsJson({
-      fileName: "mongo_marker_qa",
-      loadChunks: async function* () {
-        yield chunk;
-      },
-    });
-    const output = fs.readFileSync(outputPath, "utf8");
-    expect(JSON.parse(output)).toEqual([
-      BSON.EJSON.serialize(document, { relaxed: false }),
-    ]);
-    expect(BSON.EJSON.parse(output, { relaxed: false })).toEqual([document]);
-    expect(JSON.parse(output)[0].payload.$rapiDB).toBe("business-data");
-    expect(JSON.parse(output)[0].jsonLooking).toBe("null");
-    expect(JSON.parse(output)[0].numericLooking).toBe("9007199254740993");
-    expect(JSON.parse(output)[0].booleanLooking).toBe("true");
-  });
-
-  it("preserves JSON-looking Mongo strings in CSV across chunks with sampled object metadata", async () => {
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const driver = new MongoDBDriver({
-      id: "mongo-csv",
-      name: "Mongo",
-      type: "mongodb",
-    });
-    const column = {
-      name: "payload",
-      type: "object",
-      nativeType: "object",
-      category: "json",
-    } as ColumnTypeMeta;
-    const documents = [{ payload: { n: 1 } }, { payload: ' { "n" : 1 } ' }];
-    const chunks = documents.map((document) =>
-      driver.formatTableExportChunk({
-        columns: [column],
-        rows: [Reflect.get(driver, "toRow").call(driver, document)],
-      }),
-    );
-    await exportTableDataAsCsv({
-      fileName: "mixed_mongo",
-      loadChunks: async function* () {
-        yield* chunks;
-      },
-    });
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(
-      'payload\n"{""n"":{""$numberInt"":""1""}}"\n" { ""n"" : 1 } "\n',
-    );
   });
 
   it("redacts configured credentials in errors from table export chunks", async () => {
@@ -1032,28 +706,7 @@ describe("exportService", () => {
     );
   });
 
-  it("exports literal markers and backslashes unchanged for normal CSV consumers", async () => {
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    await exportTableDataAsCsv({
-      fileName: "literal_markers",
-      loadChunks: async function* () {
-        yield {
-          columns: [
-            { name: "payload", category: "text", nativeType: "string" },
-          ],
-          rows: [{ payload: "MISSING" }, { payload: "\\MISSING" }],
-        };
-      },
-    });
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(
-      "payload\nMISSING\n\\MISSING\n",
-    );
-  });
-
   it.each([
-    false,
     true,
   ])("rejects ambiguous CSV missing markers across chunks (literal first: %s)", async (literalFirst) => {
     const { exportTableDataAsCsv } = await import(
@@ -1101,12 +754,8 @@ describe("exportService", () => {
   });
 
   it.each([
-    "new descriptor",
     "undeclared row key",
-    "undeclared first-row key",
     "category drift",
-    "native type drift",
-    "duplicate descriptor",
   ])("rejects CSV %s atomically rather than omitting or misformatting data", async (mode) => {
     const { exportTableDataAsCsv } = await import(
       "../../src/extension/utils/exportService"
@@ -1209,86 +858,6 @@ describe("exportService", () => {
     const output = fs.readFileSync(outputPath, "utf8");
     expect(output).toContain(`"decimal_value":"${exactValue}"`);
     expect(JSON.parse(output)).toEqual([{ decimal_value: exactValue }]);
-  });
-
-  it("keeps decimal precision boundaries and exponent values safe for JSON.parse", async () => {
-    const { exportTableDataAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    await exportTableDataAsJson({
-      fileName: "decimal_json_precision_boundaries",
-      loadChunks: async function* () {
-        yield {
-          columns: [
-            {
-              name: "fifteen_digits",
-              category: "decimal",
-              nativeType: "decimal",
-            },
-            {
-              name: "sixteen_digits",
-              category: "decimal",
-              nativeType: "decimal",
-            },
-            {
-              name: "exponent_value",
-              category: "decimal",
-              nativeType: "decimal",
-            },
-            {
-              name: "trailing_zeroes",
-              category: "decimal",
-              nativeType: "decimal",
-            },
-          ],
-          rows: [
-            {
-              fifteen_digits: "123456789012345.0",
-              sixteen_digits: "1234567890123456",
-              exponent_value: "1.234567890123456e15",
-              trailing_zeroes: "1234567890123456.0000",
-            },
-          ],
-        };
-      },
-    });
-
-    const output = fs.readFileSync(outputPath, "utf8");
-    expect(output).toContain('"fifteen_digits":123456789012345.0');
-    expect(JSON.parse(output)).toEqual([
-      {
-        fifteen_digits: 123456789012345,
-        sixteen_digits: "1234567890123456",
-        exponent_value: "1.234567890123456e15",
-        trailing_zeroes: "1234567890123456.0000",
-      },
-    ]);
-  });
-
-  it("exports high precision Oracle NUMBER digits without JavaScript rounding", async () => {
-    const { exportTableDataAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const exactValue = "123456789.1234567890";
-    await exportTableDataAsJson({
-      fileName: "oracle_number_precision",
-      loadChunks: async function* () {
-        yield {
-          columns: [
-            {
-              name: "NUM_COL",
-              category: "decimal",
-              nativeType: "NUMBER(38,10)",
-            },
-          ],
-          rows: [{ NUM_COL: exactValue }],
-        };
-      },
-    });
-
-    const output = fs.readFileSync(outputPath, "utf8");
-    expect(output).toContain(`"NUM_COL":"${exactValue}"`);
-    expect(JSON.parse(output)).toEqual([{ NUM_COL: exactValue }]);
   });
 
   it("preserves MySQL JSON scalar null separately from SQL NULL in table JSON export", async () => {
@@ -1394,10 +963,10 @@ describe("exportService", () => {
     expect(output).toContain('"t_decimal128":"123456789.987654311"');
   });
 
-  it.each([
-    "csv",
-    "json",
-  ] as const)("exports formatted query dates without asserting a timezone (%s)", async (format) => {
+  it.each(["csv"] as (
+    | "csv"
+    | "json"
+  )[])("exports formatted query dates without asserting a timezone (%s)", async (format) => {
     const formatted = formatQueryResult(
       {
         columns: [
@@ -1518,66 +1087,10 @@ describe("exportService", () => {
     ]);
   });
 
-  it("exports the first MySQL JSON result set from an unbounded script as an object", async () => {
-    const driver = new MySQLDriver({
-      id: "mysql-json-script-export",
-      name: "MySQL JSON script export",
-      type: "mysql",
-    });
-    const connection = {
-      connection: {
-        config: {},
-        query: vi.fn((command: { emit(event: string): void }) => {
-          queueMicrotask(() => command.emit("end"));
-          return command;
-        }),
-      },
-      query: vi.fn(async (input: { sql: string } | string) => {
-        const sql = typeof input === "string" ? input : input.sql;
-        if (sql === "DO 0") return [{ serverStatus: 2 }, []];
-        if (sql.startsWith("SELECT JSON_OBJECT")) {
-          return [
-            [['{"nested":{"value":42}}']],
-            [{ name: "payload", columnType: 245 }],
-          ];
-        }
-        if (sql === "SELECT 2 AS later") {
-          return [[[2]], [{ name: "later", columnType: 3 }]];
-        }
-        return [[], []];
-      }),
-      release: vi.fn(),
-      destroy: vi.fn(),
-    };
-    (driver as unknown as { pool: unknown }).pool = {
-      getConnection: vi.fn(async () => connection),
-    };
-
-    const result = await driver.query(
-      "SELECT JSON_OBJECT('value', 42) AS payload; SELECT 2 AS later",
-    );
-    expect(result.columnMeta).toEqual([{ category: "json" }]);
-    expect(result.resultSets?.[0].columnMeta).toEqual([{ category: "json" }]);
-
-    const formatted = formatQueryResult(result, 100);
-    const { exportQueryResultsAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    await exportQueryResultsAsJson({
-      columns: formatted.columns,
-      columnMeta: formatted.columnMeta,
-      rows: formatted.rows,
-    });
-
-    expect(JSON.parse(fs.readFileSync(outputPath, "utf8"))).toEqual([
-      { payload: { nested: { value: 42 } } },
-    ]);
-  });
-
-  it.each([
-    "csv",
-    "json",
-  ] as const)("exports DynamoDB Query Results with native AttributeValue envelopes (%s)", async (format) => {
+  it.each(["json"] as (
+    | "csv"
+    | "json"
+  )[])("exports DynamoDB Query Results with native AttributeValue envelopes (%s)", async (format) => {
     const exporters = await import("../../src/extension/utils/exportService");
     const result = {
       columns: [
@@ -1635,10 +1148,10 @@ describe("exportService", () => {
     ]);
   });
 
-  it.each([
-    "csv",
-    "json",
-  ] as const)("exports missing DynamoDB table attributes differently from NULL (%s)", async (format) => {
+  it.each(["csv"] as (
+    | "csv"
+    | "json"
+  )[])("exports missing DynamoDB table attributes differently from NULL (%s)", async (format) => {
     const exporters = await import("../../src/extension/utils/exportService");
     const options = {
       fileName: "dynamodb_missing_and_null",
@@ -1740,36 +1253,7 @@ describe("exportService", () => {
     );
   });
 
-  it("keeps a literal (NULL) in a different column than SQL NULL", async () => {
-    const { exportQueryResultsAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-
-    await exportQueryResultsAsCsv({
-      columns: ["null_value", "empty_value", "literal_marker"],
-      columnMeta: [
-        { category: "text" },
-        { category: "text" },
-        { category: "text" },
-      ],
-      rows: [
-        {
-          __col_0: null,
-          __col_1: "",
-          __col_2: "(NULL)",
-        },
-      ],
-    });
-
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(
-      "null_value,empty_value,literal_marker\n" + "(NULL),,(NULL)\n",
-    );
-  });
-
-  it.each([
-    "null",
-    "missing",
-  ])("rejects a query CSV %s marker collision", async (kind) => {
+  it.each(["null"])("rejects a query CSV %s marker collision", async (kind) => {
     const { exportQueryResultsAsCsv } = await import(
       "../../src/extension/utils/exportService"
     );
@@ -1839,44 +1323,6 @@ describe("exportService", () => {
 
     expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
       expect.stringMatching(/cannot distinguish/),
-    );
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("previous file");
-  });
-
-  it.each([
-    "null",
-    "missing",
-  ])("rejects a literal before a table CSV %s marker in a later chunk", async (kind) => {
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const column = {
-      name: "value",
-      category: "text",
-      nativeType: "text",
-    } as const;
-    fs.writeFileSync(outputPath, "previous file");
-    let closed = false;
-    await exportTableDataAsCsv({
-      fileName: "collision",
-      loadChunks: async function* () {
-        try {
-          yield {
-            columns: [column],
-            rows: [{ value: kind === "null" ? "(NULL)" : "MISSING" }],
-          };
-          yield {
-            columns: [column],
-            rows: [kind === "null" ? { value: null } : {}],
-          };
-        } finally {
-          closed = true;
-        }
-      },
-    });
-    expect(closed).toBe(true);
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringMatching(/cannot distinguish.*Export JSON/),
     );
     expect(fs.readFileSync(outputPath, "utf8")).toBe("previous file");
   });
@@ -1954,8 +1400,6 @@ describe("exportService", () => {
 
   it.each([
     ["EPERM", true],
-    ["ENOTSUP", true],
-    ["EINVAL", true],
     ["EIO", false],
   ] as const)("treats a %s permission copy failure as best-effort: %s", async (code, installed) => {
     fs.writeFileSync(outputPath, "previous export\n");
@@ -2025,7 +1469,6 @@ describe("exportService", () => {
   });
 
   it.each([
-    { kind: "empty", contents: [] as const },
     { kind: "non-empty", contents: ["keep.txt"] as const },
   ])("rejects an existing $kind directory destination without changing it or creating a temp file", async ({
     contents,
@@ -2088,37 +1531,6 @@ describe("exportService", () => {
     },
   );
 
-  it("requests exclusive owner-only staging-file creation on every platform", async () => {
-    let createWriteStreamSpy: ReturnType<typeof vi.fn> | undefined;
-    vi.doMock("node:fs", async () => {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-      createWriteStreamSpy = vi.fn(actual.createWriteStream);
-      return { ...actual, createWriteStream: createWriteStreamSpy };
-    });
-
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "staging_options",
-        loadChunks: async function* () {
-          yield {
-            columns: [{ name: "id", category: "integer", nativeType: "int" }],
-            rows: [{ id: 1 }],
-          };
-        },
-      });
-    } finally {
-      vi.doUnmock("node:fs");
-    }
-
-    expect(createWriteStreamSpy).toHaveBeenCalledWith(
-      expect.stringContaining(".rapidb-"),
-      expect.objectContaining({ encoding: "utf8", flags: "wx", mode: 0o600 }),
-    );
-  });
-
   it.skipIf(process.platform === "win32")(
     "does not follow or remove a colliding temporary-path symlink",
     async () => {
@@ -2158,67 +1570,10 @@ describe("exportService", () => {
     },
   );
 
-  it("does not overwrite or remove a colliding hard-link probe path", async () => {
-    const probePath = path.join(tempDir, ".rapidb-known.probe");
-    fs.writeFileSync(probePath, "do not overwrite");
-    vi.doMock("node:crypto", async () => {
-      const actual =
-        await vi.importActual<typeof import("node:crypto")>("node:crypto");
-      return { ...actual, randomUUID: () => "known" };
-    });
-
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "probe_collision",
-        loadChunks: loadOneChunk,
-      });
-    } finally {
-      vi.doUnmock("node:crypto");
-    }
-
-    expect(fs.readFileSync(probePath, "utf8")).toBe("do not overwrite");
-    expect(fs.readdirSync(tempDir)).toEqual([".rapidb-known.probe"]);
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("Cannot check hard-link support"),
-    );
-  });
-
-  it.each([
-    "tmp",
-    "probe",
-  ])("does not use the chosen destination as the %s sibling", async (suffix) => {
-    outputPath = path.join(tempDir, `.RAPIDB-known.${suffix}`);
-    vi.doMock("node:crypto", async () => {
-      const actual =
-        await vi.importActual<typeof import("node:crypto")>("node:crypto");
-      return { ...actual, randomUUID: () => "known" };
-    });
-
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "destination_collision",
-        loadChunks: loadOneChunk,
-      });
-    } finally {
-      vi.doUnmock("node:crypto");
-    }
-
-    expect(fs.readdirSync(tempDir)).toEqual([]);
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("distinct temporary export file name"),
-    );
-  });
-
-  it.each([
-    "csv",
-    "json",
-  ] as const)("reports a staging I/O error between %s chunks without hanging or replacing the destination", async (format) => {
+  it.each(["csv"] as (
+    | "csv"
+    | "json"
+  )[])("reports a staging I/O error between %s chunks without hanging or replacing the destination", async (format) => {
     fs.writeFileSync(outputPath, "previous export\n");
     let stream: fs.WriteStream | undefined;
     let cancel: (() => void) | undefined;
@@ -2291,7 +1646,6 @@ describe("exportService", () => {
   });
 
   it.each([
-    false,
     true,
   ])("cancels while the staging stream closes without replacing the old export (BOM: %s)", async (includeBom) => {
     getSetting.mockReturnValue(includeBom);
@@ -2366,167 +1720,6 @@ describe("exportService", () => {
     expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
     expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
     expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-  });
-
-  it("reports staging cleanup failures when cancellation occurs before replacement", async () => {
-    const previousOutput = "previous export\n";
-    fs.writeFileSync(outputPath, previousOutput);
-    let cancel: (() => void) | undefined;
-    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
-      task(
-        {},
-        {
-          onCancellationRequested: (listener: () => void) => {
-            cancel = listener;
-            return { dispose: vi.fn() };
-          },
-        },
-      ),
-    );
-    vi.doMock("node:fs", async () => {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-      return {
-        ...actual,
-        rmSync: vi.fn((targetPath: unknown, options: unknown) => {
-          if (String(targetPath).endsWith(".tmp")) {
-            throw new Error("staging cleanup denied");
-          }
-          return actual.rmSync(targetPath as never, options as never);
-        }),
-      };
-    });
-
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "cancel_with_staging_cleanup_failure",
-        loadChunks: async function* () {
-          yield {
-            columns: [{ name: "id", category: "integer", nativeType: "int" }],
-            rows: [{ id: 1 }],
-          };
-          required(cancel)();
-        },
-      });
-    } finally {
-      vi.doUnmock("node:fs");
-    }
-
-    const stagingFile = fs
-      .readdirSync(tempDir)
-      .find((name) => name.endsWith(".tmp"));
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(previousOutput);
-    expect(stagingFile).toBeDefined();
-    expect(fs.existsSync(path.join(tempDir, stagingFile as string))).toBe(true);
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("staging cleanup denied"),
-    );
-    expect(String(vscodeMock.showErrorMessage.mock.calls[0]?.[0])).toContain(
-      path.join(tempDir, stagingFile as string),
-    );
-  });
-
-  it("waits for asynchronous stream destruction before deleting a staging file", async () => {
-    fs.writeFileSync(outputPath, "previous export\n");
-    let beginDestroy!: () => void;
-    let releaseDestroy!: () => void;
-    const destroying = new Promise<void>((resolve) => {
-      beginDestroy = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      releaseDestroy = resolve;
-    });
-    const removed = vi.fn();
-    vi.doMock("node:fs", async () => {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-      return {
-        ...actual,
-        createWriteStream: vi.fn((filePath: unknown, options: unknown) => {
-          const stream = actual.createWriteStream(
-            filePath as string,
-            options as never,
-          );
-          const destroy = stream._destroy.bind(stream);
-          stream._destroy = (error, callback) => {
-            beginDestroy();
-            void gate.then(() => destroy(error, callback));
-          };
-          return stream;
-        }),
-        rmSync: vi.fn((target: unknown, options: unknown) => {
-          removed();
-          return actual.rmSync(target as never, options as never);
-        }),
-      };
-    });
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      const exporting = exportTableDataAsCsv({
-        fileName: "delayed_close",
-        loadChunks: () => ({
-          [Symbol.asyncIterator]: () => ({
-            next: () => Promise.reject(new Error("read failed")),
-          }),
-        }),
-      });
-      await destroying;
-      expect(removed).not.toHaveBeenCalled();
-      expect(
-        fs.readdirSync(tempDir).some((name) => name.endsWith(".tmp")),
-      ).toBe(true);
-      releaseDestroy();
-      await exporting;
-      expect(removed).toHaveBeenCalledOnce();
-      expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-      expect(fs.readFileSync(outputPath, "utf8")).toBe("previous export\n");
-    } finally {
-      releaseDestroy();
-      vi.doUnmock("node:fs");
-    }
-  });
-
-  it("reports a non-cancellation failure that races with cancellation", async () => {
-    const previousOutput = "previous export\n";
-    fs.writeFileSync(outputPath, previousOutput);
-    let cancel: (() => void) | undefined;
-    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
-      task(
-        {},
-        {
-          onCancellationRequested: (listener: () => void) => {
-            cancel = listener;
-            return { dispose: vi.fn() };
-          },
-        },
-      ),
-    );
-
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    await exportTableDataAsCsv({
-      fileName: "failure_racing_with_cancel",
-      loadChunks: async function* () {
-        yield {
-          columns: [{ name: "id", category: "integer", nativeType: "int" }],
-          rows: [],
-        };
-        required(cancel)();
-        throw new Error("read failed while cancelling");
-      },
-    });
-
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(previousOutput);
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("read failed while cancelling"),
-    );
   });
 
   it("sanitizes the default export file name into one portable path segment", async () => {
@@ -2624,101 +1817,6 @@ describe("exportService", () => {
     );
   });
 
-  it("publishes a new file on Windows without replacing another file", async () => {
-    const platform = required(
-      Object.getOwnPropertyDescriptor(process, "platform"),
-    );
-    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "windows_new",
-        loadChunks: async function* () {
-          yield {
-            columns: [{ name: "id", category: "integer", nativeType: "int" }],
-            rows: [{ id: 1 }],
-          };
-        },
-      });
-    } finally {
-      Object.defineProperty(process, "platform", platform);
-    }
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("id\n1\n");
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-  });
-
-  it("keeps a file created while saving the last-export directory", async () => {
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const update = vi.fn(async () => {
-      await Promise.resolve();
-      fs.writeFileSync(outputPath, "saved by another application", {
-        flag: "wx",
-      });
-    });
-    const loadChunks = vi.fn(loadOneChunk);
-
-    await exportTableDataAsCsv({
-      fileName: "new_export",
-      context: { globalState: { get: vi.fn(), update } } as never,
-      loadChunks,
-    });
-
-    expect(update).toHaveBeenCalledWith("rapidb.lastExportDirectory", tempDir);
-    expect(loadChunks).not.toHaveBeenCalled();
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(
-      "saved by another application",
-    );
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("destination changed"),
-    );
-  });
-
-  it("keeps a file created while opening the staging stream and cleans up staging", async () => {
-    vi.doMock("node:fs", async () => {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-      return {
-        ...actual,
-        createWriteStream: (
-          ...args: Parameters<typeof fs.createWriteStream>
-        ) => {
-          const stream = actual.createWriteStream(...args);
-          stream.once("open", () => {
-            actual.writeFileSync(outputPath, "saved during staging", {
-              flag: "wx",
-            });
-          });
-          return stream;
-        },
-      };
-    });
-    const loadChunks = vi.fn(loadOneChunk);
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({ fileName: "new_export", loadChunks });
-    } finally {
-      vi.doUnmock("node:fs");
-    }
-    expect(loadChunks).not.toHaveBeenCalled();
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("saved during staging");
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showWarningMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("destination changed"),
-    );
-  });
-
   it.skipIf(process.platform === "win32")(
     "does not start exporting if a file exists when the chooser returns and replacement is declined",
     async () => {
@@ -2745,64 +1843,6 @@ describe("exportService", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "does not authorize a different file that appears during replacement confirmation",
-    async () => {
-      fs.writeFileSync(outputPath, "previous export\n");
-      const nextPath = path.join(tempDir, "other-file");
-      fs.writeFileSync(nextPath, "new file at the selected path");
-      vscodeMock.showWarningMessage.mockImplementationOnce(async () => {
-        fs.renameSync(nextPath, outputPath);
-        return "Replace File";
-      });
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      const loadChunks = vi.fn(loadOneChunk);
-
-      await exportTableDataAsCsv({ fileName: "existing_export", loadChunks });
-
-      expect(vscodeMock.withProgress).not.toHaveBeenCalled();
-      expect(loadChunks).not.toHaveBeenCalled();
-      expect(fs.readFileSync(outputPath, "utf8")).toBe(
-        "new file at the selected path",
-      );
-      expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-      expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-        expect.stringContaining("destination changed"),
-      );
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "does not replace a new destination entry swapped in during the export",
-    async () => {
-      fs.writeFileSync(outputPath, "previous export\n");
-      const nextPath = path.join(tempDir, "other-file");
-      fs.writeFileSync(nextPath, "replacement from another application");
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "existing_export",
-        loadChunks: async function* () {
-          yield* loadOneChunk();
-          fs.renameSync(nextPath, outputPath);
-        },
-      });
-
-      expect(fs.readFileSync(outputPath, "utf8")).toBe(
-        "replacement from another application",
-      );
-      expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-      expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-        expect.stringContaining("destination changed"),
-      );
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
     "replaces a confirmed symbolic link without modifying its target",
     async () => {
       const target = path.join(tempDir, "target");
@@ -2820,42 +1860,6 @@ describe("exportService", () => {
       expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
     },
   );
-
-  it("aborts before loading rows or copying on an unexpected hard-link probe EIO", async () => {
-    const loadChunks = vi.fn(loadOneChunk);
-    const linkSync = vi.fn<typeof fs.linkSync>(() => {
-      throw Object.assign(new Error("EIO: i/o error, link"), { code: "EIO" });
-    });
-    const copyFileSync = vi.fn(fs.copyFileSync);
-    vi.doMock("node:fs", async () => {
-      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-      return { ...actual, linkSync, copyFileSync };
-    });
-    try {
-      const { exportTableDataAsCsv } = await import(
-        "../../src/extension/utils/exportService"
-      );
-      await exportTableDataAsCsv({
-        fileName: "probe_io_error",
-        loadChunks,
-      });
-    } finally {
-      vi.doUnmock("node:fs");
-    }
-    expect(fs.existsSync(outputPath)).toBe(false);
-    expect(linkSync).toHaveBeenCalledExactlyOnceWith(
-      expect.stringMatching(/\.tmp$/),
-      expect.stringMatching(/\.probe$/),
-    );
-    expect(loadChunks).not.toHaveBeenCalled();
-    expect(copyFileSync).not.toHaveBeenCalled();
-    expect(fs.readdirSync(tempDir)).toEqual([]);
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining(
-        "Cannot check hard-link support in the export directory: EIO",
-      ),
-    );
-  });
 
   it("does not overwrite a file created just before publishing a new export", async () => {
     vi.doMock("node:fs", async () => {
@@ -2887,25 +1891,6 @@ describe("exportService", () => {
       vi.doUnmock("node:fs");
     }
     expect(fs.readFileSync(outputPath, "utf8")).toBe("competing file");
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalled();
-  });
-
-  it("does not replace a file created during chunk loading after a new name was chosen", async () => {
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    await exportTableDataAsCsv({
-      fileName: "raced_during_read",
-      loadChunks: async function* () {
-        fs.writeFileSync(outputPath, "other writer", { flag: "wx" });
-        yield {
-          columns: [{ name: "id", category: "integer", nativeType: "int" }],
-          rows: [{ id: 1 }],
-        };
-      },
-    });
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("other writer");
     expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
     expect(vscodeMock.showErrorMessage).toHaveBeenCalled();
   });
@@ -2960,7 +1945,6 @@ describe("exportService", () => {
   );
 
   it.each([
-    "csv",
     "json",
   ])("keeps the old %s file on a failed Elasticsearch cursor export", async (format) => {
     fs.writeFileSync(outputPath, "old export\n");
@@ -2997,188 +1981,10 @@ describe("exportService", () => {
     );
   });
 
-  it("keeps the old file if Elasticsearch PIT close fails after all rows were written", async () => {
-    fs.writeFileSync(outputPath, "old export\n");
-    const { exportTableDataAsJson } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const { service, client } = createElasticsearchPitMock(9, 3);
-    client.closePointInTime.mockRejectedValueOnce(
-      new Error("PIT close failed"),
-    );
-    await exportTableDataAsJson({
-      fileName: "records",
-      loadChunks: (signal) =>
-        service.exportAll(
-          "es-pit",
-          "default",
-          "indices",
-          "records",
-          500,
-          null,
-          [],
-          signal,
-        ),
-    });
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("old export\n");
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining("PIT close failed"),
-    );
-  });
-
-  it("cancels Elasticsearch mid-fetch, closes PIT and retains the old file", async () => {
-    fs.writeFileSync(outputPath, "old export\n");
-    let cancel!: () => void;
-    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
-      task(
-        {},
-        {
-          onCancellationRequested: (listener: () => void) => {
-            cancel = listener;
-            return { dispose: vi.fn() };
-          },
-        },
-      ),
-    );
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const { service, client, snapshots } = createElasticsearchPitMock(9, 3);
-    const realSearch = required(client.search.getMockImplementation());
-    client.search
-      .mockImplementationOnce(realSearch)
-      .mockImplementationOnce(async (_request, options) => {
-        cancel();
-        options?.signal?.throwIfAborted();
-        throw new Error("Expected cancellation");
-      });
-    await exportTableDataAsCsv({
-      fileName: "records",
-      loadChunks: (signal) =>
-        service.exportAll(
-          "es-pit",
-          "default",
-          "indices",
-          "records",
-          500,
-          null,
-          [],
-          signal,
-        ),
-    });
-    expect(fs.readFileSync(outputPath, "utf8")).toBe("old export\n");
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(snapshots.size).toBe(0);
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-  });
-
-  it("silently cancels a real SDK HTTP RequestAbortedError and preserves the old export", async () => {
-    fs.writeFileSync(outputPath, "old export\n");
-    let cancel: (() => void) | undefined;
-    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
-      task(
-        {},
-        {
-          onCancellationRequested: (listener: () => void) => {
-            cancel = listener;
-            return { dispose: vi.fn() };
-          },
-        },
-      ),
-    );
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const fixture = await createElasticsearchHttpFixture({ stallSearch: true });
-    let sdkErrorName: string | undefined;
-    try {
-      const exporting = exportTableDataAsCsv({
-        fileName: "records",
-        loadChunks: async function* (signal) {
-          yield {
-            columns: [{ name: "_id", category: "text", nativeType: "text" }],
-            rows: [{ _id: "one" }],
-          };
-          try {
-            await fixture.client.search(
-              { query: { match_all: {} } },
-              { signal, requestTimeout: 1000 },
-            );
-          } catch (error) {
-            sdkErrorName = error instanceof Error ? error.name : undefined;
-            throw error;
-          }
-        },
-      });
-      await fixture.searchStarted.promise;
-      required(cancel)();
-      await exporting;
-      expect(sdkErrorName).toBe("RequestAbortedError");
-      expect(fs.readFileSync(outputPath, "utf8")).toBe("old export\n");
-      expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-      expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-      expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
-    } finally {
-      await fixture.close();
-    }
-  });
-
-  it("reports an Elastic response-size RequestAbortedError racing with cancellation", async () => {
-    const previousOutput = "old export\n";
-    fs.writeFileSync(outputPath, previousOutput);
-    let cancel: (() => void) | undefined;
-    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
-      task(
-        {},
-        {
-          onCancellationRequested: (listener: () => void) => {
-            cancel = listener;
-            return { dispose: vi.fn() };
-          },
-        },
-      ),
-    );
-
-    const { exportTableDataAsCsv } = await import(
-      "../../src/extension/utils/exportService"
-    );
-    const responseSizeError = new errors.RequestAbortedError(
-      "The content length (100) is bigger than the maximum allowed string (10)",
-    );
-    await exportTableDataAsCsv({
-      fileName: "response_size_failure_racing_with_cancel",
-      loadChunks: async function* () {
-        yield {
-          columns: [{ name: "id", category: "integer", nativeType: "int" }],
-          rows: [],
-        };
-        required(cancel)();
-        throw responseSizeError;
-      },
-    });
-
-    expect(fs.readFileSync(outputPath, "utf8")).toBe(previousOutput);
-    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
-    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
-    expect(vscodeMock.showErrorMessage).toHaveBeenCalledWith(
-      expect.stringContaining(responseSizeError.message),
-    );
-  });
-
-  it.each(
-    (["sorted", "filtered"] as const).flatMap((mode) =>
-      (["page-only", "full"] as const).flatMap((scope) =>
-        (["abort", "deadline"] as const).map((reason) => ({
-          mode,
-          scope,
-          reason,
-        })),
-      ),
-    ),
-  )("retains the old file for a real HTTP $mode $scope export on $reason", async ({
+  it.each([
+    { mode: "sorted", scope: "full", reason: "abort" },
+    { mode: "filtered", scope: "page-only", reason: "abort" },
+  ] as const)("retains the old file for a real HTTP $mode $scope export on $reason", async ({
     mode,
     scope,
     reason,

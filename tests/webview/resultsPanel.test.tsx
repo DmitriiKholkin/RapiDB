@@ -96,7 +96,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("opens the cell editor on double click", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid
@@ -118,7 +118,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("keeps structured-looking query results on the inline editor path", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid
@@ -141,7 +141,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("opens single-line query text in a read-only plaintext preview", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid
@@ -222,7 +222,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("opens multiline query text in a read-only plaintext preview", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const rawText = "first line\r\nsecond line";
 
     render(
@@ -253,7 +253,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("opens the selected query text cell with F2", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const { container } = render(
       <TableGrid
         mode="query"
@@ -421,7 +421,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("posts exportResults messages from result toolbar actions", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid
@@ -447,7 +447,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("exports duplicate-name columns by position after sorting, dragging, and hiding", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     render(
       <TableGrid
         mode="query"
@@ -693,7 +693,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("allows sorting via simple click without drag", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid
@@ -727,7 +727,7 @@ describe("TableGrid query mode", () => {
   });
 
   it("still sorts on a click that follows a completed drag", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     render(
       <TableGrid

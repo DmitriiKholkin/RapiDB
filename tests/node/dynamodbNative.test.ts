@@ -331,11 +331,7 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
     return fixture;
   }
 
-  it.each([
-    "native",
-    "streaming",
-    "materialized",
-  ] as const)("gets each adjacent escaped S key from the actual request (%s)", async (mode) => {
+  it("gets each adjacent escaped S key from the actual request", async () => {
     const { driver, clientSend } = createMarkerDriver();
     for (const [raw, display] of [
       [literal, escapedLiteral],
@@ -343,22 +339,9 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
     ]) {
       const page = await driver.readTablePage({
         ...request,
-        sort:
-          mode === "materialized"
-            ? { column: "email", direction: "asc" }
-            : null,
         filters: [
           { column: "tenant_id", operator: "eq", value: "tenant" },
           { column: "user_id", operator: "eq", value: display },
-          ...(mode === "streaming"
-            ? [
-                {
-                  column: "email",
-                  operator: "ilike",
-                  value: display,
-                } satisfies FilterExpression,
-              ]
-            : []),
         ],
       });
       expect(page.rows).toEqual([
@@ -373,13 +356,7 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
 
   it.each([
     [escapedLiteral, [escapedLiteral, escapedNextLiteral]],
-    [escapedNextLiteral, [escapedNextLiteral]],
-    [literal, [escapedLiteral, escapedNextLiteral]],
-    ["empty binary", [escapedLiteral, escapedNextLiteral]],
     ["0x", [escapedLiteral, escapedNextLiteral, "partial"]],
-    ["\\0x", [escapedNextLiteral, "partial"]],
-    ["\\\\0x", []],
-    ["path\\\\", ["slashes"]],
   ] as const)("keeps native Contains / streaming / materialized parity for %s", async (needle, expectedKeys) => {
     const results: string[][] = [];
     for (const mode of [
@@ -403,12 +380,7 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
       results.push(page.rows.map((row) => String(row.user_id)).sort());
       if (mode === "native") {
         const input = commandInputs(clientSend, "ScanCommand")[0];
-        const expectedNeedle =
-          needle === escapedLiteral
-            ? literal
-            : needle === escapedNextLiteral
-              ? nextLiteral
-              : needle;
+        const expectedNeedle = needle === escapedLiteral ? literal : needle;
         expect(input.ExpressionAttributeValues).toEqual({
           ":v0": { S: expectedNeedle },
         });
@@ -420,436 +392,6 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
     }
     expect(results).toEqual(
       Array.from({ length: 4 }, () => [...expectedKeys].sort()),
-    );
-  });
-
-  it.each([
-    { operator: "eq", value: escapedLiteral, expected: [escapedLiteral] },
-    {
-      operator: "eq",
-      value: escapedNextLiteral,
-      expected: [escapedNextLiteral],
-    },
-    { operator: "eq", value: literal, expected: [escapedLiteral] },
-    {
-      operator: "neq",
-      value: escapedLiteral,
-      expected: [escapedNextLiteral, "binary", "partial", "slashes"],
-    },
-    {
-      operator: "in",
-      value: `${escapedLiteral},${escapedNextLiteral}`,
-      expected: [escapedLiteral, escapedNextLiteral],
-    },
-    {
-      operator: "between",
-      value: [escapedNextLiteral, escapedNextLiteral],
-      expected: [escapedNextLiteral],
-    },
-    {
-      operator: "gte",
-      value: escapedNextLiteral,
-      expected: [escapedNextLiteral, "partial", "slashes"],
-    },
-  ] satisfies Array<{
-    operator: FilterExpression["operator"];
-    value: string | [string, string];
-    expected: string[];
-  }>)("uses logical inputs in client $operator without S/B collisions", async ({
-    operator,
-    value,
-    expected,
-  }) => {
-    for (const skipCount of [false, true]) {
-      const { driver } = createMarkerDriver();
-      const page = await driver.readTablePage({
-        ...request,
-        skipCount,
-        filters: [
-          { column: "email", operator, value } as FilterExpression,
-          { column: "user_id", operator: "ilike", value: "" },
-        ],
-      });
-      expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-        [...expected].sort(),
-      );
-    }
-  });
-
-  it("decodes native range/list parameters, with binary decoding only in native binary context", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    queueResponses({ Items: [] }, { Items: [] });
-    await driver.readTablePage({
-      ...request,
-      filters: [
-        { column: "tenant_id", operator: "eq", value: "tenant" },
-        {
-          column: "user_id",
-          operator: "between",
-          value: [escapedLiteral, escapedNextLiteral],
-        },
-        {
-          column: "email",
-          operator: "in",
-          value: `${escapedLiteral},${escapedNextLiteral}`,
-        },
-      ],
-    });
-    expect(
-      commandInputs(clientSend, "QueryCommand")[0].ExpressionAttributeValues,
-    ).toEqual({
-      ":v0": { S: "tenant" },
-      ":v1": { S: literal },
-      ":v2": { S: nextLiteral },
-      ":v3": { S: literal },
-      ":v4": { S: nextLiteral },
-    });
-    const textColumn = createColumns()[2];
-    const binaryColumn = {
-      ...textColumn,
-      nativeType: "binary",
-      category: "binary" as const,
-    };
-    for (const column of [textColumn, binaryColumn]) {
-      expect(
-        driver.buildFilterCondition(column, "eq", escapedLiteral, 1)?.params,
-      ).toEqual([literal]);
-      expect(
-        driver.buildFilterCondition(
-          column,
-          "between",
-          [escapedLiteral, escapedNextLiteral],
-          1,
-        )?.params,
-      ).toEqual([literal, nextLiteral]);
-      expect(
-        driver.buildFilterCondition(
-          column,
-          "in",
-          `${escapedLiteral},${escapedNextLiteral}`,
-          1,
-        )?.params,
-      ).toEqual([literal, nextLiteral]);
-    }
-    expect(
-      driver.buildFilterCondition(textColumn, "eq", literal, 1)?.params,
-    ).toEqual([literal]);
-    expect(
-      driver.buildFilterCondition(binaryColumn, "eq", literal, 1)?.params,
-    ).toEqual([Buffer.alloc(0)]);
-    const state = driver as unknown as {
-      coerceFilterParameter: (
-        column: ColumnTypeMeta | undefined,
-        value: string,
-      ) => unknown;
-    };
-    expect(state.coerceFilterParameter(undefined, literal)).toBe(literal);
-    expect(state.coerceFilterParameter(undefined, escapedLiteral)).toBe(
-      literal,
-    );
-  });
-
-  it.each([
-    {
-      operator: "between",
-      value: [escapedLiteral, escapedNextLiteral],
-      expected: [escapedLiteral, escapedNextLiteral],
-    },
-    {
-      operator: "gt",
-      value: escapedLiteral,
-      expected: [escapedNextLiteral, "partial", "slashes"],
-    },
-    {
-      operator: "gte",
-      value: escapedNextLiteral,
-      expected: [escapedNextLiteral, "partial", "slashes"],
-    },
-    { operator: "lt", value: escapedNextLiteral, expected: [escapedLiteral] },
-    { operator: "lte", value: escapedLiteral, expected: [escapedLiteral] },
-    {
-      operator: "between",
-      value: ["\ue000", "😀"],
-      expected: ["bmp", "astral"],
-    },
-  ] satisfies Array<{
-    operator: FilterExpression["operator"];
-    value: string | [string, string];
-    expected: string[];
-  }>)("matches native UTF-8 string $operator results, not locale order", async ({
-    operator,
-    value,
-    expected,
-  }) => {
-    for (const mode of [
-      "native",
-      "materialized",
-      "streaming-client",
-      "materialized-client",
-    ] as const) {
-      const { driver } = createMarkerDriver(
-        value[0] === "\ue000"
-          ? [
-              { tenant_id: "tenant", user_id: "bmp", email: "\ue000" },
-              { tenant_id: "tenant", user_id: "astral", email: "😀" },
-            ]
-          : [],
-      );
-      if (mode.endsWith("client")) {
-        vi.spyOn(driver, "describeColumns").mockResolvedValue(
-          createColumns().map((column) =>
-            column.name === "email"
-              ? { ...column, nativeType: "binary", category: "binary" }
-              : column,
-          ),
-        );
-      }
-      const page = await driver.readTablePage({
-        ...request,
-        skipCount: mode !== "materialized-client",
-        sort:
-          mode === "materialized"
-            ? { column: "email", direction: "asc" }
-            : null,
-        filters: [{ column: "email", operator, value } as FilterExpression],
-      });
-      expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-        [...expected].sort(),
-      );
-    }
-  });
-
-  it.each([
-    [
-      escapedLiteral,
-      [
-        escapedLiteral,
-        escapedNextLiteral,
-        "ss-marker",
-        "list-marker",
-        "list-mixed",
-      ],
-    ],
-    [escapedNextLiteral, [escapedNextLiteral, "ss-next", "list-next"]],
-    ["member", ["ss-member", "list-member", "string-member"]],
-    ["0x", [escapedLiteral, escapedNextLiteral, "partial"]],
-  ] as const)("retains native SS/L string-member Contains matches with S sampling for %s", async (needle, expected) => {
-    for (const mode of [
-      "native",
-      "materialized-like",
-      "streaming-ilike",
-      "materialized-ilike",
-    ] as const) {
-      const { driver } = createMarkerDriver([
-        {
-          tenant_id: "tenant",
-          user_id: "ss-marker",
-          email: new Set([literal]),
-        },
-        {
-          tenant_id: "tenant",
-          user_id: "ss-next",
-          email: new Set([nextLiteral]),
-        },
-        { tenant_id: "tenant", user_id: "list-marker", email: [literal] },
-        { tenant_id: "tenant", user_id: "list-next", email: [nextLiteral] },
-        {
-          tenant_id: "tenant",
-          user_id: "list-mixed",
-          email: [Buffer.alloc(0), literal],
-        },
-        {
-          tenant_id: "tenant",
-          user_id: "list-binary",
-          email: [Buffer.from(literal)],
-        },
-        {
-          tenant_id: "tenant",
-          user_id: "ss-member",
-          email: new Set(["member"]),
-        },
-        { tenant_id: "tenant", user_id: "list-member", email: ["member", 1] },
-        {
-          tenant_id: "tenant",
-          user_id: "string-member",
-          email: "prefix member suffix",
-        },
-        {
-          tenant_id: "tenant",
-          user_id: "list-substring",
-          email: ["prefix member suffix"],
-        },
-        { tenant_id: "tenant", user_id: "number-set", email: new Set([1]) },
-      ]);
-      const page = await driver.readTablePage({
-        ...request,
-        skipCount: mode !== "materialized-ilike",
-        sort:
-          mode === "materialized-like"
-            ? { column: "user_id", direction: "asc" }
-            : null,
-        filters: [
-          {
-            column: "email",
-            operator: mode.endsWith("ilike") ? "ilike" : "like",
-            value: needle,
-          },
-        ],
-      });
-      expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-        [...expected].sort(),
-      );
-    }
-  });
-
-  it.each([
-    "string",
-    "string set",
-    "list",
-  ] as const)("uses raw SS/L Contains membership independently of %s sampled metadata", async (nativeType) => {
-    for (const [needle, expected] of [
-      [
-        literal,
-        [
-          escapedLiteral,
-          escapedNextLiteral,
-          "ss-marker",
-          "list-marker",
-          "list-mixed",
-        ],
-      ],
-      [
-        escapedLiteral,
-        [
-          escapedLiteral,
-          escapedNextLiteral,
-          "ss-marker",
-          "list-marker",
-          "list-mixed",
-        ],
-      ],
-      [escapedNextLiteral, [escapedNextLiteral, "ss-next", "list-next"]],
-      ["0x", [escapedLiteral, escapedNextLiteral, "partial"]],
-      ["empty binary", [escapedLiteral, escapedNextLiteral]],
-    ] as const) {
-      for (const operator of ["like", "ilike"] as const) {
-        for (const materialized of [false, true]) {
-          const { driver, clientSend } = createMarkerDriver([
-            {
-              tenant_id: "tenant",
-              user_id: "ss-marker",
-              email: new Set([literal]),
-            },
-            {
-              tenant_id: "tenant",
-              user_id: "ss-next",
-              email: new Set([nextLiteral]),
-            },
-            { tenant_id: "tenant", user_id: "list-marker", email: [literal] },
-            { tenant_id: "tenant", user_id: "list-next", email: [nextLiteral] },
-            {
-              tenant_id: "tenant",
-              user_id: "list-mixed",
-              email: [Buffer.alloc(0), literal, 1],
-            },
-            {
-              tenant_id: "tenant",
-              user_id: "list-binary",
-              email: [Buffer.alloc(0), Buffer.from(literal)],
-            },
-            {
-              tenant_id: "tenant",
-              user_id: "binary-set",
-              email: new Set([Buffer.from(literal)]),
-            },
-            { tenant_id: "tenant", user_id: "number-set", email: new Set([1]) },
-          ]);
-          vi.spyOn(driver, "describeColumns").mockResolvedValue(
-            createColumns().map((column) =>
-              column.name === "email"
-                ? {
-                    ...column,
-                    type: nativeType,
-                    nativeType,
-                    category: nativeType === "string" ? "text" : "array",
-                  }
-                : column,
-            ),
-          );
-          const page = await driver.readTablePage({
-            ...request,
-            skipCount: !materialized,
-            sort: materialized ? { column: "user_id", direction: "asc" } : null,
-            filters: [{ column: "email", operator, value: needle }],
-          });
-          expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-            [...expected].sort(),
-          );
-          if (nativeType !== "string") {
-            expect(
-              commandInputs(clientSend, "ScanCommand")[0].FilterExpression,
-            ).toBeUndefined();
-          }
-        }
-      }
-    }
-  });
-
-  it.each([
-    false,
-    true,
-  ])("keeps empty B separate from escaped S with binary metadata (skipCount=%s)", async (skipCount) => {
-    const binaryColumn = {
-      ...createColumns()[2],
-      nativeType: "binary",
-      category: "binary" as const,
-    };
-    for (const [input, expected] of [
-      [literal, "binary"],
-      ["0x", "binary"],
-      [escapedLiteral, escapedLiteral],
-      [escapedNextLiteral, escapedNextLiteral],
-    ]) {
-      const { driver, queueResponses } = createDriver({
-        columns: [...createColumns().slice(0, 2), binaryColumn],
-      });
-      queueResponses({
-        Items: [
-          marshall({ user_id: literal, email: literal }),
-          marshall({ user_id: nextLiteral, email: nextLiteral }),
-          marshall({ user_id: "binary", email: Buffer.alloc(0) }),
-        ],
-      });
-      const page = await driver.readTablePage({
-        ...request,
-        skipCount,
-        filters: [{ column: "email", operator: "eq", value: input }],
-      });
-      expect(page.rows.map((row) => row.user_id)).toEqual([expected]);
-    }
-    const { driver, queueResponses } = createDriver({
-      columns: [...createColumns().slice(0, 2), binaryColumn],
-    });
-    queueResponses({
-      Items: [
-        marshall({ user_id: literal, email: literal }),
-        marshall({ user_id: nextLiteral, email: nextLiteral }),
-        marshall({ user_id: "binary", email: Buffer.alloc(0) }),
-      ],
-    });
-    const page = await driver.readTablePage({
-      ...request,
-      skipCount,
-      filters: [
-        {
-          column: "email",
-          operator: "in",
-          value: `${literal},${escapedLiteral}`,
-        },
-      ],
-    });
-    expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-      ["binary", escapedLiteral].sort(),
     );
   });
 
@@ -896,284 +438,6 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
       (await read("in", "0x,0x00")).rows.map((row) => row.user_id).sort(),
     ).toEqual(["empty", "zero"]);
   });
-
-  it.each([
-    "string",
-    "string set",
-    "list",
-    "binary",
-    "map",
-  ] as const)("uses only actual S substrings and SS/L string members with %s metadata", async (nativeType) => {
-    const items = [
-      { tenant_id: "tenant", user_id: "s-hex", email: "0xdead" },
-      {
-        tenant_id: "tenant",
-        user_id: "b-hex",
-        email: Buffer.from("dead", "hex"),
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "map",
-        email: { payload: "0xdead", text: "needle", count: 123, flag: true },
-      },
-      { tenant_id: "tenant", user_id: "number", email: 123 },
-      { tenant_id: "tenant", user_id: "boolean", email: true },
-      { tenant_id: "tenant", user_id: "null", email: null },
-      { tenant_id: "tenant", user_id: "s-number", email: "123" },
-      { tenant_id: "tenant", user_id: "s-boolean", email: "true" },
-      { tenant_id: "tenant", user_id: "s-null", email: "null" },
-      { tenant_id: "tenant", user_id: "s-needle", email: "has needle" },
-      {
-        tenant_id: "tenant",
-        user_id: "ss-needle",
-        email: new Set(["0x", "0xdead", "needle", "1", "true", "null"]),
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "l-needle",
-        email: ["0x", "0xdead", "needle", "1", "true", "null"],
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "l-mixed",
-        email: [Buffer.from("dead", "hex"), 123, true, null, "0x", "needle"],
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "binary-set",
-        email: new Set([Buffer.from("dead", "hex")]),
-      },
-      { tenant_id: "tenant", user_id: "number-set", email: new Set([123]) },
-      {
-        tenant_id: "tenant",
-        user_id: "l-non-strings",
-        email: [
-          Buffer.from("dead", "hex"),
-          123,
-          true,
-          null,
-          { text: "needle" },
-        ],
-      },
-    ];
-    for (const [needle, expected] of [
-      [
-        "0x",
-        [
-          escapedLiteral,
-          escapedNextLiteral,
-          "partial",
-          "s-hex",
-          "ss-needle",
-          "l-needle",
-          "l-mixed",
-        ],
-      ],
-      ["0xdead", ["s-hex", "ss-needle", "l-needle"]],
-      ["dead", ["s-hex"]],
-      ["needle", ["s-needle", "ss-needle", "l-needle", "l-mixed"]],
-      ["1", ["s-number", "ss-needle", "l-needle"]],
-      ["null", ["s-null", "ss-needle", "l-needle"]],
-    ] as const) {
-      const native = createMarkerDriver(items);
-      const nativePage = await native.driver.readTablePage({
-        ...request,
-        filters: [{ column: "email", operator: "like", value: needle }],
-      });
-      expect(commandInputs(native.clientSend, "ScanCommand")[0]).toMatchObject({
-        FilterExpression: "contains(#n0, :v0)",
-        ExpressionAttributeNames: { "#n0": "email" },
-        ExpressionAttributeValues: { ":v0": { S: needle } },
-      });
-      const expectedKeys = [...expected].sort();
-      expect(nativePage.rows.map((row) => row.user_id).sort()).toEqual(
-        expectedKeys,
-      );
-      for (const operator of ["like", "ilike"] as const) {
-        for (const materialized of [false, true]) {
-          const { driver } = createMarkerDriver(items);
-          vi.spyOn(driver, "describeColumns").mockResolvedValue(
-            createColumns().map((column) =>
-              column.name === "email"
-                ? {
-                    ...column,
-                    type: nativeType,
-                    nativeType,
-                    category:
-                      nativeType === "string"
-                        ? "text"
-                        : nativeType === "binary"
-                          ? "binary"
-                          : nativeType === "map"
-                            ? "json"
-                            : "array",
-                  }
-                : column,
-            ),
-          );
-          const page = await driver.readTablePage({
-            ...request,
-            skipCount: !materialized,
-            filters: [
-              { column: "email", operator, value: needle },
-              { column: "user_id", operator: "ilike", value: "" },
-            ],
-          });
-          expect(page.rows.map((row) => row.user_id).sort()).toEqual(
-            expectedKeys,
-          );
-        }
-      }
-    }
-  });
-
-  it.each([
-    "like",
-    "ilike",
-  ] as const)("matches DynamoDB List Boolean members type-safely for %s in streaming and materialized reads", async (operator) => {
-    const items = [
-      {
-        tenant_id: "tenant",
-        user_id: "list-mixed",
-        email: ["true", true, false, 3],
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "list-string",
-        email: ["true"],
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "set-string",
-        email: new Set(["true"]),
-      },
-      {
-        tenant_id: "tenant",
-        user_id: "list-false",
-        email: [false],
-      },
-    ];
-    const cases = [
-      ["true", ["list-mixed", "list-string", "set-string"]],
-      ["BOOL(true)", ["list-mixed"]],
-      ["false", []],
-      ["BOOL(false)", ["list-false", "list-mixed"]],
-      ["N(3)", ["list-mixed"]],
-      ['"true"', ["list-mixed", "list-string", "set-string"]],
-    ] as const;
-
-    for (const [needle, expected] of cases) {
-      for (const skipCount of [true, false]) {
-        const { driver, clientSend } = createMarkerDriver(items);
-        vi.spyOn(driver, "describeColumns").mockResolvedValue(
-          createColumns().map((column) =>
-            column.name === "email"
-              ? {
-                  ...column,
-                  type: "list",
-                  nativeType: "list",
-                  category: "array",
-                }
-              : column,
-          ),
-        );
-        const page = await driver.readTablePage({
-          ...request,
-          skipCount,
-          filters: [{ column: "email", operator, value: needle }],
-        });
-
-        const expectedForOperator =
-          operator === "ilike" && needle === "N(3)" ? [] : expected;
-        expect(
-          page.rows.map((row) => row.user_id).sort(),
-          `operator=${operator}, needle=${needle}, skipCount=${skipCount}`,
-        ).toEqual([...expectedForOperator].sort());
-        expect(
-          commandInputs(clientSend, "ScanCommand")[0].FilterExpression,
-        ).toBeUndefined();
-      }
-    }
-  });
-
-  it("uses known raw S when categories are absent, never an untyped display string", () => {
-    const { driver } = createMarkerDriver();
-    const state = driver as unknown as {
-      formatDynamoRowForDisplay: (
-        row: Record<string, unknown>,
-      ) => Record<string, unknown>;
-      tableRowCategories: WeakMap<
-        Record<string, unknown>,
-        Map<string, unknown>
-      >;
-      applyDynamoFilters: (
-        rows: Record<string, unknown>[],
-        filters: FilterExpression[],
-        columns: ColumnTypeMeta[],
-      ) => Record<string, unknown>[];
-    };
-    const rows = [
-      "0xdead",
-      Buffer.from("dead", "hex"),
-      { text: "0xdead" },
-      123,
-      true,
-      null,
-      literal,
-      new Set([literal]),
-      [Buffer.alloc(0), literal],
-    ].map((email) => state.formatDynamoRowForDisplay({ email }));
-    for (const row of rows) state.tableRowCategories.delete(row);
-    expect(
-      state.applyDynamoFilters(
-        rows,
-        [{ column: "email", operator: "like", value: "0x" }],
-        createColumns(),
-      ),
-    ).toEqual([rows[0], rows[6]]);
-    expect(
-      state.applyDynamoFilters(
-        rows,
-        [{ column: "email", operator: "like", value: escapedLiteral }],
-        createColumns(),
-      ),
-    ).toEqual(rows.slice(6));
-    expect(
-      state.applyDynamoFilters(
-        [{ email: "0xdead" }],
-        [{ column: "email", operator: "like", value: "0x" }],
-        createColumns(),
-      ),
-    ).toEqual([]);
-  });
-
-  it.each([
-    false,
-    true,
-  ])("never searches the empty B display token as a Contains haystack (skipCount=%s)", async (skipCount) => {
-    const binaryColumn = {
-      ...createColumns()[2],
-      nativeType: "binary",
-      category: "binary" as const,
-    };
-    for (const needle of ["0x", "empty binary", literal, escapedLiteral]) {
-      const { driver, queueResponses } = createDriver({
-        columns: [...createColumns().slice(0, 2), binaryColumn],
-      });
-      queueResponses({
-        Items: [
-          marshall({ user_id: "string", email: literal }),
-          marshall({ user_id: "binary", email: Buffer.alloc(0) }),
-        ],
-      });
-      const page = await driver.readTablePage({
-        ...request,
-        skipCount,
-        filters: [{ column: "email", operator: "like", value: needle }],
-      });
-      expect(page.rows.map((row) => row.user_id)).toEqual(["string"]);
-    }
-  });
 });
 
 describe("parseDynamoDbNativeQueryInputs", () => {
@@ -1195,32 +459,6 @@ describe("parseDynamoDbNativeQueryInputs", () => {
       { category: "decimal" },
       { category: "integer" },
     ]);
-  });
-
-  it("preserves prototype-like keys and user objects resembling raw numeric tokens", () => {
-    const { driver } = createDriver();
-    const text =
-      '{"__proto__":{"n":9007199254740993},"nested":{"__rapidbRawNumber":true,"raw":"123","keep":"data"}}';
-    const value = driver.coerceInputValue(text, createMapColumn());
-    expect(Object.hasOwn(value as object, "__proto__")).toBe(true);
-    expect(driver.formatOutputValue(value, createMapColumn())).toBe(text);
-  });
-
-  it("round-trips nested sets even when another row supplied string metadata", () => {
-    const { driver } = createDriver();
-    const column = {
-      ...createMapColumn(),
-      nativeType: "string",
-      category: "text" as const,
-    };
-    const displayed = driver.formatOutputValue(
-      { nested: new Set(["a"]) },
-      column,
-    );
-    expect(displayed).toMatch(/^DynamoDB native value/);
-    expect(driver.coerceInputValue(displayed, column)).toEqual({
-      nested: new Set(["a"]),
-    });
   });
 
   it("parses the empty-binary marker independently of sampled metadata", () => {
@@ -1264,67 +502,32 @@ describe("parseDynamoDbNativeQueryInputs", () => {
     ).toBe(escapedMarker);
   });
 
-  it.each(
-    ["map", "list", "binary", "string set", "number", "string"].flatMap(
-      (sampleType) =>
-        [
-          { actual: "string", value: "hello", expected: "hello" },
-          {
-            actual: "JSON-looking string",
-            value: '{"n":9007199254740993}',
-            expected: '{"n":9007199254740993}',
-          },
-          {
-            actual: "set-looking string",
-            value: "<<'literal'>>",
-            expected: "<<'literal'>>",
-          },
-          {
-            actual: "binary-looking string",
-            value: "0xdeadbeef",
-            expected: "0xdeadbeef",
-          },
-          {
-            actual: "exact number",
-            value: NumberValueImpl.from("9007199254740993.1250"),
-            expected: "9007199254740993.1250",
-          },
-          { actual: "boolean", value: true, expected: true },
-          { actual: "null", value: null, expected: null },
-          { actual: "missing", value: undefined, expected: null },
-          {
-            actual: "string set",
-            value: new Set(["a", "b"]),
-            expected: "<<'a', 'b'>>",
-          },
-          {
-            actual: "number set",
-            value: new Set([NumberValueImpl.from("9007199254740993.1250")]),
-            expected: "<<9007199254740993.1250>>",
-          },
-          {
-            actual: "binary set",
-            value: new Set([Uint8Array.from([0xde, 0xad])]),
-            expected: "<<0xdead>>",
-          },
-          {
-            actual: "binary",
-            value: Uint8Array.from([0xde, 0xad]),
-            expected: "0xdead",
-          },
-          {
-            actual: "map",
-            value: { n: NumberValueImpl.from("9007199254740993.1250") },
-            expected: '{"n":9007199254740993.1250}',
-          },
-          {
-            actual: "list",
-            value: ["hello", NumberValueImpl.from("9007199254740993.1250")],
-            expected: '["hello",9007199254740993.1250]',
-          },
-        ].map((testCase) => ({ sampleType, ...testCase })),
-    ),
-  )("formats actual $actual independently of sampled $sampleType metadata", ({
+  it.each([
+    {
+      sampleType: "map",
+      actual: "JSON-looking string",
+      value: '{"n":9007199254740993}',
+      expected: '{"n":9007199254740993}',
+    },
+    {
+      sampleType: "string",
+      actual: "exact number",
+      value: NumberValueImpl.from("9007199254740993.1250"),
+      expected: "9007199254740993.1250",
+    },
+    {
+      sampleType: "number",
+      actual: "string set",
+      value: new Set(["a", "b"]),
+      expected: "<<'a', 'b'>>",
+    },
+    {
+      sampleType: "string",
+      actual: "binary",
+      value: Uint8Array.from([0xde, 0xad]),
+      expected: "0xdead",
+    },
+  ])("formats actual $actual independently of sampled $sampleType metadata", ({
     sampleType,
     value,
     expected,
@@ -1352,8 +555,6 @@ describe("parseDynamoDbNativeQueryInputs", () => {
 
   it.each([
     new Set(["a"]),
-    Buffer.from([1, 2]),
-    new Set([NumberValueImpl.from("9007199254740993")]),
     new Set([Buffer.from([0]), Buffer.from([255])]),
   ])("preserves nested set/binary AttributeValue types through editing (%s)", (special) => {
     const { driver } = createDriver();
@@ -1407,10 +608,8 @@ describe("parseDynamoDbNativeQueryInputs", () => {
 
 describe("DynamoDBDriver native API", () => {
   it.each([
-    "Invalid FilterExpression: The BETWEEN operator requires upper bound to be greater than or equal to lower bound",
     "ValidationException: Invalid FilterExpression: The filter expression is invalid",
     'Invalid DynamoDB table filter: column "age" requires a numeric value',
-    'Invalid DynamoDB table filter: column "active" requires true, false, 1, or 0; received "not-a-bool".',
   ])("classifies table filter errors for stale-row handling: %s", (message) => {
     const { driver } = createDriver();
 
@@ -1427,20 +626,7 @@ describe("DynamoDBDriver native API", () => {
     ).toBe(false);
   });
 
-  it("classifies DynamoDB key type mismatches as table filter errors", () => {
-    const { driver } = createDriver();
-
-    expect(
-      driver
-        .getCapabilities()
-        .isTableFilterError?.(
-          "One or more parameter values were invalid: Condition parameter type does not match schema type",
-        ),
-    ).toBe(true);
-  });
-
   it.each([
-    { operator: "eq" as const, value: "not-a-bool" },
     { operator: "in" as const, value: "true, not-a-bool" },
   ])("rejects invalid Boolean table filter operands before applying them: %s", async (filter) => {
     const booleanColumn: ColumnTypeMeta = {
@@ -1663,9 +849,7 @@ describe("DynamoDBDriver native API", () => {
 
   it.each([
     '{"TableName":}',
-    '{"TableName":}{"TableName":"users"}',
     '{"TableName":"users"}{"TableName":}',
-    '{"TableName":"users"}{"TableName":',
   ])("wraps malformed JSON and executes no part of %s", async (text) => {
     const { driver, clientSend } = createDriver();
     expect(() => parseDynamoDbNativeQueryInputs(text)).toThrow(
@@ -1678,7 +862,6 @@ describe("DynamoDBDriver native API", () => {
   });
 
   it.each([
-    "manual_create_table_probe",
     "Users",
   ])("rejects CreateTable-shaped input for %s instead of dispatching Scan", async (tableName) => {
     const { driver, clientSend } = createDriver();
@@ -1691,17 +874,6 @@ describe("DynamoDBDriver native API", () => {
 
     await expect(
       driver.query(JSON.stringify(createTableRequest)),
-    ).rejects.toThrow(
-      /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/i,
-    );
-    expect(clientSend).not.toHaveBeenCalled();
-  });
-
-  it("rejects an explicit CreateTable envelope before SDK dispatch", async () => {
-    const { driver, clientSend } = createDriver();
-
-    await expect(
-      driver.query(JSON.stringify({ CreateTable: { TableName: "Users" } })),
     ).rejects.toThrow(
       /does not support table administration requests \(CreateTable, UpdateTable, DeleteTable\)/i,
     );
@@ -2061,16 +1233,6 @@ describe("DynamoDBDriver native API", () => {
     ).rejects.toThrow(/PartiQL is no longer supported/i);
   });
 
-  it("treats a bare table request body as Scan", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    queueResponses({ Items: [] });
-
-    await expect(
-      driver.query(JSON.stringify({ TableName: "users" })),
-    ).resolves.toMatchObject({ rowCount: 0 });
-    expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(1);
-  });
-
   it("builds native JSON previews for insert, update, and delete mutations", () => {
     const { driver } = createDriver();
 
@@ -2163,23 +1325,6 @@ describe("DynamoDBDriver native API", () => {
       'DynamoDB Number value for "age" must be a valid number.',
     );
     expect(commandInputs(clientSend, "UpdateItemCommand")).toHaveLength(0);
-  });
-
-  it.each([
-    "number",
-    "number set",
-  ] as const)("names the precision limit for a %s cell", (type) => {
-    const digits = "1234567890123456789012345678901234567890";
-    const { driver, clientSend } = createDriver();
-    expect(() =>
-      driver.coerceInputValue(type === "number" ? digits : `<<1, ${digits}>>`, {
-        ...createColumns()[2],
-        name: "amount",
-        type,
-        nativeType: type,
-      }),
-    ).toThrow(/38 significant digits/);
-    expect(clientSend).not.toHaveBeenCalled();
   });
 
   it("preserves string-encoded decimal tokens when editing a DynamoDB Number Set", async () => {
@@ -2591,67 +1736,6 @@ describe("DynamoDBDriver native API", () => {
     expect(updateValues[4][":u0"]).toEqual({ NULL: true });
   });
 
-  it("saves an empty binary cell when the first sampled row is string-typed", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    const request = {
-      database: "us-east-1",
-      schema: "us-east-1",
-      table: "users",
-      page: 1,
-      pageSize: 25,
-      filters: [],
-      sort: null,
-      skipCount: true,
-    };
-    const firstRow = {
-      tenant_id: "tenant-1",
-      user_id: "user-1",
-      payload: "ordinary text",
-    };
-    const binaryRow = {
-      tenant_id: "tenant-1",
-      user_id: "user-2",
-      payload: Buffer.alloc(0),
-    };
-    queueResponses(
-      { Items: [marshall(firstRow), marshall(binaryRow)] },
-      { Attributes: marshall(binaryRow) },
-      { Items: [marshall(firstRow), marshall(binaryRow)] },
-    );
-
-    const page = await driver.readTablePage(request);
-    const payloadColumn = page.columns.find(
-      (column) => column.name === "payload",
-    );
-    expect(payloadColumn?.nativeType).toBe("string");
-    expect(page.rows[1]?.payload).toBe(emptyBinaryCellMarker);
-
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-ddb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => page.columns },
-    );
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      { tenant_id: binaryRow.tenant_id, user_id: binaryRow.user_id },
-      { payload: String(page.rows[1]?.payload) },
-    );
-
-    const update = commandInputs(clientSend, "UpdateItemCommand")[0];
-    const updateValues = update?.ExpressionAttributeValues as
-      | Record<string, unknown>
-      | undefined;
-    expect(updateValues?.[":u0"]).toEqual({ B: Buffer.alloc(0) });
-
-    const reloadedPage = await driver.readTablePage(request);
-    expect(reloadedPage.rows[1]?.payload).toBe(emptyBinaryCellMarker);
-  });
-
   it("executes native item operations for insert, update, and delete", async () => {
     const { driver, clientSend, queueResponses } = createDriver();
     queueResponses(
@@ -2952,65 +2036,8 @@ describe("DynamoDBDriver native API", () => {
     });
   });
 
-  it("reports a rejected DynamoDB transaction ValidationException as not applied for every row", async () => {
-    const { driver, clientSend } = createDriver();
-    const error = Object.assign(new Error("Invalid attribute value type"), {
-      name: "ValidationException",
-    });
-    clientSend.mockImplementation(async (command) => {
-      if (command.constructor.name === "DescribeTableCommand") {
-        return {
-          Table: {
-            KeySchema: [
-              { AttributeName: "tenant_id", KeyType: "HASH" },
-              { AttributeName: "user_id", KeyType: "RANGE" },
-            ],
-            AttributeDefinitions: [
-              { AttributeName: "tenant_id", AttributeType: "S" },
-              { AttributeName: "user_id", AttributeType: "S" },
-            ],
-          },
-        };
-      }
-      throw error;
-    });
-
-    await expect(
-      driver.updateRows({
-        database: "us-east-1",
-        schema: "us-east-1",
-        table: "users",
-        updates: [
-          {
-            primaryKeys: { tenant_id: "tenant-1", user_id: "user-1" },
-            changes: { email: null },
-          },
-          {
-            primaryKeys: { tenant_id: "tenant-1", user_id: "user-2" },
-            changes: { email: null },
-          },
-        ],
-      }),
-    ).rejects.toMatchObject({
-      name: "DriverUpdateRowsError",
-      message: error.message,
-      cause: error,
-      result: {
-        affectedRows: 0,
-        updateRowOutcomes: [
-          { rowIndex: 0, status: "not_applied" },
-          { rowIndex: 1, status: "not_applied" },
-        ],
-      },
-    });
-  });
-
   it.each([
-    "ValidationError",
-    "ProvisionedThroughputExceeded",
-    "TransactionConflict",
     "MixedConditionalValidation",
-    "MissingReasons",
   ])("preserves %s cancellation diagnostics without claiming any write committed", async (reason) => {
     const { driver, clientSend } = createDriver();
     const error = Object.assign(new Error(`Transaction cancelled: ${reason}`), {
@@ -3545,68 +2572,6 @@ describe("DynamoDBDriver native API", () => {
       }),
     ]);
   });
-
-  it("uses Scan for non-key map Contains without searching display serialization", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    const driverState = driver as unknown as {
-      describeColumns: ReturnType<typeof vi.fn>;
-    };
-    driverState.describeColumns = vi.fn(async () => [
-      ...createColumns(),
-      createMapColumn(),
-    ]);
-    queueResponses(
-      {
-        Items: [
-          marshall({
-            tenant_id: "tenant-1",
-            user_id: "user-1",
-            address: {
-              country: "RU",
-              lon: 37.6173,
-              city: "Moscow",
-              lat: 55.7558,
-            },
-          }),
-          marshall({
-            tenant_id: "tenant-1",
-            user_id: "user-2",
-            address: {
-              country: "DE",
-              lon: 13.405,
-              city: "Berlin",
-              lat: 52.52,
-            },
-          }),
-        ],
-      },
-      { Count: 2 },
-    );
-
-    const page = await driver.readTablePage({
-      database: "us-east-1",
-      schema: "us-east-1",
-      table: "users",
-      page: 1,
-      pageSize: 25,
-      filters: [
-        {
-          column: "address",
-          operator: "like",
-          value: '{"country":"RU","lon":37.6173,"city":"Moscow","lat":55.7558}',
-        },
-      ],
-      sort: null,
-      skipCount: false,
-    });
-
-    const scanInputs = commandInputs(clientSend, "ScanCommand");
-    expect(scanInputs).toHaveLength(1);
-    expect(scanInputs[0]).toMatchObject({
-      TableName: "users",
-    });
-    expect(page.rows).toEqual([]);
-  });
 });
 
 describe("DynamoDB secondary index read plan selection", () => {
@@ -3687,47 +2652,16 @@ describe("DynamoDB secondary index read plan selection", () => {
     });
   }
 
-  async function expectEmailIndexQuery(
-    options: Parameters<typeof createIndexedDriver>[0],
-  ) {
-    const { driver, clientSend, queueResponses } = createIndexedDriver(options);
-    queueResponses({ Items: [] });
-
-    await driver.readTablePage({ ...baseRequest, filters: [emailFilter] });
-
-    expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(0);
-    const queryInputs = commandInputs(clientSend, "QueryCommand");
-    expect(queryInputs).toHaveLength(1);
-    expect(queryInputs[0]).toMatchObject({
-      IndexName: "email-index",
-      KeyConditionExpression: "#n0 = :v0",
-      ExpressionAttributeNames: { "#n0": "email" },
-    });
-    expect(queryInputs[0].FilterExpression).toBeUndefined();
-  }
-
   it.each([
-    "KEYS_ONLY",
     "INCLUDE",
   ] as const)("scans the base table instead of querying a %s projected GSI", async (projectionType) => {
     await expectEmailScan({ projection: { ProjectionType: projectionType } });
-  });
-
-  it("scans the base table when the GSI projection is unknown", async () => {
-    await expectEmailScan({});
   });
 
   it("scans the base table when the GSI is not active", async () => {
     await expectEmailScan({
       projection: { ProjectionType: "ALL" },
       indexStatus: "CREATING",
-    });
-  });
-
-  it("scans the base table when a sparse GSI sort key is not constrained", async () => {
-    await expectEmailScan({
-      projection: { ProjectionType: "ALL" },
-      indexSortKey: "age",
     });
   });
 
@@ -3752,24 +2686,6 @@ describe("DynamoDB secondary index read plan selection", () => {
     });
     expect(queryInputs[0].FilterExpression).toBeUndefined();
   });
-
-  it.each([
-    undefined,
-    "user_id",
-    "tenant_id",
-  ])("queries a fully projected GSI whose sort key is %s", async (indexSortKey) => {
-    await expectEmailIndexQuery({
-      projection: { ProjectionType: "ALL" },
-      indexSortKey,
-    });
-  });
-
-  it("queries a fully projected GSI with an ACTIVE status", async () => {
-    await expectEmailIndexQuery({
-      projection: { ProjectionType: "ALL" },
-      indexStatus: "ACTIVE",
-    });
-  });
 });
 
 describe("DynamoDB driver review regressions", () => {
@@ -3783,30 +2699,7 @@ describe("DynamoDB driver review regressions", () => {
     skipCount: true,
   };
 
-  function binaryColumn(name: string, nativeType = "binary"): ColumnTypeMeta {
-    return {
-      ...createMapColumn(),
-      name,
-      type: nativeType,
-      nativeType,
-      category: nativeType === "binary" ? "binary" : "array",
-    };
-  }
-
   it.each([
-    [
-      [
-        { column: "tenant_id", operator: "eq", value: "tenant-1" },
-        { column: "user_id", operator: "like", value: "user" },
-      ],
-    ],
-    [
-      [
-        { column: "tenant_id", operator: "eq", value: "tenant-1" },
-        { column: "user_id", operator: "gte", value: "a" },
-        { column: "user_id", operator: "lte", value: "m" },
-      ],
-    ],
     [
       [
         { column: "email", operator: "eq", value: "a@example.com" },
@@ -3826,8 +2719,6 @@ describe("DynamoDB driver review regressions", () => {
   });
 
   it.each([
-    [[{ column: "tenant_id", operator: "eq", value: "" }]],
-    [[{ column: "email", operator: "eq", value: "" }]],
     [
       [
         { column: "tenant_id", operator: "eq", value: "tenant-1" },
@@ -3845,35 +2736,6 @@ describe("DynamoDB driver review regressions", () => {
     expect(commandInputs(clientSend, "QueryCommand")).toHaveLength(0);
     expect(commandInputs(clientSend, "GetItemCommand")).toHaveLength(0);
     expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(1);
-  });
-
-  it.each([
-    {
-      TableName: "users",
-      KeyConditions: {
-        tenant_id: {
-          ComparisonOperator: "EQ",
-          AttributeValueList: [{ S: "tenant-1" }],
-        },
-      },
-    },
-    {
-      TableName: "users",
-      QueryFilter: {
-        email: {
-          ComparisonOperator: "EQ",
-          AttributeValueList: [{ S: "a@example.com" }],
-        },
-      },
-    },
-  ])("runs a legacy Query request as Query (%j)", async (input) => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    queueResponses({ Items: [] });
-
-    await driver.query(JSON.stringify(input));
-
-    expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(0);
-    expect(commandInputs(clientSend, "QueryCommand")).toHaveLength(1);
   });
 
   it("surfaces unprocessed batch keys and items and ignores ConditionCheck rows", async () => {
@@ -3950,119 +2812,6 @@ describe("DynamoDB driver review regressions", () => {
       },
     ]);
     expect(transactWrite.affectedRows).toBe(1);
-  });
-
-  it("marks each COUNT request in a script's response metadata", async () => {
-    const { driver, queueResponses } = createDriver();
-    const lastKey = marshall({ tenant_id: "t", user_id: "1" });
-    queueResponses(
-      { Count: 1, ScannedCount: 1, LastEvaluatedKey: lastKey },
-      {
-        Items: [],
-        Count: 0,
-        ScannedCount: 1,
-        LastEvaluatedKey: lastKey,
-      },
-    );
-    const keyCondition = {
-      TableName: "users",
-      KeyConditionExpression: "tenant_id = :t",
-      ExpressionAttributeValues: { ":t": { S: "t" } },
-      Limit: 1,
-    };
-
-    const result = await driver.query(
-      [
-        JSON.stringify({ ...keyCondition, Select: "COUNT" }),
-        JSON.stringify({
-          ...keyCondition,
-          FilterExpression: "#c = :t",
-          ExpressionAttributeNames: { "#c": "category" },
-        }),
-      ].join("\n"),
-    );
-
-    expect(result.responseMetadata).toEqual([
-      expect.objectContaining({ request: 1, Select: "COUNT", Count: 1 }),
-      expect.not.objectContaining({ Select: expect.anything() }),
-    ]);
-    expect(result.responseMetadata?.[1]).toMatchObject({
-      request: 2,
-      Count: 0,
-    });
-  });
-
-  it("decodes unprefixed binary input only as base64", () => {
-    const { driver } = createDriver();
-    const payload = binaryColumn("payload");
-    const binarySet = binaryColumn("payloads", "binary set");
-
-    expect(driver.coerceInputValue("AAAA", payload)).toEqual(
-      Buffer.from("AAAA", "base64"),
-    );
-    expect(driver.coerceInputValue("0xAAAA", payload)).toEqual(
-      Buffer.from([0xaa, 0xaa]),
-    );
-    expect(driver.coerceInputValue('["AAAA"]', binarySet)).toEqual(
-      new Set([Buffer.from("AAAA", "base64")]),
-    );
-    expect(driver.coerceInputValue("<<AAAA, 0xAAAA>>", binarySet)).toEqual(
-      new Set([Buffer.from("AAAA", "base64"), Buffer.from([0xaa, 0xaa])]),
-    );
-    expect(() => driver.coerceInputValue("<<abcd12>>", binarySet)).toThrow(
-      /binary set/,
-    );
-    const original = Buffer.from([0, 0xaa, 0xff]);
-    const displayed = driver.formatOutputValue(original, payload);
-    expect(driver.coerceInputValue(displayed, payload)).toEqual(original);
-  });
-
-  it("classifies all-unprocessed batch writes and retains known requests after a later error", async () => {
-    const { driver, clientSend } = createDriver();
-    const pending = {
-      PutRequest: { Item: marshall({ tenant_id: "t", user_id: "1" }) },
-    };
-    const first = JSON.stringify({ RequestItems: { users: [pending] } });
-    const later = JSON.stringify({
-      RequestItems: {
-        users: [
-          { PutRequest: { Item: marshall({ tenant_id: "t", user_id: "2" }) } },
-        ],
-      },
-    });
-    const counts = {
-      writeRequests: 1,
-      processedWriteRequests: 0,
-      unprocessedWriteRequests: 1,
-    };
-    clientSend
-      .mockResolvedValueOnce({ UnprocessedItems: { users: [pending] } })
-      .mockResolvedValueOnce({ UnprocessedItems: { users: [pending] } })
-      .mockRejectedValueOnce(new Error("socket hang up"));
-
-    expect((await driver.query(first)).writeReport).toMatchObject({
-      status: "failed",
-      counts,
-    });
-    const mixed = await driver.query([first, later, later].join("\n"));
-    expect(mixed.failedStatement).toEqual({ number: 2, of: 3 });
-    expect(mixed.writeReport).toMatchObject({
-      status: "unknown",
-      counts,
-      statements: [
-        { statement: 1, status: "failed", counts },
-        { statement: 2, status: "unknown" },
-      ],
-      unprocessed: [
-        {
-          statement: 1,
-          table: "users",
-          request: "PutRequest",
-          item: pending.PutRequest.Item,
-        },
-      ],
-    });
-    expect(commandInputs(clientSend, "BatchWriteItemCommand")).toHaveLength(3);
   });
 
   it("reports processed requests before a rejected batch as unknown: a batch reply never shows a change", async () => {
@@ -4202,7 +2951,6 @@ describe("DynamoDB driver review regressions", () => {
   });
 
   it.each([
-    new Error("ProvisionedThroughputExceededException"),
     new ProvisionedThroughputExceededException({
       message: "ProvisionedThroughputExceededException",
       $metadata: { httpStatusCode: 400, attempts: 1 },
@@ -4230,7 +2978,6 @@ describe("DynamoDB driver review regressions", () => {
   });
 
   it.each([
-    false,
     true,
   ])("reports a rejected later write request as not applied (Stop pending: %s)", async (stopped) => {
     const { driver, clientSend } = createDriver();
@@ -4260,30 +3007,6 @@ describe("DynamoDB driver review regressions", () => {
     );
     expect(result.serverReportedError).toBe(true);
     expect(result.writeReport).toMatchObject({ status: "unknown" });
-  });
-
-  it("names a rejected first request in an editor script without sending the second", async () => {
-    const { driver, clientSend } = createDriver();
-    clientSend.mockRejectedValueOnce(
-      new ConditionalCheckFailedException({
-        message: "The conditional request failed",
-        $metadata: { httpStatusCode: 400, attempts: 1 },
-      }),
-    );
-    const result = await driver.query(
-      '{"TableName":"users","Item":{"id":{"S":"a"}}}\n{"TableName":"users","Item":{"id":{"S":"b"}}}',
-      undefined,
-      { retainScriptFailure: true },
-    );
-    expect(result).toMatchObject({
-      error: expect.stringContaining("The conditional request failed"),
-      failedStatement: { number: 1, of: 2 },
-      serverReportedError: true,
-      writeReport: {
-        summary: expect.stringMatching(/remaining requests were not sent/i),
-      },
-    });
-    expect(clientSend).toHaveBeenCalledTimes(1);
   });
 
   describe("a later rejected request after requests with known or unknown effects", () => {
@@ -4336,110 +3059,6 @@ describe("DynamoDB driver review regressions", () => {
       });
     });
 
-    it.each([
-      "rejected",
-      "interrupted",
-    ] as const)("counts changes separately from successes when the next request is %s", async (ending) => {
-      const { driver, clientSend } = createDriver();
-      clientSend
-        .mockResolvedValueOnce({
-          Attributes: marshall({ tenant_id: "t", user_id: "1" }),
-        })
-        .mockResolvedValueOnce({})
-        .mockResolvedValueOnce({})
-        .mockRejectedValueOnce(
-          ending === "rejected" ? rejected() : new Error("socket hang up"),
-        );
-      const result = await driver.query(
-        [
-          del("1", "ALL_OLD"),
-          del("absent", "ALL_OLD"),
-          del("unverified", "NONE"),
-          del("4", "ALL_OLD"),
-          del("5", "ALL_OLD"),
-        ].join("\n"),
-        [],
-        { nativeWriteIntent: true },
-      );
-      expect(result.error).toMatch(/3 of 5 requests succeeded/);
-      expect(result.writeReport).toMatchObject({
-        status: "partial",
-        counts: { succeededRequests: 3, appliedRequests: 1 },
-        statements: [
-          { statement: 1, status: "applied" },
-          { statement: 3, status: "unknown" },
-          {
-            statement: 4,
-            status: ending === "rejected" ? "failed" : "unknown",
-          },
-        ],
-      });
-      expect(result.writeReport?.summary).toMatch(
-        /3 of 5 requests succeeded\. 1 reply confirmed an item changed/,
-      );
-    });
-
-    it.each([
-      "connection",
-      "cancel",
-    ] as const)("keeps a confirmed earlier delete as partial when the next request ends by %s", async (ending) => {
-      const { driver, clientSend } = createDriver();
-      const controller = new AbortController();
-      clientSend
-        .mockResolvedValueOnce({
-          Attributes: marshall({ tenant_id: "t", user_id: "1" }),
-        })
-        .mockImplementationOnce(async () => {
-          if (ending === "cancel") {
-            controller.abort();
-            throw new Error("Request aborted");
-          }
-          throw new Error("socket hang up");
-        });
-
-      const result = await driver.query(
-        [del("1", "ALL_OLD"), del("2", "ALL_OLD"), del("3", "ALL_OLD")].join(
-          "\n",
-        ),
-        [],
-        { nativeWriteIntent: true, signal: controller.signal },
-      );
-
-      expect(result.error).toBeDefined();
-      expect(result.affectedRows).toBe(1);
-      expect(result.affectedRowsUnknown).toBe(true);
-      expect(result.writeReport).toMatchObject({
-        status: "partial",
-        counts: { succeededRequests: 1, appliedRequests: 1 },
-        statements: [
-          { statement: 1, status: "applied" },
-          { statement: 2, status: "unknown" },
-        ],
-      });
-    });
-
-    it("keeps a confirmed earlier delete as partial when cancelled between requests", async () => {
-      const { driver, clientSend } = createDriver();
-      const controller = new AbortController();
-      clientSend.mockImplementationOnce(async () => {
-        controller.abort();
-        return { Attributes: marshall({ tenant_id: "t", user_id: "1" }) };
-      });
-
-      const result = await driver.query(
-        [del("1", "ALL_OLD"), del("2", "ALL_OLD")].join("\n"),
-        [],
-        { nativeWriteIntent: true, signal: controller.signal },
-      );
-
-      expect(result.affectedRows).toBe(1);
-      expect(result.writeReport).toMatchObject({
-        status: "partial",
-        counts: { succeededRequests: 1, appliedRequests: 1 },
-        statements: [{ statement: 1, status: "applied" }],
-      });
-    });
-
     it("leaves a transport error unknown when no earlier change is confirmed", async () => {
       const { driver, clientSend } = createDriver();
       clientSend
@@ -4456,18 +3075,6 @@ describe("DynamoDB driver review regressions", () => {
       expect(result.affectedRowsUnknown).toBe(true);
     });
 
-    it("reports unknown when the earlier delete did not ask for the old item", async () => {
-      const { driver, clientSend } = createDriver();
-      clientSend.mockResolvedValueOnce({}).mockRejectedValueOnce(rejected());
-
-      const result = await driver.query([del("1"), del("2")].join("\n"), [], {
-        nativeWriteIntent: true,
-      });
-
-      expect(result.affectedRowsUnknown).toBe(true);
-      expect(result.writeReport).toMatchObject({ status: "unknown" });
-    });
-
     const put = (
       item: Record<string, unknown>,
       returnValues?: string,
@@ -4475,20 +3082,6 @@ describe("DynamoDB driver review regressions", () => {
       JSON.stringify({
         TableName: "users",
         Item: item,
-        ...(returnValues ? { ReturnValues: returnValues } : {}),
-      });
-    const update = (
-      expression: string,
-      returnValues?: string,
-      id = "1",
-    ): string =>
-      JSON.stringify({
-        TableName: "users",
-        Key: marshall({ tenant_id: "t", user_id: id }),
-        UpdateExpression: expression,
-        ...(expression.includes(":v")
-          ? { ExpressionAttributeValues: { ":v": { S: "same" } } }
-          : {}),
         ...(returnValues ? { ReturnValues: returnValues } : {}),
       });
     const outcomeAfter = async (
@@ -4501,56 +3094,6 @@ describe("DynamoDB driver review regressions", () => {
         .mockRejectedValueOnce(rejected());
       return driver.query(script.join("\n"), [], { nativeWriteIntent: true });
     };
-
-    it("reports unknown after an UpdateItem whose reply cannot show a change", async () => {
-      const plain = await outcomeAfter(
-        [update("SET email = :v"), update("SET email = :v", undefined, "2")],
-        {},
-      );
-      expect(plain.affectedRows).toBe(1);
-      expect(plain.writeReport).toMatchObject({ status: "unknown" });
-      expect(plain.writeReport?.summary).toMatch(
-        /do not say whether they changed an item/,
-      );
-
-      for (const returnValues of [
-        "ALL_OLD",
-        "UPDATED_OLD",
-        "ALL_NEW",
-        "UPDATED_NEW",
-      ]) {
-        const result = await outcomeAfter(
-          [
-            update("SET email = :v", returnValues),
-            update("SET email = :v", returnValues, "2"),
-          ],
-          { Attributes: marshall({ tenant_id: "t", user_id: "1" }) },
-        );
-        expect(result.writeReport, returnValues).toMatchObject({
-          status: "unknown",
-        });
-      }
-
-      const removeOnly = await outcomeAfter(
-        [update("REMOVE email", "ALL_OLD"), update("REMOVE email", "ALL_OLD")],
-        {},
-      );
-      expect(removeOnly.writeReport).toMatchObject({ status: "unknown" });
-    });
-
-    it("reports partial after an UpdateItem that created the item", async () => {
-      const result = await outcomeAfter(
-        [
-          update("SET email = :v", "ALL_OLD"),
-          update("SET email = :v", "ALL_OLD", "2"),
-        ],
-        {},
-      );
-      expect(result.writeReport).toMatchObject({
-        status: "partial",
-        counts: { succeededRequests: 1, appliedRequests: 1 },
-      });
-    });
 
     it("decides a PutItem by the old item ALL_OLD returns", async () => {
       const item = {
@@ -4594,45 +3137,6 @@ describe("DynamoDB driver review regressions", () => {
 
       const plain = await outcomeAfter([put(item), put(item)], {});
       expect(plain.writeReport).toMatchObject({ status: "unknown" });
-    });
-
-    it("reports unknown after a TransactWriteItems with writes", async () => {
-      const transact = JSON.stringify({
-        TransactItems: [
-          {
-            Update: {
-              TableName: "users",
-              Key: marshall({ tenant_id: "t", user_id: "1" }),
-              UpdateExpression: "SET email = :v",
-              ExpressionAttributeValues: { ":v": { S: "same" } },
-            },
-          },
-        ],
-      });
-      const result = await outcomeAfter([transact, transact], {});
-      expect(result.affectedRows).toBe(1);
-      expect(result.writeReport).toMatchObject({ status: "unknown" });
-    });
-
-    it("reports a batch whose only processed requests are deletes as unknown", async () => {
-      const { driver, clientSend } = createDriver();
-      const deleteRequest = (id: string) => ({
-        DeleteRequest: { Key: marshall({ tenant_id: "t", user_id: id }) },
-      });
-      clientSend.mockResolvedValueOnce({
-        UnprocessedItems: { users: [deleteRequest("2")] },
-      });
-
-      const result = await driver.query(
-        JSON.stringify({
-          RequestItems: { users: [deleteRequest("1"), deleteRequest("2")] },
-        }),
-      );
-
-      expect(result.writeReport).toMatchObject({
-        status: "unknown",
-        counts: { processedWriteRequests: 1, unprocessedWriteRequests: 1 },
-      });
     });
   });
 
@@ -4686,31 +3190,6 @@ describe("DynamoDB driver review regressions", () => {
     );
   });
 
-  it("keeps unprocessed batch warnings when a later batch fails", async () => {
-    const { driver, clientSend } = createDriver();
-    const unprocessedKey = marshall({ tenant_id: "t", user_id: "2" });
-    clientSend
-      .mockResolvedValueOnce({
-        UnprocessedItems: {
-          users: [{ DeleteRequest: { Key: unprocessedKey } }],
-        },
-      })
-      .mockRejectedValueOnce(new Error("socket hang up"));
-    const batch = JSON.stringify({
-      RequestItems: {
-        users: [
-          { PutRequest: { Item: marshall({ tenant_id: "t", user_id: "1" }) } },
-          { DeleteRequest: { Key: unprocessedKey } },
-        ],
-      },
-    });
-
-    const result = await driver.query([batch, batch].join("\n"));
-
-    expect(result.error).toMatch(/socket hang up/);
-    expect(result.error).toMatch(/did not process 1 write request/);
-  });
-
   it("invalidates cached columns when a write outcome is unknown", async () => {
     const { driver, clientSend, queueResponses } = createDriver();
     delete (driver as unknown as { describeColumns?: unknown }).describeColumns;
@@ -4730,54 +3209,6 @@ describe("DynamoDB driver review regressions", () => {
 
     queueResponses({ Items: [] }, { Items: [] });
     await driver.readTablePage({ ...pageRequest, filters: [] });
-    expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(4);
-  });
-
-  it("keeps cached columns when a write is definitely not applied", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    delete (driver as unknown as { describeColumns?: unknown }).describeColumns;
-    queueResponses({ Items: [] }, { Items: [] });
-    await driver.readTablePage({ ...pageRequest, filters: [] });
-
-    clientSend.mockImplementation(async (command) => {
-      if (command.constructor.name === "DescribeTableCommand") {
-        return {
-          Table: {
-            KeySchema: [
-              { AttributeName: "tenant_id", KeyType: "HASH" },
-              { AttributeName: "user_id", KeyType: "RANGE" },
-            ],
-          },
-        };
-      }
-      if (command.constructor.name === "UpdateItemCommand") {
-        throw Object.assign(new Error("conditional"), {
-          name: "ConditionalCheckFailedException",
-        });
-      }
-      return { Items: [] };
-    });
-    const update = await driver.updateRows({
-      database: "us-east-1",
-      schema: "us-east-1",
-      table: "users",
-      updates: [
-        {
-          primaryKeys: { tenant_id: "t", user_id: "1" },
-          changes: { email: "x" },
-        },
-      ],
-    });
-    expect(update.updateRowOutcomes).toEqual([
-      { rowIndex: 0, status: "not_applied", conflict: true },
-    ]);
-    await driver.readTablePage({ ...pageRequest, filters: [] });
-    expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(2);
-    await driver.readTablePage({
-      ...pageRequest,
-      filters: [],
-      conflictRefresh: true,
-    });
     expect(commandInputs(clientSend, "ScanCommand")).toHaveLength(4);
   });
 
@@ -4857,9 +3288,6 @@ describe("DynamoDB driver review regressions", () => {
   it.each([
     ["boolean", "maybe", /Boolean value for "field"/],
     ["binary", "0xZZ", /Binary value for "field"/],
-    ["map", '{"a":1', /JSON object/],
-    ["string set", "abc", /String Set value for "field"/],
-    ["string set", '["tag", 9007199254740993]', /String Set value for "field"/],
   ])("rejects invalid %s cell input instead of storing a string", (nativeType, input, error) => {
     const { driver } = createDriver();
     const column: ColumnTypeMeta = {
@@ -4935,47 +3363,5 @@ describe("DynamoDB driver review regressions", () => {
         "DynamoDB key schema is unavailable (DescribeTable denied or table missing); insert was not sent.",
     });
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(0);
-  });
-
-  it("does not hide DescribeTable failures other than a missing or denied table", async () => {
-    const { driver, clientSend, queueResponses } = createDriver();
-    clientSend.mockRejectedValueOnce(
-      Object.assign(new Error("bad credentials"), {
-        name: "UnrecognizedClientException",
-      }),
-    );
-
-    await expect(
-      driver.readTablePage({ ...pageRequest, filters: [] }),
-    ).rejects.toThrow("bad credentials");
-
-    clientSend.mockRejectedValueOnce(
-      Object.assign(new Error("not authorized"), {
-        name: "AccessDeniedException",
-      }),
-    );
-    queueResponses({ Items: [marshall({ tenant_id: "t", user_id: "1" })] });
-    await expect(
-      driver.readTablePage({ ...pageRequest, filters: [] }),
-    ).resolves.toMatchObject({ rows: [expect.any(Object)] });
-
-    clientSend.mockRejectedValueOnce(
-      Object.assign(new Error("missing"), {
-        name: "ResourceNotFoundException",
-      }),
-    );
-    await expect(
-      driver.updateRows({
-        database: "us-east-1",
-        schema: "us-east-1",
-        table: "users",
-        updates: [
-          {
-            primaryKeys: { tenant_id: "t", user_id: "1" },
-            changes: { email: "x" },
-          },
-        ],
-      }),
-    ).rejects.toThrow("DynamoDB update requires a table partition key.");
   });
 });

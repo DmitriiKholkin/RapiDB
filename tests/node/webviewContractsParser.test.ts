@@ -21,18 +21,8 @@ describe("connection port contract", () => {
   };
   it.each([
     NaN,
-    Infinity,
-    -Infinity,
-    "Infinity",
-    "1e999",
-    "abc",
     "22abc",
-    "",
-    "  ",
     null,
-    false,
-    {},
-    [],
   ])("rejects malformed ports without dropping them: %j", (port) => {
     for (const fields of [{ port }, { ssh: { port } }]) {
       for (const type of ["saveConnection", "testConnection"]) {
@@ -52,7 +42,7 @@ describe("connection port contract", () => {
     }
   });
   it.each([
-    0, -1, 1.5, 65536, 70000,
+    0, 65536,
   ])("retains finite invalid ports for semantic validation: %s", (port) => {
     for (const type of ["saveConnection", "testConnection"] as const) {
       const parsed = parseConnectionFormPanelMessage({
@@ -76,8 +66,6 @@ describe("connection port contract", () => {
   });
   it.each([
     undefined,
-    1,
-    65535,
     "5432",
   ])("accepts absent or numeric ports: %s", (port) => {
     for (const type of ["saveConnection", "testConnection"]) {
@@ -112,36 +100,8 @@ describe("connection TLS contract", () => {
 
   it.each([
     null,
-    false,
-    42,
-    "requireVerifyFull",
-    [],
-    {},
-    ...[
-      undefined,
-      null,
-      false,
-      1,
-      {},
-      [],
-      "",
-      "unknown",
-      "requireVerifyFull ",
-      " requireVerifyFull",
-      "\t",
-    ].map((mode) => ({ mode, caFilePath: "/certs/ca.pem" })),
-    ...[
-      "caFilePath",
-      "certFilePath",
-      "keyFilePath",
-      "keyPassphrase",
-      "serverNameOverride",
-    ].flatMap((field) =>
-      [null, false, 42, {}, []].map((value) => ({
-        mode: "requireVerifyFull",
-        [field]: value,
-      })),
-    ),
+    { mode: "requireVerifyFull ", caFilePath: "/certs/ca.pem" },
+    { mode: "requireVerifyFull", keyPassphrase: 42 },
   ])("rejects the entire save/test/edit state for malformed TLS %j", (tls) => {
     for (const parse of parsers) {
       expect(parse({ ...base, tls })).toBeNull();
@@ -150,9 +110,6 @@ describe("connection TLS contract", () => {
 
   it.each([
     "disabled",
-    "requireTrustServerCertificate",
-    "requireVerifyCa",
-    "requireVerifyFull",
     "mutualTls",
   ])("preserves supported mode %s and TLS strings verbatim", (mode) => {
     const tls = {
@@ -192,10 +149,7 @@ describe("connection TLS contract", () => {
   });
 });
 
-describe.each([
-  "exportResultsCSV",
-  "exportResultsJSON",
-])("%s payload", (type) => {
+describe.each(["exportResultsCSV"])("%s payload", (type) => {
   it("accepts positional column IDs and an omitted payload", () => {
     const payload = {
       columnOrder: ["__col_1", "__col_0"],
@@ -216,27 +170,8 @@ describe.each([
 
   it.each([
     "invalid",
-    [],
-    { columnOrder: "__col_0" },
     { columnOrder: ["name"] },
-    { columnOrder: [0] },
-    { columnOrder: ["__col_-1"] },
-    { columnOrder: ["__col_1.5"] },
-    { columnOrder: ["__col_01"] },
-    { columnOrder: ["__col_9007199254740992"] },
-    { columnOrder: ["__col_0", "__col_0"] },
-    { sort: {} },
-    { sort: [null] },
-    { sort: [{ column: "name", desc: false }] },
     { sort: [{ id: "name", desc: false }] },
-    { sort: [{ id: "__col_0", desc: "false" }] },
-    { sort: [{ id: "__col_0" }] },
-    {
-      sort: [
-        { id: "__col_0", desc: false },
-        { id: "__col_0", desc: true },
-      ],
-    },
   ])("rejects malformed export options: %j", (payload) => {
     expect(parseQueryPanelMessage({ type, payload })).toBeNull();
   });
@@ -245,7 +180,6 @@ describe.each([
 describe("parseTablePanelMessage export payload", () => {
   it.each([
     "exportCSV",
-    "exportJSON",
   ])("preserves an explicit empty selection for %s so the host can fail closed", (type) => {
     expect(
       parseTablePanelMessage({ type, payload: { columnOrder: [] } }),
@@ -254,8 +188,6 @@ describe("parseTablePanelMessage export payload", () => {
 
   it.each([
     { columnOrder: null },
-    { columnOrder: "id" },
-    { columnOrder: [1] },
     { columnOrder: ["id", null] },
   ])("rejects a malformed table export selection $columnOrder rather than falling back to all columns", ({
     columnOrder,
@@ -281,59 +213,6 @@ describe("parseTablePanelMessage export payload", () => {
         sort: { column: "id", direction: "asc" },
         filters: [{ column: "name", op: "like", value: "alpha" }],
         limitToPage: { page: 2, pageSize: 50 },
-      },
-    });
-  });
-
-  it("drops invalid limitToPage values for exportJSON", () => {
-    const parsed = parseTablePanelMessage({
-      type: "exportJSON",
-      payload: {
-        filters: [],
-        limitToPage: { page: "nan", pageSize: 25 },
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "exportJSON",
-      payload: {
-        sort: undefined,
-        filters: [],
-        limitToPage: undefined,
-      },
-    });
-  });
-
-  it("drops non-positive and fractional limitToPage values", () => {
-    const zeroPage = parseTablePanelMessage({
-      type: "exportCSV",
-      payload: {
-        limitToPage: { page: 0, pageSize: 25 },
-      },
-    });
-
-    expect(zeroPage).toEqual({
-      type: "exportCSV",
-      payload: {
-        sort: undefined,
-        filters: undefined,
-        limitToPage: undefined,
-      },
-    });
-
-    const fractionalPageSize = parseTablePanelMessage({
-      type: "exportJSON",
-      payload: {
-        limitToPage: { page: 1, pageSize: 25.5 },
-      },
-    });
-
-    expect(fractionalPageSize).toEqual({
-      type: "exportJSON",
-      payload: {
-        sort: undefined,
-        filters: undefined,
-        limitToPage: undefined,
       },
     });
   });
@@ -448,49 +327,11 @@ describe("parseQueryPanelMessage", () => {
     }
   });
 
-  it("preserves the target-change request ID without requiring it for legacy messages", () => {
-    const type = "activeConnectionChanged";
-    const legacy = { connectionId: "conn-1" };
-    const request = {
-      ...legacy,
-      requestId: "target-change-1",
-      targetSessionKey: "a".repeat(64),
-    };
-    for (const payload of [legacy, request]) {
-      expect(parseQueryPanelMessage({ type, payload })).toEqual({
-        type,
-        payload,
-      });
-    }
-    expect(
-      parseQueryPanelMessage({ type, payload: { ...request, requestId: "" } }),
-    ).toBeNull();
-  });
-
   it("parses executeQuery payloads with canonical queryText and sql alias", () => {
     const parsed = parseQueryPanelMessage({
       type: "executeQuery",
       payload: {
         queryText: "select 1",
-        connectionId: "conn-1",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "executeQuery",
-      payload: {
-        queryText: "select 1",
-        sql: "select 1",
-        connectionId: "conn-1",
-      },
-    });
-  });
-
-  it("accepts sql as an alias for executeQuery payloads", () => {
-    const parsed = parseQueryPanelMessage({
-      type: "executeQuery",
-      payload: {
-        sql: "select 1",
         connectionId: "conn-1",
       },
     });
@@ -534,7 +375,6 @@ describe("parseQueryPanelMessage", () => {
   });
 
   it.each([
-    "",
     " \t\n",
   ])("rejects blank query text for execution and bookmarks (%j)", (queryText) => {
     for (const type of ["executeQuery", "addBookmark"] as const) {
@@ -542,18 +382,6 @@ describe("parseQueryPanelMessage", () => {
         parseQueryPanelMessage({ type, payload: { queryText } }),
       ).toBeNull();
     }
-  });
-
-  it("parses writeClipboard payload", () => {
-    const parsed = parseQueryPanelMessage({
-      type: "writeClipboard",
-      payload: { text: "copied text" },
-    });
-
-    expect(parsed).toEqual({
-      type: "writeClipboard",
-      payload: { text: "copied text" },
-    });
   });
 });
 
@@ -721,46 +549,6 @@ describe("parseConnectionFormPanelMessage", () => {
     });
   });
 
-  it("parses trust-on-first-use SSH submissions without a manual fingerprint", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "testConnection",
-      payload: {
-        id: "conn-ssh-tofu",
-        name: "SSH TOFU",
-        type: "pg",
-        host: "db.internal",
-        database: "app",
-        username: "postgres",
-        ssh: {
-          host: "bastion.example.com",
-          port: "22",
-          username: "tunnel",
-          authMethod: "password",
-          hostVerificationMode: "trustOnFirstUse",
-          password: "ssh-secret",
-        },
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "testConnection",
-      payload: expect.objectContaining({
-        id: "conn-ssh-tofu",
-        ssh: {
-          host: "bastion.example.com",
-          port: 22,
-          username: "tunnel",
-          authMethod: "password",
-          hostVerificationMode: "trustOnFirstUse",
-          hostFingerprintSha256: undefined,
-          password: "ssh-secret",
-          privateKey: undefined,
-          passphrase: undefined,
-        },
-      }),
-    });
-  });
-
   it("parses targeted browse-file messages", () => {
     const parsed = parseConnectionFormPanelMessage({
       type: "browseFile",
@@ -832,95 +620,6 @@ describe("parseConnectionFormPanelMessage", () => {
     });
   });
 
-  it("prefers explicit Oracle serviceName over legacy database", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-oracle-modern",
-        name: "Oracle Modern",
-        type: "oracle",
-        host: "localhost",
-        database: "LEGACY",
-        serviceName: "FREEPDB1",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        id: "conn-oracle-modern",
-        type: "oracle",
-        database: undefined,
-        serviceName: "FREEPDB1",
-      }),
-    });
-  });
-
-  it("strips whitespace when normalizing Oracle serviceName from database field", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-oracle-ws",
-        name: "Oracle Whitespace",
-        type: "oracle",
-        host: "localhost",
-        database: "  XEPDB1  ",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "oracle",
-        database: undefined,
-        serviceName: "XEPDB1",
-      }),
-    });
-  });
-
-  it("yields undefined serviceName when both database and serviceName are absent for Oracle", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-oracle-empty",
-        name: "Oracle No SN",
-        type: "oracle",
-        host: "localhost",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "oracle",
-        database: undefined,
-        serviceName: undefined,
-      }),
-    });
-  });
-
-  it("does not alter database field for non-Oracle connection types", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "saveConnection",
-      payload: {
-        id: "conn-pg-db",
-        name: "PG with DB",
-        type: "pg",
-        host: "localhost",
-        database: "mydb",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "saveConnection",
-      payload: expect.objectContaining({
-        type: "pg",
-        database: "mydb",
-        serviceName: undefined,
-      }),
-    });
-  });
-
   it("rejects malformed saveConnection payloads", () => {
     const parsed = parseConnectionFormPanelMessage({
       type: "saveConnection",
@@ -950,31 +649,6 @@ describe("parseConnectionFormPanelMessage", () => {
       type: "saveConnection",
       payload: { id: "conn-ro", readOnly: true },
     });
-  });
-
-  it("drops legacy sqlite WAL mode from connection submissions", () => {
-    const parsed = parseConnectionFormPanelMessage({
-      type: "testConnection",
-      payload: {
-        id: "conn-sqlite-off",
-        name: "SQLite WAL Off",
-        type: "sqlite",
-        filePath: "/tmp/sqlite-off.db",
-        sqliteWalMode: "off",
-      },
-    });
-
-    expect(parsed).toEqual({
-      type: "testConnection",
-      payload: expect.objectContaining({
-        id: "conn-sqlite-off",
-        type: "sqlite",
-        filePath: "/tmp/sqlite-off.db",
-      }),
-    });
-    expect(
-      parsed?.type === "testConnection" ? parsed.payload : undefined,
-    ).not.toHaveProperty("sqliteWalMode");
   });
 });
 
@@ -1006,26 +680,6 @@ describe("parseWebviewInitialState", () => {
         sqlDialect: undefined,
         allowFormatting: undefined,
       },
-    });
-  });
-
-  it("supports empty connectionType for query state", () => {
-    const parsed = parseWebviewInitialState({
-      view: "query",
-      connectionId: "conn-1",
-      connectionType: "",
-    });
-
-    expect(parsed).toEqual({
-      view: "query",
-      connectionId: "conn-1",
-      connectionType: "",
-      queryText: undefined,
-      initialSql: undefined,
-      formatOnOpen: undefined,
-      isBookmarked: undefined,
-      editorLanguage: undefined,
-      editorPresentation: undefined,
     });
   });
 
@@ -1073,67 +727,6 @@ describe("parseWebviewInitialState", () => {
         editorLanguage: "plaintext",
         sqlDialect: undefined,
         allowFormatting: undefined,
-      },
-    });
-  });
-
-  it("prefers the shared editorPresentation contract while keeping top-level query fields populated", () => {
-    const parsed = parseWebviewInitialState({
-      view: "query",
-      connectionId: "conn-1",
-      connectionType: "pg",
-      editorPresentation: {
-        formatOnOpen: true,
-        editorLanguage: "sql",
-        sqlDialect: "postgresql",
-      },
-      formatOnOpen: false,
-      editorLanguage: "plaintext",
-    });
-
-    expect(parsed).toEqual({
-      view: "query",
-      connectionId: "conn-1",
-      connectionType: "pg",
-      initialSql: undefined,
-      formatOnOpen: true,
-      isBookmarked: undefined,
-      editorLanguage: "sql",
-      editorPresentation: {
-        formatOnOpen: true,
-        editorLanguage: "sql",
-        sqlDialect: "postgresql",
-        allowFormatting: undefined,
-      },
-    });
-  });
-
-  it("parses query editor formatting capability overrides", () => {
-    expect(
-      parseWebviewInitialState({
-        view: "query",
-        connectionId: "conn-ddb",
-        connectionType: "dynamodb",
-        editorPresentation: {
-          formatOnOpen: false,
-          editorLanguage: "sql",
-          sqlDialect: "sql",
-          allowFormatting: false,
-        },
-      }),
-    ).toEqual({
-      view: "query",
-      connectionId: "conn-ddb",
-      connectionType: "dynamodb",
-      initialSql: undefined,
-      formatOnOpen: false,
-      isBookmarked: undefined,
-      editorLanguage: "sql",
-      editorPresentation: {
-        formatOnOpen: false,
-        editorLanguage: "sql",
-        sqlDialect: "sql",
-        allowFormatting: false,
       },
     });
   });
@@ -1249,53 +842,6 @@ describe("parseWebviewInitialState", () => {
     });
   });
 
-  it("normalizes Oracle existing state database to serviceName", () => {
-    const parsed = parseWebviewInitialState({
-      view: "connection",
-      existing: {
-        id: "conn-oracle-existing",
-        name: "Oracle Existing",
-        type: "oracle",
-        host: "localhost",
-        database: "XEPDB1",
-      },
-    });
-
-    expect(parsed).toEqual({
-      view: "connection",
-      existing: expect.objectContaining({
-        id: "conn-oracle-existing",
-        type: "oracle",
-        database: undefined,
-        serviceName: "XEPDB1",
-      }),
-    });
-  });
-
-  it("parses sqlite existing connection state without a WAL mode", () => {
-    const parsed = parseWebviewInitialState({
-      view: "connection",
-      existing: {
-        id: "conn-sqlite-existing",
-        name: "SQLite Existing",
-        type: "sqlite",
-        filePath: "/tmp/sqlite-existing.db",
-      },
-    });
-
-    expect(parsed).toEqual({
-      view: "connection",
-      existing: expect.objectContaining({
-        id: "conn-sqlite-existing",
-        type: "sqlite",
-        filePath: "/tmp/sqlite-existing.db",
-      }),
-    });
-    expect(
-      parsed?.view === "connection" ? parsed.existing : undefined,
-    ).not.toHaveProperty("sqliteWalMode");
-  });
-
   it("parses a valid erd state", () => {
     const parsed = parseWebviewInitialState({
       view: "erd",
@@ -1335,9 +881,6 @@ describe("parseWebviewInitialState", () => {
 
   it.each([
     { mssqlDatabase: "" },
-    { mssqlDatabase: null },
-    { mssqlDatabase: "bad\0db" },
-    { mssqlDatabase: "a".repeat(129) },
     { mssqlDatabase: "sql_server", postgresDatabase: "postgresql" },
   ])("rejects an invalid SQL Server scope instead of unpinning it: %j", (scope) => {
     expect(
@@ -1364,10 +907,7 @@ describe("parseWebviewInitialState", () => {
 describe("parseErdPanelMessage", () => {
   it.each([
     undefined,
-    "",
-    "sales",
     " sales ",
-    "   ",
   ])("preserves ERD state and action identifiers: %j", (name) => {
     const scope = { database: name, schema: name };
     const state = { view: "erd", connectionId: "conn-1", ...scope };

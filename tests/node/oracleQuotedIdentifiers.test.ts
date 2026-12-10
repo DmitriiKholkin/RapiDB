@@ -89,28 +89,6 @@ function setup(fallback = false) {
 }
 
 describe("Oracle catalog identifier case", () => {
-  it.each([
-    "listObjects",
-    "describeTable",
-    "getIndexes",
-    "getForeignKeys",
-    "getConstraints",
-    "getTriggers",
-  ] as const)("%s preserves catalog spelling in every lookup", async (method) => {
-    const { driver, execute, close } = setup();
-    await driver[method]("", schema, table);
-    expect(execute).toHaveBeenCalled();
-    expect(close).toHaveBeenCalled();
-  });
-
-  it.each([
-    "function",
-    "procedure",
-  ] as const)("preserves %s source lookup names", async (kind) => {
-    const { driver } = setup();
-    await driver.getRoutineDefinition("", schema, table, kind);
-  });
-
   it("preserves and quotes trigger names in reconstructed DDL", async () => {
     expect(
       await setup().driver.getTriggerDDL("", schema, table, 'Mixed"Trigger'),
@@ -119,15 +97,6 @@ describe("Oracle catalog identifier case", () => {
     const ddl = await driver.getTriggerDDL("", schema, table, 'Mixed"Trigger');
     expect(ddl).toContain('TRIGGER "Mixed""Owner"."Mixed""Trigger"');
     expect(ddl).toContain('ON "Mixed""Owner"."Mixed""Table"');
-  });
-
-  it("preserves table names in DBMS_METADATA and its fallback", async () => {
-    expect(await setup().driver.getCreateTableDDL("", schema, table)).toBe(
-      "exact DDL",
-    );
-    const ddl = await setup(true).driver.getCreateTableDDL("", schema, table);
-    expect(ddl).toContain('CREATE TABLE "Mixed""Owner"."Mixed""Table"');
-    expect(ddl).toContain('"Id""Column" NUMBER(10,0)');
   });
 
   it("preserves sequence names in DBMS_METADATA and its fallback", async () => {

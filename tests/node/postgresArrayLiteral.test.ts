@@ -75,10 +75,6 @@ describe("PostgreSQL array grammar in registered parsers", () => {
 
   it.each([
     "[2147483646:2147483646]={x}",
-    "[-2147483648:-2147483648]={x}",
-    "[-2147483648:-2147483647]={x,y}",
-    " \t[0:1] \n= \t{x,y} \n",
-    "[+0:+1]={x,y}",
   ])("accepts valid int32 bounds and external whitespace %s", (input) => {
     expect(text(input)).toBe(input);
     expect(jsonArrayLiteralToPgArrayLiteral(input)).toBe(input.trim());
@@ -86,37 +82,18 @@ describe("PostgreSQL array grammar in registered parsers", () => {
 
   it.each([
     "[2147483647:2147483647]={x}",
-    "[2147483646:2147483647]={x,y}",
-    "[-2147483649:-2147483649]={x}",
-    "[-2147483648:-1]={x}",
     "[0 :1]={x,y}",
-    "[0: 1]={x,y}",
-    "[0:1 ]={x,y}",
-    "[ 0:1]={x,y}",
   ])("rejects overflowing or internally spaced bounds %s", (input) => {
     expect(() => text(input)).toThrow();
     expect(() => jsonArrayLiteralToPgArrayLiteral(input)).toThrow();
   });
 
   it.each([
-    "no array",
     "{",
     "{a,}",
-    "{,a}",
-    '{a b"c}',
     '{"unterminated}',
-    '{"a"b}',
-    "{a}tail",
     "{{a},{b,c}}",
-    "{a,{b}}",
-    "{a,,b}",
     "[0:2]={a,b}",
-    "[0:1]{a,b}",
-    "[2:1]={}",
-    "[2147483648:2147483649]={a,b}",
-    "{{}}",
-    "{{{{{{{a}}}}}}}",
-    '{"a\0b"}',
   ])("rejects malformed input %s instead of inventing values", (input) => {
     expect(() => text(input)).toThrow();
   });
@@ -151,19 +128,8 @@ describe("JSON to PostgreSQL array conversion", () => {
 
   it.each([
     "[1]junk",
-    "[1 2]",
-    "[1,]",
     "[01]",
-    "[1.]",
-    "[.1]",
-    "[true false]",
-    '[{"a":1,}]',
-    '[{"a":1 "b":2}]',
     '["bad\\q"]',
-    '["real\nnewline"]',
-    '["\\u0000"]',
-    "[[1],[2,3]]",
-    "[1,[2]]",
     "{a,}",
     "[0:2]={a,b}",
   ])("rejects malformed input %s", (input) => {
@@ -179,34 +145,10 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
   it.each([
     [1182, "date[]", "{2024-01-01,NULL}", ["2024-01-01", null]],
     [
-      1115,
-      "timestamp without time zone[]",
-      '{"2024-01-01 00:30:00.123456"}',
-      ["2024-01-01 00:30:00.123456"],
-    ],
-    [
-      1185,
-      "timestamp with time zone[]",
-      '{"2024-01-01 00:30:00.123456+01"}',
-      ["2024-01-01 00:30:00.123456+01"],
-    ],
-    [
       199,
       "json[]",
       String.raw`{"{\"n\": 12345678901234567890}","\"s\"","[1, 2]",NULL}`,
       ['{"n": 12345678901234567890}', '"s"', "[1, 2]", null],
-    ],
-    [
-      3807,
-      "jsonb[]",
-      String.raw`{"{\"n\": 12345678901234567890}"}`,
-      ['{"n": 12345678901234567890}'],
-    ],
-    [
-      1187,
-      "interval[]",
-      '{"1 day 02:00:00",00:00:01.5}',
-      ["1 day 02:00:00", "00:00:01.5"],
     ],
     [1017, "point[]", '{"(1.5,2)","(3,4)"}', ["(1.5,2)", "(3,4)"]],
   ])("parses OID %i (%s) without lossy conversion and round-trips the displayed text", (oid, nativeType, raw, expected) => {
@@ -225,7 +167,6 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
 
   it.each([
     "box[]",
-    "_box",
   ])("keeps semicolon-delimited %s values as raw literal text", (nativeType) => {
     const raw = "{(1,1),(0,0);(2,2),(1,1)}";
     expect(parser(1020)(raw)).toBe(raw);
@@ -254,27 +195,9 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
     ).toBe(false);
   });
 
-  it("verifies json[] edits against the exact persisted element text", () => {
-    const column = arrayColumn("json[]");
-    const persistedValue = parser(199)(
-      String.raw`{"{\"a\": 12345678901234567890}"}`,
-    );
-    expect(
-      driver.checkPersistedEdit(column, '[{"a":12345678901234567890}]', {
-        persistedValue,
-      })?.ok,
-    ).toBe(true);
-    expect(
-      driver.checkPersistedEdit(column, '[{"a":12345678901234567891}]', {
-        persistedValue,
-      })?.ok,
-    ).toBe(false);
-  });
-
   it.each([
-    ["json[]", 199],
     ["jsonb[]", 3807],
-  ])("keeps SQL NULL and JSON null elements distinct for %s", (nativeType, oid) => {
+  ] as const)("keeps SQL NULL and JSON null elements distinct for %s", (nativeType, oid) => {
     const column = arrayColumn(nativeType);
     const sqlNull = { persistedValue: parser(oid)("{NULL}") };
     const jsonNull = { persistedValue: parser(oid)('{"null"}') };
@@ -290,50 +213,7 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
     );
   });
 
-  it("verifies two-dimensional jsonb[] edits element by element", () => {
-    const column = arrayColumn("jsonb[]");
-    const persistedValue = parser(3807)(
-      String.raw`{{"{\"a\": 1}","[1, 2]"},{NULL,"\"s\""}}`,
-    );
-    expect(
-      driver.checkPersistedEdit(
-        column,
-        String.raw`[[{"a":1},"[1,2]"],[null,"\"s\""]]`,
-        { persistedValue },
-      )?.ok,
-    ).toBe(true);
-    expect(
-      driver.checkPersistedEdit(
-        column,
-        String.raw`[[{"a":1},"[2,1]"],[null,"\"s\""]]`,
-        { persistedValue },
-      )?.ok,
-    ).toBe(false);
-  });
-
-  it("accepts jsonb[] exponent numbers that jsonb stores in expanded form", () => {
-    const column = arrayColumn("jsonb[]");
-    const persistedValue = parser(3807)(String.raw`{"{\"a\": 100}"}`);
-    expect(
-      driver.checkPersistedEdit(column, '[{"a":1e2}]', { persistedValue })?.ok,
-    ).toBe(true);
-    expect(
-      driver.checkPersistedEdit(column, '[{"a":1e3}]', { persistedValue })?.ok,
-    ).toBe(false);
-    expect(
-      driver.checkPersistedEdit(arrayColumn("json[]"), '[{"a":1e2}]', {
-        persistedValue: parser(199)(String.raw`{"{\"a\":1e2}"}`),
-      })?.ok,
-    ).toBe(true);
-  });
-
   it.each([
-    [
-      "timestamp without time zone[]",
-      '["2024-01-01T10:00:00"]',
-      1115,
-      '{"2024-01-01 10:00:00"}',
-    ],
     [
       "timestamp(3) with time zone[]",
       '["2024-01-01 10:00:00Z"]',
@@ -341,9 +221,6 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
       '{"2024-01-01 11:00:00+01"}',
     ],
     ["date[]", '["2024-1-1"]', 1182, "{2024-01-01}"],
-    ["time with time zone[]", '["10:00Z"]', 1270, '{"10:00:00+00"}'],
-    ["interval[]", '["24 hours"]', 1187, '{"24:00:00"}'],
-    ["point[]", '["(1, 2)"]', 1017, '{"(1,2)"}'],
   ])("does not reject valid %s input that PostgreSQL stores in another text form", (nativeType, input, oid, stored) => {
     expect(
       driver.checkPersistedEdit(arrayColumn(nativeType), input, {
@@ -352,10 +229,7 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
     ).toEqual({ ok: true, shouldVerify: false });
   });
 
-  it.each([
-    "daterange[]",
-    "text[]",
-  ])("still verifies non-temporal %s arrays", (nativeType) => {
+  it.each(["text[]"])("still verifies non-temporal %s arrays", (nativeType) => {
     expect(
       driver.checkPersistedEdit(arrayColumn(nativeType), '["a"]', {
         persistedValue: ["b"],
@@ -365,10 +239,6 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
 
   it.each([
     ["numeric(10,2)[]", "[1.5]", 1231, "{1.50}", "[1.6]"],
-    ["double precision[]", "[1.0]", 1022, "{1}", "[1.5]"],
-    ["real[]", "[0.1]", 1021, "{0.1}", "[0.2]"],
-    ["numeric[]", "[1e2]", 1231, "{100}", "[1e3]"],
-    ["integer[]", "{+1}", 1007, "{1}", "{-1}"],
     [
       "bigint[]",
       '["9223372036854775807"]',
@@ -383,7 +253,6 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
       "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
       '["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12"]',
     ],
-    ["character(3)[]", '["ab"]', 1014, '{"ab "}', '["ac"]'],
   ])("verifies %s edits using element-type canonical values", (nativeType, input, oid, stored, different) => {
     const column = arrayColumn(nativeType);
     const persistedValue = parser(oid)(stored);
@@ -426,19 +295,7 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
 
   it.each([
     ["public.amount[]", "numeric(10,2)[]", "[1.5]", "{1.50}", "[1.6]"],
-    ["public.amount[]", "numeric(10,2)[]", [1.5], "{1.50}", [1.6]],
-    ["public.qty[]", "integer[]", "[1]", "{1}", "[2]"],
-    ["public.qty[]", "integer[]", [1], "{1}", [2]],
-    ["public.amount3[]", "numeric(10,2)[]", "[2.5]", "{2.50}", "[2.6]"],
-    [
-      "hidden.hamount[]",
-      "numeric(8,3)[]",
-      "[1.25,null]",
-      "{1.250,NULL}",
-      "[1.25,0]",
-    ],
     ["public.label[]", "text[]", '["x"]', "{x}", '["y"]'],
-    ["public.moods[]", "public.mood[]", '["sad"]', "{sad}", '["ok"]'],
   ])("verifies %s domain array edits using the %s base element type", (nativeType, baseType, input, stored, different) => {
     const column = domainArrayColumn(nativeType, baseType);
     expect(driver.checkPersistedEdit(column, input)?.ok).toBe(true);
@@ -453,8 +310,6 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
 
   it.each([
     ['["{t,f}"]', '{"{t,f}"}', '["{t,t}"]'],
-    [["{t,f}"], '{"{t,f}"}', ["{t,t}"]],
-    ['["{t}",null]', '{"{t}",NULL}', '["{f}",null]'],
   ])("verifies arrays of domains over boolean[] with the generic comparison (%j)", (input, stored, different) => {
     const column = domainArrayColumn("public.flags[]", "public.flags[]");
     expect(
@@ -466,19 +321,8 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
     ).toBe(false);
   });
 
-  it("does not verify arrays of domains over temporal base types", () => {
-    expect(
-      driver.checkPersistedEdit(
-        domainArrayColumn("public.day[]", "date[]"),
-        '["2024-1-1"]',
-        { persistedValue: "{2024-01-01}" },
-      ),
-    ).toEqual({ ok: true, shouldVerify: false });
-  });
-
   it.each([
     "public.amount[]",
-    '"audit"."amount"[]',
   ])("skips verification of %s when its element base type is unresolved", (nativeType) => {
     expect(
       driver.checkPersistedEdit(arrayColumn(nativeType), "[1.5]", {

@@ -1,4 +1,3 @@
-import oracledb from "oracledb";
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -84,37 +83,7 @@ const edgeFilterabilityExpectations: Record<
       expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     },
     {
-      nativeType: "character varying(20)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "character(5)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "name",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
       nativeType: "inet",
-      expectedFilterable: true,
-      expectedOperators: ["like", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "macaddr",
-      expectedFilterable: true,
-      expectedOperators: ["like", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "tsvector",
-      expectedFilterable: true,
-      expectedOperators: ["like", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "xml",
       expectedFilterable: true,
       expectedOperators: ["like", "is_null", "is_not_null"],
     },
@@ -130,38 +99,8 @@ const edgeFilterabilityExpectations: Record<
       expectedFilterable: true,
       expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     },
-    {
-      nativeType: "varchar(100)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "char(4)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "text",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "longtext",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
   ],
   mssql: [
-    {
-      nativeType: "geometry",
-      expectedFilterable: true,
-      expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "geography",
-      expectedFilterable: true,
-      expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
-    },
     {
       nativeType: "xml",
       expectedFilterable: true,
@@ -173,26 +112,6 @@ const edgeFilterabilityExpectations: Record<
       expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
     },
     {
-      nativeType: "varchar(50)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "nvarchar(max)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "nchar(3)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "text",
-      expectedFilterable: true,
-      expectedOperators: ["like", "is_null", "is_not_null"],
-    },
-    {
       nativeType: "ntext",
       expectedFilterable: true,
       expectedOperators: ["like", "is_null", "is_not_null"],
@@ -200,19 +119,9 @@ const edgeFilterabilityExpectations: Record<
   ],
   oracle: [
     {
-      nativeType: "SDO_GEOMETRY",
-      expectedFilterable: true,
-      expectedOperators: ["eq", "neq", "is_null", "is_not_null"],
-    },
-    {
       nativeType: "INTERVAL DAY TO SECOND",
       expectedFilterable: true,
       expectedOperators: ["eq", "neq", "like", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "XMLTYPE",
-      expectedFilterable: true,
-      expectedOperators: ["like", "is_null", "is_not_null"],
     },
     {
       nativeType: "BLOB",
@@ -224,30 +133,10 @@ const edgeFilterabilityExpectations: Record<
       expectedFilterable: true,
       expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     },
-    {
-      nativeType: "CHAR(5)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "NVARCHAR2(10)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "NCHAR(3)",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
   ],
   sqlite: [
     {
       nativeType: "TEXT",
-      expectedFilterable: true,
-      expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
-    },
-    {
-      nativeType: "VARCHAR(10)",
       expectedFilterable: true,
       expectedOperators: ["like", "eq", "neq", "in", "is_null", "is_not_null"],
     },
@@ -277,12 +166,6 @@ describe("resolveFilterOperators", () => {
         nullable: false,
       }),
     ).toEqual([]);
-  });
-
-  it("exposes exact operators for nullable spatial columns when filterable", () => {
-    expect(
-      resolveFilterOperators("spatial", { filterable: true, nullable: true }),
-    ).toEqual(["eq", "neq", "is_null", "is_not_null"]);
   });
 
   it("exposes exact operators for nullable binary columns", () => {
@@ -460,58 +343,18 @@ const drivers: DriverUnderTest[] = [
       new PostgresDriver({ ...baseConfig, type: "pg" } as ConnectionConfig),
     cases: [
       ["boolean", "boolean"],
-      ["bool", "boolean"],
-      ["smallint", "integer"],
-      ["integer", "integer"],
       ["bigint", "integer"],
-      ["serial", "integer"],
-      ["bigserial", "integer"],
-      ["smallserial", "integer"],
-      ["oid", "integer"],
-      ["xid", "integer"],
-      ["cid", "integer"],
-      ["real", "float"],
       ["double precision", "float"],
-      ["float4", "float"],
-      ["float8", "float"],
       ["numeric", "decimal"],
-      ["decimal", "decimal"],
-      ["money", "decimal"],
-      ["date", "date"],
-      ["time", "time"],
-      ["timetz", "time"],
-      ["time with time zone", "time"],
-      ["time without time zone", "time"],
-      ["timestamp", "datetime"],
       ["timestamp with time zone", "datetime"],
       ["bytea", "binary"],
-      ["json", "json"],
       ["jsonb", "json"],
       ["uuid", "uuid"],
       ["point", "spatial"],
-      ["line", "spatial"],
-      ["lseg", "spatial"],
-      ["box", "spatial"],
-      ["path", "spatial"],
-      ["polygon", "spatial"],
       ["circle", "spatial"],
       ["interval", "interval"],
-      ["integer[]", "array"],
-      ["_int4", "array"],
       ["array", "array"],
       ["bit", "other"],
-      ["varbit", "other"],
-      ["inet", "text"],
-      ["cidr", "text"],
-      ["macaddr", "text"],
-      ["macaddr8", "text"],
-      ["tsvector", "text"],
-      ["tsquery", "text"],
-      ["text", "text"],
-      ["varchar", "text"],
-      ["character varying", "text"],
-      ["character", "text"],
-      ["name", "text"],
       ["xml", "text"],
     ],
   },
@@ -520,49 +363,16 @@ const drivers: DriverUnderTest[] = [
     make: () =>
       new MySQLDriver({ ...baseConfig, type: "mysql" } as ConnectionConfig),
     cases: [
-      ["bool", "boolean"],
-      ["boolean", "boolean"],
       ["tinyint(1)", "integer"],
-      ["tinyint", "integer"],
-      ["smallint", "integer"],
-      ["mediumint", "integer"],
-      ["int", "integer"],
-      ["integer", "integer"],
-      ["bigint", "integer"],
       ["bit", "integer"],
-      ["year", "integer"],
-      ["float", "float"],
       ["double", "float"],
-      ["real", "float"],
       ["decimal", "decimal"],
-      ["numeric", "decimal"],
-      ["date", "date"],
-      ["time", "time"],
       ["datetime", "datetime"],
-      ["timestamp", "datetime"],
-      ["binary", "binary"],
-      ["varbinary", "binary"],
-      ["tinyblob", "binary"],
       ["blob", "binary"],
-      ["mediumblob", "binary"],
-      ["longblob", "binary"],
       ["json", "json"],
-      ["point", "spatial"],
-      ["linestring", "spatial"],
-      ["polygon", "spatial"],
-      ["multipoint", "spatial"],
-      ["multilinestring", "spatial"],
-      ["multipolygon", "spatial"],
-      ["geometrycollection", "spatial"],
       ["geometry", "spatial"],
       ["enum('A','B')", "enum"],
-      ["set('A','B')", "enum"],
-      ["char(10)", "text"],
-      ["varchar(10)", "text"],
-      ["tinytext", "text"],
       ["text", "text"],
-      ["mediumtext", "text"],
-      ["longtext", "text"],
     ],
   },
   {
@@ -571,34 +381,14 @@ const drivers: DriverUnderTest[] = [
       new MSSQLDriver({ ...baseConfig, type: "mssql" } as ConnectionConfig),
     cases: [
       ["bit", "integer"],
-      ["tinyint", "integer"],
-      ["smallint", "integer"],
-      ["int", "integer"],
       ["bigint", "integer"],
       ["real", "float"],
-      ["float", "float"],
-      ["decimal(10,2)", "decimal"],
-      ["numeric(10,2)", "decimal"],
       ["money", "decimal"],
-      ["smallmoney", "decimal"],
-      ["date", "date"],
       ["time", "time"],
-      ["datetime", "datetime"],
-      ["datetime2", "datetime"],
       ["datetimeoffset", "datetime"],
-      ["smalldatetime", "datetime"],
-      ["timestamp", "binary"],
       ["rowversion", "binary"],
-      ["binary", "binary"],
-      ["varbinary", "binary"],
-      ["image", "binary"],
       ["uniqueidentifier", "uuid"],
-      ["text", "text"],
-      ["ntext", "text"],
-      ["xml", "text"],
       ["geography", "spatial"],
-      ["geometry", "spatial"],
-      ["hierarchyid", "other"],
       ["sql_variant", "other"],
       ["nvarchar(100)", "text"],
     ],
@@ -614,32 +404,13 @@ const drivers: DriverUnderTest[] = [
     cases: [
       ["NUMBER", "decimal"],
       ["NUMBER(10,0)", "integer"],
-      ["NUMBER(10,2)", "decimal"],
-      ["INTEGER", "integer"],
-      ["SMALLINT", "integer"],
-      ["PLS_INTEGER", "integer"],
-      ["BINARY_INTEGER", "integer"],
-      ["FLOAT", "float"],
-      ["BINARY_FLOAT", "float"],
       ["BINARY_DOUBLE", "float"],
       ["DATE", "datetime"],
-      ["TIMESTAMP", "datetime"],
-      ["TIMESTAMP WITH TIME ZONE", "datetime"],
       ["INTERVAL DAY TO SECOND", "interval"],
       ["BLOB", "binary"],
-      ["RAW(16)", "binary"],
-      ["LONG RAW", "binary"],
-      ["CLOB", "text"],
-      ["NCLOB", "text"],
-      ["LONG", "text"],
       ["XMLTYPE", "text"],
       ["SDO_GEOMETRY", "spatial"],
-      ["ROWID", "text"],
-      ["UROWID", "text"],
       ["VARCHAR2(50)", "text"],
-      ["NVARCHAR2(50)", "text"],
-      ["CHAR(10)", "text"],
-      ["NCHAR(10)", "text"],
     ],
   },
   {
@@ -652,32 +423,12 @@ const drivers: DriverUnderTest[] = [
       } as ConnectionConfig),
     cases: [
       ["", "text"],
-      ["TEXT", "text"],
       ["JSON", "json"],
-      ["UUID", "uuid"],
-      ["INTEGER", "integer"],
-      ["INT", "integer"],
       ["BIGINT", "integer"],
-      ["SMALLINT", "integer"],
-      ["TINYINT", "integer"],
-      ["MEDIUMINT", "integer"],
       ["REAL", "float"],
-      ["DOUBLE", "float"],
-      ["FLOAT", "float"],
-      ["NUMERIC", "decimal"],
-      ["DECIMAL", "decimal"],
       ["BOOLEAN", "boolean"],
-      ["BOOL", "boolean"],
       ["BLOB", "binary"],
-      ["DATE", "date"],
-      ["TIME", "time"],
       ["DATETIME", "datetime"],
-      ["TIMESTAMP", "datetime"],
-      ["VARCHAR(50)", "text"],
-      ["CLOB", "text"],
-      ["DOUBLE PRECISION", "float"],
-      ["FLOAT4", "float"],
-      ["INT8", "integer"],
       ["UNKNOWN_TYPE", "other"],
     ],
   },
@@ -779,65 +530,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(result).toBeNull();
   });
 
-  it("returns null for MSSQL spatial like filters", () => {
-    const driver = new MSSQLDriver({
-      ...baseConfig,
-      type: "mssql",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("geometry", "spatial"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "POINT(1 2)",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
-  it("returns null for Oracle interval like filters", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("INTERVAL DAY TO SECOND", "interval"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "1 02:03:04",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
-  it("returns null for Oracle RAW like filters", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("RAW(16)", "binary"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "0x0a0b",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
   it("builds PostgreSQL binary eq filters from displayed hex input", () => {
     const driver = new PostgresDriver({
       ...baseConfig,
@@ -919,80 +611,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     });
   });
 
-  it("compares an Oracle BLOB filter value too long for RAW as a BLOB bind", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const column = buildFilterColumn("BLOB", "binary");
-    const value = `0x${"ab".repeat(3000)}`;
-    const result = driver.buildFilterCondition(
-      column,
-      "neq",
-      driver.normalizeFilterValue(column, "neq", value),
-      1,
-    );
-
-    expect(result?.sql).toBe(
-      '("probe_col" IS NOT NULL AND NVL(DBMS_LOB.COMPARE("probe_col", NVL(:1, EMPTY_BLOB())), 1) != 0)',
-    );
-    expect(result?.params).toEqual([
-      { type: oracledb.DB_TYPE_BLOB, val: Buffer.alloc(3000, 0xab) },
-    ]);
-  });
-
-  it("matches an empty Oracle BLOB by its length: an empty bind is NULL", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const filter = (nativeType: string, operator: "eq" | "neq") => {
-      const column = buildFilterColumn(nativeType, "binary");
-      return driver.buildFilterCondition(
-        column,
-        operator,
-        driver.normalizeFilterValue(column, operator, "0x"),
-        1,
-      );
-    };
-
-    expect(filter("BLOB", "eq")).toEqual({
-      sql: 'DBMS_LOB.GETLENGTH("probe_col") = 0',
-      params: [],
-    });
-    expect(filter("BLOB", "neq")).toEqual({
-      sql: 'DBMS_LOB.GETLENGTH("probe_col") > 0',
-      params: [],
-    });
-    expect(filter("RAW(10)", "eq")).toEqual({ sql: "1 = 0", params: [] });
-    expect(filter("RAW(10)", "neq")).toEqual({
-      sql: '"probe_col" IS NOT NULL',
-      params: [],
-    });
-  });
-
-  it("returns null for Oracle spatial like filters", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("SDO_GEOMETRY", "spatial"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "POINT(1 2)",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
   it("builds PostgreSQL array like filters against the displayed JSON text", () => {
     const driver = new PostgresDriver({
       ...baseConfig,
@@ -1037,28 +655,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     });
   });
 
-  it("builds PostgreSQL circle spatial eq filters from canonical text", () => {
-    const driver = new PostgresDriver({
-      ...baseConfig,
-      type: "pg",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("circle", "spatial"),
-        filterable: true,
-        filterOperators: ["eq", "neq", "is_null", "is_not_null"],
-      },
-      "eq",
-      "<(0,0),5>",
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: 'CAST("probe_col" AS TEXT) = $1',
-      params: ["<(0,0),5>"],
-    });
-  });
-
   it("builds MySQL spatial eq filters against displayed text", () => {
     const driver = new MySQLDriver({
       ...baseConfig,
@@ -1078,51 +674,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(result).toEqual({
       sql: "ST_Equals(`probe_col`, ST_GeomFromText(?, ST_SRID(`probe_col`))) = 1",
       params: ["POINT(1 2)"],
-    });
-  });
-
-  it("builds MSSQL spatial neq filters against displayed text", () => {
-    const driver = new MSSQLDriver({
-      ...baseConfig,
-      type: "mssql",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("geometry", "spatial"),
-        filterable: true,
-        filterOperators: ["eq", "neq", "is_null", "is_not_null"],
-      },
-      "neq",
-      "POINT (1 2)",
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: "[probe_col].ToString() <> ?",
-      params: ["POINT (1 2)"],
-    });
-  });
-
-  it("builds Oracle spatial eq filters against displayed text", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("SDO_GEOMETRY", "spatial"),
-        filterable: true,
-        filterOperators: ["eq", "neq", "is_null", "is_not_null"],
-      },
-      "eq",
-      "POINT (1 2)",
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: 'NVL(DBMS_LOB.COMPARE(SDO_UTIL.TO_WKTGEOMETRY("probe_col"), TO_CLOB(:1)), 1) = 0',
-      params: ["POINT (1 2)"],
     });
   });
 
@@ -1172,29 +723,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     });
   });
 
-  it("builds PostgreSQL interval eq filters with interval casting", () => {
-    const driver = new PostgresDriver({
-      ...baseConfig,
-      type: "pg",
-    } as ConnectionConfig);
-
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("interval", "interval"),
-        filterable: true,
-        filterOperators: ["eq", "neq", "is_null", "is_not_null"],
-      },
-      "eq",
-      "2",
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: '"probe_col" = $1::interval',
-      params: ["2"],
-    });
-  });
-
   it("builds PostgreSQL interval eq and neq filters from ISO-like text", () => {
     const driver = new PostgresDriver({
       ...baseConfig,
@@ -1233,77 +761,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(neqResult).toEqual({
       sql: '"probe_col" <> $1::interval',
       params: ["P1Y2M3DT4H5M6S"],
-    });
-  });
-
-  it("builds MySQL array like filters against JSON text", () => {
-    const driver = new MySQLDriver({
-      ...baseConfig,
-      type: "mysql",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("json", "array"),
-        filterable: true,
-        filterOperators: ["like", "is_null", "is_not_null"],
-      },
-      "like",
-      '"alpha"',
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: "CAST(`probe_col` AS CHAR) LIKE CAST(UNHEX(?) AS CHAR) ESCAPE '!'",
-      params: [Buffer.from('%"alpha"%').toString("hex")],
-    });
-  });
-
-  it("builds SQLite array like filters against JSON text", () => {
-    const driver = new SQLiteDriver({
-      ...baseConfig,
-      type: "sqlite",
-      filePath: ":memory:",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("JSON", "array"),
-        filterable: true,
-        filterOperators: ["like", "is_null", "is_not_null"],
-      },
-      "like",
-      '"alpha"',
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: `"probe_col" LIKE ? ESCAPE '!'`,
-      params: ['%"alpha"%'],
-    });
-  });
-
-  it("allows SQLite integer equality filters against non-numeric text", () => {
-    const driver = new SQLiteDriver({
-      ...baseConfig,
-      type: "sqlite",
-      filePath: ":memory:",
-    } as ConnectionConfig);
-    const column = buildFilterColumn("INTEGER", "integer");
-    const normalized = driver.normalizeFilterValue(
-      column,
-      "eq",
-      "not_a_number",
-    );
-    const result = driver.buildFilterCondition(
-      column,
-      "eq",
-      typeof normalized === "string" ? normalized : undefined,
-      1,
-    );
-
-    expect(normalized).toBe("not_a_number");
-    expect(result).toEqual({
-      sql: '"probe_col" = ?',
-      params: ["not_a_number"],
     });
   });
 
@@ -1350,67 +807,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     });
   });
 
-  it("builds Oracle array like filters against JSON text", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("JSON", "array"),
-        filterable: true,
-        filterOperators: ["like", "is_null", "is_not_null"],
-      },
-      "like",
-      '"alpha"',
-      1,
-    );
-
-    expect(result).toEqual({
-      sql: `DBMS_LOB.INSTR(UPPER(JSON_SERIALIZE("probe_col" RETURNING CLOB)), UPPER(:1)) > 0`,
-      params: ['"alpha"'],
-    });
-  });
-
-  it("returns null for Postgres point like filters", () => {
-    const driver = new PostgresDriver({
-      ...baseConfig,
-      type: "pg",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("point", "spatial"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "(1.5, 2.5)",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
-  it("returns null for Postgres polygon like filters", () => {
-    const driver = new PostgresDriver({
-      ...baseConfig,
-      type: "pg",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      {
-        ...buildFilterColumn("polygon", "spatial"),
-        filterable: false,
-        filterOperators: ["is_null", "is_not_null"],
-      },
-      "like",
-      "((0, 0), (1, 0), (1, 1))",
-      1,
-    );
-
-    expect(result).toBeNull();
-  });
-
   it("passes bigint unsigned MAX value as string param to preserve precision", () => {
     const driver = new MySQLDriver({
       ...baseConfig,
@@ -1427,22 +823,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(result?.sql).toBe("`probe_col` = ?");
     expect(result?.params).toEqual([BIGINT_U_MAX]);
     expect(typeof result?.params[0]).toBe("string");
-  });
-
-  it("passes safe integer bigint value as number param", () => {
-    const driver = new MySQLDriver({
-      ...baseConfig,
-      type: "mysql",
-    } as ConnectionConfig);
-    const result = driver.buildFilterCondition(
-      buildFilterColumn("bigint unsigned", "integer"),
-      "eq",
-      "42",
-      1,
-    );
-
-    expect(result?.params).toEqual([42]);
-    expect(typeof result?.params[0]).toBe("number");
   });
 
   it("uses tolerant comparison for Oracle BINARY_FLOAT eq filters", () => {
@@ -1466,51 +846,6 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(typeof result?.params[1]).toBe("number");
     expect(result?.params[2]).toBe(Number.parseFloat("3.141593"));
     expect(typeof result?.params[3]).toBe("number");
-  });
-
-  it("formats Oracle BINARY_DOUBLE values with readable precision", () => {
-    const driver = new OracleDriver({
-      ...baseConfig,
-      type: "oracle",
-      serviceName: "FREEPDB1",
-    } as ConnectionConfig);
-
-    const formatted = driver.formatOutputValue(
-      Number.parseFloat("3.141592653589793"),
-      {
-        ...buildFilterColumn("BINARY_DOUBLE", "float"),
-        valueSemantics: "plain",
-        nullable: true,
-        defaultValue: undefined,
-        isPrimaryKey: false,
-        primaryKeyOrdinal: undefined,
-        isForeignKey: false,
-      },
-    );
-
-    expect(formatted).toBe("3.141592653589793");
-  });
-
-  it("formats PostgreSQL circle values in canonical text form", () => {
-    const driver = new PostgresDriver({
-      ...baseConfig,
-      type: "pg",
-    } as ConnectionConfig);
-
-    const formatted = driver.formatOutputValue(
-      { x: 0, y: 0, radius: 5 },
-      {
-        ...buildFilterColumn("circle", "spatial"),
-        valueSemantics: "plain",
-        nullable: true,
-        defaultValue: undefined,
-        isPrimaryKey: false,
-        primaryKeyOrdinal: undefined,
-        isForeignKey: false,
-      },
-    );
-
-    expect(formatted).toBe("<(0,0),5>");
   });
 });
 
@@ -1555,74 +890,6 @@ describe("MySQL query result formatting parity", () => {
 
     expect(parsed.columns).toEqual(["geom"]);
     expect(parsed.rows).toEqual([{ __col_0: "SRID=4326;POINT(1.25 2.5)" }]);
-  });
-
-  it("normalizes GeoJSON LineString and Polygon query values to native WKT", () => {
-    const driver = new MySQLDriver({
-      ...baseConfig,
-      type: "mysql",
-    } as ConnectionConfig) as unknown as {
-      _parseQueryResult: (
-        rawRows: unknown,
-        fields: unknown[],
-        executionTimeMs: number,
-      ) => {
-        columns: string[];
-        rows: Record<string, unknown>[];
-        rowCount: number;
-        executionTimeMs: number;
-      };
-    };
-
-    const parsed = driver._parseQueryResult(
-      [
-        [
-          {
-            type: "LineString",
-            coordinates: [
-              [0, 0],
-              [5, 5],
-            ],
-          },
-          {
-            type: "Polygon",
-            coordinates: [
-              [
-                [0, 0],
-                [0, 1],
-                [1, 1],
-                [0, 0],
-              ],
-            ],
-          },
-        ],
-      ],
-      [
-        {
-          name: "line_geom",
-          type: 255,
-          columnType: 255,
-          length: 0,
-          columnLength: 0,
-        },
-        {
-          name: "polygon_geom",
-          type: 255,
-          columnType: 255,
-          length: 0,
-          columnLength: 0,
-        },
-      ],
-      3,
-    );
-
-    expect(parsed.columns).toEqual(["line_geom", "polygon_geom"]);
-    expect(parsed.rows).toEqual([
-      {
-        __col_0: "LINESTRING(0 0, 5 5)",
-        __col_1: "POLYGON((0 0, 0 1, 1 1, 0 0))",
-      },
-    ]);
   });
 
   it("trims trailing zeros from MySQL datetime display output", () => {

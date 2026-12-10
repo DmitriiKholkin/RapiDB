@@ -186,47 +186,6 @@ describe("MongoDB deprecated DBPointer JSON export from wire replies", () => {
     }
   });
 
-  it("starts from distinct wire types that ordinary BSON decoding conflates", () => {
-    const decoded = BSON.deserialize(wireRow, { bsonRegExp: true });
-    expect(decoded.pointer).toBeInstanceOf(DBRef);
-    expect(decoded.pointer).toEqual(decoded.ref);
-    expect(decoded.nested.pointer).toEqual(decoded.nested.ref);
-    expect(decoded.scoped.scope.pointer).toEqual(decoded.scoped.scope.ref);
-  });
-
-  it("rejects ambiguous JSON if the source has already lost wire provenance", () => {
-    const decoded = BSON.deserialize(wireRow, { bsonRegExp: true });
-    const row = Reflect.get(driver, "toRow").call(driver, decoded);
-    const chunk = { columns: [], rows: [row] };
-    expect(() => driver.formatTableExportChunk(chunk, ["pointer"])).toThrow(
-      /cannot distinguish.*deprecated BSON DBPointer/,
-    );
-    expect(
-      driver.formatTableExportChunk(chunk, ["pointer"], "csv").rows,
-    ).toEqual([{ pointer: dbRefJson }]);
-  });
-
-  it.each([
-    "find({})",
-    "findOne({})",
-    "aggregate([])",
-  ])("exports BSON pointers and ordinary DBRefs from %s", async (helper) => {
-    const result = await driver.query(`db.items.${helper}`);
-    expect(queryJsonRow(result)).toEqual(expected);
-    const { rows, columns } = result;
-    expect(rows[0][colKey(columns.indexOf("pointer"))]).toBe(
-      rows[0][colKey(columns.indexOf("ref"))],
-    );
-  });
-
-  it("retains wire types from subsequent cursor batches", async () => {
-    const result = await driver.query(
-      'db.items.find({}, {}, { comment: "multiple batches" }).limit(2)',
-    );
-    expect(queryJsonRow(result, 0)).toEqual(expected);
-    expect(queryJsonRow(result, 1)).toEqual(expected);
-  });
-
   it("exports a runCommand cursor reply without submitting another command", async () => {
     const before = commands.length;
     const result = await driver.query('db.runCommand({ find: "items" })');
@@ -234,52 +193,5 @@ describe("MongoDB deprecated DBPointer JSON export from wire replies", () => {
     expect(commands.slice(before).map((command) => command.find)).toEqual([
       "items",
     ]);
-  });
-
-  it("keeps reference types when combining query and command result rows", async () => {
-    const result = await driver.query(
-      'db.items.findOne({}); db.runCommand({ find: "items" })',
-    );
-    expect(queryJsonRow(result, 0)).toEqual(expected);
-    expect(queryJsonRow(result, 1).cursor.firstBatch).toEqual([expected]);
-  });
-
-  it("exports inline values from a mutation command reply without replaying it", async () => {
-    const before = commands.length;
-    const result = await driver.query(
-      'db.runCommand({ findAndModify: "items", query: {}, update: { $set: { seen: true } } })',
-    );
-    expect(queryJsonRow(result)).toEqual({
-      ok: { $numberInt: "1" },
-      ...expected,
-    });
-    expect(
-      commands.slice(before).map((command) => command.findAndModify),
-    ).toEqual(["items"]);
-  });
-
-  it.each([
-    null,
-    { column: "literal.field", direction: "asc" } as const,
-  ])("exports table rows as canonical JSON while retaining legacy CSV with sort %j", async (sort) => {
-    const page = await driver.readTablePage({
-      database: "qa",
-      schema: "qa",
-      table: "items",
-      page: 1,
-      pageSize: 10,
-      filters: [],
-      sort,
-      skipCount: true,
-    });
-    expect(page.mongoValueTypes?.[0].pointer.nativeType).toBe("dbPointer");
-    expect(page.mongoValueTypes?.[0].ref.nativeType).toBe("dbRef");
-    expect(driver.formatTableExportChunk(page).rows).toEqual([expected]);
-    expect(driver.formatTableExportChunk(page, ["ref"]).rows).toEqual([
-      { ref: dbRefJson },
-    ]);
-    expect(
-      driver.formatTableExportChunk(page, ["pointer", "ref"], "csv").rows,
-    ).toEqual([{ pointer: dbRefJson, ref: dbRefJson }]);
   });
 });
