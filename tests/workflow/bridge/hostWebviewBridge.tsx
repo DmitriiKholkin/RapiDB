@@ -35,32 +35,6 @@ export interface BridgeSession {
   readonly stubInitialState: (state: unknown) => void;
 }
 
-export interface BridgeGlobals {
-  window: Window & {
-    __vscode?: unknown;
-    __RAPIDB_INITIAL_STATE__?: unknown;
-  };
-  ackedWebviewMessages: WorkflowMessageEnvelope[];
-  vscode: {
-    postMessage: (message: WorkflowMessageEnvelope) => void;
-    getState: () => unknown;
-    setState: (state: unknown) => void;
-  };
-}
-
-export function buildBridgeGlobals(): BridgeGlobals {
-  const vscode = {
-    postMessage: (_message: WorkflowMessageEnvelope) => undefined,
-    getState: () => ({}),
-    setState: (_state: unknown) => undefined,
-  };
-  return {
-    window: window as BridgeGlobals["window"],
-    ackedWebviewMessages: [],
-    vscode,
-  };
-}
-
 export async function startBridge(
   options: BridgeOptions,
 ): Promise<BridgeSession> {
@@ -197,28 +171,6 @@ export async function startBridge(
   };
 
   return session;
-}
-
-export function connectionConfigFromPanel(panel: FakeWebviewPanelHandle): {
-  database?: string;
-  schema?: string;
-  table?: string;
-  connectionId?: string;
-  isView?: boolean;
-} {
-  const initial = panel.lastInitialState() as
-    | Partial<TableInitialState>
-    | undefined;
-  if (!initial) {
-    return {};
-  }
-  return {
-    database: initial.database,
-    schema: initial.schema,
-    table: initial.table,
-    connectionId: initial.connectionId,
-    isView: initial.isView,
-  };
 }
 
 export interface TablePanelState extends TableInitialState {

@@ -14,11 +14,7 @@ function createStubCanvasContext(): CanvasRenderingContext2D {
   } as CanvasRenderingContext2D;
 }
 
-let workflowState = resetSharedWorkflowState();
-
-export function getWorkflowState() {
-  return workflowState;
-}
+resetSharedWorkflowState();
 
 beforeAll(async () => {
   process.env.TZ = "UTC";
@@ -35,7 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  workflowState = resetSharedWorkflowState();
+  resetSharedWorkflowState();
 });
 
 afterAll(async () => {

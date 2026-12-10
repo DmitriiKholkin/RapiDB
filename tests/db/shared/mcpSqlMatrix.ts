@@ -1527,7 +1527,7 @@ export function registerMcpSqlMatrix(engine: SqlEngineId): void {
   });
 }
 
-export const WRITE_TABLES: Record<
+const WRITE_TABLES: Record<
   SqlEngineId,
   {
     create(table: string): string;

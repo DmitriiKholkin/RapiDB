@@ -5,7 +5,7 @@ export interface WorkflowMessageEnvelope {
   payload?: unknown;
 }
 
-export interface FakeWebviewUri {
+interface FakeWebviewUri {
   readonly scheme: string;
   readonly path: string;
   readonly toString: () => string;

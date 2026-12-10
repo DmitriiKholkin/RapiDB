@@ -159,7 +159,7 @@ export function resolveRequestedComposeBackedEngines(
   return requested;
 }
 
-export async function waitForEngineReady(
+async function waitForEngineReady(
   engineId: (typeof COMPOSE_BACKED_DB_ENGINE_IDS)[number],
 ): Promise<EngineOperationResult> {
   const budget = READINESS_BUDGETS[engineId];

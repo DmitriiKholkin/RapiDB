@@ -5,7 +5,6 @@ import type { ConnectionConfig } from "../../src/shared/connectionConfig.ts";
 import {
   COMPOSE_BACKED_DB_ENGINE_IDS,
   type DbEngineId,
-  ONE_COMMAND_TEST_MANIFEST,
   projectIdForEngine,
   TEST_ADMIN_CONNECTION_SEEDS,
   TEST_CONNECTION_SEEDS,
@@ -81,9 +80,3 @@ export async function resolveSummaryFilePath(
   const { runTempRoot } = await resolveRuntimePaths();
   return resolve(runTempRoot, `${projectId}.summary.json`);
 }
-
-export const TEST_RUNTIME_MANIFEST = {
-  workspaceRoot: WORKSPACE_ROOT,
-  composeFilePath: COMPOSE_FILE_PATH,
-  primaryCommand: ONE_COMMAND_TEST_MANIFEST.primaryCommand,
-};

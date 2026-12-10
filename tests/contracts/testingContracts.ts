@@ -44,14 +44,14 @@ export const TEST_DATABASE_NAMES = {
   oracle: "FREEPDB1",
 } as const;
 
-export const TEST_MSSQL_APP_LOGIN = {
+const TEST_MSSQL_APP_LOGIN = {
   username: "rapidb_test_user",
   password: "mssql_pass123",
 } as const;
 
 export const TEST_ORACLE_APP_USERNAME = "oracle_test_user";
 
-export interface EngineCapabilityProfile {
+interface EngineCapabilityProfile {
   engineId: DbEngineId;
   projectId: TestProjectId;
   driverType: ConnectionConfig["type"];
@@ -65,17 +65,6 @@ export interface EngineCapabilityProfile {
   supportsTransactionalDdl: boolean;
   requiresOracleServiceName: boolean;
 }
-
-export const DB_ENGINE_TO_CONNECTION_TYPE: Record<
-  DbEngineId,
-  ConnectionConfig["type"]
-> = {
-  sqlite: "sqlite",
-  postgres: "pg",
-  mysql: "mysql",
-  mssql: "mssql",
-  oracle: "oracle",
-};
 
 export function projectIdForEngine(engineId: DbEngineId): TestProjectId {
   switch (engineId) {
@@ -168,7 +157,7 @@ export const ENGINE_CAPABILITY_PROFILES: Record<
   },
 };
 
-export interface CanonicalFixtureColumnExpectation {
+interface CanonicalFixtureColumnExpectation {
   name: string;
   logicalType:
     | "integer"
@@ -182,7 +171,7 @@ export interface CanonicalFixtureColumnExpectation {
   comparisonMode: "strict" | "numeric" | "truthy" | "iso-datetime";
 }
 
-export interface CanonicalFixtureRowExpectation {
+interface CanonicalFixtureRowExpectation {
   id: number;
   display_name: string;
   amount: string;
@@ -191,7 +180,7 @@ export interface CanonicalFixtureRowExpectation {
   notes: string | null;
 }
 
-export interface CanonicalFixtureSchema {
+interface CanonicalFixtureSchema {
   datasetId: "baseline-v1";
   schemaName: string;
   tableName: string;
@@ -264,7 +253,7 @@ export const CANONICAL_FIXTURE_SCHEMA: CanonicalFixtureSchema = {
   ],
 };
 
-export interface TestConnectionSeed {
+interface TestConnectionSeed {
   engineId: DbEngineId;
   projectId: TestProjectId;
   usesDockerCompose: boolean;

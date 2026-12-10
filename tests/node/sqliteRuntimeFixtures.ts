@@ -98,7 +98,7 @@ export interface FixturePackage {
   files: Record<string, Buffer>;
 }
 
-export function fixturePackageFiles(
+function fixturePackageFiles(
   binary: string | Buffer = "fixture addon",
   target: SQLiteNativeTarget = FIXTURE_TARGET,
 ): Record<string, Buffer> {
@@ -154,7 +154,7 @@ export function pinFixturePackage(
   return { data, binary: files[binaryPath], files };
 }
 
-export function pinTarball(data: Buffer): void {
+function pinTarball(data: Buffer): void {
   SQLITE_ARTIFACTS.tarball = {
     url: TARBALL_URL,
     integrity: sha512Integrity(data),

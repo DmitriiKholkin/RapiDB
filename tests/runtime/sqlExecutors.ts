@@ -161,7 +161,7 @@ async function openSqliteExecutor(
   };
 }
 
-export async function openSqlExecutor(
+async function openSqlExecutor(
   engineId: DbEngineId,
   connection: ConnectionConfig,
 ): Promise<SqlExecutor> {

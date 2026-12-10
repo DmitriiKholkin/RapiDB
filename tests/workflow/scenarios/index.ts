@@ -11,7 +11,7 @@ import type { EngineScenario, WorkflowEngineId } from "./types";
 
 export type { EngineScenario, WorkflowEngineId } from "./types";
 
-export const engineScenarios: Record<WorkflowEngineId, () => EngineScenario> = {
+const engineScenarios: Record<WorkflowEngineId, () => EngineScenario> = {
   sqlite,
   postgres,
   mysql,
