@@ -52,7 +52,7 @@ const SQLITE_INSTALL_LOCK_TRANSIENT_ERRORS = new Set([
   "EBUSY",
   "EACCES",
 ]);
-const DEFAULT_SQLITE_INSTALL_LOCK_TIMINGS = {
+const installLockTimings = {
   waitMs: SQLITE_INSTALL_MAX_DURATION_MS + 60_000,
   initGraceMs: 10_000,
   heartbeatMs: 15_000,
@@ -64,7 +64,6 @@ const DEFAULT_SQLITE_INSTALL_LOCK_TIMINGS = {
   releaseRetryMs: 100,
   releaseAttempts: 5,
 };
-let installLockTimings = { ...DEFAULT_SQLITE_INSTALL_LOCK_TIMINGS };
 const SQLITE_RUNTIME_LAST_USED_FILE = ".rapidb-last-used";
 const SQLITE_RUNTIME_MANIFEST_FILE = "runtime.json";
 const SQLITE_RUNTIME_MANIFEST_SCHEMA = 3;
@@ -1545,16 +1544,9 @@ export function resetSQLiteInstallerForTests(): void {
   installerConfiguration = null;
   inFlightInstall = null;
   obsoleteRuntimeCleanupDone = false;
-  installLockTimings = { ...DEFAULT_SQLITE_INSTALL_LOCK_TIMINGS };
   hostProbeOverride = null;
   nodeApiVersionOverride = undefined;
   cachedHost = null;
-}
-
-export function setSQLiteInstallLockTimingsForTests(
-  timings: Partial<typeof DEFAULT_SQLITE_INSTALL_LOCK_TIMINGS>,
-): void {
-  installLockTimings = { ...installLockTimings, ...timings };
 }
 
 export function setSQLiteHostForTests(

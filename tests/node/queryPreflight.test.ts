@@ -5,7 +5,6 @@ import type { DriverCapabilities } from "../../src/extension/dbDrivers/types";
 import {
   boundQueryToRowLimit,
   getQueryExecutionBlockReason,
-  isQueryExecutionReadOnly,
   MYSQL_EXECUTABLE_COMMENT_MESSAGE,
   preflightQuery,
 } from "../../src/extension/utils/queryPreflight";
@@ -272,18 +271,6 @@ describe("query pre-flight", () => {
         ),
       ).toBeUndefined();
     });
-  });
-
-  it("reports whether a query has to run read-only", () => {
-    expect(isQueryExecutionReadOnly(manager({ type: "pg" }), "c")).toBe(false);
-    expect(
-      isQueryExecutionReadOnly(manager({ type: "pg", readOnly: true }), "c"),
-    ).toBe(true);
-    expect(
-      isQueryExecutionReadOnly(manager({ type: "pg" }), "c", {
-        forceReadOnly: true,
-      }),
-    ).toBe(true);
   });
 
   describe("boundQueryToRowLimit", () => {

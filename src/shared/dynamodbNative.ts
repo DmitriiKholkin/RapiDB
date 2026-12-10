@@ -1,15 +1,3 @@
-export type DynamoDbAttributeValueJson =
-  | { S: string }
-  | { N: string }
-  | { B: string }
-  | { BOOL: boolean }
-  | { NULL: boolean }
-  | { SS: string[] }
-  | { NS: string[] }
-  | { BS: string[] }
-  | { L: DynamoDbAttributeValueJson[] }
-  | { M: Record<string, DynamoDbAttributeValueJson> };
-
 export type DynamoDbNativeOperationName =
   | "BatchGetItem"
   | "BatchWriteItem"

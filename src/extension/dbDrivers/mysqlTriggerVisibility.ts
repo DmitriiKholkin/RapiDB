@@ -24,10 +24,6 @@ export function findUnverifiedTriggerVisibilityError(
   return undefined;
 }
 
-export function isUnverifiedTriggerVisibilityError(error: unknown): boolean {
-  return findUnverifiedTriggerVisibilityError(error) !== undefined;
-}
-
 interface ParsedIdentifier {
   text: string;
   quoted: boolean;

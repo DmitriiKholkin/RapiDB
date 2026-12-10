@@ -209,18 +209,6 @@ function sweepReadOnlyPitRegistries(): void {
   }
 }
 
-export function readOnlyPitRegistryStateForTests(
-  connectionId: string,
-): { leases: number; ids: number } | undefined {
-  const registry = readOnlyPitRegistries.get(connectionId);
-  return registry
-    ? {
-        leases: new Set(registry.pits.values()).size,
-        ids: registry.pits.size,
-      }
-    : undefined;
-}
-
 function closedPitReply(
   error: unknown,
 ): { succeeded?: unknown; num_freed?: unknown } | undefined {

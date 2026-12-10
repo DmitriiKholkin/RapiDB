@@ -84,17 +84,6 @@ export interface BoundedQuery {
   driverBounded: boolean;
 }
 
-export function isQueryExecutionReadOnly(
-  connectionManager: QueryPreflightConnectionManager,
-  connectionId: string,
-  options: QueryPreflightOptions = {},
-): boolean {
-  return (
-    options.forceReadOnly === true ||
-    connectionManager.getConnection?.(connectionId)?.readOnly === true
-  );
-}
-
 export function getQueryExecutionBlockReason(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,

@@ -4,10 +4,6 @@ export function readWebviewState<T>(fallback: T): T {
   return window.__vscode?.getState<T>() ?? fallback;
 }
 
-export function writeWebviewState<T>(state: T): void {
-  window.__vscode?.setState<T>(state);
-}
-
 export function updateWebviewState(
   update: (state: Record<string, unknown>) => Record<string, unknown>,
 ): void {
