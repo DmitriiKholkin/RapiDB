@@ -549,6 +549,6 @@ An MCP call connects a connection that is not open yet, but never shows a dialog
 | MCP server | @modelcontextprotocol/server, @modelcontextprotocol/node, zod |
 | VS Code icons | @vscode/codicons |
 | Bundler | esbuild |
-| Tests and checks | Vitest, @vscode/test-electron, Biome, TypeScript |
+| Tests and checks | Vitest, Biome, TypeScript |
 
 For development and verification commands, see [package.json](../package.json); test projects are defined in [vitest.workspace.ts](../vitest.workspace.ts). PRs and contributions are welcome at [github.com/DmitriiKholkin/RapiDB](https://github.com/DmitriiKholkin/RapiDB).

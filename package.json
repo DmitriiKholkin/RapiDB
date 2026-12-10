@@ -907,7 +907,6 @@
     "test:workflow": "node ./tests/scripts/run-npm-scripts.mjs db:check db:up db:prepare test:workflow:run --finally db:down --finally-if-env-not RAPIDB_KEEP_TEST_SERVICES",
     "test:workflow:run": "vitest run --project db-workflow",
     "test:workflow:sqlite": "vitest run --project db-workflow -t \"sqlite\"",
-    "test:workflow:sqlite:run": "vitest run --project db-workflow -t \"sqlite\"",
     "test:workflow:postgres": "node ./tests/scripts/run-npm-scripts.mjs db:check db:up db:prepare test:workflow:postgres:run --finally db:down --finally-if-env-not RAPIDB_KEEP_TEST_SERVICES",
     "test:workflow:postgres:run": "node ./tests/scripts/run-workflow-vitest.mjs postgres",
     "test:workflow:mysql": "node ./tests/scripts/run-npm-scripts.mjs db:check db:up db:prepare test:workflow:mysql:run --finally db:down --finally-if-env-not RAPIDB_KEEP_TEST_SERVICES",
@@ -932,6 +931,7 @@
     "db:cleanup-mssql": "node ./tests/scripts/cleanup-mssql.mjs",
     "db:prepare": "node ./tests/scripts/run-npm-scripts.mjs db:wait db:reset db:seed",
     "db:down": "docker compose -f ./compose.yaml down --remove-orphans",
+    "sqlite:pins:check": "node ./scripts/refresh-sqlite-artifact-pins.mjs --check ./src/extension/utils/sqliteArtifacts.json",
     "package": "vsce package --allow-missing-repository"
   },
   "devDependencies": {
@@ -946,7 +946,6 @@
     "@types/react": "19.2.15",
     "@types/react-dom": "19.2.3",
     "@types/vscode": "1.101.0",
-    "@vscode/test-electron": "2.5.2",
     "@vscode/vsce": "4.1.0",
     "axe-core": "4.11.4",
     "better-sqlite3": "13.2.0",
@@ -956,8 +955,7 @@
     "tar-stream": "2.2.0",
     "tsx": "4.22.3",
     "typescript": "6.0.3",
-    "vitest": "4.1.12",
-    "yaml": "2.9.0"
+    "vitest": "4.1.12"
   },
   "overrides": {
     "@azure/identity": "4.13.0",
@@ -974,6 +972,7 @@
     "@aws-sdk/xml-builder": "3.972.29",
     "@dagrejs/dagre": "3.0.0",
     "@elastic/elasticsearch": "9.4.2",
+    "@elastic/transport": "9.3.7",
     "@modelcontextprotocol/node": "2.1.2",
     "@modelcontextprotocol/server": "2.4.0",
     "@smithy/core": "3.24.7",
@@ -996,6 +995,7 @@
     "redis": "6.0.0",
     "sql-formatter": "15.8.0",
     "ssh2": "1.17.0",
+    "tedious": "20.3.8",
     "zod": "4.6.7",
     "zustand": "5.0.14"
   }
