@@ -2,6 +2,7 @@ import mssql from "mssql";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MssqlQuerySession } from "../../src/extension/dbDrivers/mssqlQuerySession";
+import { isServerReportedQueryError } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import { mssqlCompletionTokenHarness } from "../helpers/mssqlCompletionTokenHarness";
 import {
   MockMssqlRequest,
@@ -281,9 +282,38 @@ describe("MSSQL query session isolation", () => {
     expect(result.columns).toEqual([]);
     expect(result.resultSets).toBeUndefined();
     expect(result.resultSetsTruncated).toBe(true);
-    expect(result.error).toBe("late GO failure");
+    expect(result.error).toBe(
+      "late GO failure Batch 2 of 3 failed; later GO batches were not run.",
+    );
     expect(requests[2].execute).not.toHaveBeenCalled();
     expect(pool.release).toHaveBeenCalledOnce();
+  });
+
+  it("names the failed GO batch when it fails before returning anything", async () => {
+    const requests = Array.from({ length: 2 }, () => new MockMssqlRequest());
+    const { driver } = harness(requests);
+    requests[0].execute.mockRejectedValue(
+      Object.assign(new Error("qa boom"), {
+        name: "RequestError",
+        code: "EREQUEST",
+        number: 50000,
+        class: 16,
+        lineNumber: 1,
+      }),
+    );
+
+    const error = await driver
+      .query("THROW 50000, 'qa boom', 1;\nGO\nSELECT 2")
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+
+    expect((error as Error).message).toBe(
+      "qa boom (SQL Server line 1) Batch 1 of 2 failed; later GO batches were not run.",
+    );
+    expect(isServerReportedQueryError(error)).toBe(true);
+    expect(requests[1].execute).not.toHaveBeenCalled();
   });
 
   it("shares the column budget across GO batches", async () => {
@@ -686,7 +716,11 @@ describe("MSSQL query session isolation", () => {
     const outcome = await pending;
     expect(outcome).toMatchObject({
       result: {
-        error: "forced query failure (SQL Server line 3)",
+        error: `forced query failure (SQL Server line 3)${
+          shape === "GO"
+            ? " Batch 2 of 3 failed; later GO batches were not run."
+            : ""
+        }`,
         rows: shape === "omitted" ? [] : [{ __col_0: 1 }],
       },
     });
@@ -816,7 +850,7 @@ describe("MSSQL query session isolation", () => {
     );
 
     expect(result.error).toBe(
-      "Divide by zero error encountered. (SQL Server line 1)",
+      "Divide by zero error encountered. (SQL Server line 1) Batch 2 of 4 (GO repeats counted) failed; later GO batches were not run.",
     );
     expect(result.resultSets).toMatchObject([
       {

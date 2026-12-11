@@ -2865,6 +2865,10 @@ export class MSSQLDriver extends BaseDBDriver {
           (total, batch) => total + batch.repeatCount,
           0,
         );
+        const laterBatchesNotRun = () =>
+          ` Batch ${submittedBatches} of ${totalBatches}${
+            totalBatches > batches.length ? " (GO repeats counted)" : ""
+          } failed; later GO batches were not run.`;
         let earlierWork = false;
         let countedAny = false;
         const observedWork = new MssqlWriteWork(
@@ -2944,6 +2948,17 @@ export class MSSQLDriver extends BaseDBDriver {
                     !resultSetsTruncated) ||
                   session.hasStopped()
                 ) {
+                  if (
+                    !work &&
+                    submittedBatches < totalBatches &&
+                    !session.hasStopped() &&
+                    isServerReportedQueryError(error)
+                  ) {
+                    throw new Error(
+                      `${normalizeUnknownError(error, this.config).message}${laterBatchesNotRun()}`,
+                      { cause: error },
+                    );
+                  }
                   throw error;
                 } else
                   batchResult = withReportedQueryError(
@@ -3123,6 +3138,13 @@ export class MSSQLDriver extends BaseDBDriver {
                               : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like), or DML it completed without a row count (SET NOCOUNT ON), may have taken effect."
                     }${work.rolledBackTransaction ? " SQL Server rolled back the open transaction at the error." : ""}${xactAbortOff ? ` XACT_ABORT was OFF at the error${continued ? `: ${continued}` : "."}` : continued ? ` After the error, ${continued}` : ""}${open ? " The transaction the batch left open was rolled back when RapiDB reset the session." : ""}${submittedBatches < totalBatches ? " Later GO batches were not submitted." : ""}`,
                   };
+                }
+                if (
+                  !work &&
+                  submittedBatches < totalBatches &&
+                  lastResult.error !== undefined
+                ) {
+                  lastResult.error += laterBatchesNotRun();
                 }
                 stopBatches = true;
                 break;
