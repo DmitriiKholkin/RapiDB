@@ -135,6 +135,7 @@ const DB_OPERATION_METHODS = new Set([
   "deleteRows",
   "runTransaction",
   "getMutationAtomicityRisk",
+  "getFailedWriteEffectRisk",
   "getTableRowIdentityOrderExpressions",
 ]);
 const CANCELLABLE_MUTATION_METHODS = new Set([

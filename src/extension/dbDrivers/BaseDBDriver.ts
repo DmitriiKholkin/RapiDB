@@ -906,6 +906,21 @@ export abstract class BaseDBDriver implements IDBDriver {
   ): Promise<string | null> {
     return null;
   }
+
+  async getFailedWriteEffectRisk(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<string | null> {
+    const risk = await this.getMutationAtomicityRisk(database, schema, table);
+    if (risk) return risk;
+    const triggers = await this.getTriggers(database, schema, table);
+    if (triggers === null)
+      return `RapiDB cannot list the triggers of ${table}.`;
+    return triggers.length > 0
+      ? `Table ${table} has a trigger, which can keep changes after the statement failed.`
+      : null;
+  }
   abstract mapTypeCategory(nativeType: string): TypeCategory;
   protected abstract getValueSemantics(
     nativeType: string,

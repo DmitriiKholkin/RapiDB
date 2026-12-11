@@ -5969,6 +5969,50 @@ export class MySQLDriver extends BaseDBDriver {
       rows[0],
     );
   }
+  /**
+   * MySQL lists a table's triggers only to an account with the TRIGGER
+   * privilege on it, so an empty list counts only when the grants show it.
+   */
+  override async getFailedWriteEffectRisk(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<string | null> {
+    const risk = await this.getMutationAtomicityRisk(database, schema, table);
+    if (risk) return risk;
+    const target = this.qualifiedTableName(database, "", table);
+    const connection = await this.requirePool().getConnection();
+    try {
+      const read = async (sql: string, values?: unknown[]) => {
+        const [rows] = await connection.query({
+          ...this.createQueryOptions(sql, values),
+          rowsAsArray: true,
+        });
+        if (!Array.isArray(rows)) {
+          throw new Error("MySQL metadata was unavailable.");
+        }
+        return rows as unknown[];
+      };
+      const grants = await this.readAccountGrants(
+        (sql) => read(sql),
+        isMariaDbConnection(Reflect.get(connection, "connection")),
+      );
+      if (!mysqlGrantsShowTriggerAccess(grants, database, table)) {
+        return `RapiDB cannot see the triggers of ${target}: this account's grants do not show the TRIGGER privilege.`;
+      }
+      const triggers = await read(
+        `SELECT 1 FROM information_schema.TRIGGERS
+         WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ?
+         LIMIT 1`,
+        [database, table],
+      );
+      return triggers.length > 0
+        ? `Table ${target} has a trigger, which can write to tables a failed statement does not roll back.`
+        : null;
+    } finally {
+      connection.release();
+    }
+  }
   mapTypeCategory(nativeType: string): TypeCategory {
     const ct = nativeType.toLowerCase();
     const base = mysqlTypeName(nativeType);

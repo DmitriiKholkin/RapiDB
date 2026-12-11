@@ -579,6 +579,17 @@ export interface IDBDriver {
     schema: string,
     table: string,
   ): Promise<string | null>;
+  /**
+   * Why a single write statement on the table that the server rejected may
+   * still have left changes (a non-transactional engine, or triggers that can
+   * write where a failed statement is not rolled back), or null when the
+   * rejection leaves nothing behind.
+   */
+  getFailedWriteEffectRisk?(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<string | null>;
   readonly usesLockedTableMutationChecks?: boolean;
   quoteIdentifier(name: string): string;
   qualifiedTableName(database: string, schema: string, table: string): string;

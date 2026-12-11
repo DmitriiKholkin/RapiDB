@@ -2,6 +2,7 @@ import mssql from "mssql";
 import oracledb from "oracledb";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
+import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
@@ -544,6 +545,48 @@ describe("INSERT verification contracts (B02)", () => {
     expect(plan.verification).toBeUndefined();
     expect(plan.operation.sql).toMatch(/DEFAULT/);
     expect(service).toBeDefined();
+  });
+
+  it.each([
+    ["a transactional table without triggers", "none", true],
+    ["a table with a trigger", "trigger", false],
+    ["a table whose triggers the account cannot see", "unseen", false],
+    ["a non-transactional table", "MyISAM", false],
+  ] as const)("reports a default-only insert the server rejected on %s as not executed only when nothing can remain", async (_label, table, notExecuted) => {
+    const { driver, service, prepare, outsideQuery, lease } = harness("mysql");
+    if (table === "MyISAM") {
+      vi.spyOn(driver, "getMutationAtomicityRisk").mockResolvedValue(
+        "Table `target`.`edits` uses the non-transactional MySQL engine MYISAM.",
+      );
+    }
+    const connection = (await lease()) as {
+      query(input: string | { sql: string }): Promise<unknown>;
+    };
+    const metadata = connection.query;
+    connection.query = async (input) => {
+      const sql = typeof input === "string" ? input : input.sql;
+      if (table === "trigger" && sql.includes("information_schema.TRIGGERS"))
+        return [[[1]]];
+      if (table === "unseen" && sql === "SHOW GRANTS FOR CURRENT_USER()")
+        return [[["GRANT SELECT, INSERT ON *.* TO `editor`@`localhost`"]]];
+      return metadata(input);
+    };
+    outsideQuery.mockRejectedValue(
+      Object.assign(new Error("Field 'amount' doesn't have a default value"), {
+        errno: 1364,
+        sqlState: "HY000",
+        code: "ER_NO_DEFAULT_FOR_FIELD",
+      }),
+    );
+    const plan = await prepare({});
+    expect(plan.verification).toBeUndefined();
+
+    const error = await service.executePreparedInsertPlan(plan).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(isMutationNotExecutedError(error)).toBe(notExecuted);
   });
 
   it("rejects Oracle inserts when there are no insertable columns instead of emitting unsupported DEFAULT VALUES", () => {

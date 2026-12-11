@@ -17,6 +17,7 @@ import {
   isMutationNotExecutedError,
   MutationNotExecutedError,
 } from "../dbDrivers/mutationExecutionState";
+import { isServerReportedQueryError } from "../dbDrivers/queryErrorOutcome";
 import {
   buildSqlDeleteSnapshot,
   sqlDeleteSnapshotComparison,
@@ -152,6 +153,35 @@ function expandUniqueDeleteEvidence(
       return outcome ? [{ ...outcome, rowIndex }] : [];
     }),
   };
+}
+
+/**
+ * A single INSERT the server rejected took no effect, unless the driver cannot
+ * rule out changes that survive the rejection (a non-transactional MySQL
+ * table, or a trigger that may have written elsewhere first).
+ */
+async function singleInsertRejection(
+  driver: IDBDriver,
+  plan: Pick<PreparedInsertPlan, "database" | "schema" | "table">,
+  error: unknown,
+): Promise<unknown> {
+  if (!isServerReportedQueryError(error) || !driver.getFailedWriteEffectRisk) {
+    return error;
+  }
+  try {
+    const risk = await driver.getFailedWriteEffectRisk(
+      plan.database,
+      plan.schema,
+      plan.table,
+    );
+    if (risk !== null) return error;
+  } catch {
+    return error;
+  }
+  return new MutationNotExecutedError(
+    error instanceof Error ? error.message : String(error),
+    error,
+  );
 }
 
 export class TableMutationService {
@@ -591,16 +621,17 @@ export class TableMutationService {
       );
       return;
     }
-    const result = await driver.query(
-      plan.operation.sql,
-      plan.operation.params,
-      {
+    let result: Awaited<ReturnType<IDBDriver["query"]>>;
+    try {
+      result = await driver.query(plan.operation.sql, plan.operation.params, {
         database: plan.database,
         ...(plan.sqliteAttachmentTarget
           ? { sqliteAttachmentTarget: plan.sqliteAttachmentTarget }
           : {}),
-      },
-    );
+      });
+    } catch (error) {
+      throw await singleInsertRejection(driver, plan, error);
+    }
     if (result.error) throw new Error(result.error);
     const affectedRows = result.affectedRowsUnknown
       ? undefined
