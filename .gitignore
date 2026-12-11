@@ -149,3 +149,4 @@ vite.config.ts.timestamp-*
 *.vsix
 .rapidb-runtime
 AGENTS.md
+.opencode/
