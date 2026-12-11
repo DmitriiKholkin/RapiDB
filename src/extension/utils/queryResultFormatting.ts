@@ -33,6 +33,7 @@ export function formatQueryResult(
   result: QueryResult,
   rowLimit: number,
 ): FormattedQueryResult {
+  const { truncatedAtDefaultLimit, ...rest } = result;
   const truncated = result.truncated === true || result.rows.length > rowLimit;
   const sampledRows = truncated ? result.rows.slice(0, rowLimit) : result.rows;
   let remainingRows = rowLimit;
@@ -53,7 +54,10 @@ export function formatQueryResult(
     resolveQueryColumnMeta(result.columns, result.columnMeta);
 
   return {
-    ...result,
+    ...rest,
+    ...(truncatedAtDefaultLimit && result.rows.length < rowLimit
+      ? { truncatedAtDefaultLimit }
+      : {}),
     ...(result.exportRows
       ? { exportRows: result.exportRows.slice(0, sampledRows.length) }
       : {}),

@@ -172,7 +172,10 @@ describe.each(READ_METHODS)("MongoDB %s query budgets", (method) => {
     expect(harness.fetched).toEqual([Math.min(count, 101)]);
     expect(result.rows).toHaveLength(Math.min(count, 100));
     expect(result.rowCount).toBe(result.rows.length);
+    // A cut read does not know how many rows the query would return.
+    expect(result.rowCountKind).toBe(count > 100 ? undefined : "returned");
     expect(result.truncated === true).toBe(count > 100);
+    expect(result.truncatedAtDefaultLimit === true).toBe(count > 100);
   });
 
   it.each([
@@ -188,6 +191,7 @@ describe.each(READ_METHODS)("MongoDB %s query budgets", (method) => {
     expect(result.rows).toHaveLength(Math.min(count, sampleRows));
     expect(result.rowCount).toBe(result.rows.length);
     expect(result.truncated === true).toBe(count > sampleRows);
+    expect(result.truncatedAtDefaultLimit).toBeUndefined();
   });
 
   it.each([
@@ -410,9 +414,30 @@ describe("MongoDB multistatement result budgets", () => {
     );
     expect(result.rows).toHaveLength(101);
     expect(result.truncated).toBe(true);
+    expect(result.truncatedAtDefaultLimit).toBe(true);
+    expect(result.rowCountKind).toBeUndefined();
     expect(result.columns).not.toContain("probe_only");
     expect(result.affectedRows).toBe(1);
     expect(harness.insertOne).toHaveBeenCalledOnce();
+  });
+
+  it("reports rows of a read-only script as returned", async () => {
+    const harness = createHarness(makeDocuments(3));
+    const result = await harness.driver.query(
+      "db.items.find({}).limit(1); db.items.find({}).limit(2)",
+    );
+    expect(result.rowCount).toBe(3);
+    expect(result.rowCountKind).toBe("returned");
+  });
+
+  it("does not suggest .limit(n) when the default sample meets the script row cap", async () => {
+    const harness = createHarness(makeDocuments(12_001));
+    const result = await harness.driver.query(
+      `db.items.find({}).limit(${HARD_CAP - 100}); db.items.find({})`,
+    );
+    expect(result.rows).toHaveLength(HARD_CAP);
+    expect(result.truncated).toBe(true);
+    expect(result.truncatedAtDefaultLimit).toBeUndefined();
   });
 
   it("shares retained slots across reads and still executes later mutations", async () => {
@@ -433,6 +458,7 @@ describe("MongoDB multistatement result budgets", () => {
     ]);
     expect(result.rows).toHaveLength(HARD_CAP);
     expect(result.truncated).toBe(true);
+    expect(result.truncatedAtDefaultLimit).toBeUndefined();
     expect(result.affectedRows).toBe(3);
     expect(result.columns).not.toContain("insertedId");
     expect(result.columns).not.toContain("modifiedCount");
@@ -446,6 +472,7 @@ describe("MongoDB multistatement result budgets", () => {
     expect(harness.fetched).toEqual([HARD_CAP]);
     expect(result.rows).toHaveLength(HARD_CAP);
     expect(result.truncated).toBe(true);
+    expect(result.truncatedAtDefaultLimit).toBeUndefined();
     expect(result.affectedRows).toBe(1);
     expect(harness.insertOne).toHaveBeenCalledOnce();
   });

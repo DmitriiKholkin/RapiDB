@@ -326,6 +326,7 @@ const MONGO_DESCRIBED_INDEX_FIELDS = new Set([
 const MONGODB_READ_ONLY_QUERY_REASON =
   "[RapiDB] Read-only MongoDB connections allow only find, findOne, countDocuments, getCollectionNames, and aggregate queries without $out or $merge (read-only cursor modifiers only), and db.runCommand with ping, buildInfo, find, aggregate (without $out or $merge), count, distinct, listCollections, listIndexes, collStats or dbStats.";
 const MONGODB_QUERY_HARD_CAP = QUERY_LIMIT_POLICY.hardCap;
+const MONGODB_DEFAULT_SAMPLE_ROWS = 100;
 const MONGODB_SCHEMA_SAMPLE_LIMIT = 50;
 const MONGODB_MUTATION_ARGUMENT_COUNTS = new Map([
   ["insertOne", 1],
@@ -4084,8 +4085,19 @@ export class MongoDBDriver implements IDBDriver {
           ? 1
           : explicitLimit === 0
             ? MONGODB_QUERY_HARD_CAP
-            : (explicitLimit ?? options?.sampleRows ?? 100),
+            : (explicitLimit ??
+              options?.sampleRows ??
+              MONGODB_DEFAULT_SAMPLE_ROWS),
       );
+      const defaultSampleLimit =
+        op !== "findOne" &&
+        explicitLimit === undefined &&
+        options?.sampleRows === undefined &&
+        rowBudget > MONGODB_DEFAULT_SAMPLE_ROWS;
+      const markDefaultCut = (result: QueryResult): QueryResult =>
+        defaultSampleLimit && result.truncated === true
+          ? { ...result, truncatedAtDefaultLimit: true }
+          : result;
       const fetchLimit = Math.min(
         resultLimit + 1,
         op === "findOne"
@@ -4271,10 +4283,12 @@ export class MongoDBDriver implements IDBDriver {
           return missing;
         },
         find: async () =>
-          this.buildMongoDocumentRowsQueryResult(
-            await findDocuments(fetchLimit),
-            startedAt,
-            resultLimit,
+          markDefaultCut(
+            this.buildMongoDocumentRowsQueryResult(
+              await findDocuments(fetchLimit),
+              startedAt,
+              resultLimit,
+            ),
           ),
         findOne: async () =>
           this.buildMongoDocumentRowsQueryResult(
@@ -4462,10 +4476,12 @@ export class MongoDBDriver implements IDBDriver {
               sdk.signal,
             ),
           );
-          return this.buildMongoDocumentRowsQueryResult(
-            docs,
-            startedAt,
-            resultLimit,
+          return markDefaultCut(
+            this.buildMongoDocumentRowsQueryResult(
+              docs,
+              startedAt,
+              resultLimit,
+            ),
           );
         },
         createIndex: async () => {
@@ -4522,12 +4538,16 @@ export class MongoDBDriver implements IDBDriver {
       }
     };
 
+    const readOnlyScript = operations.every(isReadOnlyMongoOperation);
     if (operations.length === 1) {
       const result = await runOperation(operations[0]);
       if (result.error === undefined || result.affectedRowsUnknown !== true)
         throwIfQueryCancelled(options);
       else options?.signal?.throwIfAborted();
-      return result;
+      // A cut read does not know how many rows the query would return.
+      return readOnlyScript && result.truncated !== true
+        ? { ...result, rowCountKind: "returned" }
+        : result;
     }
 
     const rawRows: Record<string, unknown>[] = [];
@@ -4538,6 +4558,7 @@ export class MongoDBDriver implements IDBDriver {
     let affectedRowsUnknown = false;
     let totalRowCount = 0;
     let truncated = false;
+    let onlyDefaultCuts = true;
     let partialError: string | undefined;
     let partialErrorReportedByServer = false;
     let failedStatement: number | undefined;
@@ -4651,6 +4672,10 @@ export class MongoDBDriver implements IDBDriver {
       const statementCut =
         result.truncated === true || mappedRows.length > availableSlots;
       truncated ||= statementCut;
+      if (statementCut)
+        onlyDefaultCuts &&=
+          result.truncatedAtDefaultLimit === true &&
+          mappedRows.length <= availableSlots;
       statementRows.push(Math.min(mappedRows.length, availableSlots));
       statementTruncated.push(statementCut);
       if (availableSlots > 0) {
@@ -4725,7 +4750,13 @@ export class MongoDBDriver implements IDBDriver {
           : undefined,
       ...(affectedRowsUnknown ? { affectedRowsUnknown: true } : {}),
       executionTimeMs: Date.now() - startedAt,
+      ...(readOnlyScript && !truncated
+        ? { rowCountKind: "returned" as const }
+        : {}),
       ...(truncated ? { truncated: true } : {}),
+      ...(truncated && onlyDefaultCuts
+        ? { truncatedAtDefaultLimit: true as const }
+        : {}),
       ...(partialError !== undefined ? { error: partialError } : {}),
       ...(partialError !== undefined && partialErrorReportedByServer
         ? { serverReportedError: true }

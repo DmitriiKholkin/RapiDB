@@ -255,6 +255,8 @@ export interface QuerySchemaPayload<TSchemaObject> {
 export interface QueryResultCounts {
   rowCount: number;
   rowCountKind?: "returned";
+  /** Rows were cut at the engine's default sample size; an explicit limit in the query shows more. */
+  truncatedAtDefaultLimit?: true;
   affectedRows?: number;
   affectedRowsKind?: "processed-writes";
   affectedRowsUnknown?: boolean;

@@ -522,6 +522,40 @@ describe("TableGrid query mode", () => {
     });
   });
 
+  it.each([
+    [
+      true,
+      "Result limited to 2 rows: a query without .limit(n) shows only its first documents. Add .limit(n) to the query to show more",
+    ],
+    [false, "Increase RapiDB: Query Row Limit in settings to show more."],
+  ])("explains a returned-rows cut (default limit %s)", (defaultLimit, advice) => {
+    render(
+      <TableGrid
+        mode="query"
+        status="success"
+        result={{
+          columns: ["_id"],
+          columnMeta: [],
+          rows: [{ __col_0: 1 }, { __col_0: 2 }],
+          rowCount: 2,
+          executionTimeMs: 1,
+          truncated: true,
+          truncatedAt: 2,
+          ...(defaultLimit
+            ? { truncatedAtDefaultLimit: true as const }
+            : { rowCountKind: "returned" as const }),
+        }}
+      />,
+    );
+
+    const banner = screen.getByText(
+      (_content, element) =>
+        element?.tagName === "SPAN" &&
+        (element.textContent ?? "").startsWith("Result limited to"),
+    );
+    expect(banner.textContent).toContain(advice);
+  });
+
   it("shows export actions on the left, metrics on the right, and no refresh button", () => {
     render(
       <TableGrid

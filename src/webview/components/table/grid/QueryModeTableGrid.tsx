@@ -383,6 +383,14 @@ export function QueryModeTableGrid({
                 budget. Select fewer columns or smaller values. Exporting this
                 result set only exports displayed rows.
               </span>
+            ) : result?.truncatedAtDefaultLimit ? (
+              <span>
+                Result limited to{" "}
+                <strong>{formatRowCount(truncatedCount)}</strong>: a query
+                without .limit(n) shows only its first documents. Add .limit(n)
+                to the query to show more, up to{" "}
+                <em>RapiDB: Query Row Limit</em>.
+              </span>
             ) : rowCountIsReturned ? (
               <span>
                 Result limited to{" "}

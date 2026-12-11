@@ -104,6 +104,25 @@ describe("formatQueryResult", () => {
     });
   });
 
+  it.each([
+    [3, true],
+    [2, undefined],
+  ])("keeps a default-limit cut only while the row limit (%i) leaves room for more", (rowLimit, expected) => {
+    const formatted = formatQueryResult(
+      {
+        columns: ["id"],
+        rows: [{ __col_0: 1 }, { __col_0: 2 }],
+        rowCount: 2,
+        executionTimeMs: 1,
+        truncated: true,
+        truncatedAtDefaultLimit: true,
+      },
+      rowLimit,
+    );
+
+    expect(formatted.truncatedAtDefaultLimit).toBe(expected);
+  });
+
   it("keeps export-only native rows aligned with the displayed row limit", () => {
     const formatted = formatQueryResult(
       {

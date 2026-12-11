@@ -66,6 +66,8 @@ function isQueryResult(
     Number.isFinite(payload.executionTimeMs) &&
     (payload.rowCountKind === undefined ||
       payload.rowCountKind === "returned") &&
+    (payload.truncatedAtDefaultLimit === undefined ||
+      payload.truncatedAtDefaultLimit === true) &&
     (payload.affectedRows === undefined ||
       (typeof payload.affectedRows === "number" &&
         Number.isInteger(payload.affectedRows) &&
