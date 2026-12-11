@@ -1,5 +1,10 @@
+import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
 import type { ConnectionManager } from "../../src/extension/connectionManager";
+import {
+  buildDeleteResult,
+  getDeleteEvidence,
+} from "../../src/extension/dbDrivers/deleteOutcomes";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticsearchSerializer";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
@@ -927,6 +932,56 @@ describe("Elasticsearch read-to-mutation identity", () => {
       }),
     ).rejects.toThrow(/Refresh/);
     expect(client.delete).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["version conflict", "notfound", false],
+    ["document rejection", "failed", false],
+    ["network error", "unknown", true],
+  ] as const)("reports a delete %s through the viewer delete result", async (mode, status, unknown) => {
+    const { driver, client } = fixture();
+    const page = await driver.readTablePage(request);
+    const keys = primaryKeys(page);
+    client.delete.mockRejectedValueOnce(
+      mode === "version conflict"
+        ? {
+            meta: {
+              statusCode: 409,
+              body: { error: { type: "version_conflict_engine_exception" } },
+            },
+          }
+        : mode === "document rejection"
+          ? new errors.ResponseError({
+              body: { error: { type: "security_exception" } },
+              statusCode: 403,
+              headers: {},
+              warnings: null,
+              meta: {
+                context: null,
+                name: "test",
+                request: {
+                  params: { method: "DELETE", path: "/records-1/_doc/same-id" },
+                  options: {},
+                  id: 1,
+                },
+                connection: null,
+                attempts: 0,
+                aborted: false,
+              },
+            })
+          : new Error("Connection lost"),
+    );
+
+    const evidence = await driver
+      .deleteRows({ ...request, primaryKeyValuesList: [keys] })
+      .catch((error: unknown) => getDeleteEvidence(error));
+    const result = buildDeleteResult([keys], evidence ?? { affectedRows: 0 });
+
+    expect(result).toMatchObject({
+      success: false,
+      outcomeUnknown: unknown,
+      rowOutcomes: [{ status }],
+    });
   });
 
   it.each([

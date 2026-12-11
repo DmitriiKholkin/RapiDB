@@ -3161,6 +3161,13 @@ export class ElasticsearchDriver implements IDBDriver {
             const body = (error as { meta?: { body?: { result?: string } } })
               ?.meta?.body;
             if (body?.result === "not_found") return "notfound";
+            if (this.isVersionConflict(error)) return "conflict";
+            if (isServerReportedQueryError(error)) {
+              throw new MutationNotExecutedError(
+                `This document was not deleted. ${error instanceof Error ? error.message : String(error)}`,
+                error,
+              );
+            }
             throw error;
           }
         };
