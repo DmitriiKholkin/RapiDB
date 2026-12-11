@@ -1605,6 +1605,50 @@ describe("a restored connection list", () => {
   });
 });
 
+describe("the delete-connection confirmation", () => {
+  it.each([
+    [
+      true,
+      'Delete connection "Restored"? Credentials in Secret Storage will be retained.',
+    ],
+    [
+      false,
+      'Delete connection "Restored"? Credentials saved in settings are removed with it; an earlier Secret Storage entry, if any, is retained.',
+    ],
+  ] as const)("names the credential store when useSecretStorage is %s", async (useSecretStorage, message) => {
+    vi.mocked(vscode.window.showWarningMessage).mockReset();
+    vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce(
+      undefined as never,
+    );
+    const { confirmConnectionRemoval } = await import(
+      "../../src/extension/connectionManagerPrompts"
+    );
+    const removeConnection = vi.fn();
+
+    await expect(
+      confirmConnectionRemoval(
+        {
+          getConnection: () => ({
+            id: "c1",
+            name: "Restored",
+            type: "pg",
+            useSecretStorage,
+          }),
+          removeConnection,
+        } as never,
+        "c1",
+      ),
+    ).resolves.toBe(false);
+
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+      message,
+      { modal: true },
+      "Delete",
+    );
+    expect(removeConnection).not.toHaveBeenCalled();
+  });
+});
+
 describe("connection writes without a settings lock file", () => {
   const env = vscode.env as { uiKind?: number; remoteName?: string };
   const profile: ConnectionConfig = {

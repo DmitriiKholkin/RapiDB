@@ -78,8 +78,12 @@ export async function confirmConnectionRemoval(
   connectionId: string,
 ): Promise<boolean> {
   const connection = connectionManager.getConnection(connectionId);
+  const credentials =
+    connection?.useSecretStorage === false
+      ? "Credentials saved in settings are removed with it; an earlier Secret Storage entry, if any, is retained."
+      : "Credentials in Secret Storage will be retained.";
   const answer = await confirmDestructiveAction(
-    `Delete connection "${connection?.name ?? connectionId}"? Credentials in Secret Storage will be retained.`,
+    `Delete connection "${connection?.name ?? connectionId}"? ${credentials}`,
     "Delete",
   );
 
