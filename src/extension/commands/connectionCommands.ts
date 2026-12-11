@@ -11,7 +11,7 @@ import {
   type RapiDBNode,
 } from "../providers/connectionProvider";
 import { connectWithProgress } from "../utils/connectOrchestration";
-import { logErrorWithContext } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import { resolveConnectionId } from "../utils/resolveConnectionId";
 
 export interface ConnectionCommandContext {
@@ -166,7 +166,7 @@ export function registerConnectionCommands(
       if (!claimConnectFailureReport(err)) {
         return;
       }
-      const error = logErrorWithContext(
+      const error = logger.error(
         `Connect command failed for ${conn?.name ?? id}`,
         err,
       );

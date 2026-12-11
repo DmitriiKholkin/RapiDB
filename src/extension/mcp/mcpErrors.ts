@@ -46,7 +46,7 @@ export class McpToolError extends Error {
 }
 
 export const MCP_GENERIC_ERROR_MESSAGE =
-  "The request could not be completed because of a connection, driver or internal error. The details are in the extension host log on the machine that runs RapiDB.";
+  "The request could not be completed because of a connection, driver or internal error. The details are in the RapiDB log (Output › RapiDB in VS Code) on the machine that runs RapiDB.";
 
 export interface McpDatabaseError {
   message: string;

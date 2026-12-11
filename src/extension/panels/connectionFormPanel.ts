@@ -49,10 +49,8 @@ import {
 } from "../connectionSecrets";
 import type { StoredConnectionSecrets } from "../connectionSecretsData";
 import { ConnectionValidationService } from "../services/connectionValidationService";
-import {
-  logErrorWithContext,
-  normalizeUnknownError,
-} from "../utils/errorHandling";
+import { normalizeUnknownError } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import { attachPanelMessageHandler } from "./panelLifecycle";
 import { createPanelWebviewOptions } from "./panelRetentionPolicy";
 import { createWebviewShell } from "./webviewShell";
@@ -456,7 +454,7 @@ export class ConnectionFormPanel {
       (message) => this.handleMessage(message),
       (error, message) => {
         if (this.disposed) return;
-        const normalized = logErrorWithContext(
+        const normalized = logger.error(
           "ConnectionFormPanel unhandled error",
           error,
         );
@@ -1325,7 +1323,7 @@ export class ConnectionFormPanel {
           ) {
             return;
           }
-          const normalized = logErrorWithContext(
+          const normalized = logger.error(
             "ConnectionFormPanel test error",
             error,
           );

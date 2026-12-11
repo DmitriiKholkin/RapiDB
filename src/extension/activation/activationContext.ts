@@ -16,6 +16,8 @@ export interface ActivationState {
   disposables: vscode.Disposable[];
   connectionManager: ConnectionManager;
   mcpService?: McpService;
+  /** Disposed last, so that shutting the rest down can still log to it. */
+  logOutput?: vscode.Disposable;
 }
 
 let state: ActivationState | null = null;

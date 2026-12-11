@@ -43,6 +43,32 @@ export function installLoggerSink(sink: LogSink): () => void {
   };
 }
 
+const ERROR_CODE_FIELDS = [
+  "code",
+  "errno",
+  "number",
+  "sqlState",
+  "state",
+  "class",
+] as const;
+
+/** Name, message, driver codes and stack frames of an already redacted error. */
+function describeError(error: Error): string {
+  const head = error.message ? `${error.name}: ${error.message}` : error.name;
+  const codes = ERROR_CODE_FIELDS.flatMap((field) => {
+    const value: unknown = Reflect.get(error, field);
+    return typeof value === "string" || typeof value === "number"
+      ? [`${field}=${value}`]
+      : [];
+  });
+  const frames =
+    error.stack?.split("\n").filter((line) => /^\s+at /.test(line)) ?? [];
+  return [
+    codes.length > 0 ? `${head} (${codes.join(", ")})` : head,
+    ...frames,
+  ].join("\n");
+}
+
 function emit(
   level: LogLevel,
   context: string | undefined,
@@ -74,7 +100,7 @@ export const logger = {
     if (activeSink === consoleSink) {
       console.error(`${PREFIX} ${safeContext}:`, normalized);
     } else {
-      emit("error", safeContext, normalized.stack ?? normalized.message);
+      emit("error", safeContext, describeError(normalized));
     }
     return normalized;
   },

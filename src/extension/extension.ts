@@ -37,7 +37,7 @@ import {
 } from "./providers/connectionProvider";
 import { HistoryProvider } from "./providers/historyProvider";
 import { setUnverifiedTriggerVisibilityConfirmation } from "./table/lockedTableMutation";
-import { logger } from "./utils/logger";
+import { installLoggerSink, logger } from "./utils/logger";
 import {
   configureSQLiteInstaller,
   formatSQLiteDownloadSize,
@@ -115,12 +115,27 @@ function createSupportTreeView<
   });
 }
 
+/** Sends the extension log to Output › RapiDB, where users can find it. */
+function createLogOutputChannel(): vscode.Disposable {
+  const channel = vscode.window.createOutputChannel("RapiDB", { log: true });
+  const restoreSink = installLoggerSink(({ level, context, message }) =>
+    channel[level](context === undefined ? message : `${context}: ${message}`),
+  );
+  return {
+    dispose() {
+      restoreSink();
+      channel.dispose();
+    },
+  };
+}
+
 function activateOnce(context: vscode.ExtensionContext): void {
   if (hasActiveState()) {
     logger.warn("activate() called again — skipping duplicate registration");
     return;
   }
 
+  const logOutputChannel = createLogOutputChannel();
   logger.info("Extension activated");
 
   void removeObsoleteReviewStoreSetting().catch((e) =>
@@ -287,7 +302,13 @@ function activateOnce(context: vscode.ExtensionContext): void {
     context.subscriptions.push(d);
   }
 
-  setActiveState({ services, disposables, connectionManager, mcpService });
+  setActiveState({
+    services,
+    disposables,
+    connectionManager,
+    mcpService,
+    logOutput: logOutputChannel,
+  });
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -324,4 +345,5 @@ export async function deactivate(): Promise<void> {
   }
 
   logger.info("Extension deactivated");
+  state?.logOutput?.dispose();
 }

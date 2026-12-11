@@ -27,7 +27,7 @@ import { QueryPanel } from "../panels/queryPanel";
 import { TablePanel } from "../panels/tablePanel";
 import type { RapiDBNode } from "../providers/connectionProvider";
 import { connectWithProgress } from "../utils/connectOrchestration";
-import { logErrorWithContext } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import { isOpenDdlSupportedForNode } from "../utils/openDdlEligibility";
 import { resolveConnectionId } from "../utils/resolveConnectionId";
 
@@ -78,7 +78,7 @@ async function ensureConnectionReady(
     refresh();
     return connected;
   } catch (err: unknown) {
-    const error = logErrorWithContext(
+    const error = logger.error(
       failureContext,
       err,
       connectionManager.getConnectionDiagnosticContext?.(connectionId),
@@ -376,7 +376,7 @@ export function registerExplorerCommands(
         },
       );
     } catch (err: unknown) {
-      const error = logErrorWithContext(
+      const error = logger.error(
         `Load DDL failed for ${node.objectName}`,
         err,
         connectionManager.getConnectionDiagnosticContext?.(
@@ -531,7 +531,7 @@ export function registerExplorerCommands(
         },
       );
     } catch (err: unknown) {
-      const error = logErrorWithContext(
+      const error = logger.error(
         `Load routine definition failed for ${node.objectName}`,
         err,
         connectionManager.getConnectionDiagnosticContext?.(

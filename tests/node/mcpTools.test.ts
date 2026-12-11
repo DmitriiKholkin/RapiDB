@@ -1665,7 +1665,7 @@ describe("McpToolService", () => {
       expect(outcome.isError).toBe(true);
       expect(parse(outcome)).toEqual({
         error:
-          "The request could not be completed because of a connection, driver or internal error. The details are in the extension host log on the machine that runs RapiDB.",
+          "The request could not be completed because of a connection, driver or internal error. The details are in the RapiDB log (Output › RapiDB in VS Code) on the machine that runs RapiDB.",
       });
       for (const detail of ["10.20.30.40", "db.internal", "app_user", "5432"]) {
         expect(outcome.text).not.toContain(detail);

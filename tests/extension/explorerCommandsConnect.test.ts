@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 const mocks = vi.hoisted(() => ({
   connectWithProgress: vi.fn(),
@@ -119,7 +127,12 @@ describe("explorer driver error diagnostics", () => {
   ])("redacts bare credentials in %s logs and notifications", async (command, heading) => {
     const password = "synthetic-driver-password-11";
     const failure = new Error(`Permission denied for ${password}`);
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { installLoggerSink } = await import(
+      "../../src/extension/utils/logger"
+    );
+    const logs: Array<{ level: string; context?: string; message: string }> =
+      [];
+    onTestFinished(installLoggerSink((record) => logs.push(record)));
     const driver = {
       getCreateTableDDL: vi.fn().mockRejectedValue(failure),
       getRoutineDefinition: vi.fn().mockRejectedValue(failure),
@@ -145,11 +158,14 @@ describe("explorer driver error diagnostics", () => {
     expect(mocks.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
       `[RapiDB] ${heading}: Permission denied for [REDACTED]`,
     );
-    expect(log).toHaveBeenCalledExactlyOnceWith(
-      expect.stringContaining("[RapiDB]"),
-      expect.stringContaining("Permission denied for [REDACTED]"),
-    );
-    expect(JSON.stringify(log.mock.calls)).not.toContain(password);
+    expect(logs).toEqual([
+      {
+        level: "error",
+        context: expect.any(String),
+        message: expect.stringContaining("Permission denied for [REDACTED]"),
+      },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain(password);
     expect(mocks.queryCreateOrShow).not.toHaveBeenCalled();
   });
 });

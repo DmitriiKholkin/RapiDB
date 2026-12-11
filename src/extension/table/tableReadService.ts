@@ -23,6 +23,7 @@ import type {
   QueryResult,
 } from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import {
   assertFilterExpressionShapes,
   buildWhere,
@@ -216,15 +217,16 @@ export class TableReadService {
         columns,
       );
     } catch (error: unknown) {
-      console.error(
-        "[RapiDB] Row identity lookup failed, reading without a row tie-breaker:",
-        normalizeUnknownError(
-          error,
-          this.connectionManager.getConnectionDiagnosticContext?.(
-            connectionId,
-            driver,
-          ),
-        ).message,
+      logger.warn(
+        `Row identity lookup failed, reading without a row tie-breaker: ${
+          normalizeUnknownError(
+            error,
+            this.connectionManager.getConnectionDiagnosticContext?.(
+              connectionId,
+              driver,
+            ),
+          ).message
+        }`,
       );
       return [];
     }
@@ -950,17 +952,18 @@ export class TableReadService {
       signal?.throwIfAborted();
       if (error instanceof Error && error.message === SQLITE_ATTACHMENT_CHANGED)
         throw error;
-      console.error(
-        "[RapiDB] COUNT query failed, falling back to a lower-bound totalCount:",
-        this.options.countFailureLog === "code"
-          ? "COUNT_FAILED"
-          : normalizeUnknownError(
-              error,
-              this.connectionManager.getConnectionDiagnosticContext?.(
-                connectionId,
-                driver,
-              ),
-            ).message,
+      logger.warn(
+        `COUNT query failed, falling back to a lower-bound totalCount: ${
+          this.options.countFailureLog === "code"
+            ? "COUNT_FAILED"
+            : normalizeUnknownError(
+                error,
+                this.connectionManager.getConnectionDiagnosticContext?.(
+                  connectionId,
+                  driver,
+                ),
+              ).message
+        }`,
       );
       return { totalCount: 0, countFailed: true };
     }

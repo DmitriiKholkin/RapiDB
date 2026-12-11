@@ -18,7 +18,7 @@ export function registerMcpCommands(
     (run: (mcpService: McpService) => Promise<void>) => async () => {
       if (!ctx.mcpService) {
         void vscode.window.showWarningMessage(
-          "The RapiDB MCP server is not available. See the extension host log for the reason.",
+          "The RapiDB MCP server is not available. See Output › RapiDB for the reason.",
         );
         return;
       }

@@ -1338,8 +1338,8 @@ export class QueryPanelController {
       ]);
 
       if (cancellationResult !== "cancelled") {
-        console.error(
-          `[RapiDB] Superseded query cancellation timed out for connection ${previous.connectionId}.`,
+        logger.warn(
+          `Superseded query cancellation timed out for connection ${previous.connectionId}.`,
         );
         return false;
       }

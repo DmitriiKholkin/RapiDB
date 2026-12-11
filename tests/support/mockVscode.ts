@@ -75,12 +75,20 @@ export interface MockVscodeState {
   executeCommand: ReturnType<typeof vi.fn>;
   closeTabs: ReturnType<typeof vi.fn>;
   statusBarItems: MockStatusBarItem[];
+  outputChannels: MockLogOutputChannel[];
   panels: MockWebviewPanel[];
   treeViews: MockTreeView[];
   quickPicks: MockQuickPick[];
   tabs: { input: unknown; hidden?: boolean; isActive?: boolean }[];
   extraVisibleTextDocuments: MockUri[];
   fireTabsChanged(): void;
+}
+
+export interface MockLogOutputChannel {
+  name: string;
+  options: unknown;
+  lines: Array<[level: string, message: string]>;
+  disposed: boolean;
 }
 
 export interface MockStatusBarItem {
@@ -276,6 +284,7 @@ export function createMockVscodeModule(): {
   const contentProviders = new Map<string, MockTextDocumentContentProvider>();
   const quickPicks: MockQuickPick[] = [];
   const statusBarItems: MockStatusBarItem[] = [];
+  const outputChannels: MockLogOutputChannel[] = [];
   const tabs: MockVscodeState["tabs"] = [];
   const extraVisibleTextDocuments: MockUri[] = [];
   const tabsChanged = new MockEventEmitter<void>();
@@ -403,6 +412,7 @@ export function createMockVscodeModule(): {
       return true;
     }),
     statusBarItems,
+    outputChannels,
     panels,
     treeViews,
     quickPicks,
@@ -421,6 +431,29 @@ export function createMockVscodeModule(): {
       UIKind: { Desktop: 1, Web: 2 },
       StatusBarAlignment: { Left: 1, Right: 2 },
       window: {
+        createOutputChannel: (name: string, options?: unknown) => {
+          const channel: MockLogOutputChannel = {
+            name,
+            options,
+            lines: [],
+            disposed: false,
+          };
+          outputChannels.push(channel);
+          const write = (level: string) => (message: string) => {
+            channel.lines.push([level, message]);
+          };
+          return {
+            name,
+            trace: write("trace"),
+            debug: write("debug"),
+            info: write("info"),
+            warn: write("warn"),
+            error: write("error"),
+            dispose: () => {
+              channel.disposed = true;
+            },
+          };
+        },
         createStatusBarItem: (id: string, alignment: number) => {
           const item: MockStatusBarItem = {
             id,

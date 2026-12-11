@@ -3,10 +3,8 @@ import { parseErdPanelMessage } from "../../shared/webviewContracts";
 import { formatErdDiscoveryNotice } from "../../shared/webviewContracts/erd";
 import type { ConnectionManager } from "../connectionManager";
 import { ErdGraphService } from "../services/erdGraphService";
-import {
-  logErrorWithContext,
-  normalizeUnknownError,
-} from "../utils/errorHandling";
+import { normalizeUnknownError } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import {
   attachConnectionScopedPanelLifecycle,
   attachPanelDisposables,
@@ -90,10 +88,7 @@ export class ErdPanel {
       this.panel,
       (message) => this.handleMessage(message),
       (error) => {
-        const normalized = logErrorWithContext(
-          "ErdPanel unhandled error",
-          error,
-        );
+        const normalized = logger.error("ErdPanel unhandled error", error);
         vscode.window.showErrorMessage(
           `[RapiDB] Unexpected error: ${normalized.message}`,
         );

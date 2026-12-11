@@ -1,8 +1,5 @@
 import { toConnectionLossError } from "./connectionLoss";
-import {
-  redactDiagnosticText,
-  redactDiagnosticValue,
-} from "./diagnosticRedaction";
+import { redactDiagnosticValue } from "./diagnosticRedaction";
 
 function isMeaningfulString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -91,17 +88,4 @@ export function normalizeUnknownError(
   }
 
   return new Error(formatUnknownErrorMessage(error));
-}
-
-export function logErrorWithContext(
-  context: string,
-  error: unknown,
-  secretContext?: unknown,
-): Error {
-  const normalized = normalizeUnknownError(error, secretContext);
-  console.error(
-    `[RapiDB] ${redactDiagnosticText(context, [secretContext, error])}:`,
-    normalized.stack ?? normalized.message,
-  );
-  return normalized;
 }

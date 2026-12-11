@@ -2,6 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import {
+  installLoggerSink,
+  type LogRecord,
+} from "../../src/extension/utils/logger";
 
 describe("TableReadService query errors", () => {
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
@@ -25,24 +29,29 @@ describe("TableReadService query errors", () => {
       getDriver: () => driver,
       getConnectionDiagnosticContext: () => ({ password }),
     } as never);
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logs: LogRecord[] = [];
+    const restore = installLoggerSink((record) => logs.push(record));
     try {
       await expect(
         service.getPage("conn-1", "db", "public", "events", 1, 25, []),
       ).resolves.toMatchObject({ rows: [], totalCount: 0 });
       expect(query).toHaveBeenCalledTimes(2);
-      expect(log.mock.calls).toEqual([
-        [
-          expect.stringContaining("Row identity lookup failed"),
-          "Identity denied for [REDACTED]",
-        ],
-        [
-          expect.stringContaining("COUNT query failed"),
-          "Count denied for [REDACTED]",
-        ],
+      expect(logs).toEqual([
+        {
+          level: "warn",
+          message: expect.stringMatching(
+            /^Row identity lookup failed.*: Identity denied for \[REDACTED\]$/,
+          ),
+        },
+        {
+          level: "warn",
+          message: expect.stringMatching(
+            /^COUNT query failed.*: Count denied for \[REDACTED\]$/,
+          ),
+        },
       ]);
     } finally {
-      log.mockRestore();
+      restore();
     }
   });
 

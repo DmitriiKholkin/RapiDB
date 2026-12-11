@@ -4,10 +4,7 @@ import {
   redactDiagnosticText,
   redactDiagnosticValue,
 } from "../../src/extension/utils/diagnosticRedaction";
-import {
-  logErrorWithContext,
-  normalizeUnknownError,
-} from "../../src/extension/utils/errorHandling";
+import { normalizeUnknownError } from "../../src/extension/utils/errorHandling";
 import { installLoggerSink, logger } from "../../src/extension/utils/logger";
 import {
   MONGO_ERROR_SECRET,
@@ -17,6 +14,17 @@ import {
   mongoCredentialError,
 } from "../support/mongoCredentialError";
 
+/** Logs as the RapiDB output channel does, echoing what it writes to console.error. */
+function logToChannel(context: string, error: unknown): Error {
+  const restore = installLoggerSink((record) =>
+    console.error(record.context, record.message),
+  );
+  try {
+    return logger.error(context, error);
+  } finally {
+    restore();
+  }
+}
 describe("diagnostic credential redaction", () => {
   it.each([
     "proxyPassword",
@@ -120,7 +128,7 @@ describe("diagnostic credential redaction", () => {
     expect(redactDiagnosticText(uri, { connectionUri: uri })).toBe(
       "mongodb://[REDACTED]@/db",
     );
-    logErrorWithContext("Mongo numeric password", upstream);
+    logToChannel("Mongo numeric password", upstream);
     logger.error("Mongo numeric password", upstream);
     expect(inspect(consoleError.mock.calls)).not.toMatch(/H10_SECRET|user:123/);
     expect(upstream.message).toContain(uri);
@@ -135,7 +143,7 @@ describe("diagnostic credential redaction", () => {
       .spyOn(console, "error")
       .mockImplementation(() => {});
     const safe = normalizeUnknownError(upstream);
-    logErrorWithContext("Mongo connect", upstream);
+    logToChannel("Mongo connect", upstream);
     logger.error("Mongo connect", upstream);
     expect(safe.message).toContain("Protocol and host list are required");
     expect(safe.message).toContain("authMechanismProperties=[REDACTED]");
@@ -209,7 +217,7 @@ describe("diagnostic credential redaction", () => {
       .mockImplementation(() => {});
     expect(() => redactDiagnosticText(MONGO_ERROR_URI, proxy)).not.toThrow();
     expect(() => redactDiagnosticValue(upstream, proxy)).not.toThrow();
-    expect(() => logErrorWithContext("Mongo connect", upstream)).not.toThrow();
+    expect(() => logToChannel("Mongo connect", upstream)).not.toThrow();
     expect(() => logger.error("Mongo connect", upstream)).not.toThrow();
     const safe = normalizeUnknownError(upstream, proxy) as Error & {
       context: unknown;
@@ -241,7 +249,7 @@ describe("diagnostic credential redaction", () => {
       "Mongo nested failure",
       upstream,
     ) as typeof upstream;
-    logErrorWithContext("Mongo nested failure", upstream);
+    logToChannel("Mongo nested failure", upstream);
     expect(inspect(consoleError.mock.calls, { depth: 20 })).not.toMatch(
       /H10_MONGO_SENTINEL|h10-user|H10_MAP_SECRET/,
     );
@@ -289,7 +297,7 @@ describe("diagnostic credential redaction", () => {
       .spyOn(console, "error")
       .mockImplementation(() => {});
     for (const logged of [
-      logErrorWithContext("Connect", upstream),
+      logToChannel("Connect", upstream),
       logger.error("Connect", upstream),
     ]) {
       expect(logged.message).toContain("Protocol and host list are required");

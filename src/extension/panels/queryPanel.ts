@@ -13,7 +13,6 @@ import {
   type QueryTargetBinding,
 } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
-import { logErrorWithContext } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
   attachPanelDisposables,
@@ -163,10 +162,7 @@ export class QueryPanel {
       this.panel,
       (message) => this.controller.handleMessage(message),
       (error) => {
-        const normalized = logErrorWithContext(
-          "QueryPanel unhandled error",
-          error,
-        );
+        const normalized = logger.error("QueryPanel unhandled error", error);
         vscode.window.showErrorMessage(
           `[RapiDB] Unexpected error: ${normalized.message}`,
         );

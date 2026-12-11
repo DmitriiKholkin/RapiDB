@@ -465,9 +465,12 @@ describe("ErdPanel", () => {
 
   it("reports unexpected panel message errors instead of rejecting", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
-    const consoleErrorSpy = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
+    const { installLoggerSink } = await import(
+      "../../src/extension/utils/logger"
+    );
+    const logs: Array<{ level: string; context?: string; message: string }> =
+      [];
+    const restoreLogger = installLoggerSink((record) => logs.push(record));
     tableCreateOrShowMock.mockImplementationOnce(() => {
       throw new Error("table open failed");
     });
@@ -500,15 +503,16 @@ describe("ErdPanel", () => {
         }),
       ).resolves.toBeUndefined();
 
-      expect(consoleErrorSpy).toHaveBeenCalledWith(
-        "[RapiDB] ErdPanel unhandled error:",
-        expect.stringContaining("Error: table open failed"),
-      );
+      expect(logs).toContainEqual({
+        level: "error",
+        context: "ErdPanel unhandled error",
+        message: expect.stringContaining("Error: table open failed"),
+      });
       expect(showErrorMessageMock).toHaveBeenCalledWith(
         "[RapiDB] Unexpected error: table open failed",
       );
     } finally {
-      consoleErrorSpy.mockRestore();
+      restoreLogger();
       ErdPanel.disposeAll();
     }
   });

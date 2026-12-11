@@ -49,7 +49,7 @@ import {
   DEFAULT_DRIVER_ENTITY_MANIFEST as DEFAULT_ENTITY_MANIFEST,
   resolveDriverTableSectionAvailability,
 } from "../dbDrivers/types";
-import { logErrorWithContext } from "../utils/errorHandling";
+import { logger } from "../utils/logger";
 import {
   composeOpenDdlAwareContextValue,
   type OpenDdlNodeKind,
@@ -805,7 +805,7 @@ export class ConnectionProvider
     const name =
       this.connectionManager.getConnection?.(element.connectionId)?.name ??
       element.connectionId;
-    const normalized = logErrorWithContext(
+    const normalized = logger.error(
       `Automatic connect failed for ${name}`,
       error,
     );

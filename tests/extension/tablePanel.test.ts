@@ -9,6 +9,10 @@ import { TablePanel } from "../../src/extension/panels/tablePanel";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ChunkedExportData } from "../../src/extension/utils/exportService";
 import { serializeJsonExportRecord } from "../../src/extension/utils/exportValueFormat";
+import {
+  installLoggerSink,
+  type LogRecord,
+} from "../../src/extension/utils/logger";
 import type { TableMutationPreviewPayload } from "../../src/shared/webviewContracts";
 import {
   createExtensionContextStub,
@@ -3107,7 +3111,8 @@ describe("TablePanel", () => {
   it("redacts the table's unexpected driver errors in the toast and the console", async () => {
     const password = "synthetic-table-password-11";
     const failure = new Error(`Driver is unavailable: ${password}`);
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logs: LogRecord[] = [];
+    const restoreLogger = installLoggerSink((record) => logs.push(record));
     try {
       const connectionManager = {
         getConnection: () => ({ name: "Main", type: "pg" }),
@@ -3131,13 +3136,14 @@ describe("TablePanel", () => {
       expect(vscodeMock.module.window.showErrorMessage).toHaveBeenCalledWith(
         "[RapiDB] Unexpected error: Driver is unavailable: [REDACTED]",
       );
-      expect(log).toHaveBeenCalledWith(
-        "[RapiDB] TablePanel unhandled error:",
-        expect.stringContaining("Driver is unavailable: [REDACTED]"),
-      );
-      expect(JSON.stringify(log.mock.calls)).not.toContain(password);
+      expect(logs).toContainEqual({
+        level: "error",
+        context: "TablePanel unhandled error",
+        message: expect.stringContaining("Driver is unavailable: [REDACTED]"),
+      });
+      expect(JSON.stringify(logs)).not.toContain(password);
     } finally {
-      log.mockRestore();
+      restoreLogger();
     }
   });
 });

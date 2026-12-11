@@ -51,15 +51,13 @@ import {
 } from "../tableDataService";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
-import {
-  logErrorWithContext,
-  normalizeUnknownError,
-} from "../utils/errorHandling";
+import { normalizeUnknownError } from "../utils/errorHandling";
 import {
   type ChunkedExportData,
   exportTableDataAsCsv,
   exportTableDataAsJson,
 } from "../utils/exportService";
+import { logger } from "../utils/logger";
 import {
   attachConnectionScopedPanelLifecycle,
   attachPanelMessageHandler,
@@ -445,7 +443,7 @@ export class TablePanel {
       this.panel,
       (message) => this.handleMessage(message),
       (error) => {
-        const normalized = logErrorWithContext(
+        const normalized = logger.error(
           "TablePanel unhandled error",
           error,
           this.diagnosticContext(),
@@ -903,7 +901,7 @@ export class TablePanel {
     const fallback = this.createUndeliveredMutationFallback(type, payload);
     if (!fallback) {
       if (deliveryError !== undefined) {
-        logErrorWithContext(
+        logger.error(
           "TablePanel webview message delivery failed",
           deliveryError,
           this.diagnosticContext(),
@@ -999,7 +997,7 @@ export class TablePanel {
     if (this.disposed) return;
     const warning =
       "The table mutation response could not be delivered to the panel. Refresh the table and verify before retrying.";
-    logErrorWithContext(
+    logger.error(
       "TablePanel mutation fallback delivery failed",
       error ?? new Error(warning),
       this.diagnosticContext(),
@@ -1142,7 +1140,7 @@ export class TablePanel {
   private async postPreviewUnavailable(operationId: string): Promise<void> {
     const operation = this.previewOperations.get(operationId);
     if (!operation) {
-      logErrorWithContext(
+      logger.error(
         "TablePanel mutation preview confirmation rejected",
         new Error(`Unknown mutation preview operation ${operationId}.`),
       );

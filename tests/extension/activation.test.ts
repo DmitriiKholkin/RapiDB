@@ -271,6 +271,34 @@ describe("extension activation", () => {
     expect(vscodeState.statusBarItems[0].disposed).toBe(true);
   });
 
+  it("writes the extension log to a RapiDB output channel until deactivation", async () => {
+    const extension = await import("../../src/extension/extension");
+    const { logger } = await import("../../src/extension/utils/logger");
+    const consoleInfo = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    extension.activate({ subscriptions: [] } as never);
+    logger.info("MCP run_query on pg: 12 ms, 1 row, ok");
+    logger.error("Query failed", new Error("boom"));
+
+    const [channel] = vscodeState.outputChannels;
+    expect(channel).toMatchObject({ name: "RapiDB", options: { log: true } });
+    expect(channel.lines).toContainEqual([
+      "info",
+      "MCP run_query on pg: 12 ms, 1 row, ok",
+    ]);
+    expect(channel.lines).toContainEqual([
+      "error",
+      expect.stringMatching(/^Query failed: Error: boom/),
+    ]);
+    expect(consoleInfo).not.toHaveBeenCalled();
+
+    await extension.deactivate();
+    expect(channel.disposed).toBe(true);
+    expect(channel.lines).toContainEqual(["info", "Extension deactivated"]);
+    logger.info("after deactivation");
+    expect(channel.lines).not.toContainEqual(["info", "after deactivation"]);
+  });
+
   it("registers the MCP write confirmation, and withdraws it on deactivation", async () => {
     const extension = await import("../../src/extension/extension");
     const { getMcpWriteConfirmation } = await import(
@@ -351,7 +379,6 @@ describe("extension activation", () => {
 
   it("logs feedback persistence errors without breaking activation", async () => {
     const extension = await import("../../src/extension/extension");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const context = {
       ...createExtensionContextStub(),
       extension: { packageJSON: { version: "0.2.0" } },
@@ -361,21 +388,18 @@ describe("extension activation", () => {
         update: vi.fn().mockRejectedValue(new Error("storage unavailable")),
       },
     };
-    try {
-      expect(() => extension.activate(context as never)).not.toThrow();
-      expect(vscodeState.registerCommand).toHaveBeenCalledTimes(
-        expectedCommands.length,
-      );
-      await vi.waitFor(() =>
-        expect(warn).toHaveBeenCalledWith(
-          expect.stringContaining(
-            "Feedback prompt failed: Error: storage unavailable",
-          ),
+    expect(() => extension.activate(context as never)).not.toThrow();
+    expect(vscodeState.registerCommand).toHaveBeenCalledTimes(
+      expectedCommands.length,
+    );
+    await vi.waitFor(() =>
+      expect(vscodeState.outputChannels[0].lines).toContainEqual([
+        "warn",
+        expect.stringContaining(
+          "Feedback prompt failed: Error: storage unavailable",
         ),
-      );
-    } finally {
-      warn.mockRestore();
-    }
+      ]),
+    );
   });
 
   it("declares restoration activation events for the real serializers registered during activation", async () => {

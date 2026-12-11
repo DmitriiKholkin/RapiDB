@@ -82,7 +82,7 @@ export function mcpStatusMessage(status: McpServiceStatus): string {
     case "untrusted":
       return "The RapiDB MCP server does not run in an untrusted workspace.";
     case "stopped":
-      return "The RapiDB MCP server could not be started. See the extension host log for the reason.";
+      return "The RapiDB MCP server could not be started. See Output › RapiDB for the reason.";
     case "portInUse":
     case "portDenied":
       return portProblemMessage(status);
