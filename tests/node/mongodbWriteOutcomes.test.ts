@@ -106,7 +106,7 @@ describe("MongoDB interrupted bulk inserts", () => {
         writeConcernError: { code: 50, errmsg: "time limit expired" },
       },
       deadline: true,
-      confirmed: 999,
+      confirmed: 0,
     },
   ])("keeps only confirmed inserts after $label", async ({
     reply,
@@ -152,11 +152,19 @@ describe("MongoDB interrupted bulk inserts", () => {
       expect(result).toMatchObject({
         affectedRowsUnknown: true,
         writeReport: {
-          status: "partial",
-          counts: { confirmedInsertedCount: confirmed },
+          status: confirmed > 0 ? "partial" : "unknown",
           statements: [expect.objectContaining({ statement: 1 })],
         },
       });
+      if (confirmed > 0) {
+        expect(result).toMatchObject({
+          writeReport: { counts: { confirmedInsertedCount: confirmed } },
+        });
+      } else {
+        expect(result).not.toHaveProperty(
+          "writeReport.counts.confirmedInsertedCount",
+        );
+      }
       expect(result).not.toHaveProperty("affectedRows", expect.any(Number));
     } finally {
       await driver.disconnect();

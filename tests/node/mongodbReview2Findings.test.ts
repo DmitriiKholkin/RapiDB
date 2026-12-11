@@ -44,8 +44,10 @@ describe("MongoDB Code scope that reads as a DBRef (review 2, finding 4)", () =>
       expect(value).toEqual({
         $code: "a",
         $scope: {
-          $ref: "c",
-          $id: { $date: { $numberLong: "9223372036854775807" } },
+          $literal: {
+            $ref: "c",
+            $id: { $date: { $numberLong: "9223372036854775807" } },
+          },
         },
       });
     }

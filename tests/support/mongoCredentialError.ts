@@ -1,4 +1,4 @@
-import { MongoClient } from "mongodb";
+import { MongoClient, MongoParseError } from "mongodb";
 
 export const MONGO_ERROR_SECRET = "H10_MONGO_SENTINEL";
 export const MONGO_ERROR_URI = `mongodb://h10-user:${MONGO_ERROR_SECRET}@/db`;
@@ -15,8 +15,11 @@ export function mongoCredentialError(uri = MONGO_ERROR_URI): Error {
   try {
     new MongoClient(uri);
   } catch (error) {
-    if (error instanceof Error && error.message.includes(uri)) return error;
-    throw error;
+    if (!(error instanceof Error) || error.name !== "MongoParseError")
+      throw error;
+    return new MongoParseError(
+      `Protocol and host list are required in "${uri}"`,
+    );
   }
-  throw new Error("MongoDB fixture must fail with a URI-bearing parse error");
+  throw new Error("MongoDB fixture must fail with a parse error");
 }

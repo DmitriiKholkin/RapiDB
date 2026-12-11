@@ -3356,7 +3356,7 @@ function isMongoBulkTransportFailure(
       (!(error instanceof MongoBulkWriteError) ||
         (mongoErrorCode(error) === 50 &&
           error.err === undefined &&
-          error.result?.getWriteConcernError?.() === undefined))) ||
+          (error.result?.getWriteConcernError?.()?.code ?? 50) === 50))) ||
     isMongoBulkTransportFailure(error.cause, seen) ||
     (error instanceof MongoBulkWriteError &&
       isMongoBulkTransportFailure(error.errorResponse, seen))
