@@ -143,8 +143,9 @@ export function resolveQueryEditorState({
     allowSqlFormatting,
     canFormat,
     editorLabel: monacoLanguage === "sql" ? "SQL editor" : "Query editor",
-    formatButtonTitle:
-      monacoLanguage === "json"
+    formatButtonTitle: !canFormat
+      ? "Formatting is not available for this editor"
+      : monacoLanguage === "json"
         ? "Format JSON (Shift+Alt+F)"
         : "Format SQL (Shift+Alt+F)",
     formatErrorPrefix:

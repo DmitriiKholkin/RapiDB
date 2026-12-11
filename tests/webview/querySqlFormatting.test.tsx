@@ -259,4 +259,20 @@ describe("query panel formatting on open", () => {
     expect(state.shouldFormatOnOpen).toBe(true);
     expect(state.sqlDialect).toBe("mysql");
   });
+
+  it.each([
+    ["javascript", true, false, "Formatting is not available for this editor"],
+    ["json", false, false, "Formatting is not available for this editor"],
+    ["json", true, true, "Format JSON (Shift+Alt+F)"],
+  ] as const)("titles the format button for a %s editor (allowFormatting %s)", (editorLanguage, allowFormatting, canFormat, title) => {
+    const state = resolveQueryEditorState({
+      activeConnection: undefined,
+      initialConnectionId: "conn-1",
+      formatOnOpen: false,
+      resolvedConnectionId: "conn-1",
+      editorPresentation: { editorLanguage, allowFormatting },
+    });
+    expect(state.canFormat).toBe(canFormat);
+    expect(state.formatButtonTitle).toBe(title);
+  });
 });
