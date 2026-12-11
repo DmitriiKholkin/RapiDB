@@ -164,6 +164,17 @@ describe("describeTable schema metadata", () => {
           is_fk: false,
         },
         {
+          column_name: "ext_id",
+          data_type: "integer",
+          is_nullable: false,
+          column_default: null,
+          generated_kind: null,
+          identity_kind: "a",
+          is_pk: false,
+          pk_ordinal: null,
+          is_fk: false,
+        },
+        {
           column_name: "created_at",
           data_type: "timestamp with time zone",
           is_nullable: false,
@@ -215,6 +226,11 @@ describe("describeTable schema metadata", () => {
           computedExpression: undefined,
         }),
         expect.objectContaining({
+          name: "ext_id",
+          identityGeneration: "always",
+          isReadOnly: true,
+        }),
+        expect.objectContaining({
           name: "created_at",
           defaultValue: "CURRENT_TIMESTAMP",
           isComputed: false,
@@ -238,6 +254,7 @@ describe("describeTable schema metadata", () => {
         }),
       ]),
     );
+    expect(columns.find((c) => c.name === "id")?.isReadOnly).toBeUndefined();
   });
 
   it("surfaces Oracle virtual columns separately from default expressions", async () => {
@@ -279,6 +296,17 @@ describe("describeTable schema metadata", () => {
               VIRTUAL_COLUMN: "YES",
               COLUMN_ID: 3,
             },
+            ...(["ID_A", "ID_D"] as const).map((name, index) => ({
+              COLUMN_NAME: name,
+              DATA_TYPE: "NUMBER",
+              DATA_PRECISION: null,
+              DATA_SCALE: null,
+              DATA_LENGTH: 22,
+              NULLABLE: "N",
+              DATA_DEFAULT: null,
+              VIRTUAL_COLUMN: "NO",
+              COLUMN_ID: 4 + index,
+            })),
           ],
         };
       }
@@ -289,7 +317,12 @@ describe("describeTable schema metadata", () => {
         return { rows: [] };
       }
       if (sql.includes("FROM all_tab_identity_cols")) {
-        return { rows: [] };
+        return {
+          rows: [
+            { COLUMN_NAME: "ID_A", GENERATION_TYPE: "ALWAYS" },
+            { COLUMN_NAME: "ID_D", GENERATION_TYPE: "BY DEFAULT ON NULL" },
+          ],
+        };
       }
       throw new Error(`Unexpected SQL: ${sql}`);
     });
@@ -328,8 +361,18 @@ describe("describeTable schema metadata", () => {
           computedExpression: undefined,
           generatedKind: undefined,
         }),
+        expect.objectContaining({
+          name: "ID_A",
+          identityGeneration: "always",
+          isReadOnly: true,
+        }),
+        expect.objectContaining({
+          name: "ID_D",
+          identityGeneration: "by_default",
+        }),
       ]),
     );
+    expect(columns.find((c) => c.name === "ID_D")?.isReadOnly).toBeUndefined();
     const ddl = await (
       driver as unknown as {
         _fallbackDDL: (

@@ -2236,6 +2236,7 @@ export class PostgresDriver extends BaseDBDriver {
         nullable: isPgTrue(r.is_nullable),
         defaultValue,
         identityGeneration,
+        ...(identityGeneration === "always" ? { isReadOnly: true } : {}),
         isComputed,
         computedExpression,
         generatedKind: mappedGeneratedKind,

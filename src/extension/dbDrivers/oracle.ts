@@ -2299,6 +2299,7 @@ export class OracleDriver extends BaseDBDriver {
               : genType === "ALWAYS"
                 ? "always"
                 : "by_default",
+          ...(genType === "ALWAYS" ? { isReadOnly: true } : {}),
           isComputed,
           computedExpression,
           generatedKind: isComputed ? "virtual" : undefined,

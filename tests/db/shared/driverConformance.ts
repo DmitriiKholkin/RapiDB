@@ -661,6 +661,40 @@ export function registerLiveDriverConformanceTests(
       });
     }
 
+    if (engineId === "postgres" || engineId === "oracle") {
+      it("marks only GENERATED ALWAYS identity columns read-only", async () => {
+        const created: string[] = [];
+        try {
+          for (const generation of ["ALWAYS", "BY DEFAULT"] as const) {
+            const name = `rapidb_identity_${generation === "ALWAYS" ? "always" : "default"}_${Date.now()}`;
+            const table = harness.driver.qualifiedTableName(
+              harness.databaseName,
+              harness.schemaName,
+              name,
+            );
+            const idType = engineId === "oracle" ? "NUMBER" : "integer";
+            await harness.driver.query(
+              `CREATE TABLE ${table} (id ${idType} GENERATED ${generation} AS IDENTITY PRIMARY KEY, note varchar(20))`,
+            );
+            created.push(table);
+            const columns = await harness.driver.describeColumns(
+              harness.databaseName,
+              harness.schemaName,
+              name,
+            );
+            expect(findColumn(columns, "id").isReadOnly ?? false).toBe(
+              generation === "ALWAYS",
+            );
+            expect(findColumn(columns, "note").isReadOnly ?? false).toBe(false);
+          }
+        } finally {
+          for (const table of created) {
+            await harness.driver.query(`DROP TABLE ${table}`);
+          }
+        }
+      });
+    }
+
     it("connects, disconnects, and lists the seeded fixture namespace", async () => {
       expect(harness.driver.isConnected()).toBe(true);
 
