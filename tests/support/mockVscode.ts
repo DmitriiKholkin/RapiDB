@@ -418,6 +418,7 @@ export function createMockVscodeModule(): {
       ExtensionMode: { Production: 1, Development: 2, Test: 3 },
       ViewColumn: { Active: -1, One: 1, Beside: -2 },
       ConfigurationTarget: { Global: 1 },
+      UIKind: { Desktop: 1, Web: 2 },
       StatusBarAlignment: { Left: 1, Right: 2 },
       window: {
         createStatusBarItem: (id: string, alignment: number) => {

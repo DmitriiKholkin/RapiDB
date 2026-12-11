@@ -12,6 +12,20 @@ function confirmDestructiveAction(
   );
 }
 
+export async function confirmCurrentConnectionSettings(): Promise<boolean> {
+  const action = "Settings Are Current";
+  const answer = await vscode.window.showWarningMessage(
+    "[RapiDB] Connection settings may be stale",
+    {
+      modal: true,
+      detail:
+        "The connection list matches one RapiDB saved earlier. Another window or a manual edit may have restored it, or this window has not yet received the latest change. Open rapidb.connections in your settings and continue only if it shows the list you expect.",
+    },
+    action,
+  );
+  return answer === action;
+}
+
 function formatConnectionQuickPickLabel(
   isConnected: boolean,
   name: string,

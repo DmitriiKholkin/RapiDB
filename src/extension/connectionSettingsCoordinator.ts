@@ -16,6 +16,11 @@ import { logger } from "./utils/logger";
 
 const STALE_SETTINGS =
   "Connection settings are stale or the last write could not be confirmed. Reload the window before retrying. If this persists, see the RapiDB settings recovery notes.";
+export class StaleConnectionSettingsError extends Error {
+  constructor() {
+    super(STALE_SETTINGS);
+  }
+}
 const MUTEX_DIRECTORY = "write.lock";
 const OWNER_FILE = /^owner-([a-f0-9]{32})\.json$/;
 const lockToken = () => randomBytes(16).toString("hex");
@@ -75,13 +80,26 @@ function decodeBloom(value: string | undefined): Buffer | undefined {
   return filter;
 }
 
+const memoryFences = new Map<string, FenceState>();
+
 export class ConnectionSettingsFence {
   private constructor(
     private readonly path: string,
     private state: FenceState,
     private readonly owner: string,
     private readonly mayCoverMultipleFiles: boolean,
+    private readonly inMemory = false,
   ) {}
+
+  static openInMemory(key: string, owner: string): ConnectionSettingsFence {
+    return new ConnectionSettingsFence(
+      key,
+      memoryFences.get(key) ?? { fenced: [] },
+      owner,
+      false,
+      true,
+    );
+  }
 
   static async open(
     directory: string,
@@ -145,8 +163,23 @@ export class ConnectionSettingsFence {
         (latest.owner === undefined || latest.owner === this.owner)
       )
     ) {
-      throw new Error(STALE_SETTINGS);
+      throw new StaleConnectionSettingsError();
     }
+  }
+
+  async acceptCurrent(revision: string): Promise<void> {
+    if (!this.isFenced(revision)) return;
+    await this.replace({
+      ...this.state,
+      fenced: [
+        ...this.state.fenced.filter((item) => item !== revision),
+        revision,
+      ],
+      latest: {
+        revision,
+        owner: this.mayCoverMultipleFiles ? this.owner : undefined,
+      },
+    });
   }
 
   async beginWrite(
@@ -192,10 +225,15 @@ export class ConnectionSettingsFence {
   }
 
   private async replace(state: FenceState): Promise<void> {
-    const temp = `${this.path}.${randomUUID()}.tmp`;
     const persisted: FenceState = { fenced: state.fenced };
     if (state.latest) persisted.latest = state.latest;
     if (state.evicted !== undefined) persisted.evicted = state.evicted;
+    if (this.inMemory) {
+      memoryFences.set(this.path, persisted);
+      this.state = persisted;
+      return;
+    }
+    const temp = `${this.path}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(persisted), {
         flag: "wx",

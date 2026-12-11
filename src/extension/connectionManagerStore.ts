@@ -20,7 +20,7 @@ import {
   shouldKeepHandWrittenSecretsInSettings,
 } from "./connectionSecrets";
 import {
-  type ConnectionSettingsFence,
+  ConnectionSettingsFence,
   readOrCreateStorageOwnerToken,
   withConnectionSettingsLock,
 } from "./connectionSettingsCoordinator";
@@ -91,8 +91,8 @@ export interface ConnectionManagerStore {
   ): void;
   getConnections(): StoredConnectionConfig[];
   getConnectionsSource(): ConnectionsSource;
-  canMutateConnections?(): boolean;
   getConnectionsRevision(): string;
+  acceptCurrentConnections?(): Promise<void>;
   saveConnectionsIfRevision(
     expectedRevision: string,
     connections: ConnectionConfig[],
@@ -524,7 +524,21 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     };
   }
 
-  private getWriteDomain(snapshot: ConnectionsConfigurationSnapshot) {
+  private getWriteDomain(
+    snapshot: ConnectionsConfigurationSnapshot,
+  ): { directory: string; resource?: vscode.Uri } | { memory: string } {
+    return (
+      this.getFileWriteDomain(snapshot) ?? {
+        memory: JSON.stringify([
+          snapshot.target,
+          snapshot.singleFolder,
+          snapshot.resource?.toString(),
+        ]),
+      }
+    );
+  }
+
+  private getFileWriteDomain(snapshot: ConnectionsConfigurationSnapshot) {
     const storage = this.context.globalStorageUri;
     const remote = vscode.env.remoteName !== undefined;
     if (
@@ -553,22 +567,29 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
     return { directory: storage.fsPath, resource };
   }
 
-  canMutateConnections(): boolean {
-    return this.getWriteDomain(this.readConnectionsSnapshot()) !== undefined;
-  }
-
   private async withWriteDomain<TResult>(
     operation: (
       snapshot: ConnectionsConfigurationSnapshot,
       fence: ConnectionSettingsFence,
     ) => Promise<TResult>,
+    acceptStale = false,
   ): Promise<TResult> {
     return this.enqueue(async () => {
       const candidate = this.readConnectionsSnapshot();
       const domain = this.getWriteDomain(candidate);
-      if (!domain) {
-        throw new Error(
-          "RapiDB cannot safely edit connections in this VS Code settings scope. Use the settings editor in the appropriate window instead.",
+      const run = async (fence: ConnectionSettingsFence) => {
+        const snapshot = this.readConnectionsSnapshot();
+        this.assertSameTarget(candidate, snapshot);
+        if (acceptStale) await fence.acceptCurrent(snapshot.revision);
+        else fence.assertFresh(snapshot.revision);
+        return operation(snapshot, fence);
+      };
+      if ("memory" in domain) {
+        return run(
+          ConnectionSettingsFence.openInMemory(
+            domain.memory,
+            `window:${this.writer}`,
+          ),
         );
       }
       const canonical =
@@ -589,12 +610,7 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
         directory,
         async () => this.settingsFileOwner(canonical, directory),
         key === "user" || process.platform !== "linux",
-        async (fence) => {
-          const snapshot = this.readConnectionsSnapshot();
-          this.assertSameTarget(candidate, snapshot);
-          fence.assertFresh(snapshot.revision);
-          return operation(snapshot, fence);
-        },
+        run,
       );
     });
   }
@@ -815,11 +831,7 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
   getConnections(): StoredConnectionConfig[] {
     const snapshot = this.readConnectionsSnapshot();
     const normalized = this.getNormalization(snapshot);
-    if (
-      normalized.changed &&
-      !normalized.scheduled &&
-      this.getWriteDomain(snapshot)
-    ) {
+    if (normalized.changed && !normalized.scheduled) {
       normalized.scheduled = true;
       void this.withWriteDomain(async (_current, fence) => {
         this.assertSnapshotCurrent(snapshot);
@@ -876,6 +888,10 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
       this.normalizedCache = undefined;
       return true;
     });
+  }
+
+  async acceptCurrentConnections(): Promise<void> {
+    await this.withWriteDomain(async () => {}, true);
   }
 
   async mutateConnections<TResult>(

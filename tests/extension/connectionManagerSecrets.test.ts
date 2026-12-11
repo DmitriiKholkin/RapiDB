@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { connectionEditState } from "../../src/extension/connectionEditState";
 import { ConnectionManager } from "../../src/extension/connectionManager";
@@ -17,6 +19,7 @@ import { TablePanel } from "../../src/extension/panels/tablePanel";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { registerConnectionStorageFixture } from "../support/connectionStorageContext";
 import { FakeConnectionManagerStore } from "../support/fakeConnectionManagerStore";
+import { SSH_HOST_FINGERPRINT_SHA256 } from "../support/sshFingerprints";
 
 const createExtensionContextStub = registerConnectionStorageFixture();
 
@@ -1543,6 +1546,189 @@ describe("ConnectionManager with VSCode SecretStorage", () => {
         ...JSON.parse(rawSecret),
         rapidbSecretTargetV1: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
+    } finally {
+      await manager.dispose();
+    }
+  });
+});
+
+describe("a restored connection list", () => {
+  const profile: ConnectionConfig = {
+    id: "restored-profile",
+    name: "Restored",
+    type: "pg",
+    host: "localhost",
+    port: 5432,
+    database: "app",
+    username: "reader",
+  };
+
+  beforeEach(() => {
+    vi.mocked(vscode.window.showWarningMessage).mockReset();
+  });
+
+  afterEach(() => {
+    configuration.connections = [];
+  });
+
+  it.each([
+    ["is saved after the user confirms the settings", "Settings Are Current"],
+    ["is left alone when the user cancels", undefined],
+  ] as const)("%s", async (_label, answer) => {
+    configuration.connections = [];
+    const manager = new ConnectionManager(
+      createExtensionContextStub() as never,
+    );
+    try {
+      await manager.saveConnection(profile);
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+      configuration.connections = [];
+      vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce(
+        answer as never,
+      );
+
+      const save = manager.saveConnection({ ...profile, name: "Again" });
+
+      if (answer) {
+        await save;
+        expect(configuration.connections).toEqual([
+          expect.objectContaining({ id: profile.id, name: "Again" }),
+        ]);
+      } else {
+        await expect(save).rejects.toThrow("Connection settings are stale");
+        expect(configuration.connections).toEqual([]);
+      }
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.dispose();
+    }
+  });
+});
+
+describe("connection writes without a settings lock file", () => {
+  const env = vscode.env as { uiKind?: number; remoteName?: string };
+  const profile: ConnectionConfig = {
+    id: "lockless-profile",
+    name: "Main",
+    type: "pg",
+    host: "localhost",
+    port: 5432,
+    database: "app",
+    username: "reader",
+    useSecretStorage: true,
+  };
+
+  function profileStorageContext() {
+    return {
+      ...createExtensionContextStub(),
+      globalStorageUri: {
+        scheme: "vscode-userdata",
+        fsPath: "/User/globalStorage/dmitriikholkin.rapidb",
+      },
+    };
+  }
+
+  function useUi(uiKind: number, remoteName?: string) {
+    env.uiKind = uiKind;
+    env.remoteName = remoteName;
+  }
+
+  afterEach(() => {
+    delete env.uiKind;
+    delete env.remoteName;
+    configuration.connections = [];
+  });
+
+  it.each([
+    ["web", vscode.UIKind.Web, "127.0.0.1:10101", profileStorageContext],
+    [
+      "desktop SSH remote",
+      vscode.UIKind.Desktop,
+      "ssh-remote",
+      createExtensionContextStub,
+    ],
+  ] as const)("creates, edits and deletes a connection with its stored password (%s)", async (_label, uiKind, remoteName, createContext) => {
+    useUi(uiKind, remoteName);
+    configuration.connections = [];
+    const context = createContext();
+    const manager = new ConnectionManager(context as never);
+    try {
+      const saved = await manager.saveConnection({
+        ...profile,
+        password: "web-password",
+      });
+      expect(configuration.connections).toEqual([
+        expect.objectContaining({ id: profile.id, name: "Main" }),
+      ]);
+      expect(configuration.connections[0]).not.toHaveProperty("password");
+      await expect(manager._hydratePassword(saved)).resolves.toMatchObject({
+        password: "web-password",
+      });
+
+      await manager.saveConnection({ ...saved, name: "Renamed" });
+      expect(configuration.connections[0].name).toBe("Renamed");
+
+      await expect(manager.removeConnection(profile.id)).resolves.toBe(true);
+      expect(configuration.connections).toEqual([]);
+      expect(
+        existsSync(
+          join(context.globalStorageUri.fsPath, "connection-settings-v1"),
+        ),
+      ).toBe(false);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("refuses a web write when another window changed the settings", async () => {
+    useUi(vscode.UIKind.Web, "127.0.0.1:10101");
+    configuration.connections = [profile];
+    configuration.writes = 0;
+    const store = new VSCodeConnectionManagerStore(
+      profileStorageContext() as never,
+    );
+    await expect(
+      store.mutateConnections((current) => {
+        configuration.connections = [{ ...profile, name: "Other tab" }];
+        return {
+          connections: [...current, { ...profile, id: "new" }],
+          result: undefined,
+        };
+      }),
+    ).rejects.toThrow("Connection settings changed during the operation");
+    expect(configuration.writes).toBe(0);
+    expect(configuration.connections).toEqual([
+      { ...profile, name: "Other tab" },
+    ]);
+  });
+
+  it("saves a trusted SSH fingerprint in VS Code for Web", async () => {
+    useUi(vscode.UIKind.Web, "127.0.0.1:10101");
+    const ssh = {
+      host: "bastion.invalid",
+      username: "tunnel",
+      authMethod: "password" as const,
+      hostVerificationMode: "trustOnFirstUse" as const,
+    };
+    configuration.connections = [{ ...profile, ssh }];
+    const manager = new ConnectionManager(profileStorageContext() as never);
+    try {
+      await (
+        manager as unknown as {
+          persistTrustedSshFingerprintIfNeeded(
+            config: ConnectionConfig,
+            fingerprint: string,
+            signal: AbortSignal,
+          ): Promise<void>;
+        }
+      ).persistTrustedSshFingerprintIfNeeded(
+        { ...profile, ssh },
+        SSH_HOST_FINGERPRINT_SHA256,
+        new AbortController().signal,
+      );
+      expect(configuration.connections[0].ssh?.hostFingerprintSha256).toBe(
+        SSH_HOST_FINGERPRINT_SHA256,
+      );
     } finally {
       await manager.dispose();
     }

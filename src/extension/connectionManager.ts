@@ -50,14 +50,17 @@ import type {
   ScopeAwareConnectionManagerApi,
   ScopedSchemaCacheEntry,
   ScopedSchemaFragment,
+  StoredConnectionConfig,
   TableDetailRequest,
   TableDetailState,
   TableStructureSnapshot,
   TestConnectionResult,
 } from "./connectionManagerModels";
+import { confirmCurrentConnectionSettings } from "./connectionManagerPrompts";
 import {
   bindDynamoDBSshTarget,
   type ConnectionManagerStore,
+  type ConnectionStoreMutation,
   canonicalizeOracleServiceName,
   connectionSessionKey,
   connectionSessionSettings,
@@ -93,6 +96,7 @@ import {
   readConnectionCredentialRevision,
   withConnectionCredentialRevision,
 } from "./connectionSecretsData";
+import { StaleConnectionSettingsError } from "./connectionSettingsCoordinator";
 import { watchConnectionLoss } from "./dbDrivers/connectionLossWatch";
 import { DynamoDBDriver } from "./dbDrivers/dynamodb";
 import {
@@ -1342,10 +1346,7 @@ export class ConnectionManager
   }
 
   private _scheduleSecretMigration(): void {
-    if (
-      this._pendingSecretMigration ||
-      this.store.canMutateConnections?.() === false
-    ) {
+    if (this._pendingSecretMigration) {
       return;
     }
 
@@ -1462,8 +1463,7 @@ export class ConnectionManager
       config.type !== "dynamodb" ||
       config.awsCredentialMode !== undefined ||
       resolveAwsCredentialMode(config) !== undefined ||
-      !usesStoredCredentials(config) ||
-      this.store.canMutateConnections?.() === false
+      !usesStoredCredentials(config)
     ) {
       return;
     }
@@ -1520,11 +1520,7 @@ export class ConnectionManager
   private async _migrateSingleConnectionSecretsIfNeeded(
     config: ConnectionConfig,
   ): Promise<void> {
-    if (
-      config.type === "sqlite" ||
-      !shouldForceSecretStorage(config) ||
-      this.store.canMutateConnections?.() === false
-    ) {
+    if (config.type === "sqlite" || !shouldForceSecretStorage(config)) {
       return;
     }
     await this.store.mutateConnections(async (storedConnections) => {
@@ -1674,6 +1670,29 @@ export class ConnectionManager
       })
     );
   }
+
+  private async mutateConnectionsAsUser<TResult>(
+    mutate: (
+      current: StoredConnectionConfig[],
+    ) =>
+      | ConnectionStoreMutation<TResult>
+      | Promise<ConnectionStoreMutation<TResult>>,
+  ): Promise<TResult> {
+    try {
+      return await this.store.mutateConnections<TResult>(mutate);
+    } catch (error) {
+      if (
+        !(error instanceof StaleConnectionSettingsError) ||
+        !this.store.acceptCurrentConnections ||
+        !(await confirmCurrentConnectionSettings())
+      ) {
+        throw error;
+      }
+      await this.store.acceptCurrentConnections();
+      return await this.store.mutateConnections<TResult>(mutate);
+    }
+  }
+
   async saveConnection(
     config: ConnectionConfig,
     clearOptions: ConnectionSecretClearOptions = {},
@@ -1716,7 +1735,7 @@ export class ConnectionManager
     let credentialCommit: { revision: string; generation: number } | undefined;
     let credentialCommitError: Error | undefined;
     let credentialRollbackFailed = false;
-    const sessionChanged = await this.store.mutateConnections(
+    const sessionChanged = await this.mutateConnectionsAsUser(
       async (connections) => {
         const idx = connections.findIndex((c) => c.id === canonicalConfig.id);
         const previous = connections[idx];
@@ -2033,7 +2052,7 @@ export class ConnectionManager
   async removeConnection(id: string): Promise<boolean> {
     this._assertNotDisposed();
 
-    const removed = await this.store.mutateConnections((connections) => {
+    const removed = await this.mutateConnectionsAsUser((connections) => {
       const remaining = connections.filter(
         (connection) => connection.id !== id,
       );
@@ -2068,7 +2087,7 @@ export class ConnectionManager
       return 0;
     }
 
-    const renamedCount = await this.store.mutateConnections((connections) => {
+    const renamedCount = await this.mutateConnectionsAsUser((connections) => {
       let count = 0;
       const updated = connections.map((connection) => {
         if (connection.folder?.trim() !== sourceFolder) return connection;
@@ -2097,7 +2116,7 @@ export class ConnectionManager
       return 0;
     }
 
-    const updatedCount = await this.store.mutateConnections((connections) => {
+    const updatedCount = await this.mutateConnectionsAsUser((connections) => {
       let count = 0;
       const updated = connections.map((connection) => {
         if (!idsToMove.has(connection.id)) return connection;
@@ -2122,7 +2141,7 @@ export class ConnectionManager
       return 0;
     }
 
-    const updatedCount = await this.store.mutateConnections((connections) => {
+    const updatedCount = await this.mutateConnectionsAsUser((connections) => {
       let count = 0;
       const updated = connections.map((connection) => {
         if (connection.folder?.trim() !== targetFolder) return connection;
@@ -2900,12 +2919,6 @@ export class ConnectionManager
     config: ConnectionConfig,
     raw: string,
   ): Promise<void> {
-    if (this.store.canMutateConnections?.() === false) {
-      logger.warn(
-        `Saved credentials of connection "${config.id}" are not yet bound to their target: this settings scope cannot be edited here.`,
-      );
-      return;
-    }
     const target = connectionSecretTarget(config);
     try {
       await this.store.mutateConnections(async (current) => {
