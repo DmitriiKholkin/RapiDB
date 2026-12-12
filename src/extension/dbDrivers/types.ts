@@ -627,6 +627,8 @@ export interface IDBDriver {
     columns: readonly ColumnTypeMeta[],
   ): Promise<string[]>;
   readonly rowIdentityOrderIsUnique?: boolean;
+  /** Last ORDER BY term for a relation with no key or row identity, such as a view: rows tie only when all their values are equal. */
+  buildRowValueOrderExpression?(tableReference: string): string;
   coerceInputValue(value: unknown, column: ColumnTypeMeta): unknown;
   coerceTableEditValue?(
     value: unknown,
@@ -640,6 +642,12 @@ export interface IDBDriver {
     paramIndex: number,
   ): MutationSqlExpression | null;
   buildWrittenPrimaryKeyComparison?(
+    column: ColumnTypeMeta,
+    value: unknown,
+    paramIndex: number,
+  ): MutationSqlExpression | null;
+  /** Exact check added next to the key `=` when that `=` follows a collation that can match a different stored key. */
+  buildPrimaryKeyIdentityGuard?(
     column: ColumnTypeMeta,
     value: unknown,
     paramIndex: number,

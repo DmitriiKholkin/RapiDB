@@ -1,6 +1,13 @@
 import * as mssql from "mssql";
 import oracledb from "oracledb";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+} from "vitest";
 import type { ConnectionManager } from "../../../src/extension/connectionManager";
 import { isRequestRefusal } from "../../../src/extension/dbDrivers/requestRefusal";
 import type { IDBDriver } from "../../../src/extension/dbDrivers/types";
@@ -18,10 +25,12 @@ import { TableMutationService } from "../../../src/extension/table/tableMutation
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { DbEngineId } from "../../contracts/testingContracts";
 import {
+  createDriver,
   createLiveDriverHarness,
   disposeLiveDriverHarness,
   fixtureTableName,
   rowsFromQuery,
+  shortLiveTimeouts,
 } from "../../support/liveDbHarness";
 import { NATIVE_TARGETS } from "./mcpNativeSql";
 
@@ -1666,6 +1675,257 @@ export function registerTableServiceIntegrationTests(
           await mutationService.executePreparedInsertPlan(plan);
         } finally {
           await harness.driver.query(`DROP TABLE ${qualifiedProbeTableName}`);
+        }
+      },
+    );
+
+    async function openShortSession() {
+      const driver = createDriver(
+        engineId,
+        harness.connection,
+        shortLiveTimeouts,
+      );
+      onTestFinished(() => driver.disconnect());
+      await driver.connect();
+      const manager = createManagerLike(
+        connectionId,
+        driver,
+        harness.connection,
+      );
+      return { driver, manager, reader: new TableReadService(manager) };
+    }
+
+    it.runIf(engineId === "postgres")(
+      "exports every row of a view without a key when the sort column has ties",
+      async () => {
+        const { driver, reader } = await openShortSession();
+        const view = `qa_export_view_${Date.now()}`;
+        const target = driver.qualifiedTableName(
+          harness.databaseName,
+          harness.schemaName,
+          view,
+        );
+        await driver.query(
+          `CREATE VIEW ${target} AS SELECT i AS id, i % 3 AS grp FROM generate_series(1, 2100) AS i`,
+        );
+        try {
+          const ids: unknown[] = [];
+          for await (const chunk of reader.exportAll(
+            connectionId,
+            harness.databaseName,
+            harness.schemaName,
+            view,
+            500,
+            { column: "grp", direction: "asc" },
+          )) {
+            ids.push(...chunk.rows.map((row) => row.id));
+          }
+          expect(ids).toHaveLength(2100);
+          expect(new Set(ids).size).toBe(2100);
+        } finally {
+          await driver.query(`DROP VIEW ${target}`);
+        }
+      },
+    );
+
+    it.runIf(engineId === "postgres")(
+      "reads a sorted page of a view without a key without sorting whole rows",
+      async () => {
+        const { driver: admin } = await openShortSession();
+        const suffix = `${Date.now()}_${process.pid}`;
+        const name = (base: string) =>
+          admin.qualifiedTableName(
+            harness.databaseName,
+            harness.schemaName,
+            `${base}_${suffix}`,
+          );
+        const [table, view] = [name("qa_wide"), name("qa_wide_view")];
+        const role = `qa_view_reader_${suffix}`;
+        const schema = admin.quoteIdentifier(harness.schemaName);
+        await admin.query(
+          `CREATE TABLE ${table} (id int, grp int, payload text);
+           INSERT INTO ${table} SELECT i, i / 1000, repeat('a', 4096) FROM generate_series(1, 2100) AS i;
+           CREATE INDEX ON ${table} (grp);
+           CREATE VIEW ${view} AS SELECT * FROM ${table};
+           CREATE ROLE ${role} LOGIN PASSWORD 'qa_view_reader';
+           ALTER ROLE ${role} SET work_mem = '64kB';
+           ALTER ROLE ${role} SET temp_file_limit = 0;
+           GRANT USAGE ON SCHEMA ${schema} TO ${role};
+           GRANT SELECT ON ${view} TO ${role}`,
+        );
+        // The role cannot write temp files, so a sort over whole row values fails.
+        const driver = createDriver(
+          "postgres",
+          {
+            ...harness.connection,
+            id: role,
+            username: role,
+            password: "qa_view_reader",
+          },
+          shortLiveTimeouts,
+        );
+        try {
+          await driver.connect();
+          const page = await new TableReadService(
+            createManagerLike(role, driver),
+          ).getPage(
+            role,
+            harness.databaseName,
+            harness.schemaName,
+            `qa_wide_view_${suffix}`,
+            1,
+            100,
+            [],
+            { column: "grp", direction: "asc" },
+          );
+          expect(page.rows).toHaveLength(100);
+          expect(page.rows.every((row) => row.grp === 0)).toBe(true);
+        } finally {
+          try {
+            await driver.disconnect();
+          } finally {
+            await admin.query(
+              `DROP VIEW ${view}; DROP TABLE ${table}; REVOKE USAGE ON SCHEMA ${schema} FROM ${role}; DROP ROLE ${role}`,
+            );
+          }
+        }
+      },
+    );
+
+    it.runIf(engineId === "mysql" || engineId === "mssql")(
+      "rejects a prepared UPDATE when a case-insensitive text key now names a reinserted row",
+      async () => {
+        const table = `qa_ci_key_${Date.now()}_${Math.floor(Math.random() * 10_000)}`;
+        const { driver, manager, reader } = await openShortSession();
+        const database = harness.databaseName;
+        const schema = harness.schemaName;
+        const target = driver.qualifiedTableName(database, schema, table);
+        const collation =
+          engineId === "mysql" ? "utf8mb4_0900_ai_ci" : "Latin1_General_CI_AS";
+        const id = driver.quoteIdentifier("id");
+        const owner = driver.quoteIdentifier("owner");
+        const label = driver.quoteIdentifier("label");
+        await driver.query(
+          `CREATE TABLE ${target} (${id} VARCHAR(10) COLLATE ${collation} NOT NULL PRIMARY KEY, ${owner} INT NOT NULL, ${label} VARCHAR(20) NOT NULL)`,
+        );
+        try {
+          await driver.query(`INSERT INTO ${target} VALUES ('A', 1, 'Draft')`);
+          const readPage = () =>
+            reader.getPage(connectionId, database, schema, table, 1, 10, []);
+          const page = await readPage();
+          const prepare = (row: Record<string, unknown>) => {
+            const prepared = prepareApplyChangesPlan(
+              manager,
+              connectionId,
+              database,
+              schema,
+              table,
+              [
+                {
+                  primaryKeys: { id: row.id },
+                  changes: { label: "submitted" },
+                  originalValues: { label: row.label },
+                },
+              ],
+              page.columns,
+            );
+            if (!prepared.executable) throw new Error("Expected UPDATE plan");
+            return prepared.plan;
+          };
+          const stale = prepare(page.rows[0]);
+          await driver.query(`DELETE FROM ${target}`);
+          await driver.query(`INSERT INTO ${target} VALUES ('a', 2, 'Draft')`);
+          const stored = async () =>
+            rowsFromQuery(
+              await driver.query(
+                `SELECT ${id} AS id, ${owner} AS owner, ${label} AS label FROM ${target}`,
+              ),
+            );
+
+          expect(await executePreparedApplyPlan(manager, stale)).toMatchObject({
+            success: false,
+          });
+          expect(await stored()).toEqual([
+            { id: "a", owner: 2, label: "Draft" },
+          ]);
+
+          const current = await readPage();
+          expect(
+            await executePreparedApplyPlan(manager, prepare(current.rows[0])),
+          ).toMatchObject({ success: true });
+          expect(await stored()).toEqual([
+            { id: "a", owner: 2, label: "submitted" },
+          ]);
+        } finally {
+          await driver.query(`DROP TABLE ${target}`);
+        }
+      },
+    );
+
+    it.runIf(engineId === "mssql")(
+      "previews an UPDATE of a Cyrillic varchar key exactly as it executes in a code page 1252 database",
+      async () => {
+        const table = `qa_cyrillic_key_${Date.now()}_${Math.floor(Math.random() * 10_000)}`;
+        const { driver, manager, reader } = await openShortSession();
+        const database = harness.databaseName;
+        const schema = harness.schemaName;
+        const target = driver.qualifiedTableName(database, schema, table);
+        const cyrillic = "VARCHAR(20) COLLATE Cyrillic_General_CI_AS NOT NULL";
+        await driver.query(
+          `CREATE TABLE ${target} ([id] ${cyrillic} PRIMARY KEY, [label] ${cyrillic})`,
+        );
+        try {
+          const [{ codePage }] = rowsFromQuery(
+            await driver.query(
+              `SELECT COLLATIONPROPERTY(CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), 'CodePage') AS codePage`,
+            ),
+          );
+          expect(codePage).toBe(1252);
+          const reset = () =>
+            driver.query(
+              `DELETE FROM ${target}; INSERT INTO ${target} VALUES (N'Ж', N'Черновик')`,
+            );
+          await reset();
+          const page = await reader.getPage(
+            connectionId,
+            database,
+            schema,
+            table,
+            1,
+            10,
+            [],
+          );
+          const prepared = prepareApplyChangesPlan(
+            manager,
+            connectionId,
+            database,
+            schema,
+            table,
+            [
+              {
+                primaryKeys: { id: page.rows[0].id },
+                changes: { label: "Готово" },
+                originalValues: { label: page.rows[0].label },
+              },
+            ],
+            page.columns,
+          );
+          if (!prepared.executable) throw new Error("Expected UPDATE plan");
+          const stored = async () =>
+            rowsFromQuery(
+              await driver.query(`SELECT [id], [label] FROM ${target}`),
+            );
+
+          await driver.query(prepared.plan.previewStatements[0]);
+          expect(await stored()).toEqual([{ id: "Ж", label: "Готово" }]);
+
+          await reset();
+          expect(
+            await executePreparedApplyPlan(manager, prepared.plan),
+          ).toMatchObject({ success: true });
+          expect(await stored()).toEqual([{ id: "Ж", label: "Готово" }]);
+        } finally {
+          await driver.query(`DROP TABLE ${target}`);
         }
       },
     );

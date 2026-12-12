@@ -39,7 +39,7 @@ function allDrivers() {
 }
 
 describe("stage 5: nosql transaction + preview", () => {
-  it("mongo preview uses updateOne (matches execution)", () => {
+  it("mongo preview updates a single document (matches execution)", () => {
     const driver = mongo();
     const preview = driver.buildMutationPreviewStatement?.(
       "update",
@@ -51,8 +51,8 @@ describe("stage 5: nosql transaction + preview", () => {
         changes: { name: "Bob" },
       },
     );
-    expect(preview).toContain("updateOne(");
-    expect(preview).not.toContain("updateMany(");
+    expect(preview).toContain('runCommand({ "update": "users"');
+    expect(preview).not.toContain("multi");
   });
 
   it("nosql runTransaction rejects multi-op before any query (no partial apply)", async () => {

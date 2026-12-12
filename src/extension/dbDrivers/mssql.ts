@@ -1897,9 +1897,11 @@ function formatMssqlStringPreviewLiteral(
   value: string,
   nativeType?: string,
 ): string {
+  // Strings are bound as nvarchar; a plain literal would pass non-ASCII text through the database code page.
   return formatSqlPreviewStringLiteral(
     value,
-    nativeType !== undefined && isUnicodeMssqlLiteralType(nativeType)
+    (nativeType !== undefined && isUnicodeMssqlLiteralType(nativeType)) ||
+      /[^\p{ASCII}]/u.test(value)
       ? "N"
       : "",
   );
@@ -5140,6 +5142,7 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     return { sql: `${expression} = ?`, params: [value.$rapidbMssqlVariantKey] };
   }
+  readonly buildPrimaryKeyIdentityGuard = this.buildExactTextKeyGuard;
   buildTableDataProjection(columns: readonly ColumnTypeMeta[]): string {
     if (columns.length === 0) return "*";
     const projection: string[] = [];

@@ -105,6 +105,48 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
   });
 
   it.each([
+    ["NOCASE", "DRAFT"],
+    ["RTRIM", "Draft "],
+  ])("rejects a stale text baseline that only %s collation treats as equal", async (collation, concurrent) => {
+    const s = await setup();
+    await s.driver.query(
+      `CREATE TABLE qa_notes (id INTEGER PRIMARY KEY, name TEXT COLLATE ${collation}); INSERT INTO qa_notes VALUES(1,'Draft')`,
+    );
+    const page = await s.service.getPage(
+      s.config.id,
+      "",
+      "main",
+      "qa_notes",
+      1,
+      10,
+      [],
+    );
+    const edit = {
+      primaryKeys: { ...page.sqliteRowIdentities?.[0] },
+      changes: { name: "submitted" },
+      originalValues: { name: page.rows[0].name },
+    };
+    const apply = () =>
+      applyChangesTransactional(
+        s.manager as never,
+        s.config.id,
+        "",
+        "main",
+        "qa_notes",
+        [edit],
+        page.columns,
+      );
+    const stored = async () =>
+      (await s.driver.query("SELECT name FROM qa_notes")).rows;
+    await s.driver.query("UPDATE qa_notes SET name = ?", [concurrent]);
+    expect(await apply()).toMatchObject({ success: false });
+    expect(await stored()).toEqual([{ __col_0: concurrent }]);
+    await s.driver.query("UPDATE qa_notes SET name = 'Draft'");
+    expect(await apply()).toMatchObject({ success: true });
+    expect(await stored()).toEqual([{ __col_0: "submitted" }]);
+  });
+
+  it.each([
     "[256]",
     "[-1]",
     "[1.5]",

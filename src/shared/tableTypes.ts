@@ -292,6 +292,8 @@ export interface ColumnMeta {
   primaryKeyRole?: PrimaryKeyRole;
   postgresArrayPrimaryKey?: boolean;
   postgresIntervalPrimaryKey?: "scalar" | "array";
+  /** Interval, interval array, or a domain over either: `=` treats 1 mon and 30 days as equal. */
+  postgresInterval?: true;
   postgresEnum?: boolean;
   postgresArrayDelimiter?: string;
   postgresCitextSchema?: string;

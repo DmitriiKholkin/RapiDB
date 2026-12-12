@@ -2035,7 +2035,7 @@ export class PostgresDriver extends BaseDBDriver {
       citext_schema?: string | null;
       domain_enum_base?: string | null;
       array_delimiter?: string | null;
-      interval_key_kind?: "scalar" | "array" | null;
+      interval_kind?: "scalar" | "array" | null;
       array_base_type: string | null;
       array_base_is_array?: boolean | number | string | null;
       range_subtype: string | null;
@@ -2072,7 +2072,7 @@ export class PostgresDriver extends BaseDBDriver {
            WHEN array_type.typtype = 'd' AND column_base.base_is_enum
            THEN column_base.base_type
          END                                      AS domain_enum_base,
-          interval_base.key_kind                   AS interval_key_kind,
+          interval_base.kind                       AS interval_kind,
          array_base.base_type                     AS array_base_type,
          array_base.base_is_array                 AS array_base_is_array,
          CASE
@@ -2139,18 +2139,18 @@ export class PostgresDriver extends BaseDBDriver {
          LIMIT 1
         ) pk ON TRUE
         LEFT JOIN LATERAL (
-          WITH RECURSIVE key_type(oid, is_array) AS (
-            SELECT a.atttypid, false WHERE pk.pk_ordinal IS NOT NULL
+          WITH RECURSIVE interval_type_chain(oid, is_array) AS (
+            SELECT a.atttypid, false WHERE a.attnum IS NOT NULL
             UNION ALL
             SELECT CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.typelem END,
                    k.is_array OR t.typtype <> 'd'
-            FROM key_type k
+            FROM interval_type_chain k
             JOIN pg_catalog.pg_type t ON t.oid = k.oid
             LEFT JOIN pg_catalog.pg_type e ON e.oid = t.typelem
             WHERE t.typtype = 'd' OR (NOT k.is_array AND e.typarray = t.oid)
           )
-          SELECT CASE WHEN is_array THEN 'array' ELSE 'scalar' END AS key_kind
-          FROM key_type WHERE oid = 'pg_catalog.interval'::pg_catalog.regtype
+          SELECT CASE WHEN is_array THEN 'array' ELSE 'scalar' END AS kind
+          FROM interval_type_chain WHERE oid = 'pg_catalog.interval'::pg_catalog.regtype
         ) interval_base ON TRUE
         LEFT JOIN LATERAL (
           WITH RECURSIVE base_chain(type_oid, depth) AS (
@@ -2247,12 +2247,13 @@ export class PostgresDriver extends BaseDBDriver {
         isPrimaryKey: isPgTrue(r.is_pk),
         ...(isPgTrue(r.is_pk) &&
         isPgTrue(r.is_array_type) &&
-        r.interval_key_kind !== "array"
+        r.interval_kind !== "array"
           ? { postgresArrayPrimaryKey: true }
           : {}),
-        ...(isPgTrue(r.is_pk) && r.interval_key_kind
-          ? { postgresIntervalPrimaryKey: r.interval_key_kind }
+        ...(isPgTrue(r.is_pk) && r.interval_kind
+          ? { postgresIntervalPrimaryKey: r.interval_kind }
           : {}),
+        ...(r.interval_kind ? { postgresInterval: true } : {}),
         primaryKeyOrdinal: toOptionalNumber(r.pk_ordinal),
         isForeignKey: isPgTrue(r.is_fk),
       });
@@ -2898,6 +2899,9 @@ export class PostgresDriver extends BaseDBDriver {
     return ["r", "p", "m"].includes(res.rows[0]?.relkind ?? "")
       ? ["tableoid", "ctid"]
       : [];
+  }
+  buildRowValueOrderExpression(tableReference: string): string {
+    return `(ROW(${tableReference}.*))::pg_catalog.text COLLATE pg_catalog."C"`;
   }
   async getIndexes(
     database: string,
@@ -4024,6 +4028,8 @@ export class PostgresDriver extends BaseDBDriver {
     }
     if (
       column.category === "spatial" ||
+      // interval '1 mon' = '30 days' is true, but the two add to dates differently.
+      column.postgresInterval ||
       type === "json[]" ||
       type === "xml[]"
     ) {

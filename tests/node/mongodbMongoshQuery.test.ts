@@ -567,7 +567,7 @@ describe("MongoDBDriver — mongosh query()", () => {
   });
 
   it("executes generated mutation preview with BSON literals", async () => {
-    const { driver, mockUpdateOne } = createMockDriver();
+    const { driver, mockCommand } = createMockDriver();
     const preview = driver.buildMutationPreviewStatement(
       "update",
       "rapidb_mongo_db",
@@ -601,11 +601,15 @@ describe("MongoDBDriver — mongosh query()", () => {
 
     await driver.query(preview);
 
-    expect(mockUpdateOne).toHaveBeenCalledTimes(1);
-    const [criteria, update] = mockUpdateOne.mock.calls[0] ?? [];
+    expect(mockCommand).toHaveBeenCalledTimes(1);
+    const [command] = mockCommand.mock.calls[0] ?? [];
+    const [{ q: criteria, u: update, collation }] = (
+      command as { updates: Array<Record<string, unknown>> }
+    ).updates;
     expect(criteria).toEqual({
       _id: { $eq: new ObjectId("6a0412be9e2b63ce6b3d8c69") },
     });
+    expect(collation).toEqual({ locale: "simple" });
 
     const setClause = (update as { $set?: Record<string, unknown> }).$set ?? {};
     const binaryValue = setClause.t_binary_uuid as Binary;
@@ -1041,6 +1045,7 @@ describe("MongoDB table mutations", () => {
     expect(mockUpdateOne).toHaveBeenCalledWith(
       { _id: { $eq: objectId } },
       { $set: { name: "updated" } },
+      { collation: { locale: "simple" } },
     );
   });
 
@@ -1110,7 +1115,7 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
     expect(preview).toContain("Alice");
   });
 
-  it("generates updateOne preview with ObjectId", () => {
+  it("generates a single-document update command preview with ObjectId", () => {
     const preview = driver.buildMutationPreviewStatement(
       "update",
       "mydb",
@@ -1121,8 +1126,9 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
         changes: { name: "Updated" },
       },
     );
-    expect(preview).toContain("updateOne");
-    expect(preview).not.toContain("updateMany");
+    expect(preview).toContain('runCommand({ "update": "users"');
+    expect(preview).toContain('"collation": { "locale": "simple" }');
+    expect(preview).not.toContain("multi");
     expect(preview).toContain("ObjectId");
     expect(preview).toContain("$set");
     expect(preview).toContain("Updated");

@@ -316,7 +316,7 @@ export class TableReadService {
       columns,
       assertExportSession,
       signal,
-      observeSqlDelete,
+      { observeSqlDelete },
     );
   }
 
@@ -396,7 +396,10 @@ export class TableReadService {
     knownColumns?: ColumnTypeMeta[],
     assertExportSession?: () => void,
     signal?: AbortSignal,
-    observeSqlDelete = false,
+    {
+      observeSqlDelete = false,
+      completeExport = false,
+    }: { observeSqlDelete?: boolean; completeExport?: boolean } = {},
   ): Promise<TablePage> {
     assertExportSession?.();
     signal?.throwIfAborted();
@@ -427,12 +430,20 @@ export class TableReadService {
       table,
       columns,
     );
+    // Without a key or row identity, ties in the sort would let export OFFSET pages repeat or skip rows.
+    // Only a complete export pays for sorting whole row values; browsing keeps the cheap sort.
+    const rowValueOrder =
+      completeExport &&
+      rowIdentityOrder.length === 0 &&
+      !hasEnforcedPrimaryKey(columns)
+        ? driver.buildRowValueOrderExpression?.(qualifiedTableName)
+        : undefined;
     const orderByClause = this.resolveFallbackOrderBy(
       driver,
       columns,
       sort,
       qualifiedTableName,
-      rowIdentityOrder,
+      rowValueOrder ? [rowValueOrder] : rowIdentityOrder,
     );
     const uniqueOrder =
       hasEnforcedPrimaryKey(columns) ||
@@ -836,6 +847,7 @@ export class TableReadService {
                 fallbackColumns,
                 assertSession,
                 signal,
+                { completeExport: true },
               ),
             ]
           : this.getPageChunks(

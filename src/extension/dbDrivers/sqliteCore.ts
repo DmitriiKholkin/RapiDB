@@ -2780,6 +2780,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       params: [value],
     };
   }
+  override buildOriginalValueComparison(
+    column: ColumnTypeMeta,
+    paramIndex: number,
+  ): string {
+    // A NOCASE or RTRIM column collation would accept a concurrently changed value.
+    return `${super.buildOriginalValueComparison(column, paramIndex)} COLLATE BINARY`;
+  }
   override formatOutputValue(value: unknown, column: ColumnTypeMeta): unknown {
     if (this.hasBooleanSemantics(column)) {
       if (value === 1 || value === "1") return true;

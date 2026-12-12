@@ -13,7 +13,14 @@ import {
   PutCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { Client as ElasticsearchClient } from "@elastic/elasticsearch";
-import { MongoClient, ObjectId } from "mongodb";
+import {
+  Decimal128,
+  Double,
+  Int32,
+  Long,
+  MongoClient,
+  ObjectId,
+} from "mongodb";
 import { createClient as createRedisClient } from "redis";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb.ts";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch.ts";
@@ -23,6 +30,7 @@ import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspac
 import type {
   ColumnTypeMeta,
   DriverTablePageResult,
+  DriverUpdateRowsRequest,
   QueryResult,
 } from "../../src/extension/dbDrivers/types.ts";
 import { TableReadService } from "../../src/extension/table/tableReadService.ts";
@@ -728,16 +736,204 @@ async function verifyMongoDriver(transport: LiveTransport): Promise<void> {
     });
     assert.equal(deleted.affectedRows, 1);
 
-    const verifyClient = new MongoClient(MONGO_URI);
+    const operation = () => ({
+      deadline: Date.now() + 500,
+      signal: AbortSignal.timeout(500),
+    });
+    const verifyClient = new MongoClient(MONGO_URI, {
+      serverSelectionTimeoutMS: 400,
+      connectTimeoutMS: 400,
+      socketTimeoutMS: 500,
+    });
     await verifyClient.connect();
+    const verifyDb = verifyClient.db("rapidb_mongo_db");
+    const qaCollections = ["qa_ci_notes", "qa_numeric_edits"];
+    const dropQaCollections = () =>
+      Promise.all(qaCollections.map((name) => verifyDb.dropCollection(name)));
     try {
-      const doc = await verifyClient
-        .db("rapidb_mongo_db")
+      const doc = await verifyDb
         .collection("users")
         .findOne({ _id: mongoCharlieId });
       assert.equal(doc, null);
+      await dropQaCollections();
+
+      // A case-insensitive collection collation must not widen the _id or baseline match of a table edit.
+      await verifyDb.createCollection("qa_ci_notes", {
+        collation: { locale: "en", strength: 2 },
+      });
+      const notes = verifyDb.collection<{
+        _id: string;
+        owner: number;
+        label: string;
+      }>("qa_ci_notes");
+      const applyEdit = async () =>
+        (
+          await driver.updateRows(
+            {
+              database: "rapidb_mongo_db",
+              schema: "rapidb_mongo_db",
+              table: "qa_ci_notes",
+              updates: [
+                {
+                  primaryKeys: { _id: "A" },
+                  changes: { label: "submitted" },
+                  originalValues: { label: "Draft" },
+                },
+              ],
+            },
+            operation(),
+          )
+        ).affectedRows;
+      await notes.insertOne({ _id: "a", owner: 2, label: "Draft" });
+      assert.equal(await applyEdit(), 0);
+      await notes.deleteMany({});
+      await notes.insertOne({ _id: "A", owner: 1, label: "DRAFT" });
+      assert.equal(await applyEdit(), 0);
+      await notes.updateOne({ _id: "A" }, { $set: { label: "Draft" } });
+      assert.equal(await applyEdit(), 1);
+      assert.deepEqual(await notes.find().toArray(), [
+        { _id: "A", owner: 1, label: "submitted" },
+      ]);
+
+      // Mongo $eq treats Int32(1) and Long(1) as equal; an edit read as Int32 must not overwrite a Long.
+      const numeric = verifyDb.collection<{ _id: string; qty: unknown }>(
+        "qa_numeric_edits",
+      );
+      type NumericBaseline = Int32 | Double | Decimal128;
+      const resetQty = (qty: NumericBaseline) =>
+        numeric.updateOne({ _id: "n1" }, { $set: { qty } });
+      type QtyEdit = DriverUpdateRowsRequest["updates"][number];
+      const qtyTarget = {
+        database: "rapidb_mongo_db",
+        schema: "rapidb_mongo_db",
+        table: "qa_numeric_edits",
+      };
+      const applyQtyEdit = (edit: QtyEdit) =>
+        driver.updateRows({ ...qtyTarget, updates: [edit] }, operation());
+      const previewQtyEdit = async (edit: QtyEdit, expectedMatches: number) => {
+        const preview = driver.buildMutationPreviewStatement(
+          "update",
+          qtyTarget.database,
+          qtyTarget.schema,
+          qtyTarget.table,
+          edit,
+        );
+        const result = await driver.query(preview, undefined, operation());
+        assert.equal(result.error, undefined);
+        const [reply] = rowsFromQuery(result);
+        assert.equal(reply.n, expectedMatches);
+        assert.equal(reply.nModified, expectedMatches);
+      };
+      const qtyEdit: QtyEdit = {
+        primaryKeys: { _id: "n1" },
+        changes: { qty: new Int32(2) },
+        originalValues: { qty: 1 },
+        originalTypes: {
+          qty: { category: "integer", nativeType: "int" },
+        },
+      };
+      const storedQtyType = async () =>
+        (
+          await numeric
+            .aggregate<{ type: string; qty: number | Decimal128 }>([
+              { $match: { _id: "n1" } },
+              { $project: { _id: 0, qty: 1, type: { $type: "$qty" } } },
+            ])
+            .toArray()
+        )[0];
+      await numeric.insertOne({ _id: "n1", qty: Long.fromInt(1) });
+      const decimalEdit: QtyEdit = {
+        ...qtyEdit,
+        originalValues: { qty: Decimal128.fromString("1") },
+        originalTypes: {
+          qty: { category: "decimal", nativeType: "decimal128" },
+        },
+      };
+      for (const stale of [qtyEdit, decimalEdit]) {
+        await previewQtyEdit(stale, 0);
+        assert.equal((await applyQtyEdit(stale)).affectedRows, 0);
+        assert.deepEqual(await storedQtyType(), { qty: 1, type: "long" });
+      }
+      const verifyFreshEdit = async (
+        edit: QtyEdit,
+        baseline: NumericBaseline,
+        type: "double" | "int" | "decimal",
+      ) => {
+        const qty = type === "decimal" ? Decimal128.fromString("2") : 2;
+        await previewQtyEdit(edit, 1);
+        assert.deepEqual(await storedQtyType(), { qty, type });
+        await resetQty(baseline);
+        assert.equal((await applyQtyEdit(edit)).affectedRows, 1);
+        assert.deepEqual(await storedQtyType(), { qty, type });
+      };
+      for (const [edit, baseline] of [
+        [qtyEdit, new Int32(1)],
+        [decimalEdit, Decimal128.fromString("1")],
+      ] as const) {
+        await resetQty(baseline);
+        await verifyFreshEdit(edit, baseline, "int");
+      }
+
+      const readQtyEdit = async (
+        nativeType: "double" | "decimal",
+      ): Promise<QtyEdit> => {
+        const page = await driver.readTablePage({
+          ...qtyTarget,
+          ...operation(),
+          page: 1,
+          pageSize: 1,
+          filters: [],
+          sort: null,
+          skipCount: true,
+        });
+        const hint = page.mongoValueTypes?.[0].qty;
+        assert(hint);
+        assert.equal(hint.nativeType, nativeType);
+        const column = { ...findColumn(page.columns, "qty"), ...hint };
+        // The grid receives the baseline through JSON, which normalizes numeric -0.
+        const original = JSON.parse(JSON.stringify(page.rows[0].qty));
+        return {
+          primaryKeys: { _id: page.rows[0]._id },
+          originalValues: {
+            qty: driver.coerceOriginalValue(original, column),
+          },
+          originalTypes: { qty: hint },
+          changes: { qty: driver.coerceTableEditValue("2", column) },
+        };
+      };
+      for (const value of [NaN, Infinity, -Infinity]) {
+        const baseline = new Double(value);
+        await resetQty(baseline);
+        await verifyFreshEdit(await readQtyEdit("double"), baseline, "double");
+      }
+
+      for (const [baseline, replacement, type] of [
+        [
+          Decimal128.fromString("1.0"),
+          Decimal128.fromString("1.00"),
+          "decimal",
+        ],
+        [new Double(-0), new Double(0), "double"],
+        [new Double(0), new Double(-0), "double"],
+      ] as const) {
+        await resetQty(baseline);
+        const edit = await readQtyEdit(type);
+        await resetQty(replacement);
+        await previewQtyEdit(edit, 0);
+        assert.equal((await applyQtyEdit(edit)).affectedRows, 0);
+        assert.deepEqual(await storedQtyType(), {
+          qty: replacement instanceof Double ? replacement.value : replacement,
+          type,
+        });
+        await resetQty(baseline);
+        await verifyFreshEdit(edit, baseline, type);
+      }
     } finally {
-      await verifyClient.close();
+      try {
+        await dropQaCollections();
+      } finally {
+        await verifyClient.close();
+      }
     }
   } finally {
     await session.dispose();

@@ -6,7 +6,7 @@ import {
   TableDataService,
 } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
-import { rowsFromQuery } from "../../support/liveDbHarness";
+import { rowsFromQuery, shortLiveTimeouts } from "../../support/liveDbHarness";
 
 it("targets the exact PostgreSQL interval key across different session styles", async () => {
   const config = await resolveConnectionSeed("postgres");
@@ -208,6 +208,69 @@ it.each([
         await driver.query(`SELECT amount FROM ${qualified} ORDER BY duration`),
       ),
     ).toEqual([{ amount: 10 }, { amount: 10 }]);
+  } finally {
+    try {
+      await driver.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    } finally {
+      await driver.disconnect();
+    }
+  }
+});
+
+it.each([
+  ["interval", "'1 mon'", "'30 days'", "2 months", "2 mons"],
+  ["interval[]", "'{1 mon}'", "'{30 days}'", "{2 mons}", '{"2 mons"}'],
+  ["duration", "'1 mon'", "'30 days'", "2 months", "2 mons"],
+])("rejects a stale %s baseline that compares equal but is a different value", async (type, original, concurrent, next, expected) => {
+  const config = await resolveConnectionSeed("postgres");
+  const driver = new PostgresDriver(config, shortLiveTimeouts);
+  const database = config.database ?? "";
+  const schema = `qa_interval_baseline_${process.pid}`;
+  const qualified = `${schema}.items`;
+  const manager = { getDriver: () => driver, getConnection: () => config };
+  const service = new TableDataService(manager as never);
+  await driver.connect();
+  try {
+    await driver.query(`CREATE SCHEMA ${schema}`);
+    await driver.query(
+      `CREATE DOMAIN ${schema}.duration AS interval; CREATE TABLE ${qualified} (id integer PRIMARY KEY, duration ${type === "duration" ? `${schema}.duration` : type}); INSERT INTO ${qualified} VALUES (1, ${original})`,
+    );
+    const page = await service.getPage(
+      config.id,
+      database,
+      schema,
+      "items",
+      1,
+      10,
+      [],
+    );
+    const apply = () =>
+      applyChangesTransactional(
+        manager as never,
+        config.id,
+        database,
+        schema,
+        "items",
+        [
+          {
+            primaryKeys: { id: 1 },
+            changes: { duration: next },
+            originalValues: { duration: page.rows[0].duration },
+          },
+        ],
+        page.columns,
+      );
+    const stored = async () =>
+      rowsFromQuery(
+        await driver.query(`SELECT duration::text AS d FROM ${qualified}`),
+      );
+    await driver.query(`UPDATE ${qualified} SET duration = ${concurrent}`);
+    const before = await stored();
+    expect(await apply()).toMatchObject({ success: false });
+    expect(await stored()).toEqual(before);
+    await driver.query(`UPDATE ${qualified} SET duration = ${original}`);
+    expect(await apply()).toMatchObject({ success: true });
+    expect(await stored()).toEqual([{ d: expected }]);
   } finally {
     try {
       await driver.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);

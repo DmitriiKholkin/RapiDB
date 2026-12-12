@@ -3071,6 +3071,8 @@ function toMongoQueryJsonValue(value: unknown): unknown {
 }
 
 function formatMongoQueryValue(value: unknown): unknown {
+  // JSON would turn -0 into 0 before the grid can save the original value.
+  if (value instanceof Double && Object.is(value.value, -0)) return "-0";
   if (
     Array.isArray(value) ||
     (value !== null &&
@@ -3389,6 +3391,20 @@ function mongoIdKey(id: unknown): string {
   return Buffer.from(BSON.serialize({ id })).toString("hex");
 }
 
+// Table edits match _id and original values exactly, whatever the collection's default collation.
+const MONGO_EXACT_COLLATION = { locale: "simple" };
+
+// $eq treats int, long, double and decimal of the same value as equal, so numeric baselines also check the $type name.
+const MONGO_NUMERIC_TYPE_NAMES: Readonly<Record<string, string>> = {
+  int: "int",
+  int32: "int",
+  long: "long",
+  int64: "long",
+  double: "double",
+  decimal: "decimal",
+  decimal128: "decimal",
+};
+
 function buildMongoTableUpdateCriteria(update: {
   primaryKeys?: Record<string, unknown>;
   originalValues?: Record<string, unknown>;
@@ -3412,11 +3428,39 @@ function buildMongoTableUpdateCriteria(update: {
     } else if (hint.nativeType === "missing") {
       setOwnMongoRecordField(criteria, field, { $exists: false });
     }
-    if (["null", "undefined", "missing"].includes(hint.nativeType)) {
-      exactChecks.set(field, {
-        $eq: [{ $type: `$${field}` }, { $literal: hint.nativeType }],
+    const numericType = Object.hasOwn(MONGO_NUMERIC_TYPE_NAMES, hint.nativeType)
+      ? MONGO_NUMERIC_TYPE_NAMES[hint.nativeType]
+      : undefined;
+    if (!numericType && !MONGO_NULL_LIKE_BSON_TYPES.includes(hint.nativeType)) {
+      continue;
+    }
+    const typeCheck = {
+      $eq: [
+        { $type: `$${field}` },
+        { $literal: numericType ?? hint.nativeType },
+      ],
+    };
+    const valueCheck = exactChecks.get(field);
+    if (!numericType || !valueCheck) {
+      exactChecks.set(field, typeCheck);
+      continue;
+    }
+    const checks = [valueCheck, typeCheck];
+    // Numeric equality ignores Decimal128 scale and the sign of double zero.
+    // A concurrent change to a non-convertible type must conflict, not throw.
+    const original = update.originalValues?.[field];
+    const numericValue = original instanceof Double ? original.value : original;
+    const doubleZero = numericType === "double" && numericValue === 0;
+    if (numericType === "decimal" || doubleZero) {
+      const baseline = doubleZero ? new Double(numericValue) : original;
+      checks.push({
+        $eq: [
+          { $convert: { input: `$${field}`, to: "string", onError: null } },
+          { $toString: { $literal: baseline } },
+        ],
       });
     }
+    exactChecks.set(field, { $and: checks });
   }
   criteria._id = { $eq: update.primaryKeys?._id };
   if (exactChecks.size > 0) {
@@ -5771,15 +5815,15 @@ export class MongoDBDriver implements IDBDriver {
           throw new Error("MongoDB does not support updating the _id field.");
         }
         const criteria = buildMongoTableUpdateCriteria(update);
-        const options = this.getMutationTimeoutOptions(context);
         writeMayHaveApplied = true;
-        const result = options
-          ? await collection.updateOne(
-              criteria,
-              { $set: update.changes },
-              options,
-            )
-          : await collection.updateOne(criteria, { $set: update.changes });
+        const result = await collection.updateOne(
+          criteria,
+          { $set: update.changes },
+          {
+            ...this.getMutationTimeoutOptions(context),
+            collation: MONGO_EXACT_COLLATION,
+          },
+        );
         writeMayHaveApplied = false;
         const knownMatchCount =
           result.acknowledged !== false &&
@@ -5929,7 +5973,7 @@ export class MongoDBDriver implements IDBDriver {
         throw reject();
       return buildMongoObservedDeleteFilter(observed.state);
     });
-    const collation = { locale: "simple" };
+    const collation = MONGO_EXACT_COLLATION;
     return {
       previewStatements: filters.map(
         (filter) =>
@@ -6012,10 +6056,17 @@ export class MongoDBDriver implements IDBDriver {
     }
     if (operation === "update") {
       assertSupportedMongoTableUpdate(data);
-      const filter = buildMongoTableUpdateCriteria(data);
-      const serializedFilter = this.serializeMongosh(filter);
-      const update = this.serializeMongosh({ $set: data.changes ?? {} });
-      return `${collectionRef}.updateOne(\n  ${serializedFilter},\n  ${update}\n)`;
+      const command = this.serializeMongosh({
+        update: table,
+        updates: [
+          {
+            q: buildMongoTableUpdateCriteria(data),
+            u: { $set: data.changes ?? {} },
+            collation: MONGO_EXACT_COLLATION,
+          },
+        ],
+      });
+      return `${dbRef}.runCommand(${command})`;
     }
     return (data.primaryKeyValuesList ?? [data.primaryKeys ?? {}])
       .map(
@@ -6069,6 +6120,14 @@ export class MongoDBDriver implements IDBDriver {
   }
 
   coerceOriginalValue(value: unknown, column: ColumnTypeMeta): unknown {
+    // Non-finite BSON doubles travel through the grid as display strings.
+    if (
+      column.nativeType === "double" &&
+      typeof value === "string" &&
+      MONGO_SPECIAL_DOUBLE_LITERALS.has(value)
+    ) {
+      return new Double(Number(value));
+    }
     if (typeof value === "string" && column.nativeType === "dbRef") {
       const ref = parseMongoTableDbRef(value);
       if (!ref) {

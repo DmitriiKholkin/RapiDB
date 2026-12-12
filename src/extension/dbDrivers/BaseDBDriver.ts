@@ -58,6 +58,7 @@ import type {
   ForeignKeyMeta,
   IDBDriver,
   IndexMeta,
+  MutationSqlExpression,
   PaginationResult,
   PersistedEditCheckOptions,
   PersistedEditCheckResult,
@@ -1245,6 +1246,18 @@ export abstract class BaseDBDriver implements IDBDriver {
     paramIndex: number,
   ): string {
     return `${this.quoteIdentifier(column.name)} = ${this.buildInsertValueExpr(column, paramIndex)}`;
+  }
+  /** Identity guard for engines whose text key `=` follows a collation that can match a different stored key. */
+  protected buildExactTextKeyGuard(
+    column: ColumnTypeMeta,
+    value: unknown,
+    paramIndex: number,
+  ): MutationSqlExpression | null {
+    if (column.category !== "text" || typeof value !== "string") return null;
+    return {
+      sql: this.buildOriginalValueComparison(column, paramIndex),
+      params: [value],
+    };
   }
   protected formatPreviewSqlLiteral(value: unknown): string {
     return formatGenericPreviewSqlLiteral(value);

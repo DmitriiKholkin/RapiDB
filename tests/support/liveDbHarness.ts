@@ -3,6 +3,7 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
+import type { DriverTimeoutSettingsProvider } from "../../src/extension/dbDrivers/timeout";
 import type {
   IDBDriver,
   QueryResult,
@@ -29,6 +30,13 @@ import { resolveConnectionSeed } from "../runtime/testRuntimeConfig";
 export interface LiveDriverHarnessOptions {
   transport?: "direct" | "ssh";
 }
+
+export const shortLiveTimeouts: DriverTimeoutSettingsProvider = () => ({
+  connectionTimeoutSeconds: 0.5,
+  dbOperationTimeoutSeconds: 0.5,
+  connectionTimeoutMs: 500,
+  dbOperationTimeoutMs: 500,
+});
 
 export interface LiveDriverHarness {
   engineId: DbEngineId;
@@ -110,18 +118,19 @@ export async function disposeLiveDriverHarness(
 export function createDriver(
   engineId: DbEngineId,
   connection: ConnectionConfig,
+  timeouts?: DriverTimeoutSettingsProvider,
 ): IDBDriver {
   switch (engineId) {
     case "sqlite":
-      return new SQLiteDriver(connection);
+      return new SQLiteDriver(connection, timeouts);
     case "postgres":
-      return new PostgresDriver(connection);
+      return new PostgresDriver(connection, timeouts);
     case "mysql":
-      return new MySQLDriver(connection);
+      return new MySQLDriver(connection, timeouts);
     case "mssql":
-      return new MSSQLDriver(connection);
+      return new MSSQLDriver(connection, timeouts);
     case "oracle":
-      return new OracleDriver(connection);
+      return new OracleDriver(connection, timeouts);
   }
 }
 

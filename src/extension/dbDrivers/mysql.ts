@@ -6171,6 +6171,7 @@ export class MySQLDriver extends BaseDBDriver {
       MYSQL_TIMESTAMP_PREFILTER_SECONDS * 2n,
     );
   }
+  readonly buildPrimaryKeyIdentityGuard = this.buildExactTextKeyGuard;
   private missingTimestampKeyError(column: ColumnTypeMeta): Error {
     return new Error(
       `Refresh the table before changing rows: MySQL TIMESTAMP primary key "${column.name}" requires an exact stored identity.`,

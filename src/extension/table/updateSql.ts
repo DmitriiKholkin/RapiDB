@@ -1,5 +1,9 @@
 import { isColumnReadOnly } from "../../shared/tableTypes";
-import type { ColumnTypeMeta, IDBDriver } from "../dbDrivers/types";
+import type {
+  ColumnTypeMeta,
+  IDBDriver,
+  MutationSqlExpression,
+} from "../dbDrivers/types";
 import { tableDataReference } from "./tableDataReference";
 
 export function coerceRecord(
@@ -126,6 +130,15 @@ export function appendPrimaryKeyComparison(
     sql: `${driver.quoteIdentifier(column.name)} = ${driver.buildInsertValueExpr(column, paramIndex)}`,
     params: [value],
   };
+  return appendMutationExpression(expression, column, params, previewColumns);
+}
+
+function appendMutationExpression(
+  expression: MutationSqlExpression,
+  column: ColumnTypeMeta | undefined,
+  params: unknown[],
+  previewColumns?: Array<ColumnTypeMeta | undefined>,
+): string {
   params.push(...expression.params);
   previewColumns?.push(
     ...(expression.previewColumns ?? expression.params.map(() => column)),
@@ -202,12 +215,7 @@ export function buildUpdateRowSql(
         params.length + 1,
       );
       if (mutationValue) {
-        params.push(...mutationValue.params);
-        previewColumns.push(
-          ...(mutationValue.previewColumns ??
-            mutationValue.params.map(() => meta)),
-        );
-        return `${drv.quoteIdentifier(c)} = ${mutationValue.sql}`;
+        return `${drv.quoteIdentifier(c)} = ${appendMutationExpression(mutationValue, meta, params, previewColumns)}`;
       }
     }
     params.push(coercedChanges[c]);
@@ -226,6 +234,20 @@ export function buildUpdateRowSql(
       previewColumns,
     ),
   );
+  for (const columnName of pkCols) {
+    const meta = colMap.get(columnName);
+    const guard =
+      meta &&
+      drv.buildPrimaryKeyIdentityGuard?.(
+        meta,
+        coercedPk[columnName],
+        params.length + 1,
+      );
+    if (!guard) continue;
+    whereParts.push(
+      appendMutationExpression(guard, meta, params, previewColumns),
+    );
+  }
   for (const [columnName, value] of Object.entries(coercedOriginalValues)) {
     const identifier = drv.quoteIdentifier(columnName);
     if (value === null) {
@@ -243,12 +265,14 @@ export function buildUpdateRowSql(
           )
         : null;
     if (expandedComparison) {
-      params.push(...expandedComparison.params);
-      previewColumns.push(
-        ...(expandedComparison.previewColumns ??
-          expandedComparison.params.map(() => meta)),
+      whereParts.push(
+        appendMutationExpression(
+          expandedComparison,
+          meta,
+          params,
+          previewColumns,
+        ),
       );
-      whereParts.push(expandedComparison.sql);
       continue;
     }
     params.push(value);
