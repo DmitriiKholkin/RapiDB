@@ -770,6 +770,57 @@ describe("ConnectionFormView", () => {
     });
   });
 
+  it("does not offer MCP writes while the connection is read-only", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(
+      <ConnectionFormView
+        existing={{
+          id: "conn-mcp",
+          name: "Warehouse",
+          type: "pg",
+          host: "db.local",
+          port: 5432,
+          database: "app_db",
+          username: "admin",
+          mcpAccess: "readWrite",
+          useSecretStorage: true,
+          hasStoredSecret: true,
+        }}
+      />,
+    );
+    const select = screen.getByRole("combobox", {
+      name: "MCP access",
+    }) as HTMLSelectElement;
+    const readWrite = screen.getByRole("option", {
+      name: /read and write/i,
+    }) as HTMLOptionElement;
+    const toggle = screen.getByRole("switch", {
+      name: /open connection as read-only/i,
+    });
+    expect(select.value).toBe("readWrite");
+
+    await user.click(toggle);
+
+    expect(select.value).toBe("readOnly");
+    expect(readWrite.disabled).toBe(true);
+
+    await user.click(toggle);
+
+    expect(readWrite.disabled).toBe(false);
+    expect(select.value).toBe("readWrite");
+
+    await user.click(toggle);
+    clearPostedMessages();
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(getLastPostedMessage()).toEqual({
+      type: "saveConnection",
+      payload: expect.objectContaining({
+        readOnly: true,
+        mcpAccess: "readOnly",
+      }),
+    });
+  });
+
   it("does not prefill secret edit fields from existing state", async () => {
     const user = userEvent.setup({ delay: null });
 
