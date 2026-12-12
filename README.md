@@ -7,6 +7,7 @@
 ### PostgreSQL · SQL Server · MySQL · MariaDB · SQLite · Oracle
 ### Redis · MongoDB · Elasticsearch · DynamoDB
 #### All in one place. Never leaving your editor.
+#### 🤖 Let AI agents read your databases, too: built-in MCP server, off until you turn it on.
 
 <br/>
 
@@ -40,6 +41,28 @@ Your database lives in the sidebar - same window, same shortcuts, same theme.
 # ⚡ What it actually does
 
 </div>
+
+<br/>
+
+## 🤖 Let AI agents read your databases (MCP)
+
+Ask GitHub Copilot or another MCP client about your data. RapiDB's local **MCP server** lets AI agents browse schemas, read table data, and run supported read-only queries on the connections you choose.
+
+**You stay in control:**
+
+- 🔒 **Off by default.** Nothing runs until you turn on `rapidb.mcp.enabled`. The server listens on `127.0.0.1` only, needs a secret token, and never starts in an untrusted workspace.
+- 👁️ **Opt in per connection.** Agents see only the connections whose **MCP access** you set. All other connections stay invisible to them.
+- 📖 **Read-only first.** With **Read-only**, agents can read, and RapiDB refuses the writes it can detect. For a guarantee, also use a database user that cannot write.
+- ✅ **Writes need your review.** With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
+
+**Set it up:**
+
+1. Turn on `rapidb.mcp.enabled`.
+2. In **Edit Connection**, set **MCP access** to **Read-only** or **Read and write**. Only connections from your user settings can opt in.
+3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code.
+4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
+
+See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for database support, limits, and security guidance.
 
 <br/>
 
@@ -144,21 +167,6 @@ See the [Table Viewer notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/
 <img src="https://raw.githubusercontent.com/DmitriiKholkin/RapiDB/main/media/screenshots/table-data.png" alt="Invoice table with primary and foreign key indicators, per-column filters, typed values, CSV and JSON exports, and pagination" width="100%" />
 
 Editing support depends on the database engine and column types. Review important changes and keep backups.
-
-<br/>
-
-## 🤖 Let AI agents read your databases (MCP)
-
-RapiDB's local **MCP server** lets AI agents browse schemas, read table data, and run supported read-only queries on connections you choose to expose. It's off by default.
-
-1. Turn on `rapidb.mcp.enabled`.
-2. In **Edit Connection**, set **MCP access** to **Read-only** or **Read and write**. Only connections from your user settings can opt in.
-3. **Optional for external clients:** If your client saves the server URL for later use, set `rapidb.mcp.port` to a free fixed port (for example, `5050`) before copying the config. The default `0` picks a free port each time the MCP server starts, including after restarting VS Code.
-4. In VS Code, select **RapiDB** from the MCP server list. For other clients, run **RapiDB: Copy MCP Config** and keep the copied token private.
-
-With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
-
-See the [MCP usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents) for database support, limits, and security guidance.
 
 <br/>
 
