@@ -21,9 +21,27 @@ const MARKETPLACE_URI_SCHEMES = new Set([
   "vscode-exploration",
 ]);
 
+const MCP_USAGE_NOTES_URL =
+  "https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#mcp-server-for-ai-agents";
+// The first release with the MCP server. Users updating from an older version
+// hear about it once instead of the review prompt.
+const MCP_FIRST_VERSION = [0, 1, 20] as const;
+
 const LEAVE_REVIEW = "Leave a Review";
 const REPORT_BUG = "Report a Bug";
+const OPEN_MCP_SETTINGS = "Open MCP Settings";
+const LEARN_MORE = "Learn More";
 const DONT_SHOW_AGAIN = "Don't Show Again";
+
+function isBeforeMcp(version: string): boolean | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return undefined;
+  for (let i = 0; i < MCP_FIRST_VERSION.length; i++) {
+    const part = Number(match[i + 1]);
+    if (part !== MCP_FIRST_VERSION[i]) return part < MCP_FIRST_VERSION[i];
+  }
+  return false;
+}
 
 export type ExtensionStore = "marketplace" | "openVsx";
 
@@ -142,6 +160,26 @@ export async function maybeShowFeedbackPrompt(
       .get<boolean>(FEEDBACK_PROMPT_DISABLED_SETTING, false)
   ) {
     await persistOptOut(context);
+    return;
+  }
+
+  if (
+    isBeforeMcp(previousVersion) === true &&
+    isBeforeMcp(currentVersion) === false
+  ) {
+    const choice = await vscode.window.showInformationMessage(
+      `[RapiDB] Updated to v${currentVersion}. New: AI agents can browse and read your databases through RapiDB's local MCP server. It stays off until you turn it on, and agents see only the connections you open to them.`,
+      OPEN_MCP_SETTINGS,
+      LEARN_MORE,
+    );
+    if (choice === OPEN_MCP_SETTINGS) {
+      await vscode.commands.executeCommand(
+        "workbench.action.openSettings",
+        "rapidb.mcp",
+      );
+    } else if (choice === LEARN_MORE) {
+      await vscode.env.openExternal(vscode.Uri.parse(MCP_USAGE_NOTES_URL));
+    }
     return;
   }
 

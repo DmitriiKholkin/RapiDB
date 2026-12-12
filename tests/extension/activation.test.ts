@@ -345,6 +345,73 @@ describe("extension activation", () => {
     );
   });
 
+  async function updatedContext(from: string, to: string) {
+    const prompt = await import("../../src/extension/feedbackPrompt");
+    const stub = createExtensionContextStub();
+    await stub.globalState.update(prompt.LAST_SEEN_VERSION_STATE_KEY, from);
+    const context = {
+      ...stub,
+      extension: { packageJSON: { version: to } },
+      globalStorageUri: {
+        fsPath: await createProjectTempDir("extension-host", "whats-new-"),
+      },
+      globalState: { ...stub.globalState, setKeysForSync: vi.fn() },
+    };
+    return { prompt, context };
+  }
+
+  it.each([
+    { from: "0.1.19", to: "0.1.20", news: true },
+    { from: "0.1.18", to: "0.2.0", news: true },
+    { from: "0.1.20", to: "0.1.21", news: false },
+  ])("announces the MCP server once instead of the review prompt, only when updating from a version without it: $from → $to", async ({
+    from,
+    to,
+    news,
+  }) => {
+    const { prompt, context } = await updatedContext(from, to);
+    vscodeState.showInformationMessage.mockResolvedValue("Open MCP Settings");
+
+    await prompt.maybeShowFeedbackPrompt(context as never);
+
+    expect(vscodeState.showInformationMessage).toHaveBeenCalledOnce();
+    const [message, ...buttons] =
+      vscodeState.showInformationMessage.mock.calls[0];
+    if (!news) {
+      expect(message).toContain("Enjoying RapiDB?");
+      expect(buttons).toEqual([
+        "Leave a Review",
+        "Report a Bug",
+        "Don't Show Again",
+      ]);
+      return;
+    }
+    expect(message).toContain(`Updated to v${to}`);
+    expect(message).toContain("MCP server");
+    expect(message).toContain("off until you turn it on");
+    expect(buttons).toEqual(["Open MCP Settings", "Learn More"]);
+    expect(vscodeState.executeCommand).toHaveBeenCalledWith(
+      "workbench.action.openSettings",
+      "rapidb.mcp",
+    );
+
+    await context.globalState.update(prompt.LAST_SEEN_VERSION_STATE_KEY, from);
+    await prompt.maybeShowFeedbackPrompt(context as never);
+    expect(vscodeState.showInformationMessage).toHaveBeenCalledOnce();
+  });
+
+  it("does not announce the MCP server to users who turned update prompts off", async () => {
+    const { prompt, context } = await updatedContext("0.1.19", "0.1.20");
+    await context.globalState.update(
+      prompt.FEEDBACK_PROMPT_DISABLED_STATE_KEY,
+      true,
+    );
+
+    await prompt.maybeShowFeedbackPrompt(context as never);
+
+    expect(vscodeState.showInformationMessage).not.toHaveBeenCalled();
+  });
+
   it.each([
     { globalValue: "openVsx", removed: true },
     { globalValue: null, removed: true },
