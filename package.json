@@ -2,7 +2,7 @@
   "name": "rapidb",
   "displayName": "RapiDB",
   "description": "Database client for VS Code: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Redis, MongoDB, Elasticsearch and DynamoDB, with an MCP server for AI agents",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "publisher": "DmitriiKholkin",
   "repository": {
     "type": "git",
