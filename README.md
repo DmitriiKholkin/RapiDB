@@ -52,7 +52,7 @@ Ask GitHub Copilot or another MCP client about your data. RapiDB's local **MCP s
 
 - 🔒 **Off by default.** Nothing runs until you turn on `rapidb.mcp.enabled`. The server listens on `127.0.0.1` only, needs a secret token, and never starts in an untrusted workspace.
 - 👁️ **Opt in per connection.** Agents see only the connections whose **MCP access** you set. All other connections stay invisible to them.
-- 📖 **Read-only first.** With **Read-only**, agents can read, and RapiDB refuses the writes it can detect. For a guarantee, also use a database user that cannot write.
+- 📖 **Read-only first.** With **Read-only**, agents can read, and RapiDB refuses the writes it can detect. Also use a database user with only the rights agents need.
 - ✅ **Writes need your review.** With **Read and write**, agents can request writes, but RapiDB runs them only after you open **Review Request**, read the full statement in its review tab, and choose **Run Once**. Connections opened read-only never accept writes.
 
 **Set it up:**

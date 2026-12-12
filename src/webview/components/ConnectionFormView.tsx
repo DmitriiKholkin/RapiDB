@@ -58,15 +58,15 @@ interface Props {
 }
 
 const MCP_ACCESS_HINT =
-  "Lets AI agents browse and read this connection while rapidb.mcp.enabled is on. RapiDB blocks the writes it can detect; for a guarantee, use a database user that cannot write.";
+  "Lets AI agents browse and read this connection while rapidb.mcp.enabled is on. RapiDB blocks the writes it can detect; use a database user with only the rights agents need.";
 
 const MCP_WRITE_HINT =
-  "Agents can also ask to change data. Nothing runs until you read the full statement and choose Run Once.";
+  "Agents can also ask to change data, and can be tricked into asking for harmful writes. Nothing runs until you open Review Request, check the full statement and choose Run Once.";
 
 const MCP_WRITE_READ_ONLY_HINT = "Turn off read-only to allow MCP writes.";
 
 const MCP_ACCESS_UNAVAILABLE_HINT =
-  "Only connections saved in your user settings can be opened to MCP.";
+  "This window can't confirm these connections come from your user settings; only those can be opened to MCP.";
 
 const DB_TYPES: Array<{
   type: ConnectionType;
@@ -220,12 +220,14 @@ function FieldLabel({ children }: { children: ReactNode }) {
 function Field({
   label,
   hint,
+  hintId,
   error,
   children,
   style,
 }: {
   label?: string;
   hint?: string;
+  hintId?: string;
   error?: string;
   children: ReactNode;
   style?: CSSProperties;
@@ -247,6 +249,7 @@ function Field({
       )}
       {hint && !error && (
         <div
+          id={hintId}
           style={{ fontSize: 11, opacity: 0.5, marginTop: 4, lineHeight: 1.4 }}
         >
           {hint}
@@ -568,6 +571,7 @@ export function ConnectionFormView({
   const [mcpAccess, setMcpAccess] = useState(existing?.mcpAccess);
   const effectiveMcpAccess =
     connectionReadOnly && mcpAccess === "readWrite" ? "readOnly" : mcpAccess;
+  const mcpAccessHintId = useId();
 
   const [oracleServiceName, setOracleServiceName] = useState(
     existing?.serviceName ?? existing?.database ?? "",
@@ -1584,18 +1588,18 @@ export function ConnectionFormView({
         />
         <Field
           label="MCP access"
+          hintId={mcpAccessHintId}
           hint={
             mcpAccessUnavailable
               ? MCP_ACCESS_UNAVAILABLE_HINT
-              : connectionReadOnly
-                ? `${MCP_ACCESS_HINT} ${MCP_WRITE_READ_ONLY_HINT}`
-                : effectiveMcpAccess === "readWrite"
-                  ? `${MCP_ACCESS_HINT} ${MCP_WRITE_HINT}`
-                  : MCP_ACCESS_HINT
+              : mcpAccess !== "readWrite"
+                ? MCP_ACCESS_HINT
+                : `${MCP_ACCESS_HINT} ${connectionReadOnly ? MCP_WRITE_READ_ONLY_HINT : MCP_WRITE_HINT}`
           }
         >
           <FocusSelect
             aria-label="MCP access"
+            aria-describedby={mcpAccessHintId}
             value={
               mcpAccessUnavailable ? "none" : (effectiveMcpAccess ?? "none")
             }

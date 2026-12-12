@@ -27,6 +27,11 @@ function dispatchTestResult(payload: Record<string, unknown>) {
   });
 }
 
+function mcpAccessDescription(select: HTMLElement): string {
+  const id = select.getAttribute("aria-describedby");
+  return (id && document.getElementById(id)?.textContent) || "";
+}
+
 async function submitCreateConnection(
   user: ReturnType<typeof userEvent.setup>,
 ) {
@@ -798,11 +803,17 @@ describe("ConnectionFormView", () => {
       name: /open connection as read-only/i,
     });
     expect(select.value).toBe("readWrite");
+    expect(mcpAccessDescription(select)).toContain(
+      "open Review Request, check the full statement and choose Run Once",
+    );
 
     await user.click(toggle);
 
     expect(select.value).toBe("readOnly");
     expect(readWrite.disabled).toBe(true);
+    expect(mcpAccessDescription(select)).toContain(
+      "Turn off read-only to allow MCP writes.",
+    );
 
     await user.click(toggle);
 
@@ -819,6 +830,29 @@ describe("ConnectionFormView", () => {
         mcpAccess: "readOnly",
       }),
     });
+  });
+
+  it("does not suggest turning read-only off when MCP writes were not chosen", () => {
+    render(
+      <ConnectionFormView
+        existing={{
+          id: "conn-mcp-ro",
+          name: "Warehouse",
+          type: "pg",
+          host: "db.local",
+          database: "app_db",
+          username: "admin",
+          readOnly: true,
+          mcpAccess: "readOnly",
+        }}
+      />,
+    );
+    const description = mcpAccessDescription(
+      screen.getByRole("combobox", { name: "MCP access" }),
+    );
+
+    expect(description).toContain("only the rights agents need");
+    expect(description).not.toContain("Turn off read-only");
   });
 
   it("does not prefill secret edit fields from existing state", async () => {
