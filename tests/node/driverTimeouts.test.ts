@@ -8,6 +8,7 @@ import {
   DB_OPERATION_TIMEOUT_SECONDS_DEFAULT,
   DriverTimeoutError,
 } from "../../src/extension/dbDrivers/timeout";
+import type { QueryExecutionOptions } from "../../src/extension/dbDrivers/types";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -502,6 +503,49 @@ describe("driver timeout helpers", () => {
     expect(cancelCurrentOperation).toHaveBeenCalledWith(
       expect.objectContaining({ operationName: "query", requestToken: 73 }),
     );
+  });
+
+  it("attaches the interrupted-write report a query registered last to its timeout error, and none when it registered none", async () => {
+    vi.useFakeTimers();
+    const report = {
+      status: "partial" as const,
+      summary: "Statement 2 is unknown.",
+      statements: [{ statement: 2, status: "unknown" as const }],
+    };
+    const driver = createTimeoutAwareDriver(
+      {
+        async query(
+          sql: string,
+          _params?: unknown[],
+          context?: QueryExecutionOptions,
+        ): Promise<never> {
+          if (sql === "script") {
+            context?.onInterruptedWrite?.(() => undefined);
+            context?.onInterruptedWrite?.(() => report);
+          }
+          return new Promise(() => undefined);
+        },
+      },
+      () => ({
+        connectionTimeoutSeconds: 15,
+        dbOperationTimeoutSeconds: 1,
+        connectionTimeoutMs: 15000,
+        dbOperationTimeoutMs: 25,
+      }),
+    );
+
+    const errors = Promise.all(
+      ["script", "plain"].map((sql) =>
+        driver.query(sql, undefined, {}).catch((error: unknown) => error),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(25);
+    const [script, plain] = (await errors) as DriverTimeoutError[];
+
+    expect(script).toBeInstanceOf(DriverTimeoutError);
+    expect(script.writeReport).toEqual(report);
+    expect(plain).toBeInstanceOf(DriverTimeoutError);
+    expect(plain.writeReport).toBeUndefined();
   });
 
   it("clears the timeout timer when a wrapped method fails synchronously", async () => {

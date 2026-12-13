@@ -5,6 +5,7 @@ import type {
   DriverOperationContext,
   DriverTablePageRequest,
   QueryExecutionOptions,
+  QueryWriteReport,
   TransactionContext,
 } from "./types";
 
@@ -30,6 +31,7 @@ export class DriverTimeoutError extends Error {
   readonly operationName: string;
   readonly timeoutMs: number;
   deleteResult?: DriverMutationResult;
+  writeReport?: QueryWriteReport;
 
   constructor(
     timeoutKind: DriverTimeoutKind,
@@ -370,6 +372,7 @@ export function createTimeoutAwareDriver<T extends object>(
       const wrapped = (...args: unknown[]) => {
         let pendingOperation: Promise<unknown> | undefined;
         let deleteProgress: DriverMutationResult | undefined;
+        let interruptedWrite: (() => QueryWriteReport | undefined) | undefined;
         let operationDeadline: number | undefined;
         const isMetadata =
           timeoutKind === "dbOperation" && !NON_METADATA_METHODS.has(property);
@@ -405,6 +408,10 @@ export function createTimeoutAwareDriver<T extends object>(
                 ? Date.now() + timeoutMs
                 : Infinity,
             ),
+            onInterruptedWrite: (report) => {
+              interruptedWrite = report;
+              supplied?.onInterruptedWrite?.(report);
+            },
           } satisfies QueryExecutionOptions;
         } else if (operationAbort && property === "readTablePage") {
           const request = args[0] as DriverTablePageRequest;
@@ -478,6 +485,10 @@ export function createTimeoutAwareDriver<T extends object>(
             decorateTimeoutError: (error) => {
               if (property === "deleteRows")
                 error.deleteResult = deleteProgress;
+              if (property === "query") {
+                const report = interruptedWrite?.();
+                if (report) error.writeReport = report;
+              }
             },
             onDeadline: (error) => operationAbort?.abort(error),
             onTimeout: () => {

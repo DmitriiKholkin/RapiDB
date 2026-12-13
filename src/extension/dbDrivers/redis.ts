@@ -2747,6 +2747,17 @@ export class RedisDriver implements IDBDriver {
           break;
         }
         const userKeyedMap = REDIS_USER_KEYED_MAP_COMMANDS.has(commandName);
+        const openMulti = multiIndex;
+        options?.onInterruptedWrite?.(() =>
+          describeRedisInterruptedScript(
+            commands,
+            rawReplies,
+            closedTransactions,
+            index,
+            openMulti,
+            true,
+          ),
+        );
         let result: unknown;
         try {
           dispatched = true;
@@ -2889,6 +2900,7 @@ export class RedisDriver implements IDBDriver {
       const writeReport = partialError
         ? rejectedWriteReport
         : describeRedisWriteReport(commands, rawReplies, closedTransactions);
+      options?.onInterruptedWrite?.(() => writeReport);
       const queryResult: QueryResult = {
         columns,
         columnMeta: [

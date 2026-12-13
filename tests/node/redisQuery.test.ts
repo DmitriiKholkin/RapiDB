@@ -134,6 +134,22 @@ describe("RedisDriver — query()", () => {
     );
   });
 
+  it("leaves a late time limit the script's own write report once its last command answered", async () => {
+    const { driver, sendCommand } = createDriver();
+    sendCommand
+      .mockResolvedValueOnce("1")
+      .mockResolvedValueOnce("1")
+      .mockResolvedValueOnce("1")
+      .mockRejectedValueOnce(new ErrorReply("WRONGTYPE wrong kind of value"));
+    for (const sql of ["INCR a; LPUSH b x", "INCR a; INCR h"]) {
+      const reports: Array<() => unknown> = [];
+      const result = await driver.query(sql, undefined, {
+        onInterruptedWrite: (report) => reports.push(report),
+      });
+      expect(reports.at(-1)?.()).toEqual(result.writeReport);
+    }
+  });
+
   it.each([
     ["MULTI; SET a 1; EXEC; GET b", ["OK", "QUEUED"]],
   ] as const)("does not repeat or overstate editor failure progress for %s", async (sql, replies) => {

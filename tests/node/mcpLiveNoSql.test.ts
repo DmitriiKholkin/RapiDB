@@ -1568,6 +1568,7 @@ interface NoSqlWriteCase {
       context: {
         query(query: string): Promise<McpToolReply>;
         asked: McpWriteConfirmationRequest[];
+        setOperationTimeout(seconds: number | undefined): void;
       },
     ): Promise<void>;
   }>;
@@ -1682,6 +1683,10 @@ function registerNoSqlWriteCase(build: () => NoSqlWriteCase): void {
           query: (query) =>
             stack.call("run_query", { connectionId: connection.id, query }),
           asked,
+          setOperationTimeout: (seconds) =>
+            stack.store.setTimeoutSettings({
+              dbOperationTimeoutSeconds: seconds,
+            }),
         });
       });
     }
@@ -1855,6 +1860,31 @@ registerNoSqlWriteCase(() => {
           } finally {
             await other.sendCommand(["DEL", key("selected")]);
             await other.close();
+          }
+        },
+      },
+      {
+        title:
+          "reports a script the time limit stopped after a change as partial, with the blocked command unknown",
+        async run(execute, { setOperationTimeout }) {
+          setOperationTimeout(1);
+          try {
+            const reply = await execute(
+              `INCR ${key("counted")}\nBLPOP ${key("never")} 0`,
+            );
+
+            expect(reply.data).toMatchObject({
+              outcome: "partial",
+              statements: [{ statement: 2, status: "unknown" }],
+              error: expect.stringMatching(
+                /^The outcome of Redis statement 2 of 2 is unknown\./,
+              ),
+            });
+            expect(
+              String(await native.sendCommand(["GET", key("counted")])),
+            ).toBe("1");
+          } finally {
+            setOperationTimeout(undefined);
           }
         },
       },

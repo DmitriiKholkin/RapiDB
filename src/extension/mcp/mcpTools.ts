@@ -3075,7 +3075,19 @@ export class McpToolService {
         }),
       };
     } catch (error) {
-      execution = { error, notSent: isQueryNotSent(error) };
+      execution =
+        error instanceof DriverTimeoutError && error.writeReport
+          ? {
+              result: {
+                columns: [],
+                rows: [],
+                rowCount: 0,
+                executionTimeMs: Date.now() - sentAt,
+                error: error.message,
+                writeReport: error.writeReport,
+              },
+            }
+          : { error, notSent: isQueryNotSent(error) };
     }
     const notSent = "notSent" in execution && execution.notSent;
     let schemaNote: string | undefined;

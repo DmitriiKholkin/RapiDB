@@ -136,6 +136,7 @@ export interface QueryExecutionOptions extends DatabaseExecutionScope {
   sampleRows?: number;
   ownSession?: boolean;
   nativeWriteIntent?: boolean;
+  onInterruptedWrite?: (report: () => QueryWriteReport | undefined) => void;
 }
 const STATEMENT_RESULT_SETS = Symbol("rapidb.statementResultSets");
 export function withStatementResultSets<T extends QueryResult>(

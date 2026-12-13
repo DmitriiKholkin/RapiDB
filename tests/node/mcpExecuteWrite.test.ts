@@ -979,6 +979,31 @@ describe("execute_write", () => {
       expect(parse(outcome).error).not.toMatch(/not applied|did not run/);
     });
 
+    it("reports a script the driver's time limit stopped after a change as partial, from the engine's report", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockRejectedValueOnce(
+        Object.assign(new DriverTimeoutError("dbOperation", "query", 1000), {
+          writeReport: {
+            status: "partial",
+            summary:
+              "The outcome of Redis statement 2 of 2 is unknown. Earlier statements changed data, as their replies show.",
+            statements: [{ statement: 2, status: "unknown" }],
+          },
+        }),
+      );
+
+      const outcome = await write(harness);
+
+      expect(outcome.isError).toBe(true);
+      expect(parse(outcome)).toMatchObject({
+        outcome: "partial",
+        statements: [{ statement: 2, status: "unknown" }],
+        error: expect.stringMatching(
+          /^The outcome of Redis statement 2 of 2 is unknown\. .*Check what took effect/,
+        ),
+      });
+    });
+
     let harness: ReturnType<typeof createHarness>;
     it.each<[string, () => unknown]>([
       [
