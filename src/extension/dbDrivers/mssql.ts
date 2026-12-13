@@ -49,6 +49,7 @@ import {
 import {
   isMssqlDmlCompletion,
   isMssqlNonDmlCompletion,
+  type MssqlCompletionEvent,
   type MssqlStatementCompletionMetadata,
 } from "./mssqlCompletionMetadata";
 import { mssqlInsertGuard } from "./mssqlInsertGuard";
@@ -94,6 +95,7 @@ class MssqlWriteWork {
   private rolledBackSince = false;
   private rollbackUnexplained = false;
   private rolledBackAtError = false;
+  private beforeNested: (() => void) | undefined;
   openAtError = false;
   ranProcedure = false;
 
@@ -120,13 +122,38 @@ class MssqlWriteWork {
     this.keptUnclear = true;
   }
 
-  failed(): void {
+  failed(nested: boolean, undoNested: boolean): void {
+    if (!nested) {
+      if (undoNested) this.beforeNested?.();
+      this.beforeNested = undefined;
+    }
     this.rolledBackAtError ||= this.rollbackUnexplained;
     this.rollbackUnexplained = false;
     this.openAtError ||= this.inTransaction();
   }
 
-  completed(metadata: MssqlStatementCompletionMetadata | undefined): void {
+  private snapshot(): () => void {
+    const state = {
+      keptDml: this.keptDml,
+      keptOther: this.keptOther,
+      keptUnclear: this.keptUnclear,
+      pendingDml: this.pendingDml,
+      pendingOther: this.pendingOther,
+      pendingUnclear: this.pendingUnclear,
+      savepoints: [...this.savepoints],
+      wasInTransaction: this.wasInTransaction,
+      rolledBackSince: this.rolledBackSince,
+      ranProcedure: this.ranProcedure,
+    };
+    return () => Object.assign(this, state);
+  }
+
+  completed(
+    metadata: MssqlStatementCompletionMetadata | undefined,
+    nested = false,
+  ): void {
+    if (nested) this.beforeNested ??= this.snapshot();
+    else this.beforeNested = undefined;
     if (this.rollbackUnexplained) {
       this.rolledBackAtError ||= metadata?.curCmd !== MSSQL_ROLLBACK_COMMAND;
       this.rollbackUnexplained = false;
@@ -2886,6 +2913,7 @@ export class MSSQLDriver extends BaseDBDriver {
             ...batches.entries(),
           ]) {
             const currentParams = batches.length === 1 ? params : undefined;
+            const runsProcedure = runsMssqlProcedure(batch);
             for (let repetition = 0; repetition < repeatCount; repetition++) {
               const remainingHardCap =
                 hardCap === undefined
@@ -2912,8 +2940,8 @@ export class MSSQLDriver extends BaseDBDriver {
                     onDmlComplete: () => {
                       batchDmlCompleted = true;
                     },
-                    onStatementComplete: (metadata) => {
-                      observedWork.completed(metadata);
+                    onStatementComplete: (metadata, event) => {
+                      observedWork.completed(metadata, event === "doneInProc");
                       batchStatementCompleted = true;
                       if (!afterError.error) return;
                       afterError.completed = true;
@@ -2921,8 +2949,13 @@ export class MSSQLDriver extends BaseDBDriver {
                         metadata?.curCmd === undefined ||
                         MSSQL_SET_OPTION_COMMANDS.has(metadata.curCmd);
                     },
-                    onStatementError: () => {
-                      observedWork.failed();
+                    onStatementError: (metadata, event) => {
+                      observedWork.failed(
+                        event === "doneInProc",
+                        event === "done" &&
+                          metadata.rowCount === undefined &&
+                          !runsProcedure,
+                      );
                       afterError.error = true;
                     },
                   },
@@ -3093,8 +3126,8 @@ export class MSSQLDriver extends BaseDBDriver {
                     "procName",
                   );
                   if (
-                    (typeof procName === "string" && procName !== "") ||
-                    (runsMssqlProcedure(batch) &&
+                    runsProcedure &&
+                    ((typeof procName === "string" && procName !== "") ||
                       !(
                         !batchStatementCompleted &&
                         currentParams === undefined &&
@@ -3264,8 +3297,12 @@ export class MSSQLDriver extends BaseDBDriver {
       onDmlComplete: () => void;
       onStatementComplete?: (
         metadata: MssqlStatementCompletionMetadata | undefined,
+        event: MssqlCompletionEvent,
       ) => void;
-      onStatementError?: () => void;
+      onStatementError?: (
+        metadata: MssqlStatementCompletionMetadata,
+        event: MssqlCompletionEvent,
+      ) => void;
     },
   ): Promise<QueryResult> {
     const req = session.request();
@@ -3358,9 +3395,9 @@ export class MSSQLDriver extends BaseDBDriver {
         pendingCount = undefined;
         recordsetOpen = false;
         if (metadata?.sqlError !== true) {
-          telemetry?.onStatementComplete?.(metadata);
+          telemetry?.onStatementComplete?.(metadata, event);
         } else {
-          telemetry?.onStatementError?.();
+          telemetry?.onStatementError?.(metadata, event);
         }
         if (event === "done" && pending && isMssqlDmlCompletion(metadata)) {
           dmlCounted = true;

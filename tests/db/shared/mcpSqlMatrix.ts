@@ -1925,6 +1925,76 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
       }
     });
 
+    if (engine === "mssql") {
+      it("reports a trigger's THROW as failed, with SQL Server's error", async () => {
+        answer = async () => true;
+        const suffix = Math.random().toString(36).slice(2, 8);
+        const log = profile.qualified(`mcp_trg_log_${suffix}`);
+        const table = profile.qualified(`mcp_trg_${suffix}`);
+        const counts = async () =>
+          (
+            await native.rows(
+              `SELECT (SELECT COUNT(*) FROM ${table}) AS t, (SELECT STRING_AGG(note, ',') FROM ${log}) AS notes`,
+            )
+          )[0];
+        try {
+          await native.exec(
+            `CREATE TABLE ${log} (id INT IDENTITY PRIMARY KEY, note VARCHAR(50))`,
+          );
+          await native.exec(
+            `CREATE TABLE ${table} (id INT PRIMARY KEY, kind VARCHAR(20))`,
+          );
+          await native.exec(
+            `CREATE TRIGGER ${profile.qualified(`mcp_trg_${suffix}_ai`)} ON ${table} AFTER INSERT AS BEGIN
+               INSERT INTO ${log} (note) SELECT 'trg' FROM inserted;
+               IF EXISTS (SELECT 1 FROM inserted WHERE kind = 'throw') THROW 50001, 'trigger throw', 1;
+               IF EXISTS (SELECT 1 FROM inserted WHERE kind = 'rollback') BEGIN ROLLBACK TRANSACTION; INSERT INTO ${log} (note) VALUES ('after'); END
+             END`,
+          );
+          for (const [statement, outcome, databaseError, notes] of [
+            [
+              `INSERT INTO ${table} VALUES (1, 'throw')`,
+              "failed",
+              /^Msg 50001, Level 16/,
+              null,
+            ],
+            [
+              `SET XACT_ABORT OFF; INSERT INTO ${table} VALUES (1, 'throw')`,
+              "failed",
+              /^Msg 50001, Level 16/,
+              null,
+            ],
+            [
+              `INSERT INTO ${log} (note) VALUES ('kept'); INSERT INTO ${table} VALUES (1, 'throw')`,
+              "partial",
+              /^Msg 50001, Level 16/,
+              "kept",
+            ],
+          ] as const) {
+            await native.exec(`DELETE FROM ${table}; DELETE FROM ${log}`);
+            const reply = await execute(statement);
+            expect(reply.data, statement).toMatchObject({
+              outcome,
+              databaseError: expect.stringMatching(databaseError),
+            });
+            expect(String(reply.data.error), statement).not.toMatch(
+              /connection was lost|timed out or was cancelled|procedure the script ran/,
+            );
+            if (outcome !== "partial") {
+              expect(String(reply.data.error)).not.toMatch(/that stays\./);
+            }
+            if (outcome === "failed") {
+              expect(String(reply.data.error)).toMatch(/Nothing took effect/);
+            }
+            expect(await counts(), statement).toEqual({ t: 0, notes });
+          }
+        } finally {
+          await native.exec(`DROP TABLE IF EXISTS ${table}`);
+          await native.exec(`DROP TABLE IF EXISTS ${log}`);
+        }
+      });
+    }
+
     if (engine === "oracle") {
       it("classifies Oracle's errors and a PL/SQL block that committed before failing", async () => {
         answer = async () => true;
