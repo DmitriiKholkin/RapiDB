@@ -12,6 +12,7 @@ import { ConnectionTimeoutError, ErrorReply } from "redis";
 import type { ConnectionType } from "../../shared/connectionTypes";
 import {
   findServerReportedQueryError,
+  isMssqlTriggerEndedTransaction,
   isQueryNotSent,
   mongoErrorCode,
 } from "../dbDrivers/queryErrorOutcome";
@@ -465,9 +466,14 @@ function sqliteEngineError(error: unknown): object | undefined {
 
 export function describeDatabaseReportedError(
   error: unknown,
+  outcomeReported = false,
 ): McpDatabaseError | undefined {
   const reported =
-    findServerReportedQueryError(error) ?? sqliteEngineError(error);
+    findServerReportedQueryError(error) ??
+    sqliteEngineError(error) ??
+    (outcomeReported && isMssqlTriggerEndedTransaction(error)
+      ? (error as object)
+      : undefined);
   if (!reported || !describesRequest(reported)) return undefined;
   const message = (reported as { message?: unknown }).message;
   if (typeof message !== "string" || message.trim() === "") return undefined;

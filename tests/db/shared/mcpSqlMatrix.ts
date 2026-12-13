@@ -1926,7 +1926,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
     });
 
     if (engine === "mssql") {
-      it("reports a trigger's THROW as failed, with SQL Server's error", async () => {
+      it("reports a trigger's THROW as failed and its error 3609 as unknown, with SQL Server's error", async () => {
         answer = async () => true;
         const suffix = Math.random().toString(36).slice(2, 8);
         const log = profile.qualified(`mcp_trg_log_${suffix}`);
@@ -1946,29 +1946,41 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           );
           await native.exec(
             `CREATE TRIGGER ${profile.qualified(`mcp_trg_${suffix}_ai`)} ON ${table} AFTER INSERT AS BEGIN
+               DECLARE @kind VARCHAR(20) = (SELECT TOP 1 kind FROM inserted);
                INSERT INTO ${log} (note) SELECT 'trg' FROM inserted;
-               IF EXISTS (SELECT 1 FROM inserted WHERE kind = 'throw') THROW 50001, 'trigger throw', 1;
-               IF EXISTS (SELECT 1 FROM inserted WHERE kind = 'rollback') BEGIN ROLLBACK TRANSACTION; INSERT INTO ${log} (note) VALUES ('after'); END
+               IF @kind = 'commit' BEGIN COMMIT; BEGIN TRANSACTION; END
+               IF @kind IN ('throw', 'commit') THROW 50001, 'trigger throw', 1;
+               IF @kind = 'rollback' BEGIN ROLLBACK TRANSACTION; INSERT INTO ${log} (note) VALUES ('after'); END
              END`,
           );
-          for (const [statement, outcome, databaseError, notes] of [
+          for (const [statement, outcome, databaseError, t, notes] of [
             [
               `INSERT INTO ${table} VALUES (1, 'throw')`,
               "failed",
               /^Msg 50001, Level 16/,
+              0,
               null,
             ],
             [
-              `SET XACT_ABORT OFF; INSERT INTO ${table} VALUES (1, 'throw')`,
+              `SET XACT_ABORT OFF; BEGIN TRANSACTION; INSERT INTO ${log} (note) VALUES ('pre'); INSERT INTO ${table} VALUES (1, 'throw'); COMMIT`,
               "failed",
               /^Msg 50001, Level 16/,
+              0,
               null,
             ],
             [
-              `INSERT INTO ${log} (note) VALUES ('kept'); INSERT INTO ${table} VALUES (1, 'throw')`,
+              `INSERT INTO ${table} VALUES (1, 'commit')`,
               "partial",
               /^Msg 50001, Level 16/,
-              "kept",
+              1,
+              "trg",
+            ],
+            [
+              `BEGIN TRANSACTION; INSERT INTO ${log} (note) VALUES ('pre'); INSERT INTO ${table} VALUES (1, 'rollback')`,
+              "unknown",
+              /^Msg 3609, Level 16, Line \d+: The transaction ended in the trigger/,
+              0,
+              "after",
             ],
           ] as const) {
             await native.exec(`DELETE FROM ${table}; DELETE FROM ${log}`);
@@ -1981,12 +1993,14 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
               /connection was lost|timed out or was cancelled|procedure the script ran/,
             );
             if (outcome !== "partial") {
-              expect(String(reply.data.error)).not.toMatch(/that stays\./);
+              expect(String(reply.data.error), statement).not.toMatch(
+                /that stays\./,
+              );
             }
             if (outcome === "failed") {
               expect(String(reply.data.error)).toMatch(/Nothing took effect/);
             }
-            expect(await counts(), statement).toEqual({ t: 0, notes });
+            expect(await counts(), statement).toEqual({ t, notes });
           }
         } finally {
           await native.exec(`DROP TABLE IF EXISTS ${table}`);

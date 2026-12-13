@@ -55,6 +55,15 @@ interface MssqlLikeError {
 
 export const MSSQL_TRIGGER_ENDED_TRANSACTION = 3609;
 
+export function isMssqlTriggerEndedTransaction(error: unknown): boolean {
+  const candidate = Object(error) as MssqlLikeError;
+  return (
+    candidate.name === "RequestError" &&
+    candidate.code === "EREQUEST" &&
+    candidate.number === MSSQL_TRIGGER_ENDED_TRANSACTION
+  );
+}
+
 function mssqlOutcomeKnown(error: MssqlLikeError): boolean {
   return (
     error.name === "RequestError" &&

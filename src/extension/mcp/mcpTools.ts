@@ -820,7 +820,10 @@ function describeOpenTransactionRollback({
 function describeReportedResultError(result: QueryResult): string | undefined {
   const native = reportedQueryErrorOf(result);
   if (native === undefined) return undefined;
-  const reported = describeDatabaseReportedError(native);
+  const reported = describeDatabaseReportedError(
+    native,
+    result.writeReport !== undefined,
+  );
   if (!reported) return undefined;
   const candidate = native as {
     name?: unknown;

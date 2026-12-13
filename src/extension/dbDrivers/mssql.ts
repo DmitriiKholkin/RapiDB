@@ -60,6 +60,7 @@ import {
 } from "./mssqlSqlVariantIdentity";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
+  isMssqlTriggerEndedTransaction,
   isServerReportedQueryError,
   MSSQL_TRIGGER_ENDED_TRANSACTION,
   markQueryNotSent,
@@ -79,9 +80,22 @@ const MSSQL_NON_WRITING_COMMANDS = new Set([
   MSSQL_SAVE_TRANSACTION_COMMAND,
 ]);
 const MSSQL_ROLLBACK_COMMAND = 0xd2;
+const MSSQL_COMMIT_COMMAND = 0xd5;
 const MSSQL_EXECUTE_COMMAND = 0xe0;
 
 type MssqlPendingWork = { dml: boolean; other: boolean; unclear: boolean };
+type MssqlWorkState = {
+  keptDml: boolean;
+  keptOther: boolean;
+  keptUnclear: boolean;
+  pendingDml: boolean;
+  pendingOther: boolean;
+  pendingUnclear: boolean;
+  savepoints: MssqlPendingWork[];
+  wasInTransaction: boolean;
+  rolledBackSince: boolean;
+  ranProcedure: boolean;
+};
 
 class MssqlWriteWork {
   private keptDml = false;
@@ -95,7 +109,9 @@ class MssqlWriteWork {
   private rolledBackSince = false;
   private rollbackUnexplained = false;
   private rolledBackAtError = false;
-  private beforeNested: (() => void) | undefined;
+  private beforeNested: MssqlWorkState | undefined;
+  private nestedEndedTransaction = false;
+  private beforeAbortedStatement: MssqlWorkState | undefined;
   openAtError = false;
   ranProcedure = false;
 
@@ -115,6 +131,15 @@ class MssqlWriteWork {
     this.savepoints = [];
     this.rolledBackSince = true;
     this.rollbackUnexplained = true;
+    if (this.beforeNested) {
+      Object.assign(this.beforeNested, {
+        pendingDml: false,
+        pendingOther: false,
+        pendingUnclear: false,
+        savepoints: [],
+        rolledBackSince: true,
+      });
+    }
   }
 
   failedInProcedure(): void {
@@ -124,16 +149,26 @@ class MssqlWriteWork {
 
   failed(nested: boolean, undoNested: boolean): void {
     if (!nested) {
-      if (undoNested) this.beforeNested?.();
+      const before = undoNested ? this.beforeNested : undefined;
+      if (before && !this.nestedEndedTransaction) this.restore(before);
+      this.beforeAbortedStatement = this.nestedEndedTransaction
+        ? before
+        : undefined;
       this.beforeNested = undefined;
+      this.nestedEndedTransaction = false;
     }
     this.rolledBackAtError ||= this.rollbackUnexplained;
     this.rollbackUnexplained = false;
     this.openAtError ||= this.inTransaction();
   }
 
-  private snapshot(): () => void {
-    const state = {
+  undoAbortedStatement(): void {
+    if (this.beforeAbortedStatement) this.restore(this.beforeAbortedStatement);
+    this.beforeAbortedStatement = undefined;
+  }
+
+  private snapshot(): MssqlWorkState {
+    return {
       keptDml: this.keptDml,
       keptOther: this.keptOther,
       keptUnclear: this.keptUnclear,
@@ -145,15 +180,26 @@ class MssqlWriteWork {
       rolledBackSince: this.rolledBackSince,
       ranProcedure: this.ranProcedure,
     };
-    return () => Object.assign(this, state);
+  }
+
+  private restore(state: MssqlWorkState): void {
+    Object.assign(this, state, { savepoints: [...state.savepoints] });
   }
 
   completed(
     metadata: MssqlStatementCompletionMetadata | undefined,
     nested = false,
   ): void {
-    if (nested) this.beforeNested ??= this.snapshot();
-    else this.beforeNested = undefined;
+    this.beforeAbortedStatement = undefined;
+    if (nested) {
+      this.beforeNested ??= this.snapshot();
+      this.nestedEndedTransaction ||=
+        metadata?.curCmd === MSSQL_COMMIT_COMMAND ||
+        metadata?.curCmd === MSSQL_ROLLBACK_COMMAND;
+    } else {
+      this.beforeNested = undefined;
+      this.nestedEndedTransaction = false;
+    }
     if (this.rollbackUnexplained) {
       this.rolledBackAtError ||= metadata?.curCmd !== MSSQL_ROLLBACK_COMMAND;
       this.rollbackUnexplained = false;
@@ -3121,6 +3167,9 @@ export class MSSQLDriver extends BaseDBDriver {
                       : ` Prior ${submittedBatches === 2 ? "batch 1" : `batches 1–${submittedBatches - 1}`} completed: ${priorAffectedRows === undefined ? "affected row count unavailable" : `${priorAffectedRows} ${priorAffectedRows === 1 ? "row" : "rows"} affected`}.`;
                   const open = session.hasOpenTransaction();
                   const reportedError = reportedQueryErrorOf(batchResult);
+                  const triggerEnded =
+                    isMssqlTriggerEndedTransaction(reportedError);
+                  if (triggerEnded) work.undoAbortedStatement();
                   const procName = Reflect.get(
                     Object(reportedError),
                     "procName",
@@ -3155,22 +3204,25 @@ export class MSSQLDriver extends BaseDBDriver {
                     : "";
                   lastResult.affectedRows = undefined;
                   lastResult.writeReport = {
-                    status:
-                      kept === "none"
+                    status: triggerEnded
+                      ? "unknown"
+                      : kept === "none"
                         ? "failed"
                         : kept === "some"
                           ? "partial"
                           : "unknown",
                     summary: `SQL Server reported an error in submitted batch ${submittedBatches} of ${totalBatches}.${priorBatches} ${
-                      kept === "none"
-                        ? "Nothing took effect: no statement of the script changed data outside a transaction that was rolled back."
-                        : kept === "some"
-                          ? "Statements of the script changed data that no rollback undid (outside a transaction, or in one that was committed), and that stays."
-                          : work.ranProcedure
-                            ? "A procedure the script ran (EXEC) may have changed data and committed it, also before an error it raised: SQL Server does not report what a procedure changed (SET NOCOUNT ON hides even its statements)."
-                            : work.onlyUnclear
-                              ? "A ROLLBACK TRANSACTION went back to a savepoint, and RapiDB cannot tell which one: changes in the transaction the script then committed may have taken effect."
-                              : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like), or DML it completed without a row count (SET NOCOUNT ON), may have taken effect."
+                      triggerEnded
+                        ? `A trigger ended the transaction (error 3609): it may have changed data after that rollback, outside any transaction, so what took effect is unknown.${kept === "some" ? " Statements of the script also changed data that no rollback undid, and that stays." : ""}`
+                        : kept === "none"
+                          ? "Nothing took effect: no statement of the script changed data outside a transaction that was rolled back."
+                          : kept === "some"
+                            ? "Statements of the script changed data that no rollback undid (outside a transaction, or in one that was committed), and that stays."
+                            : work.ranProcedure
+                              ? "A procedure the script ran (EXEC) may have changed data and committed it, also before an error it raised: SQL Server does not report what a procedure changed (SET NOCOUNT ON hides even its statements)."
+                              : work.onlyUnclear
+                                ? "A ROLLBACK TRANSACTION went back to a savepoint, and RapiDB cannot tell which one: changes in the transaction the script then committed may have taken effect."
+                                : "Statements of the script that SQL Server did not identify as reads or DML (DDL, EXEC and the like), or DML it completed without a row count (SET NOCOUNT ON), may have taken effect."
                     }${work.rolledBackTransaction ? " SQL Server rolled back the open transaction at the error." : ""}${xactAbortOff ? ` XACT_ABORT was OFF at the error${continued ? `: ${continued}` : "."}` : continued ? ` After the error, ${continued}` : ""}${open ? " The transaction the batch left open was rolled back when RapiDB reset the session." : ""}${submittedBatches < totalBatches ? " Later GO batches were not submitted." : ""}`,
                   };
                 }
@@ -3534,9 +3586,12 @@ export class MSSQLDriver extends BaseDBDriver {
         }
 
         if (executionError !== undefined) {
+          const triggerEnded =
+            reportWrite && executionError === triggerRollbackError;
           if (
             resultSets.length === 0 &&
             !resultSetsTruncated &&
+            !triggerEnded &&
             !(reportWrite && isServerReportedQueryError(executionError))
           )
             throw toFormattedError(executionError);
@@ -3544,7 +3599,10 @@ export class MSSQLDriver extends BaseDBDriver {
             activeResultSet.output.partial = true;
           }
           return withReportedQueryError(
-            createResult(toFormattedError(executionError)),
+            {
+              ...createResult(toFormattedError(executionError)),
+              ...(triggerEnded ? { serverReportedError: true } : {}),
+            },
             executionError,
           );
         }
