@@ -408,3 +408,35 @@ describe("Oracle write outcome after a PL/SQL block", () => {
     expect(result.writeReport?.status).toBe("partial");
   });
 });
+
+describe("Oracle write outcome after a failed DDL statement or trigger", () => {
+  const oracleError = (message: string) =>
+    Object.assign(new Error(message), {
+      code: message.slice(0, 9),
+      errorNum: Number(message.slice(4, 9)),
+    });
+  const run = async (sql: string, failure: Error) => {
+    const { driver } = oracleHarness((statement) => {
+      if (/^INSERT INTO t VALUES/i.test(statement)) return { rowsAffected: 1 };
+      throw failure;
+    });
+    return driver.query(sql, undefined, { ownSession: true });
+  };
+
+  it.each([
+    // Oracle 23ai raises ORA-00902 for (X NOSUCHTYPE) after the DDL's commit, for (X 123) before it.
+    ["ORA-00902: invalid datatype", "unknown"],
+    ["ORA-00907: missing right parenthesis", "failed"],
+  ])("after pending DML, a DDL failing with %s is %s", async (message, status) => {
+    const result = await run(
+      "INSERT INTO t VALUES (1);\nCREATE TABLE t2 (X NOSUCHTYPE)",
+      oracleError(message),
+    );
+    expect(result.writeReport?.status).toBe(status);
+    if (status === "unknown") {
+      expect(result.writeReport?.summary).not.toMatch(
+        /rolled back the transaction/,
+      );
+    }
+  });
+});

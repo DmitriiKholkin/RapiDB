@@ -2064,10 +2064,25 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
             ),
           });
           expect(await probeRows()).toEqual([...before, "172:block"].sort());
+          // Oracle 23ai raises this ORA-00902 after the DDL's implicit commit.
+          const badType = await execute(
+            [
+              `INSERT INTO ${probe()} (ID, NOTE) VALUES (174, 'before ddl')`,
+              `ALTER TABLE ${ddl} ADD (Y NOSUCHTYPE)`,
+            ].join(";\n"),
+          );
+          expect(badType.data).toMatchObject({
+            outcome: "unknown",
+            error: expect.stringMatching(/may have been committed/),
+            databaseError: expect.stringMatching(/^ORA-00902/),
+          });
+          expect(await probeRows()).toEqual(
+            [...before, "172:block", "174:before ddl"].sort(),
+          );
         } finally {
           await native.exec(tables.drop(ddl));
           await native.exec(
-            `DELETE FROM ${probe()} WHERE ID BETWEEN 170 AND 173`,
+            `DELETE FROM ${probe()} WHERE ID BETWEEN 170 AND 174`,
           );
         }
       });

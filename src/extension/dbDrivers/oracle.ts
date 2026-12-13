@@ -319,8 +319,9 @@ function isOracleConditionalDdl(tokens: readonly SqlCapToken[]): boolean {
         (words[index + 1] === "NOT" && words[index + 2] === "EXISTS")),
   );
 }
+// Not ORA-00902: Oracle 23ai raises it before the commit for `(X 123)`, after it for `(X NOSUCHTYPE)`.
 const ORACLE_DDL_PARSE_ERRORS = new Set([
-  900, 901, 902, 905, 906, 907, 911, 922, 933, 936, 940, 950, 1735, 3049, 3050,
+  900, 901, 905, 906, 907, 911, 922, 933, 936, 940, 950, 1735, 3049, 3050,
 ]);
 const ORACLE_DDL_RUN_ERRORS = new Set([
   942, 955, 1031, 1408, 1418, 1430, 1442, 1451, 1918, 2260, 2261, 2264, 2289,
