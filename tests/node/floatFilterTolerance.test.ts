@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
+import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
+import { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
+import type {
+  FilterExpression,
+  FilterOperator,
+} from "../../src/shared/tableTypes";
 
 const floatColumn: ColumnTypeMeta = {
   name: "col_real",
@@ -120,6 +126,48 @@ describe("float filter tolerance", () => {
       floatFilterNumber,
       1e-7,
     ]);
+  });
+
+  it("matches SQLite REAL eq and neq only against values stored as numbers", async () => {
+    const config = {
+      id: "float-filter-sqlite-stored-types",
+      name: "Float Filter SQLite stored types",
+      type: "sqlite" as const,
+      filePath: ":memory:",
+    };
+    const driver = new SQLiteCoreDriver(config);
+    await driver.connect();
+    try {
+      await driver.query("CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL)");
+      await driver.query(
+        "INSERT INTO t VALUES (1, 0), (2, 'abc'), (3, '1.5abc'), (4, x'3130'), (5, 1.5), (6, 10), (7, NULL), (8, 0.1 + 0.2)",
+      );
+      const service = new TableReadService({
+        getConnection: () => config,
+        getDriver: () => driver,
+      } as never);
+      const ids = async (operator: FilterOperator, value: string) =>
+        (
+          await service.getPage(
+            config.id,
+            "",
+            "main",
+            "t",
+            1,
+            20,
+            [{ column: "r", operator, value } as FilterExpression],
+            { column: "id", direction: "asc" },
+          )
+        ).rows.map((row) => row.id);
+
+      expect(await ids("eq", "0")).toEqual([1]);
+      expect(await ids("eq", "1.5")).toEqual([5]);
+      expect(await ids("eq", "10")).toEqual([6]);
+      expect(await ids("eq", "0.3")).toEqual([8]);
+      expect(await ids("neq", "0")).toEqual([2, 3, 4, 5, 6, 8]);
+    } finally {
+      await driver.disconnect();
+    }
   });
 
   it("uses direct equality for SQLite REAL Infinity filters", () => {

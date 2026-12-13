@@ -3207,11 +3207,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         const tolerance = approximateNumericFilterTolerance(val);
         const toleranceExpr = "MAX(?, ABS(?) * ?)";
         const deltaExpr = `ABS(CAST(${col} AS REAL) - ?)`;
+        // Text and blobs a column that is not STRICT keeps never equal a number
+        // under SQLite's =, so only numbers take part in the tolerance.
         return {
           sql:
             operator === "neq"
-              ? `${deltaExpr} >= ${toleranceExpr}`
-              : `${deltaExpr} < ${toleranceExpr}`,
+              ? `(typeof(${col}) IN ('text', 'blob') OR ${deltaExpr} >= ${toleranceExpr})`
+              : `(typeof(${col}) IN ('integer', 'real') AND ${deltaExpr} < ${toleranceExpr})`,
           params: [numericValue, tolerance, numericValue, tolerance],
         };
       }
