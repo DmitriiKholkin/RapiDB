@@ -415,6 +415,32 @@ describe("execute_write", () => {
       expect(parse(outcome).error).toMatch(/executable comments are blocked/);
       expect(confirm).not.toHaveBeenCalled();
     });
+
+    it.each([
+      "PRAGMA database_list",
+      "INSERT INTO t(id, note) SELECT 1, file FROM pragma_database_list RETURNING note",
+      "UPDATE t SET note = (SELECT file FROM [pragma_database_list]) RETURNING note",
+    ])("refuses a SQLite write that reads the database file's path, before asking: %s", async (statement) => {
+      const harness = createHarness([connection("sqlite")]);
+
+      const outcome = await write(harness, { statement });
+
+      expect(parse(outcome).error).toContain(
+        "reveals where the database is stored",
+      );
+      expect(confirm).not.toHaveBeenCalled();
+      expect(harness.driver.query).not.toHaveBeenCalled();
+    });
+
+    it("still asks for a SQLite write that only mentions database_list as text", async () => {
+      const harness = createHarness([connection("sqlite")]);
+
+      await write(harness, {
+        statement: "INSERT INTO t(note) VALUES ('pragma_database_list')",
+      });
+
+      expect(confirm).toHaveBeenCalledOnce();
+    });
   });
 
   describe("confirmation", () => {

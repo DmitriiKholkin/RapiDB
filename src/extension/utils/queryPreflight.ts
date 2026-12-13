@@ -27,6 +27,8 @@ type QueryPreflightConnectionManager = {
 export interface QueryPreflightOptions {
   forceReadOnly?: boolean;
   refuseServerFileAccess?: boolean;
+  /** Refuses only reads of a SQLite file's path; implied by refuseServerFileAccess. */
+  refuseSqliteFilePath?: boolean;
   refuseUncheckedSqlText?: boolean;
   refuseRedisKeys?: boolean;
 }
@@ -124,6 +126,12 @@ export function getQueryExecutionBlockReason(
       : undefined;
   if (fileAccessDialect) {
     const access = findServerFileAccess(queryText, fileAccessDialect);
+    if (access) return serverFileAccessMessage(access);
+  } else if (
+    options.refuseSqliteFilePath === true &&
+    connection?.type === "sqlite"
+  ) {
+    const access = findServerFileAccess(queryText, "sqlite", "sqliteFilePath");
     if (access) return serverFileAccessMessage(access);
   }
   if (options.refuseUncheckedSqlText === true && connection?.type === "pg") {

@@ -814,19 +814,27 @@ export function describeUnclassifiableSql(
 export function findServerFileAccess(
   queryText: string,
   dialect: QueryEditorSqlDialect,
+  only: "sqliteFilePath" | undefined = undefined,
 ): string | undefined {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
   if (
     sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
     sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
   ) {
-    return "text that cannot be classified";
+    return only === "sqliteFilePath" &&
+      !queryText.toLowerCase().includes(SQLITE_FILE_PATH_PRAGMA)
+      ? undefined
+      : "text that cannot be classified";
   }
   for (const statement of sanitized.split(";")) {
     const tokens = tokenizeSql(statement, dialect);
     for (const [index, token] of tokens.entries()) {
       const keyword = token.toLowerCase();
-      if (isServerFileFunctionName(keyword) && tokens[index + 1] === "(") {
+      if (
+        only === undefined &&
+        isServerFileFunctionName(keyword) &&
+        tokens[index + 1] === "("
+      ) {
         return `${keyword}()`;
       }
       if (dialect !== "sqlite") continue;

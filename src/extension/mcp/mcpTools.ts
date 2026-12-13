@@ -3545,6 +3545,7 @@ export class McpToolService {
       connectionId,
       statement,
       this.limits.defaultRows,
+      { refuseSqliteFilePath: true },
     );
     if (!preflight.ok) return preflight.error;
     if (preflight.queryText !== statement) return WRITE_TEXT_WOULD_CHANGE;
