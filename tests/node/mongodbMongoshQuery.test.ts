@@ -410,6 +410,21 @@ describe("MongoDBDriver — mongosh query()", () => {
     expect(result.affectedRows).toBe(3);
   });
 
+  it.each([
+    ["-0.0", -0],
+    ["0 * -1", -0],
+    ["-0.5 + 0.5", 0],
+  ])("keeps the sign of zero for %s in documents and filters, as mongosh does", async (expression, expected) => {
+    const { driver, mockInsertOne, mockFind } = createMockDriver();
+    await driver.query(
+      `db.users.insertOne({ a: ${expression}, n: [${expression}] }); db.users.find({ a: ${expression} })`,
+    );
+    const document = mockInsertOne.mock.calls[0][0];
+    expect(Object.is(document.a, expected)).toBe(true);
+    expect(Object.is(document.n[0], expected)).toBe(true);
+    expect(Object.is(mockFind.mock.calls[0][0].a, expected)).toBe(true);
+  });
+
   it("does not turn user-supplied BSON-marker-shaped filters into undefined", async () => {
     const { driver, mockDeleteMany } = createMockDriver();
     const filter = { tag: { __rapidbBsonMarker: "Undefined", args: [] } };

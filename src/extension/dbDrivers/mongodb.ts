@@ -764,6 +764,8 @@ const MONGOSH_SANDBOX_SETUP = `
           throw new Error('Functions and symbols are not supported in mongosh queries.');
         if (typeof value === 'number' && !isFiniteNumber(value))
           throw new Error('Non-finite numbers are not supported in mongosh queries.');
+        // JSON.stringify writes -0 as 0; mongosh stores a JS -0 as Double -0.
+        if (value === 0 && 1 / value < 0) return node('negativeZero');
         if (value === null || typeof value !== 'object') return value;
         if (isProxy(value))
           throw new Error('MongoDB operation results and db/collection handles cannot be used as values in mongosh queries; run each operation as a separate statement.');
@@ -1060,6 +1062,7 @@ function reviveMongoshValue(value: unknown): unknown {
     );
   }
   if (record.kind === "undefined") return undefined;
+  if (record.kind === "negativeZero") return -0;
   if (record.kind === "bigint") {
     const integer = BigInt(record.value as string);
     if (integer < -9223372036854775808n || integer > 9223372036854775807n) {
