@@ -688,6 +688,10 @@ function oracleErrorMessage(error: unknown): string {
   }
   return String(error);
 }
+// A trigger or PL/SQL frame: its code may have committed an autonomous transaction.
+function hasOraclePlsqlErrorStack(error: unknown): boolean {
+  return /^ORA-(?:04088|06512):/m.test(oracleErrorMessage(error));
+}
 
 type OracleStructuredConstraintKind = "json" | "xml";
 
@@ -3576,7 +3580,9 @@ export class OracleDriver extends BaseDBDriver {
         !/^ORA-06512:/m.test(
           String((error as { message?: unknown } | null)?.message ?? ""),
         );
-      const blockMayHaveCommitted = failingMayCommit && !compileError;
+      const plsqlStack = hasOraclePlsqlErrorStack(error);
+      const blockMayHaveCommitted =
+        (failingMayCommit || plsqlStack) && !compileError;
       if (failingDdl) {
         const errorNum = (error as { errorNum?: unknown } | null)?.errorNum;
         if (
@@ -3691,7 +3697,11 @@ export class OracleDriver extends BaseDBDriver {
                   : "Oracle rolled back the transaction.")
               }${
                 blockMayHaveCommitted
-                  ? `${note ? " " : ""}The failing PL/SQL block or procedure call may have committed work of its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE, autonomous transactions); that work stays. RapiDB rolled back the rest.`
+                  ? `${note ? " " : ""}${
+                      failingMayCommit
+                        ? "The failing PL/SQL block or procedure call may have committed work of its own before its error (COMMIT, DDL through EXECUTE IMMEDIATE, autonomous transactions)"
+                        : "The error stack shows that the failing statement ran a trigger or PL/SQL code, which may have committed work in an autonomous transaction before its error"
+                    }; that work stays. RapiDB rolled back the rest.`
                   : ""
               }`,
               counts: { completedStatements },
@@ -4437,7 +4447,7 @@ END;`,
         (!commitAttempted &&
           !context?.signal.aborted &&
           isServerReportedQueryError(e) &&
-          !/^ORA-(?:04088|06512):/m.test(oracleErrorMessage(e)))
+          !hasOraclePlsqlErrorStack(e))
       ) {
         throw new MutationNotExecutedError(oracleErrorMessage(e), e);
       }

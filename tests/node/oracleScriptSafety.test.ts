@@ -439,4 +439,17 @@ describe("Oracle write outcome after a failed DDL statement or trigger", () => {
       );
     }
   });
+
+  it("does not report a statement whose trigger raised as nothing took effect", async () => {
+    const result = await run(
+      "INSERT INTO trg VALUES (1)",
+      oracleError(
+        "ORA-20001: trigger raise\nORA-06512: at \"APP.TRG_AI\", line 1\nORA-04088: error during execution of trigger 'APP.TRG_AI'",
+      ),
+    );
+    expect(result.writeReport).toMatchObject({
+      status: "unknown",
+      summary: expect.stringMatching(/autonomous transaction/),
+    });
+  });
 });

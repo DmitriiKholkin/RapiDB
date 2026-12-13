@@ -2086,6 +2086,40 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           );
         }
       });
+
+      it("does not say nothing took effect when a trigger's autonomous transaction committed before it raised", async () => {
+        answer = async () => true;
+        const log = profile.qualified("mcp_write_probe_alog");
+        const fn = profile.qualified("mcp_write_probe_afn");
+        const guarded = profile.qualified("mcp_write_probe_atrg");
+        const dropFunction = `BEGIN EXECUTE IMMEDIATE 'DROP FUNCTION ${fn.replace(/'/g, "''")}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -4043 THEN RAISE; END IF; END;`;
+        try {
+          await native.exec(`CREATE TABLE ${log} (NOTE VARCHAR2(20))`);
+          await native.exec(`CREATE TABLE ${guarded} (ID NUMBER)`);
+          await native.exec(
+            `CREATE OR REPLACE FUNCTION ${fn} RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN INSERT INTO ${log} VALUES ('auto'); COMMIT; RETURN 1; END;`,
+          );
+          await native.exec(
+            `CREATE OR REPLACE TRIGGER ${profile.qualified("mcp_write_probe_atrg_ai")} AFTER INSERT ON ${guarded} FOR EACH ROW DECLARE x NUMBER; BEGIN x := ${fn}(); RAISE_APPLICATION_ERROR(-20001, 'trigger raise'); END;`,
+          );
+          const reply = await execute(`INSERT INTO ${guarded} VALUES (1)`);
+          expect(reply.data).toMatchObject({
+            outcome: "unknown",
+            error: expect.stringMatching(/autonomous transaction/),
+            databaseError: expect.stringMatching(/^ORA-20001: trigger raise/),
+          });
+          expect(String(reply.data.note ?? "")).not.toMatch(
+            /Nothing took effect/,
+          );
+          expect(await native.rows(`SELECT NOTE FROM ${log}`)).toEqual([
+            { note: "auto" },
+          ]);
+        } finally {
+          await native.exec(tables.drop(guarded));
+          await native.exec(dropFunction);
+          await native.exec(tables.drop(log));
+        }
+      });
     }
 
     if (engine === "postgres" || engine === "mysql") {
