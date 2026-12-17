@@ -1249,9 +1249,21 @@ describe("table helpers", () => {
   });
 
   it.each([
-    [0, "not_applied", false],
-    [undefined, "unknown", true],
-  ] as const)("does not treat a driver update reporting %s affected rows as applied", async (affectedRows, status, outcomeUnknown) => {
+    [
+      0,
+      "not_applied",
+      false,
+      "One or more rows changed after they were loaded. Refresh the table and retry.",
+      "This row was not updated; it may have changed or been deleted since it was loaded.",
+    ],
+    [
+      undefined,
+      "unknown",
+      true,
+      "One or more row outcomes are unknown. Refresh the table and verify before retrying.",
+      "This row may have been updated; refresh and verify before retrying.",
+    ],
+  ] as const)("does not treat a driver update reporting %s affected rows as applied", async (affectedRows, status, outcomeUnknown, error, message) => {
     const driver: IDBDriver = {
       ...fakeDriver,
       updateRows: async () => ({ affectedRows }) as never,
@@ -1272,10 +1284,11 @@ describe("table helpers", () => {
       ),
     ).toMatchObject({
       success: false,
+      error,
       failedRows: [0],
       changesPossible: outcomeUnknown,
       outcomeUnknown,
-      rowOutcomes: [{ rowIndex: 0, success: false, status }],
+      rowOutcomes: [{ rowIndex: 0, success: false, status, message }],
     });
   });
 

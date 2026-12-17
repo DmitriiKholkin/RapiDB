@@ -104,6 +104,25 @@ describe("ConnectionFormView", () => {
     expect(getLastPostedMessage()).toEqual({ type: "cancel" });
   });
 
+  it("requires a name: Test Connection says so and Create Connection stays disabled, and neither sends anything", async () => {
+    const user = userEvent.setup({ delay: null });
+    render(<ConnectionFormView existing={null} />);
+    await fillRequiredPostgresFields(user);
+    const create = screen.getByRole("button", { name: "Create Connection" });
+
+    expect(screen.queryByText("Name is required")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Test Connection" }));
+    expect(screen.getByText("Name is required")).toBeTruthy();
+    expect((create as HTMLButtonElement).disabled).toBe(true);
+    await user.click(create);
+
+    expect(
+      getPostedMessages().filter(({ type }) =>
+        ["testConnection", "saveConnection"].includes(type),
+      ),
+    ).toEqual([]);
+  });
+
   it("ignores uncorrelated test results and cancels a running test when the form changes", async () => {
     const user = userEvent.setup({ delay: null });
     render(<ConnectionFormView existing={null} />);

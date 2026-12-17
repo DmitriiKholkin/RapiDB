@@ -748,6 +748,25 @@ describe("TableView", () => {
       },
     });
   });
+  it("keeps the grid context menu open on a press inside it, and closes it on Escape or a press outside", async () => {
+    await initializeCommittedTableData();
+    const cell = screen.getAllByRole("cell")[0];
+    const menu = () =>
+      screen.queryByRole("menu", { name: "Grid context menu" });
+
+    fireEvent.contextMenu(cell);
+    fireEvent.pointerDown(screen.getByRole("menuitem", { name: "Copy" }));
+    expect(menu()).not.toBeNull();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(menu()).toBeNull();
+
+    fireEvent.contextMenu(cell);
+    expect(menu()).not.toBeNull();
+    fireEvent.pointerDown(document.body);
+    expect(menu()).toBeNull();
+  });
+
   it("copies and pastes a multiline cell as one cell", async () => {
     const user = userEvent.setup({ delay: null });
     const multilineText = 'first line\nsecond\tline with "quotes"';

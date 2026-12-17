@@ -534,6 +534,34 @@ describe("McpToolService", () => {
       });
     });
 
+    it.each([
+      "listDatabases",
+      "listSchemas",
+    ] as const)("%s refuses a nameContains over the limit in UTF-16 code units before opening the connection", async (tool) => {
+      const harness = createHarness([connection("pg")]);
+      const target = { connectionId: "pg-1", database: "app" };
+
+      const refused = await harness.tools[tool]({
+        ...target,
+        nameContains: "😀".repeat(129),
+      });
+
+      expect(refused.isError).toBe(true);
+      expect(parse(refused)).toEqual({
+        error:
+          '"nameContains" has to be a text of 1 to 256 UTF-16 code units (an emoji is two).',
+      });
+      expect(harness.manager.getDriverForQuery).not.toHaveBeenCalled();
+      expect(harness.manager.connectTo).not.toHaveBeenCalled();
+      expect(harness.connected.size).toBe(0);
+
+      const atLimit = await harness.tools[tool]({
+        ...target,
+        nameContains: "😀".repeat(128),
+      });
+      expect(atLimit.isError, atLimit.text).toBe(false);
+    });
+
     it("keeps one type, and refuses a type the connection does not list before reading", async () => {
       const harness = createHarness([connection("mongodb")]);
       harness.manager.getDriverEntityManifest = () => ({

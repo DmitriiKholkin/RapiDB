@@ -87,10 +87,20 @@ function failedTransactionHarness(failCleanup?: "DO 0" | "ROLLBACK") {
   return { ...h, nativeError };
 }
 
+const UNFINISHED_SCRIPT = "START TRANSACTION; UPDATE accounts SET balance=0";
+
 describe("MySQL arbitrary-query transaction and session isolation", () => {
-  it.each([
-    1,
-  ])("does not turn cancellation during cleanup into a recovered result (cap=%s)", async (hardCap) => {
+  it("refuses a script of several statements without a hardCap before sending any of them", async () => {
+    const { driver, connection, sql } = harness();
+    await expect(driver.query("SELECT 1; SELECT 2")).rejects.toThrow(
+      "[RapiDB] A MySQL script of several statements requires a query hardCap.",
+    );
+    expect(sql).toEqual([]);
+    expect(connection.query).not.toHaveBeenCalled();
+    expect(connection.connection.query).not.toHaveBeenCalled();
+  });
+
+  it("does not turn cancellation during cleanup of a capped script into a recovered result", async () => {
     vi.useFakeTimers();
     const h = failedTransactionHarness();
     const query = h.connection.query.getMockImplementation();
@@ -105,7 +115,7 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
         "BEGIN; SELECT 1 AS first_result; SELECT * FROM missing",
         undefined,
         {
-          hardCap,
+          hardCap: 1,
           requestToken: 9,
         },
       )
@@ -148,14 +158,12 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([
-    1,
-  ])("retains the native error and completed SELECT when cleanup rolls back an unfinished transaction (cap=%s)", async (hardCap) => {
+  it("retains the native error and completed SELECT when cleanup rolls back an unfinished transaction of a capped script", async () => {
     const h = failedTransactionHarness();
     const result = await h.driver.query(
       "BEGIN; SELECT 1 AS first_result; SELECT * FROM missing; COMMIT",
       undefined,
-      { hardCap },
+      { hardCap: 1 },
     );
     expect(result.resultSets).toMatchObject([
       { rows: [{ __col_0: 1 }], rowCount: 1, truncated: false },
@@ -179,14 +187,14 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    [1, "DO 0"],
-    [1, "ROLLBACK"],
-  ] as const)("retains both diagnostics and rows when %s-capped query cleanup fails at %s", async (hardCap, failCleanup) => {
+    "DO 0",
+    "ROLLBACK",
+  ] as const)("retains both diagnostics and rows when capped query cleanup fails at %s", async (failCleanup) => {
     const h = failedTransactionHarness(failCleanup);
     const result = await h.driver.query(
       "BEGIN; SELECT 1 AS first_result; SELECT * FROM missing",
       undefined,
-      { hardCap },
+      { hardCap: 1 },
     );
     expect(result.rows).toEqual([{ __col_0: 1 }]);
     expect(result.error).toContain(h.nativeError.message);
@@ -326,16 +334,15 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    [1, undefined],
-    [undefined, [1]],
-    [1, [1]],
-  ])("rejects unfinished transactions in all query paths (cap=%s, params=%s)", async (hardCap, params) => {
+    ["START TRANSACTION", undefined, undefined],
+    [UNFINISHED_SCRIPT, 1, undefined],
+    [UNFINISHED_SCRIPT, undefined, [1]],
+    [UNFINISHED_SCRIPT, 1, [1]],
+  ])("rejects unfinished transactions in all query paths (%s, cap=%s, params=%s)", async (script, hardCap, params) => {
     const { driver, connection, sql, tracked } = harness({ serverStatus: 3 });
-    await expect(
-      driver.query("START TRANSACTION; UPDATE accounts SET balance=0", params, {
-        hardCap,
-      }),
-    ).rejects.toThrow(/Unfinished.*rolled back/);
+    await expect(driver.query(script, params, { hardCap })).rejects.toThrow(
+      /Unfinished.*rolled back/,
+    );
     expect(sql.slice(-2)).toEqual(["DO 0", "ROLLBACK"]);
     expect(connection.destroy).toHaveBeenCalledOnce();
     expect(connection.release).not.toHaveBeenCalled();
@@ -344,13 +351,15 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    ["SELECT 1", undefined],
-    ["START TRANSACTION; UPDATE accounts SET balance=0; COMMIT", 1],
-    ["START TRANSACTION; UPDATE accounts SET balance=0; ROLLBACK", 1],
-    ["USE other_db; SET autocommit=0; SET sql_mode=''", 1],
-  ])("discards session state even after success: %s", async (script, hardCap) => {
+    "SELECT 1",
+    "START TRANSACTION; UPDATE accounts SET balance=0; COMMIT",
+    "START TRANSACTION; UPDATE accounts SET balance=0; ROLLBACK",
+    "USE other_db; SET autocommit=0; SET sql_mode=''",
+  ])("discards session state even after success: %s", async (script) => {
     const { driver, connection, sql } = harness();
-    await driver.query(script, undefined, { hardCap });
+    await driver.query(script, undefined, {
+      hardCap: script.includes(";") ? 1 : undefined,
+    });
     expect(sql.at(-1)).toBe("DO 0");
     expect(connection.release).not.toHaveBeenCalled();
     expect(connection.destroy).toHaveBeenCalledOnce();

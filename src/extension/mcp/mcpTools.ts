@@ -1325,10 +1325,26 @@ function foldName(name: string): string {
     .replaceAll("i\u0307", "i");
 }
 
-function parseListPaging({
-  nameContains,
-  offset,
-}: McpListInput): McpListPaging {
+function parseListPaging(
+  input: McpListInput,
+  limits: Pick<McpLimits, "nameFilterChars">,
+): McpListPaging {
+  const { nameContains, offset } = input;
+  if (
+    nameContains !== undefined &&
+    (typeof nameContains !== "string" ||
+      nameContains.length === 0 ||
+      nameContains.length > limits.nameFilterChars)
+  ) {
+    throw new McpToolError(
+      `"nameContains" has to be a text of 1 to ${limits.nameFilterChars} UTF-16 code units (an emoji is two).`,
+    );
+  }
+  if (offset !== undefined && !(Number.isSafeInteger(offset) && offset >= 0)) {
+    throw new McpToolError(
+      `"offset" has to be a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`,
+    );
+  }
   return {
     offset: offset ?? 0,
     ...(nameContains !== undefined ? { needle: foldName(nameContains) } : {}),
@@ -1564,7 +1580,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input);
+        const paging = parseListPaging(input, this.limits);
         const session = await this.acquire(input.connectionId, call);
         const catalog = await this.loadKnownDatabases(session, call);
         const names = [...catalog.names];
@@ -1596,7 +1612,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input);
+        const paging = parseListPaging(input, this.limits);
         const session = await this.acquire(input.connectionId, call);
         await this.assertKnownDatabase(session, input.database, call);
         const names = await this.schemaNames(session, input.database, call);
@@ -1619,7 +1635,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input);
+        const paging = parseListPaging(input, this.limits);
         const session = await this.acquire(input.connectionId, call);
         await this.assertKnownDatabase(session, input.database, call);
         await this.assertTableSchema(session, input, call);
@@ -1962,6 +1978,18 @@ export class McpToolService {
           `"page" has to be a whole number from 1 to ${maxOffset / BigInt(pageSize) + 1n} with pageSize ${pageSize}: the row offset a page starts at, (page - 1) × pageSize, can be at most ${maxOffset}. Pass a smaller page, or offset.`,
         );
       }
+      if (
+        input.offset !== undefined &&
+        !(
+          Number.isSafeInteger(input.offset) &&
+          input.offset >= 0 &&
+          input.offset <= maxReadOffset(this.limits)
+        )
+      ) {
+        throw new McpToolError(
+          `"offset" has to be a whole number from 0 to ${maxReadOffset(this.limits)}.`,
+        );
+      }
       const offset = input.offset ?? (page - 1) * pageSize;
       const { valueOffset } = input;
       if (
@@ -1973,12 +2001,19 @@ export class McpToolService {
         );
       }
       const selected = input.columns;
-      const seen = new Set<string>();
-      for (const name of selected ?? []) {
-        if (seen.has(name)) {
-          throw new McpToolError(`"columns" names "${name}" more than once.`);
+      if (selected !== undefined) {
+        if (selected.length === 0) {
+          throw new McpToolError(
+            '"columns" is empty: name at least one column, or leave it out to read all of them.',
+          );
         }
-        seen.add(name);
+        const seen = new Set<string>();
+        for (const name of selected) {
+          if (seen.has(name)) {
+            throw new McpToolError(`"columns" names "${name}" more than once.`);
+          }
+          seen.add(name);
+        }
       }
       const filters = (input.filters ?? []).map(toFilterExpression);
       const session = await this.acquire(connectionId, call);

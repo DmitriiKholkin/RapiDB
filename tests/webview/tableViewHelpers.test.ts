@@ -9,6 +9,8 @@ import {
   INSERT_DEFAULT_SENTINEL,
   parsePersistedTableDraft,
   parsePersistedTableViewState,
+  registerMssqlSqlVariantRowIdentity,
+  registerOracleTemporalRowIdentity,
   registerPostgresArrayRowIdentity,
   registerPostgresIntervalRowIdentity,
   registerSQLiteRowIdentity,
@@ -101,6 +103,28 @@ it("uses both exact PostgreSQL key parts and never falls back to a displayed int
   });
   registerPostgresIntervalRowIdentity(currentRow, { duration: null });
   expect(rowMutationBlockReason(currentRow, keys)).toMatch(/exact identity/);
+});
+
+it.each([
+  [
+    "PostgreSQL interval",
+    registerPostgresIntervalRowIdentity,
+    "This row cannot be edited or deleted: the exact identity for PostgreSQL interval primary key id is unavailable. Refresh the table and retry.",
+  ],
+  [
+    "Oracle temporal",
+    registerOracleTemporalRowIdentity,
+    "This row cannot be edited or deleted: the exact identity for Oracle temporal primary key id is unavailable. Refresh the table or use the Query Editor with an explicit era.",
+  ],
+  [
+    "SQL Server sql_variant",
+    registerMssqlSqlVariantRowIdentity,
+    "This row cannot be edited or deleted: the exact identity for SQL Server sql_variant primary key id is unavailable. Refresh the table or use the Query Editor with an explicitly typed key.",
+  ],
+])("names the key kind and the way out when the exact identity of a %s key is unavailable", (_kind, register, reason) => {
+  const blocked = { id: "shown", name: "unchanged" };
+  register(blocked, { id: null });
+  expect(rowMutationBlockReason(blocked, ["id"])).toBe(reason);
 });
 
 describe("table filter draft validation", () => {
