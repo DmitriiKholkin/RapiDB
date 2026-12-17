@@ -13,6 +13,7 @@ import {
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
+import { deleteTableRows } from "../support/tableMutations";
 
 const harness = vi.hoisted(() => ({
   pools: [] as Array<{
@@ -816,14 +817,6 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
       );
       expect(insert.previewStatements[0]).toContain(`${database}_only`);
       await mutation.executePreparedInsertPlan(insert);
-      await mutation.updateRow(
-        config.id,
-        database,
-        "public",
-        "items",
-        { id: 1 },
-        { amount: "22.5" },
-      );
       const columns = await read.getColumns(
         config.id,
         database,
@@ -849,7 +842,7 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
           insert,
         ]),
       ).toMatchObject({ success: true, insertApplied: true });
-      await mutation.deleteRows(config.id, database, "public", "items", [
+      await deleteTableRows(mutation, config.id, database, "public", "items", [
         { id: 3 },
       ]);
       const chunks = [];

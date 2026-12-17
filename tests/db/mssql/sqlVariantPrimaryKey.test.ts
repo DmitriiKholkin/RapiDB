@@ -8,6 +8,7 @@ import {
 } from "../../../src/extension/table/tableMutationExecution";
 import { TableDataService } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { insertTableRow } from "../../support/tableMutations";
 
 async function withTable(
   definition: string,
@@ -223,8 +224,8 @@ describe("SQL Server sql_variant primary key (live)", () => {
     await withTable(
       `id sql_variant NOT NULL DEFAULT (CAST('${value}' AS decimal(26,2))) PRIMARY KEY, amount decimal(12,2)`,
       async ({ driver, service, scope, table }) => {
-        await service.insertRow(...scope, { id: value, amount: "1.25" });
-        await service.insertRow(...scope, { amount: "2.50" });
+        await insertTableRow(service, ...scope, { id: value, amount: "1.25" });
+        await insertTableRow(service, ...scope, { amount: "2.50" });
         expect(
           (
             await driver.query(

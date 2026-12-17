@@ -9,6 +9,7 @@ import {
 } from "../../../src/extension/table/tableMutationExecution";
 import { TableDataService } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { insertTableRow } from "../../support/tableMutations";
 
 const timezoneSql = "SET SESSION time_zone = 'America/New_York'";
 const early = "1730611800.123456";
@@ -180,14 +181,14 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
         await driver.query(
           `INSERT INTO ${table} VALUES ('2024-11-03 06:30:00.123456+00:00', 2)`,
         );
-        await service.insertRow(...scope, { id: wallClock, amount: 1 });
+        await insertTableRow(service, ...scope, { id: wallClock, amount: 1 });
         await expect(
-          service.insertRow(...scope, { id: wallClock, amount: 9 }),
+          insertTableRow(service, ...scope, { id: wallClock, amount: 9 }),
         ).rejects.toThrow(
           /Duplicate primary key: a row with that key already exists/,
         );
         await expect(
-          service.insertRow(...scope, {
+          insertTableRow(service, ...scope, {
             id: "2024-11-03 06:45:00.123456+00:00",
             amount: 3,
           }),
@@ -210,7 +211,7 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
     await withTable(
       "n INT AUTO_INCREMENT, id TIMESTAMP(6) DEFAULT '2024-11-03 06:30:00.123456+00:00', amount INT, PRIMARY KEY (n, id)",
       async ({ service, scope }) => {
-        await service.insertRow(...scope, { amount: 5 });
+        await insertTableRow(service, ...scope, { amount: 5 });
         const page = await service.getPage(...scope, 1, 10, []);
         expect(page.rows).toEqual([{ n: 1, id: wallClock, amount: 5 }]);
         expect(page.mysqlTimestampRowIdentities).toEqual([
@@ -224,7 +225,7 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
     await withTable(
       "id TIMESTAMP(3) PRIMARY KEY, amount INT",
       async ({ service, scope }) => {
-        await service.insertRow(...scope, {
+        await insertTableRow(service, ...scope, {
           id: "2024-11-03 01:59:59.999999",
           amount: 5,
         });

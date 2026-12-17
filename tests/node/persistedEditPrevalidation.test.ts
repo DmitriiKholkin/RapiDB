@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import {
-  applyChangesTransactional,
+  executePreparedApplyPlan,
   prepareApplyChangesPlan,
 } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
+import {
+  applyChangesTransactional,
+  insertTableRow,
+} from "../support/tableMutations";
 
 const columns: ColumnTypeMeta[] = [
   {
@@ -128,20 +132,11 @@ describe("B01 raw persisted-edit prevalidation", () => {
   it.each([
     false,
     true,
-  ])("public update/insert and insert preparation cannot bypass diagnostics (hooks %s)", async (hooks) => {
+  ])("insert and insert preparation cannot bypass diagnostics (hooks %s)", async (hooks) => {
     const s = setup(hooks);
     for (const run of [
       () =>
-        s.service.updateRow(
-          "prevalidation",
-          "db",
-          "public",
-          "items",
-          { id: 1 },
-          { amount: "1.239" },
-        ),
-      () =>
-        s.service.insertRow("prevalidation", "db", "public", "items", {
+        insertTableRow(s.service, "prevalidation", "db", "public", "items", {
           amount: "1.239",
         }),
       () =>
@@ -203,20 +198,6 @@ describe("B01 raw persisted-edit prevalidation", () => {
         ],
       },
     });
-    await expect(
-      s.service.updateRow(
-        "prevalidation",
-        "db",
-        "public",
-        "items",
-        { id: 1 },
-        { amuont: "2.34" },
-      ),
-    ).rejects.toMatchObject({
-      status: "prevalidation_failed",
-      columns: ["amuont"],
-      message: expect.stringContaining('unknown column "amuont"'),
-    });
     for (const spy of [
       s.preview,
       s.query,
@@ -254,14 +235,10 @@ describe("B01 raw persisted-edit prevalidation", () => {
       executable: true,
       plan: { operations: [{ sql: expect.stringContaining('"amount" =') }] },
     });
-    await s.service.updateRow(
-      "prevalidation",
-      "db",
-      "public",
-      "items",
-      { id: 2 },
-      { amount: "2.34" },
-    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    expect(
+      await executePreparedApplyPlan(s.manager as never, prepared.plan),
+    ).toMatchObject({ success: true, rowOutcomes: [{ status: "applied" }] });
     expect(s.query).not.toHaveBeenCalled();
     expect(s.transaction).toHaveBeenCalledExactlyOnceWith(
       [
@@ -273,7 +250,16 @@ describe("B01 raw persisted-edit prevalidation", () => {
         },
       ],
       undefined,
-      { database: "db" },
+      {
+        database: "db",
+        verifications: [
+          expect.objectContaining({
+            rowIndex: 0,
+            sql: expect.stringContaining('SELECT "amount"'),
+            params: [2],
+          }),
+        ],
+      },
     );
   });
 

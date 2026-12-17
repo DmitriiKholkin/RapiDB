@@ -3,13 +3,14 @@ import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import { isQueryBatchRolledBack } from "../../../src/extension/dbDrivers/queryErrorOutcome";
 import { isRequestRefusal } from "../../../src/extension/dbDrivers/requestRefusal";
 import type { FilterExpression } from "../../../src/extension/dbDrivers/types";
-import {
-  applyChangesTransactional,
-  TableDataService,
-} from "../../../src/extension/tableDataService";
+import { TableDataService } from "../../../src/extension/tableDataService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery } from "../../support/liveDbHarness";
+import {
+  applyChangesTransactional,
+  insertTableRow,
+} from "../../support/tableMutations";
 
 describe("PostgreSQL exact filters and enum domains (live)", () => {
   let config: ConnectionConfig;
@@ -161,7 +162,7 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     await driver.query(
       `CREATE TABLE ${q(table)} (k ${q("mood_d")} PRIMARY KEY, note text)`,
     );
-    await service.insertRow(...scope, { k: "happy", note: "before" });
+    await insertTableRow(service, ...scope, { k: "happy", note: "before" });
     const columns = await service.getColumns(...scope);
     expect(
       await applyChangesTransactional(

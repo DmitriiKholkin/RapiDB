@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
+import { TableDataService } from "../../../src/extension/tableDataService";
 import {
   applyChangesTransactional,
-  TableDataService,
-} from "../../../src/extension/tableDataService";
+  insertTableRow,
+} from "../../support/tableMutations";
 
 const drivers: SQLiteDriver[] = [];
 afterEach(async () => {
@@ -35,33 +36,11 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     ["amount", "-0.125", "real", -0.125],
     ["bytes", "[222,173]", "blob", "DEAD"],
     ["bytes", '{"0":222,"1":173}', "blob", "DEAD"],
-  ])("stores %s %s losslessly through public update/insert and atomic apply", async (name, value, storage, expected) => {
+  ])("stores %s %s losslessly through insert and apply", async (name, value, storage, expected) => {
     const s = await setup();
     const meta = s.columns.find((column) => column.name === name);
     if (!meta) throw new Error("Missing actual metadata");
     expect(meta.category).toBe(name === "amount" ? "integer" : "binary");
-    await s.service.updateRow(
-      s.config.id,
-      "",
-      "main",
-      "edits",
-      { id: 1 },
-      { [name]: value },
-    );
-    await s.service.insertRow(s.config.id, "", "main", "edits", {
-      id: 2,
-      [name]: value,
-    });
-    const expr = name === "bytes" ? "hex(bytes)" : "amount";
-    const rows = (
-      await s.driver.query(
-        `SELECT ${expr},typeof(${name}) FROM edits ORDER BY id`,
-      )
-    ).rows;
-    expect(rows).toEqual([
-      { __col_0: expected, __col_1: storage },
-      { __col_0: expected, __col_1: storage },
-    ]);
     const result = await applyChangesTransactional(
       s.manager as never,
       s.config.id,
@@ -76,6 +55,20 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
       rowOutcomes: [{ success: true, status: "applied" }],
     });
     expect(result.warning).toBeUndefined();
+    await insertTableRow(s.service, s.config.id, "", "main", "edits", {
+      id: 2,
+      [name]: value,
+    });
+    const expr = name === "bytes" ? "hex(bytes)" : "amount";
+    const rows = (
+      await s.driver.query(
+        `SELECT ${expr},typeof(${name}) FROM edits ORDER BY id`,
+      )
+    ).rows;
+    expect(rows).toEqual([
+      { __col_0: expected, __col_1: storage },
+      { __col_0: expected, __col_1: storage },
+    ]);
   });
 
   it("leaves STRICT integer enforcement to the actual SQLite table", async () => {
@@ -83,18 +76,22 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     const meta = s.columns.find((column) => column.name === "amount");
     if (!meta) throw new Error("Missing actual metadata");
     expect(s.driver.checkPersistedEdit(meta, "1.25")?.ok).not.toBe(false);
-    await expect(
-      s.service.updateRow(
+    expect(
+      await applyChangesTransactional(
+        s.manager as never,
         s.config.id,
         "",
         "main",
         "edits",
-        { id: 1 },
-        { amount: "1.25" },
+        [{ primaryKeys: { id: 1 }, changes: { amount: "1.25" } }],
+        s.columns,
       ),
-    ).rejects.toThrow(/REAL value.*INTEGER column/);
+    ).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/REAL value.*INTEGER column/),
+    });
     await expect(
-      s.service.insertRow(s.config.id, "", "main", "edits", {
+      insertTableRow(s.service, s.config.id, "", "main", "edits", {
         id: 2,
         amount: "1.25",
       }),
@@ -157,7 +154,7 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     if (!meta) throw new Error("Missing actual metadata");
     expect(s.driver.coerceInputValue(input, meta)).toBe(input);
     await expect(
-      s.service.insertRow(s.config.id, "", "main", "edits", {
+      insertTableRow(s.service, s.config.id, "", "main", "edits", {
         id: 2,
         bytes: input,
       }),

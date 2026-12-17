@@ -8,10 +8,7 @@ import {
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticsearchSerializer";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
-import {
-  applyChangesTransactional,
-  prepareApplyChangesPlan,
-} from "../../src/extension/table/tableMutationExecution";
+import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import {
   elasticsearchIndexSettings,
@@ -22,6 +19,10 @@ import {
   deferred,
   elasticsearchResponseError,
 } from "../support/elasticsearchPitMock";
+import {
+  applyChangesTransactional,
+  insertTableRow,
+} from "../support/tableMutations";
 
 const request: DriverTablePageRequest = {
   database: "default",
@@ -559,10 +560,17 @@ describe("Elasticsearch read-to-mutation identity", () => {
     const service = new TableMutationService(manager, {
       getColumns: async () => columns,
     });
-    await service.insertRow("es-identity", "default", "indices", "current", {
-      _id: "new",
-      _source: '{"tenant":"new"}',
-    });
+    await insertTableRow(
+      service,
+      "es-identity",
+      "default",
+      "indices",
+      "current",
+      {
+        _id: "new",
+        _source: '{"tenant":"new"}',
+      },
+    );
     expect(client.index).toHaveBeenCalledWith(
       {
         index: "current",

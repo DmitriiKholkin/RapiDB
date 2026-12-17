@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
-import {
-  applyChangesTransactional,
-  prepareApplyChangesPlan,
-} from "../../src/extension/table/tableMutationExecution";
+import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
+import { applyChangesTransactional } from "../support/tableMutations";
 
 const sampledBinaryColumn: ColumnTypeMeta = {
   name: "payload",

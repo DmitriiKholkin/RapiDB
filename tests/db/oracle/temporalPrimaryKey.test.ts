@@ -9,6 +9,7 @@ import {
 } from "../../../src/extension/table/tableMutationExecution";
 import { TableDataService } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { insertTableRow } from "../../support/tableMutations";
 
 const sameDisplay = "0001-02-03 04:05:06";
 const dateValue = (era: "AD" | "BC", text = sameDisplay) =>
@@ -217,7 +218,7 @@ describe("Oracle exact temporal primary keys (live)", () => {
         await driver.query(
           `INSERT INTO ${table} VALUES (${dateValue("AD")}, 1)`,
         );
-        await service.insertRow(...scope, { AMOUNT: 9 });
+        await insertTableRow(service, ...scope, { AMOUNT: 9 });
         expect((await service.getPage(...scope, 1, 10, [])).rows).toEqual([
           { ID: sameDisplay, AMOUNT: 9 },
           { ID: sameDisplay, AMOUNT: 1 },

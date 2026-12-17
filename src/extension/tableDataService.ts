@@ -22,7 +22,6 @@ export type {
   SortConfig,
 } from "./table/tableDataContracts";
 export {
-  applyChangesTransactional,
   executeAtomicSqlApplyPlan,
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
@@ -87,12 +86,6 @@ export class TableDataService {
   ): AsyncGenerator<DriverTableExportChunk> {
     return this.readService.getPageChunks(...args);
   }
-  updateRow(...args: MutationArgs<"updateRow">): Promise<void> {
-    return this.mutationService.updateRow(...args);
-  }
-  insertRow(...args: MutationArgs<"insertRow">): Promise<void> {
-    return this.mutationService.insertRow(...args);
-  }
   prepareInsertRow(
     ...args: MutationArgs<"prepareInsertRow">
   ): Promise<PreparedInsertPlan> {
@@ -108,9 +101,6 @@ export class TableDataService {
   }
   executePreparedDeletePlan(plan: PreparedDeletePlan): Promise<void> {
     return this.mutationService.executePreparedDeletePlan(plan);
-  }
-  deleteRows(...args: MutationArgs<"deleteRows">): Promise<void> {
-    return this.mutationService.deleteRows(...args);
   }
   exportAll(
     ...args: ReadArgs<"exportAll">

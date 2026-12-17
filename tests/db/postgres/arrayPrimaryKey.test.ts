@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
-import {
-  applyChangesTransactional,
-  TableDataService,
-} from "../../../src/extension/tableDataService";
+import { TableDataService } from "../../../src/extension/tableDataService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery } from "../../support/liveDbHarness";
+import {
+  applyChangesTransactional,
+  deleteTableRows,
+  insertTableRow,
+} from "../../support/tableMutations";
 
 describe("PostgreSQL native array primary-key identity (live)", () => {
   let config: ConnectionConfig;
@@ -43,14 +45,14 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
         id integer[] PRIMARY KEY DEFAULT '[0:1]={4,5}', amount integer
       )`,
     );
-    await service.insertRow(config.id, database, schema, table, {
+    await insertTableRow(service, config.id, database, schema, table, {
       id: "[4,5]",
       amount: "1",
     });
-    await service.insertRow(config.id, database, schema, table, {
+    await insertTableRow(service, config.id, database, schema, table, {
       amount: "2",
     });
-    await service.insertRow(config.id, database, schema, table, {
+    await insertTableRow(service, config.id, database, schema, table, {
       id: "[-1:0][2:3]={{8,9},{10,11}}",
       amount: "3",
     });
@@ -160,7 +162,8 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
       exported.push(...chunk.rows);
     }
     expect(exported).toEqual(page.rows);
-    await service.deleteRows(
+    await deleteTableRows(
+      service,
       config.id,
       database,
       schema,

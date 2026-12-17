@@ -14,6 +14,10 @@ import {
   getDynamoDbNativeCellValidationError,
 } from "../../src/shared/dynamodbCellInput";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import {
+  applyChangesTransactional,
+  insertTableRow,
+} from "../support/tableMutations";
 
 const driver = new DynamoDBDriver({ id: "qa", name: "QA", type: "dynamodb" });
 
@@ -239,17 +243,7 @@ describe("DynamoDB structured display/edit contract", () => {
       ),
     ).toThrow(/DynamoDB/);
     await expect(
-      service.updateRow(
-        "qa",
-        "qa",
-        "",
-        "items",
-        { pk: "one" },
-        { value: input },
-      ),
-    ).rejects.toThrow(/DynamoDB/);
-    await expect(
-      service.insertRow("qa", "qa", "", "items", {
+      insertTableRow(service, "qa", "qa", "", "items", {
         pk: "two",
         value: input,
       }),
@@ -315,19 +309,22 @@ describe("DynamoDB structured display/edit contract", () => {
     ],
   ] as const)("writes valid %s input %s without changing the values", async (nativeType, input, expected) => {
     expect(getDynamoDbNativeCellValidationError(input, nativeType)).toBeNull();
-    const { send, service } = createWriteFixture(nativeType);
-    await service.insertRow("qa", "qa", "", "items", {
+    const { columns, manager, send, service } = createWriteFixture(nativeType);
+    await insertTableRow(service, "qa", "qa", "", "items", {
       pk: "two",
       value: input,
     });
-    await service.updateRow(
-      "qa",
-      "qa",
-      "",
-      "items",
-      { pk: "one" },
-      { value: input },
-    );
+    expect(
+      await applyChangesTransactional(
+        manager,
+        "qa",
+        "qa",
+        "",
+        "items",
+        [{ primaryKeys: { pk: "one" }, changes: { value: input } }],
+        columns,
+      ),
+    ).toMatchObject({ success: true });
     const commands = send.mock.calls.map(([command]) => command);
     const put = commands.find((command) => command instanceof PutItemCommand);
     const update = commands.find(

@@ -18,6 +18,7 @@ import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { mockMongoCursorIterator } from "../support/mockMongoCursorIterator";
+import { applyChangesTransactional } from "../support/tableMutations";
 
 describe("MongoDB discoverable schema changes", () => {
   it.each([
@@ -1023,13 +1024,13 @@ describe("MongoDB table mutations", () => {
     expect(page.rows.map((row) => row._id)).toEqual([id, id]);
     expect(page.mongoIdTypes).toEqual(["objectId", "string"]);
 
-    const service = new TableMutationService(
-      {
-        getConnection: () => ({ id: "test", type: "mongodb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => [idColumn, nameColumn] },
-    );
+    const manager = {
+      getConnection: () => ({ id: "test", type: "mongodb" }),
+      getDriver: () => driver,
+    } as never;
+    const service = new TableMutationService(manager, {
+      getColumns: async () => [idColumn, nameColumn],
+    });
     const taggedStringId = {
       $rapidbMongoId: { type: "string", value: page.rows[1]._id },
     };
@@ -1049,14 +1050,22 @@ describe("MongoDB table mutations", () => {
     if (!plan) throw new Error("Expected delete plan");
     await service.executePreparedDeletePlan(plan);
     expect(mockDeleteOne).toHaveBeenCalledWith({ _id: { $eq: id } });
-    await service.updateRow(
-      "test",
-      "testdb",
-      "",
-      "users",
-      { _id: taggedObjectId },
-      { name: "updated" },
-    );
+    expect(
+      await applyChangesTransactional(
+        manager,
+        "test",
+        "testdb",
+        "",
+        "users",
+        [
+          {
+            primaryKeys: { _id: taggedObjectId },
+            changes: { name: "updated" },
+          },
+        ],
+        [idColumn, nameColumn],
+      ),
+    ).toMatchObject({ success: true });
     expect(mockUpdateOne).toHaveBeenCalledWith(
       { _id: { $eq: objectId } },
       { $set: { name: "updated" } },

@@ -4,15 +4,13 @@ import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
-import {
-  applyChangesTransactional,
-  prepareApplyChangesPlan,
-} from "../../src/extension/table/tableMutationExecution";
+import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { parseJsonForWrite } from "../../src/extension/utils/jsonWriteSafety";
 import { NUMERIC_COMPARISON_LIMITS } from "../../src/shared/numericNormalization";
 import { elasticsearchKeys } from "../support/elasticsearchIdentity";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
+import { applyChangesTransactional } from "../support/tableMutations";
 
 const unsafe = [
   "9007199254740993",
@@ -247,9 +245,6 @@ describe("JSON numeric write safety", () => {
     await expect(
       service.prepareInsertRow("test", "db", "", "items", bad),
     ).rejects.toThrow(/numeric precision/);
-    await expect(
-      service.updateRow("test", "db", "", "items", { _id: "a" }, bad),
-    ).rejects.toThrow(/numeric precision/);
     const result = await applyChangesTransactional(
       manager,
       "test",
@@ -262,7 +257,11 @@ describe("JSON numeric write safety", () => {
       ],
       [column],
     );
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({
+      success: false,
+      failedRows: [1],
+      error: expect.stringMatching(/numeric precision/),
+    });
     expect(insert).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     vi.restoreAllMocks();

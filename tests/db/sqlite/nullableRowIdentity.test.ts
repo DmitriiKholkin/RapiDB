@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
 import {
-  applyChangesTransactional,
   executeAtomicSqlApplyPlan,
   prepareApplyChangesPlan,
 } from "../../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
+import {
+  applyChangesTransactional,
+  deleteTableRows,
+  insertTableRow,
+} from "../../support/tableMutations";
 
 const drivers: SQLiteCoreDriver[] = [];
 afterEach(async () => {
@@ -85,18 +89,16 @@ describe("SQLite nullable primary-key row identity", () => {
       ),
     ).rejects.toThrow(/NULL or missing/);
     await expect(
-      service.updateRow("identity", "", "main", "items", invalid, {
-        value: "changed",
-      }),
-    ).rejects.toThrow(/NULL or missing/);
-    await expect(
       service.prepareDeleteRowsPlan("identity", "", "main", "items", [
         valid,
         invalid,
       ]),
     ).rejects.toThrow(/NULL or missing/);
     await expect(
-      service.deleteRows("identity", "", "main", "items", [valid, invalid]),
+      deleteTableRows(service, "identity", "", "main", "items", [
+        valid,
+        invalid,
+      ]),
     ).rejects.toThrow(/NULL or missing/);
     expect(preview).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
@@ -104,10 +106,18 @@ describe("SQLite nullable primary-key row identity", () => {
     expect(
       (await driver.query("SELECT * FROM items ORDER BY rowid")).rows,
     ).toEqual(before);
-    await service.updateRow("identity", "", "main", "items", valid, {
-      value: "changed",
-    });
-    await service.deleteRows("identity", "", "main", "items", [valid]);
+    expect(
+      await applyChangesTransactional(
+        manager,
+        "identity",
+        "",
+        "main",
+        "items",
+        [{ primaryKeys: valid, changes: { value: "changed" } }],
+        columns,
+      ),
+    ).toMatchObject({ success: true });
+    await deleteTableRows(service, "identity", "", "main", "items", [valid]);
     expect(
       (await driver.query("SELECT * FROM items ORDER BY rowid")).rows,
     ).toEqual(before.slice(0, 2));
@@ -122,7 +132,7 @@ describe("SQLite nullable primary-key row identity", () => {
     const { driver, manager, service, columns } = await setup(
       `CREATE TABLE items (${definition})${suffix}`,
     );
-    await service.insertRow("identity", "", "main", "items", {
+    await insertTableRow(service, "identity", "", "main", "items", {
       id,
       value: "before",
     });
@@ -139,35 +149,39 @@ describe("SQLite nullable primary-key row identity", () => {
     expect((await driver.query("SELECT value FROM items")).rows).toEqual([
       { __col_0: "after" },
     ]);
-    await service.deleteRows("identity", "", "main", "items", [{ id }]);
+    await deleteTableRows(service, "identity", "", "main", "items", [{ id }]);
     expect((await driver.query("SELECT * FROM items")).rows).toEqual([]);
   });
 
   it("allows database-controlled PK edits and defaults, then blocks the newly unaddressable row", async () => {
-    const { driver, service } = await setup(
+    const { driver, manager, service, columns } = await setup(
       "CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT DEFAULT 'default'); INSERT INTO items VALUES ('safe', 'before')",
     );
-    await service.updateRow(
-      "identity",
-      "",
-      "main",
-      "items",
-      { id: "safe" },
-      { id: null },
-    );
-    await service.insertRow("identity", "", "main", "items", {});
+    expect(
+      await applyChangesTransactional(
+        manager,
+        "identity",
+        "",
+        "main",
+        "items",
+        [{ primaryKeys: { id: "safe" }, changes: { id: null } }],
+        columns,
+      ),
+    ).toMatchObject({ success: true });
+    await insertTableRow(service, "identity", "", "main", "items", {});
     expect((await driver.query("SELECT * FROM items")).rows).toEqual([
       { __col_0: null, __col_1: "before" },
       { __col_0: null, __col_1: "default" },
     ]);
     await expect(
-      service.updateRow(
+      applyChangesTransactional(
+        manager,
         "identity",
         "",
         "main",
         "items",
-        { id: null },
-        { id: "restored" },
+        [{ primaryKeys: { id: null }, changes: { id: "restored" } }],
+        columns,
       ),
     ).rejects.toThrow(/NULL or missing/);
   });

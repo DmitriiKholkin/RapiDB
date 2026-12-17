@@ -1,12 +1,14 @@
 import { expect, it } from "vitest";
 import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
-import {
-  applyChangesTransactional,
-  TableDataService,
-} from "../../../src/extension/tableDataService";
+import { TableDataService } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery, shortLiveTimeouts } from "../../support/liveDbHarness";
+import {
+  applyChangesTransactional,
+  deleteTableRows,
+  insertTableRow,
+} from "../../support/tableMutations";
 
 it("targets the exact PostgreSQL interval key across different session styles", async () => {
   const config = await resolveConnectionSeed("postgres");
@@ -81,7 +83,7 @@ it("targets the exact PostgreSQL interval key across different session styles", 
         page.columns,
       ),
     ).toMatchObject({ success: true, rowOutcomes: [{ status: "applied" }] });
-    await service.insertRow(config.id, database, schema, "items", {
+    await insertTableRow(service, config.id, database, schema, "items", {
       duration: "P3D",
       amount: 3,
     });
@@ -108,7 +110,7 @@ it("targets the exact PostgreSQL interval key across different session styles", 
     );
     expect(current.rows[1]?.duration).toBe("@ 2 days");
     await driver.query("SET IntervalStyle = postgres");
-    await service.deleteRows(config.id, database, schema, "items", [
+    await deleteTableRows(service, config.id, database, schema, "items", [
       { ...current.postgresIntervalRowIdentities?.[1] },
     ]);
     expect(

@@ -17,6 +17,7 @@ import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutation
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { parseDynamoDbNativeQueryInputs } from "../../src/shared/dynamodbNative";
+import { applyChangesTransactional } from "../support/tableMutations";
 
 const emptyBinaryCellMarker = "0x (empty binary)";
 
@@ -193,6 +194,26 @@ function createDriver(options: CreateDriverOptions = {}) {
       queuedResponses.push(...responses);
     },
   };
+}
+
+function applyRowUpdate(
+  driver: DynamoDBDriver,
+  columns: ColumnTypeMeta[],
+  primaryKeys: Record<string, unknown>,
+  changes: Record<string, unknown>,
+) {
+  return applyChangesTransactional(
+    {
+      getConnection: () => ({ id: "conn-ddb" }),
+      getDriver: () => driver,
+    } as never,
+    "conn-ddb",
+    "us-east-1",
+    "us-east-1",
+    "users",
+    [{ primaryKeys, changes }],
+    columns,
+  );
 }
 
 function toJsonSafeValue(value: unknown): unknown {
@@ -1304,20 +1325,10 @@ describe("DynamoDBDriver native API", () => {
       ),
     ).toEqual(NumberValueImpl.from("9007199254740993.1250"));
 
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-ddb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => createColumns() },
-    );
-
     await expect(
-      mutationService.updateRow(
-        "conn-ddb",
-        "us-east-1",
-        "us-east-1",
-        "users",
+      applyRowUpdate(
+        driver,
+        createColumns(),
         { tenant_id: "tenant-1", user_id: "user-1" },
         { age: "not-a-number" },
       ),
@@ -1353,22 +1364,14 @@ describe("DynamoDBDriver native API", () => {
 
     expect(driver.coerceInputValue(input, numberSetColumn)).toEqual(expected);
 
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-ddb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => columns },
-    );
-
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      { tenant_id: "tenant-1", user_id: "user-1" },
-      { numberSet: input },
-    );
+    expect(
+      await applyRowUpdate(
+        driver,
+        columns,
+        { tenant_id: "tenant-1", user_id: "user-1" },
+        { numberSet: input },
+      ),
+    ).toMatchObject({ success: true });
 
     expect(
       commandInputs(clientSend, "UpdateItemCommand")[0]
@@ -1409,31 +1412,19 @@ describe("DynamoDBDriver native API", () => {
       );
     }
 
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-ddb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => columns },
-    );
-
     await expect(
-      mutationService.updateRow(
-        "conn-ddb",
-        "us-east-1",
-        "us-east-1",
-        "users",
+      applyRowUpdate(
+        driver,
+        columns,
         { tenant_id: "tenant-1", user_id: "user-1" },
         { binarySet: "<<0x01GG, 0x040506>>" },
       ),
     ).rejects.toThrow(/DynamoDB binary set/);
 
     await expect(
-      mutationService.updateRow(
-        "conn-ddb",
-        "us-east-1",
-        "us-east-1",
-        "users",
+      applyRowUpdate(
+        driver,
+        columns,
         { tenant_id: "tenant-1", user_id: "user-1" },
         { binarySet: "<<0x010203, AQID>>" },
       ),
@@ -1659,13 +1650,6 @@ describe("DynamoDBDriver native API", () => {
       { Attributes: marshall({ email: emptyBinaryCellMarker }) },
       { Attributes: marshall({ email: null }) },
     );
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-ddb" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => columns },
-    );
     const keys = { tenant_id: "tenant-1", user_id: "user-1" };
     const emptyBinaryDisplay = driver.formatOutputValue(
       Buffer.alloc(0),
@@ -1673,51 +1657,20 @@ describe("DynamoDBDriver native API", () => {
     );
     expect(emptyBinaryDisplay).toBe(emptyBinaryCellMarker);
 
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      keys,
-      { payload: String(emptyBinaryDisplay) },
-    );
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      keys,
-      { payload: "" },
-    );
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      keys,
-      { email: "0x" },
-    );
+    const update = async (changes: Record<string, unknown>) =>
+      expect(
+        await applyRowUpdate(driver, columns, keys, changes),
+      ).toMatchObject({ success: true });
+    await update({ payload: String(emptyBinaryDisplay) });
+    await update({ payload: "" });
+    await update({ email: "0x" });
     const literalMarkerDisplay = driver.formatOutputValue(
       emptyBinaryCellMarker,
       columns.find((column) => column.name === "email") as ColumnTypeMeta,
     );
     expect(literalMarkerDisplay).toBe(`\\${emptyBinaryCellMarker}`);
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      keys,
-      { email: String(literalMarkerDisplay) },
-    );
-    await mutationService.updateRow(
-      "conn-ddb",
-      "us-east-1",
-      "us-east-1",
-      "users",
-      keys,
-      { email: null },
-    );
+    await update({ email: String(literalMarkerDisplay) });
+    await update({ email: null });
 
     const updates = commandInputs(clientSend, "UpdateItemCommand");
     expect(updates).toHaveLength(5);

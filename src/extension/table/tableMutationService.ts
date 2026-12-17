@@ -53,10 +53,8 @@ import type {
 import { tableDataReference } from "./tableDataReference";
 import {
   appendPrimaryKeyComparison,
-  buildUpdateRowSql,
   coercePrimaryKeyValues,
   coerceRecord,
-  filterWritableRecord,
   writableEntries,
 } from "./updateSql";
 
@@ -195,151 +193,6 @@ export class TableMutationService {
     private readonly connectionManager: ConnectionManager,
     private readonly columnsProvider: TableColumnsProvider,
   ) {}
-  async updateRow(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    primaryKeyValues: Record<string, unknown>,
-    changes: Record<string, unknown>,
-  ): Promise<void> {
-    const manager = this.connectionManager;
-    assertConnectionWritable(manager, connectionId, "update data");
-    const { driver } = this.getConnectionDriver(connectionId);
-    const columns = await this.columnsProvider.getColumns(
-      connectionId,
-      database,
-      schema,
-      table,
-    );
-    const columnMetaByName = new Map(
-      columns.map((column) => [column.name, column]),
-    );
-    const failure = validatePersistedEditRecord(
-      driver,
-      changes,
-      columnMetaByName,
-    );
-    if (failure) throw new PersistedEditValidationError(failure);
-    if (driver.updateRows) {
-      driver.validateTableUpdates?.([{ changes }]);
-      const writableChanges = filterWritableRecord(changes, columnMetaByName);
-      if (Object.keys(writableChanges).length === 0) {
-        return;
-      }
-      const primaryKeys = coercePrimaryKeyValues(
-        driver,
-        primaryKeyValues,
-        columns,
-      );
-      const coercedChanges = coerceRecord(
-        driver,
-        writableChanges,
-        columnMetaByName,
-      );
-      try {
-        assertDriverStillWritable(manager, driver, connectionId, "update data");
-      } catch (error) {
-        throw notExecuted(error);
-      }
-      const result = await driver.updateRows({
-        database,
-        schema,
-        table,
-        updates: [
-          {
-            primaryKeys,
-            changes: coercedChanges,
-          },
-        ],
-      });
-      const rowOutcome = result.updateRowOutcomes?.find(
-        ({ rowIndex }) => rowIndex === 0,
-      );
-      if (rowOutcome?.status === "applied") {
-        return;
-      }
-      if (rowOutcome?.status === "unknown") {
-        throw new Error(
-          "Update may have been applied. Refresh and verify the row before retrying.",
-        );
-      }
-      if (rowOutcome?.status === "not_applied") {
-        throw new Error(
-          "Row not found — the row may have been modified or deleted by another user",
-        );
-      }
-      if (result.affectedRows === 0) {
-        throw new Error(
-          "Row not found — the row may have been modified or deleted by another user",
-        );
-      }
-      if (result.affectedRows !== 1) {
-        throw new Error(
-          "Update outcome is unknown. Refresh and verify the row before retrying.",
-        );
-      }
-      return;
-    }
-
-    const operation = buildUpdateRowSql(
-      driver,
-      database,
-      schema,
-      table,
-      primaryKeyValues,
-      changes,
-      columns,
-    );
-    if (!operation) {
-      return;
-    }
-    try {
-      const risk = await driver.getMutationAtomicityRisk?.(
-        database,
-        schema,
-        table,
-      );
-      if (risk) {
-        throw new Error(
-          `UPDATE verification requires rollback support. ${risk}`,
-        );
-      }
-      assertDriverStillWritable(manager, driver, connectionId, "update data");
-    } catch (error) {
-      throw notExecuted(error);
-    }
-    await runLockedTableTransaction(
-      lockedTableMutationOptions(manager, driver, connectionId, "update data", [
-        { database, schema, table, event: "UPDATE" },
-      ]),
-      (locked) =>
-        driver.runTransaction(
-          [{ ...operation, checkAffectedRows: true, expectedAffectedRows: 1 }],
-          undefined,
-          {
-            database,
-            ...locked,
-          },
-        ),
-    );
-  }
-  async insertRow(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    values: Record<string, unknown>,
-  ): Promise<void> {
-    const plan = await this.prepareInsertRow(
-      connectionId,
-      database,
-      schema,
-      table,
-      values,
-    );
-    await this.executePreparedInsertPlan(plan);
-  }
   async prepareInsertRow(
     connectionId: string,
     database: string,
@@ -603,25 +456,6 @@ export class TableMutationService {
         "Insert failed: the database reported 0 rows affected. The row may have been rejected by a trigger or constraint.",
       );
     }
-  }
-  async deleteRows(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    primaryKeyValuesList: Record<string, unknown>[],
-  ): Promise<void> {
-    const plan = await this.prepareDeleteRowsPlan(
-      connectionId,
-      database,
-      schema,
-      table,
-      primaryKeyValuesList,
-    );
-    if (!plan) {
-      return;
-    }
-    await this.executePreparedDeletePlan(plan);
   }
   async prepareDeleteRowsPlan(
     connectionId: string,

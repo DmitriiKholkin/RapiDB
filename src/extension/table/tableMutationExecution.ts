@@ -34,7 +34,6 @@ import {
   validatePersistedEditRecord,
 } from "./persistedEditValidation";
 import type {
-  ApplyResult,
   PreparedApplyPlan,
   PreparedApplyPlanResult,
   PreparedInsertPlan,
@@ -49,30 +48,6 @@ import {
   coerceRecord,
   filterWritableRecord,
 } from "./updateSql";
-
-export async function applyChangesTransactional(
-  connectionManager: ConnectionManager,
-  connectionId: string,
-  database: string,
-  schema: string,
-  table: string,
-  updates: RowUpdate[],
-  columns: ColumnTypeMeta[],
-): Promise<ApplyResult> {
-  const prepared = prepareApplyChangesPlan(
-    connectionManager,
-    connectionId,
-    database,
-    schema,
-    table,
-    updates,
-    columns,
-  );
-  if (!prepared.executable) {
-    return prepared.result;
-  }
-  return executePreparedApplyPlan(connectionManager, prepared.plan);
-}
 
 export function getAtomicApplyRefusal(
   driver: Pick<IDBDriver, "supportsAtomicUpdateRows"> | undefined,

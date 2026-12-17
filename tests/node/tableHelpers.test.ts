@@ -20,6 +20,10 @@ import { TableMutationService } from "../../src/extension/table/tableMutationSer
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
+import {
+  applyChangesTransactional,
+  deleteTableRows,
+} from "../support/tableMutations";
 
 const columns: ColumnTypeMeta[] = [
   {
@@ -254,12 +258,7 @@ describe("table helpers", () => {
         ),
       ).toThrow(/full primary key/);
       await expect(
-        service.updateRow("conn", "db", "public", "users", primaryKeys, {
-          display_name: "unsafe",
-        }),
-      ).rejects.toThrow(/full primary key/);
-      await expect(
-        service.deleteRows("conn", "db", "public", "users", [
+        deleteTableRows(service, "conn", "db", "public", "users", [
           { id: 1 },
           primaryKeys,
         ]),
@@ -1159,24 +1158,30 @@ describe("table helpers", () => {
     const insertRowSpy = vi.spyOn(driver, "insertRow");
     const deleteRowsSpy = vi.spyOn(driver, "deleteRows");
 
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-1" }),
-        getDriver: () => driver,
-      } as never,
-      {
-        getColumns: async () => columns,
-      },
-    );
+    const manager = {
+      getConnection: () => ({ id: "conn-1" }),
+      getDriver: () => driver,
+    } as never;
+    const mutationService = new TableMutationService(manager, {
+      getColumns: async () => columns,
+    });
 
-    await mutationService.updateRow(
-      "conn-1",
-      "main",
-      "public",
-      "fixture_rows",
-      { id: "1" },
-      { display_name: "  Updated  " },
-    );
+    expect(
+      await applyChangesTransactional(
+        manager,
+        "conn-1",
+        "main",
+        "public",
+        "fixture_rows",
+        [
+          {
+            primaryKeys: { id: "1" },
+            changes: { display_name: "  Updated  " },
+          },
+        ],
+        columns,
+      ),
+    ).toMatchObject({ success: true, rowOutcomes: [{ status: "applied" }] });
 
     expect(updateRowsSpy).toHaveBeenCalledWith({
       database: "main",
@@ -1240,86 +1245,35 @@ describe("table helpers", () => {
     });
   });
 
-  it("throws when a driver-backed update reports no affected rows", async () => {
+  it.each([
+    [0, "not_applied", false],
+    [undefined, "unknown", true],
+  ] as const)("does not treat a driver update reporting %s affected rows as applied", async (affectedRows, status, outcomeUnknown) => {
     const driver: IDBDriver = {
       ...fakeDriver,
-      updateRows: async () => ({ affectedRows: 0 }),
+      updateRows: async () => ({ affectedRows }) as never,
     };
 
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-1" }),
-        getDriver: () => driver,
-      } as never,
-      {
-        getColumns: async () => columns,
-      },
-    );
-
-    await expect(
-      mutationService.updateRow(
+    expect(
+      await applyChangesTransactional(
+        {
+          getConnection: () => ({ id: "conn-1" }),
+          getDriver: () => driver,
+        } as never,
         "conn-1",
         "main",
         "public",
         "fixture_rows",
-        { id: 1 },
-        { display_name: "Missing" },
+        [{ primaryKeys: { id: 1 }, changes: { display_name: "Missing" } }],
+        columns,
       ),
-    ).rejects.toThrow(/row not found/i);
-  });
-
-  it("does not treat a driver update with no affectedRows count as success", async () => {
-    const driver: IDBDriver = {
-      ...fakeDriver,
-      updateRows: async () => ({ affectedRows: undefined }) as never,
-    };
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-1" }),
-        getDriver: () => driver,
-      } as never,
-      { getColumns: async () => columns },
-    );
-
-    await expect(
-      mutationService.updateRow(
-        "conn-1",
-        "main",
-        "public",
-        "fixture_rows",
-        { id: 1 },
-        { display_name: "Uncertain" },
-      ),
-    ).rejects.toThrow(/outcome is unknown/i);
-  });
-
-  it("does not call driver-backed update hooks when no writable changes remain", async () => {
-    const updateRowsSpy = vi.fn(async () => ({ affectedRows: 1 }));
-    const driver: IDBDriver = {
-      ...fakeDriver,
-      updateRows: updateRowsSpy,
-    };
-
-    const mutationService = new TableMutationService(
-      {
-        getConnection: () => ({ id: "conn-1" }),
-        getDriver: () => driver,
-      } as never,
-      {
-        getColumns: async () => columns,
-      },
-    );
-
-    await mutationService.updateRow(
-      "conn-1",
-      "main",
-      "public",
-      "fixture_rows",
-      { id: 1 },
-      { display_name: undefined, missing: "ignored" },
-    );
-
-    expect(updateRowsSpy).not.toHaveBeenCalled();
+    ).toMatchObject({
+      success: false,
+      failedRows: [0],
+      changesPossible: outcomeUnknown,
+      outcomeUnknown,
+      rowOutcomes: [{ rowIndex: 0, success: false, status }],
+    });
   });
 
   it("blocks readonly connections in prepare-time mutation paths", async () => {
@@ -1337,17 +1291,6 @@ describe("table helpers", () => {
         getColumns: async () => columns,
       },
     );
-
-    await expect(
-      readonlyMutationService.updateRow(
-        "conn-1",
-        "main",
-        "public",
-        "fixture_rows",
-        { id: 1 },
-        { display_name: "Updated" },
-      ),
-    ).rejects.toThrow(/read-only/i);
 
     await expect(
       readonlyMutationService.prepareInsertRow(

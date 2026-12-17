@@ -16,7 +16,6 @@ import {
   validateFilterExpressions,
 } from "../../../src/extension/table/filterSql";
 import {
-  applyChangesTransactional,
   executeAtomicSqlApplyPlan,
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
@@ -32,6 +31,11 @@ import {
   rowsFromQuery,
   shortLiveTimeouts,
 } from "../../support/liveDbHarness";
+import {
+  applyChangesTransactional,
+  deleteTableRows,
+  insertTableRow,
+} from "../../support/tableMutations";
 import { NATIVE_TARGETS } from "./mcpNativeSql";
 
 function caseInsensitiveValue(
@@ -118,7 +122,6 @@ export function registerTableServiceIntegrationTests(
     it.each([
       "prepared",
       "atomic-mixed",
-      "direct",
     ] as const)("%s rolls back a single-row UPDATE when an external schema change makes its cached key non-unique", async (path) => {
       const table = `RAPIDB_CARD_${Date.now().toString(36).toUpperCase()}`;
       const { driver } = harness;
@@ -153,37 +156,24 @@ export function registerTableServiceIntegrationTests(
         );
         await driver.query(`INSERT INTO ${target} VALUES (1, 'first')`);
         await driver.query(`INSERT INTO ${target} VALUES (1, 'second')`);
-        if (path === "direct") {
-          await expect(
-            mutationService.updateRow(
-              connectionId,
-              database,
-              schema,
-              table,
-              { id: 1 },
-              { value: "changed" },
-            ),
-          ).rejects.toThrow(/affected 2 row\(s\); expected 1/);
-        } else {
-          const result =
-            path === "prepared"
-              ? await executePreparedApplyPlan(connectionManager, prepared.plan)
-              : await executeAtomicSqlApplyPlan(
-                  connectionManager,
-                  prepared.plan,
-                  [
-                    await mutationService.prepareInsertRow(
-                      connectionId,
-                      database,
-                      schema,
-                      table,
-                      { id: 3, value: "third" },
-                    ),
-                  ],
-                );
-          expect(result.success).toBe(false);
-          expect(result.error).toMatch(/affected 2 row\(s\); expected 1/);
-        }
+        const result =
+          path === "prepared"
+            ? await executePreparedApplyPlan(connectionManager, prepared.plan)
+            : await executeAtomicSqlApplyPlan(
+                connectionManager,
+                prepared.plan,
+                [
+                  await mutationService.prepareInsertRow(
+                    connectionId,
+                    database,
+                    schema,
+                    table,
+                    { id: 3, value: "third" },
+                  ),
+                ],
+              );
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/affected 2 row\(s\); expected 1/);
         const stored = await driver.query(
           `SELECT ${value} FROM ${target} ORDER BY ${value}`,
           undefined,
@@ -1263,14 +1253,24 @@ export function registerTableServiceIntegrationTests(
       );
 
       await mutationService.executePreparedInsertPlan(plan);
-      await mutationService.updateRow(
-        connectionId,
-        harness.databaseName,
-        harness.schemaName,
-        tableName,
-        { [transactionProbeIdColumn]: probeId },
-        { [transactionProbeAccountNameColumn]: "Mutation Probe Updated" },
-      );
+      expect(
+        await applyChangesTransactional(
+          connectionManager,
+          connectionId,
+          harness.databaseName,
+          harness.schemaName,
+          tableName,
+          [
+            {
+              primaryKeys: { [transactionProbeIdColumn]: probeId },
+              changes: {
+                [transactionProbeAccountNameColumn]: "Mutation Probe Updated",
+              },
+            },
+          ],
+          transactionProbeColumns,
+        ),
+      ).toMatchObject({ success: true });
 
       let rowResult = await harness.driver.query(
         `SELECT * FROM ${harness.driver.qualifiedTableName(
@@ -1284,7 +1284,8 @@ export function registerTableServiceIntegrationTests(
         "Updated",
       );
 
-      await mutationService.deleteRows(
+      await deleteTableRows(
+        mutationService,
         connectionId,
         harness.databaseName,
         harness.schemaName,
@@ -1331,7 +1332,8 @@ export function registerTableServiceIntegrationTests(
           fixtureTableName(engineId, "compositeLinks"),
         )} (${harness.driver.quoteIdentifier(compositeTenantIdColumn)}, ${harness.driver.quoteIdentifier(compositeExternalIdColumn)}, ${harness.driver.quoteIdentifier(compositeDescriptionColumn)}, ${harness.driver.quoteIdentifier(compositeCreatedAtColumn)}) VALUES (99, 999, 'Composite Probe', ${engineId === "oracle" ? "TO_TIMESTAMP('2026-04-21 12:00:00.000', 'YYYY-MM-DD HH24:MI:SS.FF3')" : engineId === "mssql" ? "CAST('2026-04-21 12:00:00.000' AS DATETIME2(3))" : engineId === "postgres" ? "TIMESTAMPTZ '2026-04-21T12:00:00.000Z'" : "'2026-04-21 12:00:00.000'"})`,
       );
-      await mutationService.deleteRows(
+      await deleteTableRows(
+        mutationService,
         connectionId,
         harness.databaseName,
         harness.schemaName,
@@ -1421,7 +1423,8 @@ export function registerTableServiceIntegrationTests(
         strictMutationService.executePreparedInsertPlan(plan),
       ).rejects.toThrow(/INSERT verification failed/i);
 
-      await mutationService.insertRow(
+      await insertTableRow(
+        mutationService,
         connectionId,
         harness.databaseName,
         harness.schemaName,
@@ -1435,7 +1438,8 @@ export function registerTableServiceIntegrationTests(
       );
 
       await expect(
-        strictMutationService.deleteRows(
+        deleteTableRows(
+          strictMutationService,
           connectionId,
           harness.databaseName,
           harness.schemaName,
@@ -1444,7 +1448,8 @@ export function registerTableServiceIntegrationTests(
         ),
       ).rejects.toThrow(/delete verification failed/i);
 
-      await mutationService.deleteRows(
+      await deleteTableRows(
+        mutationService,
         connectionId,
         harness.databaseName,
         harness.schemaName,
