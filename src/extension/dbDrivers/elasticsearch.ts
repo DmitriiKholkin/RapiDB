@@ -42,11 +42,16 @@ import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
+  createNoSqlUnsupportedMetadataHandlers,
+  errorMessage,
   exactFilterValues,
   flattenRootRecord,
   inferColumnsFromRows,
+  mapRowToQueryRow,
+  NOSQL_DRIVER_DEFAULTS,
   pageRows,
   stringifyCommandPayload,
+  sumWriteReportCounts,
   unsupported,
 } from "./nosqlUtils";
 import {
@@ -83,18 +88,15 @@ import type {
   DriverUpdateRowOutcome,
   DriverUpdateRowsRequest,
   FilterExpression,
-  ForeignKeyMeta,
   IDBDriver,
   IndexMeta,
-  PaginationResult,
+  MutationPreviewData,
   QueryExecutionOptions,
   QueryResult,
   QueryWriteReport,
   SchemaInfo,
-  TableConstraintMeta,
   TableInfo,
   TransactionOperation,
-  TriggerMeta,
   TypeCategory,
 } from "./types";
 import { resolveFilterOperators, withStatementResultSets } from "./types";
@@ -102,6 +104,9 @@ import {
   completeDriverUpdateRowsResult,
   failedDriverUpdateRows,
 } from "./updateRowOutcomes";
+
+const ELASTICSEARCH_UNSUPPORTED_METADATA =
+  createNoSqlUnsupportedMetadataHandlers("Elasticsearch");
 
 const ELASTICSEARCH_ENTITY_MANIFEST: DriverEntityManifest = {
   dbObjectKinds: ["table"],
@@ -690,9 +695,7 @@ export class ElasticsearchDriver implements IDBDriver {
         ? allowReadOnlyQuery()
         : denyReadOnlyQuery(refusal);
     } catch (error: unknown) {
-      return denyReadOnlyQuery(
-        error instanceof Error ? error.message : String(error),
-      );
+      return denyReadOnlyQuery(errorMessage(error));
     }
   }
 
@@ -1008,29 +1011,19 @@ export class ElasticsearchDriver implements IDBDriver {
     }
   }
 
-  async getForeignKeys(): Promise<ForeignKeyMeta[]> {
-    return [];
-  }
+  getForeignKeys = ELASTICSEARCH_UNSUPPORTED_METADATA.getForeignKeys;
 
-  async getConstraints(): Promise<TableConstraintMeta[]> {
-    return [];
-  }
+  getConstraints = ELASTICSEARCH_UNSUPPORTED_METADATA.getConstraints;
 
-  async getTriggers(): Promise<TriggerMeta[] | null> {
-    return null;
-  }
+  getTriggers = ELASTICSEARCH_UNSUPPORTED_METADATA.getTriggers;
 
-  async getConstraintDDL(): Promise<string> {
-    unsupported("Elasticsearch constraints DDL");
-  }
+  getConstraintDDL = ELASTICSEARCH_UNSUPPORTED_METADATA.getConstraintDDL;
 
   async getIndexDDL(): Promise<string> {
     unsupported("Elasticsearch index DDL");
   }
 
-  async getTriggerDDL(): Promise<string> {
-    unsupported("Elasticsearch trigger DDL");
-  }
+  getTriggerDDL = ELASTICSEARCH_UNSUPPORTED_METADATA.getTriggerDDL;
 
   async getCreateTableDDL(
     _database: string,
@@ -1065,19 +1058,10 @@ export class ElasticsearchDriver implements IDBDriver {
     return `PUT /${table}${body}`;
   }
 
-  async getObjectDefinition(): Promise<string | null> {
-    return null;
-  }
+  getObjectDefinition = ELASTICSEARCH_UNSUPPORTED_METADATA.getObjectDefinition;
 
-  async getRoutineDefinition(
-    _database?: string,
-    _schema?: string,
-    _name?: string,
-    _kind?: "function" | "procedure",
-    _routineIdentity?: string,
-  ): Promise<string> {
-    unsupported("Elasticsearch routine definition");
-  }
+  getRoutineDefinition =
+    ELASTICSEARCH_UNSUPPORTED_METADATA.getRoutineDefinition;
 
   async query(
     sql: string,
@@ -1238,8 +1222,7 @@ export class ElasticsearchDriver implements IDBDriver {
         }
         scriptError = error;
         if (!mutated && this.isReadOnlyRestCommand(command)) {
-          const message =
-            error instanceof Error ? error.message : String(error);
+          const message = errorMessage(error);
           serverReportedError = isServerReportedQueryError(error);
           failedStatement = index + 1;
           partialError = `Elasticsearch statement ${index + 1} of ${total} failed after ${index} of ${total} statement${total === 1 ? "" : "s"} returned results${index + 1 < total ? "; the remaining statements were not sent" : ""}. ${message}`;
@@ -1250,7 +1233,7 @@ export class ElasticsearchDriver implements IDBDriver {
           statements.push({ statement: index + 1, status: "failed" });
           break;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         const statement = `statement ${index + 1} of ${total}`;
         serverReportedError = !aborted && isServerReportedQueryError(error);
         failedStatement = index + 1;
@@ -1375,18 +1358,7 @@ export class ElasticsearchDriver implements IDBDriver {
                     : ("failed" as const),
               summary: reports.map((report) => report.summary).join(" "),
               ...(reports.some(({ counts }) => counts !== undefined)
-                ? {
-                    counts: reports.reduce<Record<string, number>>(
-                      (counts, report) => {
-                        for (const [key, count] of Object.entries(
-                          report.counts ?? {},
-                        ))
-                          counts[key] = (counts[key] ?? 0) + count;
-                        return counts;
-                      },
-                      {},
-                    ),
-                  }
+                ? { counts: sumWriteReportCounts(reports) }
                 : {}),
               statements,
               diagnosticsTruncated: reports.some(
@@ -1466,7 +1438,7 @@ export class ElasticsearchDriver implements IDBDriver {
     const row = flattenRootRecord({ results }, stringifyElasticsearchJson);
     return {
       columns: ["results"],
-      rows: [this.mapRowToQueryRow(row, ["results"])],
+      rows: [mapRowToQueryRow(row, ["results"])],
       rowCount: 1,
       affectedRows,
       executionTimeMs: Date.now() - startedAt,
@@ -2267,7 +2239,7 @@ export class ElasticsearchDriver implements IDBDriver {
     );
     return {
       columns,
-      rows: rows.map((row) => this.mapRowToQueryRow(row, columns)),
+      rows: rows.map((row) => mapRowToQueryRow(row, columns)),
       rowCount: rows.length,
       affectedRows,
       executionTimeMs: Date.now() - startedAt,
@@ -2411,7 +2383,7 @@ export class ElasticsearchDriver implements IDBDriver {
     const columns = Object.keys(row);
     return {
       columns,
-      rows: [this.mapRowToQueryRow(row, columns)],
+      rows: [mapRowToQueryRow(row, columns)],
       rowCount: 1,
       affectedRows,
       executionTimeMs: Date.now() - startedAt,
@@ -3070,7 +3042,7 @@ export class ElasticsearchDriver implements IDBDriver {
         throw failedDriverUpdateRows(
           serverRejected
             ? new MutationNotExecutedError(
-                `${request.updates.length === 1 ? "No document was written." : "The rejected document was not written."} ${error instanceof Error ? error.message : String(error)}`,
+                `${request.updates.length === 1 ? "No document was written." : "The rejected document was not written."} ${errorMessage(error)}`,
                 error,
               )
             : error,
@@ -3121,10 +3093,7 @@ export class ElasticsearchDriver implements IDBDriver {
       );
     } catch (error) {
       if (isServerReportedQueryError(error)) {
-        throw new MutationNotExecutedError(
-          error instanceof Error ? error.message : String(error),
-          error,
-        );
+        throw new MutationNotExecutedError(errorMessage(error), error);
       }
       throw error;
     }
@@ -3164,7 +3133,7 @@ export class ElasticsearchDriver implements IDBDriver {
             if (this.isVersionConflict(error)) return "conflict";
             if (isServerReportedQueryError(error)) {
               throw new MutationNotExecutedError(
-                `This document was not deleted. ${error instanceof Error ? error.message : String(error)}`,
+                `This document was not deleted. ${errorMessage(error)}`,
                 error,
               );
             }
@@ -3180,13 +3149,7 @@ export class ElasticsearchDriver implements IDBDriver {
     _database: string,
     _schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): Promise<string[]> {
     if (operation === "insert") {
       return [
@@ -3342,9 +3305,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     }
   }
 
-  quoteIdentifier(name: string): string {
-    return name;
-  }
+  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
 
   qualifiedTableName(
     _database: string,
@@ -3354,16 +3315,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     return table;
   }
 
-  buildPagination(
-    offset: number,
-    limit: number,
-    _paramIndex: number,
-  ): PaginationResult {
-    return {
-      sql: "LIMIT ? OFFSET ?",
-      params: [limit, offset],
-    };
-  }
+  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY _id";
@@ -3466,7 +3418,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
         return {
           ok: false,
           shouldVerify: false,
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         };
       }
     }
@@ -3481,33 +3433,17 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     return value;
   }
 
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: never,
-    value: string | [string, string] | undefined,
-    _paramIndex: number,
-  ) {
-    return {
-      sql: `${column.name}:${String(operator)}`,
-      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
-    };
-  }
+  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
 
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return stringifyCommandPayload("es_insert", { table: qualifiedTableName });
   }
 
-  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
-    return "?";
-  }
+  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
 
-  buildSetExpr(column: ColumnTypeMeta): string {
-    return `${column.name} = ?`;
-  }
+  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
 
-  materializePreviewSql(sql: string): string {
-    return sql;
-  }
+  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): Client {
     if (!this.client || !this.connected) {
@@ -3920,17 +3856,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       refresh: "wait_for",
     });
     return `/${encodeURIComponent(identity.index)}/${endpoint}/${encodeURIComponent(identity.id)}?${params}`;
-  }
-
-  private mapRowToQueryRow(
-    row: Record<string, unknown>,
-    columns: string[],
-  ): Record<string, unknown> {
-    const mapped: Record<string, unknown> = {};
-    columns.forEach((columnName, index) => {
-      mapped[`__col_${index}`] = row[columnName];
-    });
-    return mapped;
   }
 
   private stripDocumentId(

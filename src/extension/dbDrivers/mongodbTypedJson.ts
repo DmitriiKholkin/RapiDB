@@ -20,8 +20,9 @@ import {
   mongoWireDbRefLayout,
   mongoWireIsDbPointer,
 } from "./mongodbExportBson";
+import { setOwnField } from "./nosqlUtils";
 
-export const MONGO_TYPED_VALUE_KEYS: ReadonlySet<string> = new Set([
+export const MONGO_EJSON_RESERVED_DOCUMENT_KEYS: ReadonlySet<string> = new Set([
   "$oid",
   "$binary",
   "$uuid",
@@ -39,6 +40,10 @@ export const MONGO_TYPED_VALUE_KEYS: ReadonlySet<string> = new Set([
   "$code",
   "$undefined",
   "$dbPointer",
+]);
+
+export const MONGO_TYPED_VALUE_KEYS: ReadonlySet<string> = new Set([
+  ...MONGO_EJSON_RESERVED_DOCUMENT_KEYS,
   "$ref",
   "$literal",
 ]);
@@ -61,15 +66,6 @@ function isInt32(value: number): boolean {
 
 function canonicalDouble(value: number): unknown {
   return BSON.EJSON.serialize(new Double(value), { relaxed: false });
-}
-
-function setOwn(record: Record<string, unknown>, key: string, value: unknown) {
-  Object.defineProperty(record, key, {
-    configurable: true,
-    enumerable: true,
-    value,
-    writable: true,
-  });
 }
 
 export type MongoTypedJsonReplacer = (value: unknown) => unknown;
@@ -167,7 +163,7 @@ export function toMongoTypedJson(
         };
         const document: Record<string, unknown> = {};
         for (const key of layout.keys) {
-          setOwn(document, storedText(key), convert(values[key]));
+          setOwnField(document, storedText(key), convert(values[key]));
         }
         const [first, second, third] = layout.keys;
         const canonical =
@@ -182,7 +178,7 @@ export function toMongoTypedJson(
         ...(entry.db ? { $db: storedText(entry.db) } : {}),
       };
       for (const [key, field] of Object.entries(entry.fields)) {
-        setOwn(result, storedText(key), convert(field));
+        setOwnField(result, storedText(key), convert(field));
       }
       return result;
     }
@@ -192,7 +188,7 @@ export function toMongoTypedJson(
     }
     const document: Record<string, unknown> = {};
     for (const [key, field] of Object.entries(entry)) {
-      setOwn(document, storedText(key), convert(field));
+      setOwnField(document, storedText(key), convert(field));
     }
     return markDocument(document, entry);
   };

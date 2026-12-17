@@ -65,6 +65,7 @@ import {
 } from "../../shared/dynamodbNative";
 import { compareNumericTokens } from "../../shared/numericNormalization";
 import type { PrimaryKeyRole } from "../../shared/tableTypes";
+import { isRecord } from "../../shared/webviewContracts/shared";
 import type { ConnectionConfig } from "../connectionManager";
 import {
   getRuntimeOverrides,
@@ -94,7 +95,10 @@ import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
+  errorMessage,
   inferColumnsFromRows,
+  mapRecordValues,
+  NOSQL_DRIVER_DEFAULTS,
   ownField,
   pageRows,
   splitInFilterValues,
@@ -128,6 +132,7 @@ import type {
   IDBDriver,
   IndexMeta,
   MongoValueTypeHint,
+  MutationPreviewData,
   PaginationResult,
   QueryExecutionOptions,
   QueryResult,
@@ -855,10 +860,6 @@ const DYNAMO_NATIVE_DISPATCH_MAP: Readonly<
   },
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function isUnsupportedDynamoDbCreateTableInput(
   input: Record<string, unknown>,
 ): boolean {
@@ -1465,7 +1466,7 @@ export class DynamoDBDriver implements IDBDriver {
           throw error;
         }
         scriptError = error;
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         const request = `request ${index + 1} of ${total}`;
         serverReportedError = !aborted && isServerReportedQueryError(error);
         failedRequest = index + 1;
@@ -1700,9 +1701,7 @@ export class DynamoDBDriver implements IDBDriver {
         ? allowReadOnlyQuery()
         : denyReadOnlyQuery(DYNAMODB_READ_ONLY_QUERY_REASON);
     } catch (error: unknown) {
-      return denyReadOnlyQuery(
-        error instanceof Error ? error.message : String(error),
-      );
+      return denyReadOnlyQuery(errorMessage(error));
     }
   }
 
@@ -1924,7 +1923,7 @@ export class DynamoDBDriver implements IDBDriver {
           this.invalidateCursorCacheForTable(request.table);
         }
         throw new DriverUpdateRowsError(
-          error instanceof Error ? error.message : String(error),
+          errorMessage(error),
           {
             affectedRows: 0,
             updateRowOutcomes: request.updates.map((_, rowIndex) => ({
@@ -2048,7 +2047,7 @@ export class DynamoDBDriver implements IDBDriver {
       }
       if (this.isWriteThrottled(error)) {
         throw new MutationNotExecutedError(
-          `Insert was throttled by DynamoDB and was not written: ${error instanceof Error ? error.message : String(error)}`,
+          `Insert was throttled by DynamoDB and was not written: ${errorMessage(error)}`,
           error,
         );
       }
@@ -2090,7 +2089,7 @@ export class DynamoDBDriver implements IDBDriver {
               if (this.isConditionalCheckFailure(error)) return "notfound";
               if (this.isWriteThrottled(error)) {
                 throw new MutationNotExecutedError(
-                  `Delete was throttled by DynamoDB and was not applied: ${error instanceof Error ? error.message : String(error)}`,
+                  `Delete was throttled by DynamoDB and was not applied: ${errorMessage(error)}`,
                   error,
                 );
               }
@@ -2109,14 +2108,7 @@ export class DynamoDBDriver implements IDBDriver {
     _database: string,
     _schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      originalTypes?: Record<string, MongoValueTypeHint>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): string {
     return this.buildMutationPreviewDocuments(operation, table, data)
       .map((document) => this.formatNativePreviewEnvelope(document))
@@ -2128,12 +2120,7 @@ export class DynamoDBDriver implements IDBDriver {
     _database: string,
     _schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): Promise<string[]> {
     const keyNames =
       operation === "insert"
@@ -2328,17 +2315,7 @@ export class DynamoDBDriver implements IDBDriver {
     return value;
   }
 
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: never,
-    value: string | [string, string] | undefined,
-    _paramIndex: number,
-  ) {
-    return {
-      sql: `${column.name}:${String(operator)}`,
-      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
-    };
-  }
+  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
 
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return this.formatNativePreviewEnvelope({
@@ -2350,17 +2327,13 @@ export class DynamoDBDriver implements IDBDriver {
     });
   }
 
-  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
-    return "?";
-  }
+  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
 
   buildSetExpr(column: ColumnTypeMeta): string {
     return `${this.quoteIdentifier(column.name)} = ?`;
   }
 
-  materializePreviewSql(sql: string, _params?: readonly unknown[]): string {
-    return sql;
-  }
+  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): DynamoDBClient {
     const metadata = getMetadataContext();
@@ -3919,12 +3892,7 @@ export class DynamoDBDriver implements IDBDriver {
   private marshallKey(
     key: Record<string, unknown>,
   ): Record<string, AttributeValue> {
-    return Object.fromEntries(
-      Object.entries(key).map(([name, value]) => [
-        name,
-        this.toAttributeValue(value),
-      ]),
-    );
+    return mapRecordValues(key, (value) => this.toAttributeValue(value));
   }
 
   private toAttributeValue(value: unknown): AttributeValue {
@@ -3970,11 +3938,8 @@ export class DynamoDBDriver implements IDBDriver {
     }
     if (value.M !== undefined) {
       return {
-        M: Object.fromEntries(
-          Object.entries(value.M).map(([name, entry]) => [
-            name,
-            this.serializeDynamoAttributeValue(entry),
-          ]),
+        M: mapRecordValues(value.M, (entry) =>
+          this.serializeDynamoAttributeValue(entry),
         ),
       };
     }
@@ -3989,23 +3954,13 @@ export class DynamoDBDriver implements IDBDriver {
   private mapDynamoItemToExportRow(
     row: Record<string, unknown>,
   ): Record<string, unknown> {
-    return Object.fromEntries(
-      Object.entries(row).map(([name, value]) => [
-        name,
-        this.toDynamoExportValue(value),
-      ]),
-    );
+    return mapRecordValues(row, (value) => this.toDynamoExportValue(value));
   }
 
   private unmarshallItem(
     item: Record<string, AttributeValue>,
   ): Record<string, unknown> {
-    return Object.fromEntries(
-      Object.entries(item).map(([name, value]) => [
-        name,
-        this.fromAttributeValue(value),
-      ]),
-    );
+    return mapRecordValues(item, (value) => this.fromAttributeValue(value));
   }
 
   private fromAttributeValue(value: AttributeValue): unknown {
@@ -4250,11 +4205,8 @@ export class DynamoDBDriver implements IDBDriver {
     const normalizeActions = (actions: unknown) =>
       !isRecord(actions)
         ? actions
-        : Object.fromEntries(
-            Object.entries(actions).map(([action, input]) => [
-              action,
-              this.normalizeNativeInputValue(input),
-            ]),
+        : mapRecordValues(actions, (input) =>
+            this.normalizeNativeInputValue(input),
           );
     if (Array.isArray(value.TransactItems)) {
       result.TransactItems = value.TransactItems.map(normalizeActions);
@@ -4275,11 +4227,8 @@ export class DynamoDBDriver implements IDBDriver {
   private normalizeNativeAttributeMap(
     value: Record<string, unknown>,
   ): Record<string, unknown> {
-    return Object.fromEntries(
-      Object.entries(value).map(([name, entry]) => [
-        name,
-        this.normalizeNativeAttribute(entry),
-      ]),
+    return mapRecordValues(value, (entry) =>
+      this.normalizeNativeAttribute(entry),
     );
   }
 
@@ -4348,11 +4297,10 @@ export class DynamoDBDriver implements IDBDriver {
           return null;
         }
         return {
-          M: Object.fromEntries(
-            Object.entries(value.M).map(([entryKey, entryValue]) => [
-              entryKey,
+          M: mapRecordValues(
+            value.M,
+            (entryValue) =>
               this.normalizeNativeAttribute(entryValue) as AttributeValue,
-            ]),
           ),
         };
       }
@@ -4572,14 +4520,7 @@ export class DynamoDBDriver implements IDBDriver {
   private buildMutationPreviewDocuments(
     operation: "insert" | "update" | "delete",
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      originalTypes?: Record<string, MongoValueTypeHint>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
     keyNames?: readonly string[],
   ): Record<string, unknown>[] {
     if (operation === "insert") {
@@ -4714,11 +4655,8 @@ export class DynamoDBDriver implements IDBDriver {
       return [...value].map((entry) => this.serializeNativePreviewValue(entry));
     }
     if (this.isPlainObject(value)) {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          this.serializeNativePreviewValue(entry),
-        ]),
+      return mapRecordValues(value, (entry) =>
+        this.serializeNativePreviewValue(entry),
       );
     }
     return value;
@@ -5644,11 +5582,8 @@ export class DynamoDBDriver implements IDBDriver {
   private formatDynamoRowForDisplay(
     row: Record<string, unknown>,
   ): Record<string, unknown> {
-    const formatted = Object.fromEntries(
-      Object.entries(row).map(([name, value]) => [
-        name,
-        this.formatDynamoCellValue(value),
-      ]),
+    const formatted = mapRecordValues(row, (value) =>
+      this.formatDynamoCellValue(value),
     );
     this.tableRawRows.set(formatted, row);
     this.tableRowCategories.set(
@@ -5743,11 +5678,8 @@ export class DynamoDBDriver implements IDBDriver {
       return value.map((entry) => this.normalizeValueForDisplay(entry));
     }
     if (this.isPlainObject(value)) {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          this.normalizeValueForDisplay(entry),
-        ]),
+      return mapRecordValues(value, (entry) =>
+        this.normalizeValueForDisplay(entry),
       );
     }
     return String(value);
@@ -5836,11 +5768,8 @@ export class DynamoDBDriver implements IDBDriver {
     if (Array.isArray(value))
       return value.map((entry) => this.replaceRawNumberTokens(entry));
     if (this.isPlainObject(value)) {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          this.replaceRawNumberTokens(entry),
-        ]),
+      return mapRecordValues(value, (entry) =>
+        this.replaceRawNumberTokens(entry),
       );
     }
     return value;
@@ -5910,11 +5839,8 @@ export class DynamoDBDriver implements IDBDriver {
         );
       case "M":
         if (!isRecord(value)) break;
-        return Object.fromEntries(
-          Object.entries(value).map(([key, entry]) => [
-            key,
-            this.parseNativeCellAttributeValue(JSON.stringify(entry)),
-          ]),
+        return mapRecordValues(value, (entry) =>
+          this.parseNativeCellAttributeValue(JSON.stringify(entry)),
         );
       default:
         break;

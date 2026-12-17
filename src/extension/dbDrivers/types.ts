@@ -375,6 +375,14 @@ export interface PersistedEditCheckResult {
   shouldVerify: boolean;
   message?: string;
 }
+export interface MutationPreviewData {
+  primaryKeys?: Record<string, unknown>;
+  changes?: Record<string, unknown>;
+  originalValues?: Record<string, unknown>;
+  originalTypes?: Record<string, MongoValueTypeHint>;
+  values?: Record<string, unknown>;
+  primaryKeyValuesList?: Array<Record<string, unknown>>;
+}
 export type ConnectionLossListener = (error: unknown) => void;
 
 export interface DriverSubscription {
@@ -547,28 +555,14 @@ export interface IDBDriver {
     database: string,
     schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      originalTypes?: Record<string, MongoValueTypeHint>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): string;
   buildMutationPreviewStatements?(
     operation: "insert" | "update" | "delete",
     database: string,
     schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      originalTypes?: Record<string, MongoValueTypeHint>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): Promise<string[]>;
   runTransaction(
     operations: TransactionOperation[],

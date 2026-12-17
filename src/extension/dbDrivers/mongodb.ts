@@ -91,17 +91,27 @@ import {
   MongoTableReadBudget,
   throwMongoTableColumnLimit,
 } from "./mongodbTableReadBudget";
-import { toMongoTypedJson } from "./mongodbTypedJson";
+import {
+  MONGO_EJSON_RESERVED_DOCUMENT_KEYS,
+  toMongoTypedJson,
+} from "./mongodbTypedJson";
 import { assertMongoshSupportedSyntax } from "./mongoshSyntax";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
+  errorMessage,
   inferColumnsFromRows,
+  isPlainRecord,
+  mapRecordValues,
+  mapRowToQueryRow,
+  NOSQL_DRIVER_DEFAULTS,
   pageRows,
+  setOwnField,
   splitInFilterValues,
   splitPlainInFilterValues,
+  sumWriteReportCounts,
 } from "./nosqlUtils";
 import {
   findServerReportedQueryError,
@@ -143,8 +153,8 @@ import type {
   IDBDriver,
   IndexMeta,
   MongoValueTypeHint,
+  MutationPreviewData,
   NoSqlDeleteObservation,
-  PaginationResult,
   PreparedObservedDelete,
   QueryColumnMeta,
   QueryExecutionOptions,
@@ -1126,10 +1136,7 @@ function reviveMongoshValue(value: unknown): unknown {
         return Decimal128.fromString(args[0]);
       case "Timestamp": {
         const spec = args[0];
-        const objectForm =
-          spec !== null &&
-          typeof spec === "object" &&
-          Object.getPrototypeOf(spec) === Object.prototype;
+        const objectForm = isPlainRecord(spec);
         const t = objectForm ? (spec as { t?: unknown }).t : spec;
         const i = objectForm
           ? (spec as { i?: unknown }).i
@@ -1220,7 +1227,7 @@ function parseMongoshOperations(queryText: string): MongoshOperation[] {
       throw new Error("Invalid mongosh operation.");
     }
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     if (message.includes(".then") || message.includes(".catch")) {
       throw new Error(
         `[RapiDB] Promise chaining is not allowed in mongosh queries. Use basic operations only.\n\nExamples:\n  db.users.find({})\n  db.users.find({ name: "Alice" }).limit(10)\n  db.users.insertOne({ name: "Alice" })\n  db.users.updateMany({ status: "active" }, { $set: { updated: true } })\n  db.users.deleteMany({ _id: ObjectId("507f1f77bcf86cd799439011") })\n  db.runCommand({ ping: 1 })\n  db.getSiblingDB("mydb").users.find({})`,
@@ -1292,11 +1299,7 @@ function findMongoshUndefined(
       findMongoshUndefined(value.fields, path)
     );
   }
-  if (
-    value !== null &&
-    typeof value === "object" &&
-    Object.getPrototypeOf(value) === Object.prototype
-  ) {
+  if (isPlainRecord(value)) {
     for (const [key, entry] of Object.entries(value)) {
       const found = findMongoshUndefined(entry, `${path}.${key}`);
       if (found !== undefined) return found;
@@ -1438,8 +1441,7 @@ function validateMongoshOperation(operation: MongoshOperation): void {
       args.length > 2 ||
       typeof name !== "string" ||
       name.length === 0 ||
-      (collectionOptions !== undefined &&
-        !isPlainMongoshDocument(collectionOptions))
+      (collectionOptions !== undefined && !isPlainRecord(collectionOptions))
     ) {
       throw new Error(
         "MongoDB createCollection requires a non-empty collection name and an optional options document. No operations were submitted.",
@@ -1457,7 +1459,7 @@ function validateMongoshOperation(operation: MongoshOperation): void {
   if (op === "createIndex") {
     assertMongoCreateIndexArguments(args);
   }
-  if (op === "runCommand" && isPlainMongoshDocument(args[0])) {
+  if (op === "runCommand" && isPlainRecord(args[0])) {
     assertNoMongoDriverCommandFields(args[0], "the command");
   }
   if (["deleteOne", "deleteMany", "updateOne", "updateMany"].includes(op)) {
@@ -1539,16 +1541,6 @@ function validateMongoshOperation(operation: MongoshOperation): void {
   }
 }
 
-function isPlainMongoshDocument(
-  value: unknown,
-): value is Record<string, unknown> {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    Object.getPrototypeOf(value) === Object.prototype
-  );
-}
-
 function assertNoMongoDriverCommandFields(
   command: Record<string, unknown>,
   where: string,
@@ -1584,8 +1576,8 @@ function assertMongoCreateIndexArguments(args: readonly unknown[]): void {
   const [key, options] = args;
   if (
     args.length > 2 ||
-    !isPlainMongoshDocument(key) ||
-    (options !== undefined && !isPlainMongoshDocument(options))
+    !isPlainRecord(key) ||
+    (options !== undefined && !isPlainRecord(options))
   ) {
     throw new Error(
       "MongoDB createIndex requires an index key document and an optional options document. No operations were submitted.",
@@ -1933,9 +1925,7 @@ function decideMongoReadOnlyQuery(queryText: string) {
       ? allowReadOnlyQuery()
       : denyReadOnlyQuery(MONGODB_READ_ONLY_QUERY_REASON);
   } catch (error: unknown) {
-    return denyReadOnlyQuery(
-      error instanceof Error ? error.message : String(error),
-    );
+    return denyReadOnlyQuery(errorMessage(error));
   }
 }
 
@@ -2536,39 +2526,6 @@ function bsonBinarySubtype(value: unknown): number | undefined {
   return typeof subtype === "number" ? subtype : undefined;
 }
 
-function setOwnMongoRecordField(
-  record: Record<string, unknown>,
-  field: string,
-  value: unknown,
-): void {
-  Object.defineProperty(record, field, {
-    configurable: true,
-    enumerable: true,
-    value,
-    writable: true,
-  });
-}
-
-const MONGO_EJSON_RESERVED_DOCUMENT_KEYS = new Set([
-  "$oid",
-  "$binary",
-  "$uuid",
-  "$symbol",
-  "$numberInt",
-  "$numberDecimal",
-  "$numberDouble",
-  "$numberLong",
-  "$minKey",
-  "$maxKey",
-  "$regex",
-  "$regularExpression",
-  "$timestamp",
-  "$date",
-  "$code",
-  "$undefined",
-  "$dbPointer",
-]);
-
 function serializeMongoExportValue(
   value: unknown,
   preserveDbPointer = true,
@@ -2619,7 +2576,7 @@ function serializeMongoExportValue(
         ...(value.db ? { $db: value.db } : {}),
       };
       for (const [name, entry] of Object.entries(value.fields)) {
-        setOwnMongoRecordField(result, name, serialize(entry));
+        setOwnField(result, name, serialize(entry));
       }
       return result;
     }
@@ -2638,7 +2595,7 @@ function serializeMongoExportValue(
     }
     const result: Record<string, unknown> = {};
     for (const [name, entry] of Object.entries(value)) {
-      setOwnMongoRecordField(result, name, serialize(entry));
+      setOwnField(result, name, serialize(entry));
     }
     return result;
   } finally {
@@ -2841,12 +2798,7 @@ function mongoUnacknowledgedWrite(startedAt: number): QueryResult {
 function promoteMongoCommandDisplayDocument(
   document: Record<string, unknown>,
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(document).map(([key, value]) => [
-      key,
-      promoteMongoCommandDisplayValue(value),
-    ]),
-  );
+  return mapRecordValues(document, promoteMongoCommandDisplayValue);
 }
 
 function promoteMongoCommandDisplayValue(value: unknown): unknown {
@@ -3006,12 +2958,7 @@ function toMongoJsonValue(value: unknown): unknown {
   }
 
   if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
-        key,
-        toMongoJsonValue(entry),
-      ]),
-    );
+    return mapRecordValues(value as Record<string, unknown>, toMongoJsonValue);
   }
 
   return String(value);
@@ -3056,11 +3003,9 @@ function toMongoQueryJsonValue(value: unknown): unknown {
   }
   if (Array.isArray(value)) return value.map(toMongoQueryJsonValue);
   if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
-        key,
-        toMongoQueryJsonValue(entry),
-      ]),
+    return mapRecordValues(
+      value as Record<string, unknown>,
+      toMongoQueryJsonValue,
     );
   }
   return toMongoJsonValue(value);
@@ -3087,12 +3032,7 @@ function formatMongoQueryValue(value: unknown): unknown {
 function formatMongoQueryRow(
   document: Record<string, unknown>,
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(document).map(([key, value]) => [
-      key,
-      formatMongoQueryValue(value),
-    ]),
-  );
+  return mapRecordValues(document, formatMongoQueryValue);
 }
 
 function inferMongoSchemaType(value: unknown): MongoSchemaType {
@@ -3404,7 +3344,7 @@ function buildMongoTableUpdateCriteria(update: {
   const criteria: Record<string, unknown> = {};
   const exactChecks = new Map<string, unknown>();
   for (const [field, value] of Object.entries(update.originalValues ?? {})) {
-    setOwnMongoRecordField(
+    setOwnField(
       criteria,
       field,
       value !== null && typeof value === "object" ? { $eq: value } : value,
@@ -3413,11 +3353,11 @@ function buildMongoTableUpdateCriteria(update: {
   }
   for (const [field, hint] of Object.entries(update.originalTypes ?? {})) {
     if (hint.nativeType === "null") {
-      setOwnMongoRecordField(criteria, field, { $eq: null, $type: 10 });
+      setOwnField(criteria, field, { $eq: null, $type: 10 });
     } else if (hint.nativeType === "undefined") {
-      setOwnMongoRecordField(criteria, field, { $type: 6 });
+      setOwnField(criteria, field, { $type: 6 });
     } else if (hint.nativeType === "missing") {
-      setOwnMongoRecordField(criteria, field, { $exists: false });
+      setOwnField(criteria, field, { $exists: false });
     }
     const numericType = Object.hasOwn(MONGO_NUMERIC_TYPE_NAMES, hint.nativeType)
       ? MONGO_NUMERIC_TYPE_NAMES[hint.nativeType]
@@ -4646,7 +4586,7 @@ export class MongoDBDriver implements IDBDriver {
         failedStatement = index + 1;
         const failure = aborted
           ? "was cancelled"
-          : `failed: ${error instanceof Error ? error.message : String(error)}`;
+          : `failed: ${errorMessage(error)}`;
         const effect = isReadOnlyMongoOperation(operation)
           ? ""
           : queryNoEffectReason(error) !== undefined && !aborted
@@ -4764,7 +4704,7 @@ export class MongoDBDriver implements IDBDriver {
           categoriesByColumn.get(column) ?? [],
         ),
       ),
-      rows: rawRows.map((row) => this.mapRowToQueryRow(row, columns)),
+      rows: rawRows.map((row) => mapRowToQueryRow(row, columns)),
       ...(exportDocuments.some((document) => document !== undefined)
         ? {
             exportRows: exportDocuments.map((document) =>
@@ -4815,18 +4755,7 @@ export class MongoDBDriver implements IDBDriver {
                   : ""
               }`,
               ...(reports.some(({ counts }) => counts !== undefined)
-                ? {
-                    counts: reports.reduce<Record<string, number>>(
-                      (counts, report) => {
-                        for (const [key, count] of Object.entries(
-                          report.counts ?? {},
-                        ))
-                          counts[key] = (counts[key] ?? 0) + count;
-                        return counts;
-                      },
-                      {},
-                    ),
-                  }
+                ? { counts: sumWriteReportCounts(reports) }
                 : {}),
               itemErrors: reports
                 .flatMap(({ itemErrors }) => itemErrors ?? [])
@@ -5787,10 +5716,7 @@ export class MongoDBDriver implements IDBDriver {
         );
       } catch (error) {
         if (error instanceof MutationNotExecutedError) throw error;
-        throw new MutationNotExecutedError(
-          error instanceof Error ? error.message : String(error),
-          error,
-        );
+        throw new MutationNotExecutedError(errorMessage(error), error);
       }
     }
     let affectedRows = 0;
@@ -5861,10 +5787,7 @@ export class MongoDBDriver implements IDBDriver {
         : await collection.insertOne(request.values);
     } catch (error) {
       if (isServerReportedQueryError(error)) {
-        throw new MutationNotExecutedError(
-          error instanceof Error ? error.message : String(error),
-          error,
-        );
+        throw new MutationNotExecutedError(errorMessage(error), error);
       }
       throw error;
     }
@@ -6027,14 +5950,7 @@ export class MongoDBDriver implements IDBDriver {
     database: string,
     _schema: string,
     table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      originalTypes?: Record<string, MongoValueTypeHint>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): string {
     const dbRef = database
       ? `db.getSiblingDB(${JSON.stringify(database)})`
@@ -6086,25 +6002,14 @@ export class MongoDBDriver implements IDBDriver {
     }
   }
 
-  quoteIdentifier(name: string): string {
-    return name;
-  }
+  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
 
   qualifiedTableName(database: string, _schema: string, table: string): string {
     const db = database || this.defaultDatabaseName();
     return `${db}.${table}`;
   }
 
-  buildPagination(
-    offset: number,
-    limit: number,
-    _paramIndex: number,
-  ): PaginationResult {
-    return {
-      sql: "LIMIT ? OFFSET ?",
-      params: [limit, offset],
-    };
-  }
+  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY _id";
@@ -6441,7 +6346,7 @@ export class MongoDBDriver implements IDBDriver {
         return {
           ok: false,
           shouldVerify: false,
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         };
       }
     }
@@ -6455,7 +6360,7 @@ export class MongoDBDriver implements IDBDriver {
         return {
           ok: false,
           shouldVerify: false,
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         };
       }
     }
@@ -6482,7 +6387,7 @@ export class MongoDBDriver implements IDBDriver {
         return {
           ok: false,
           shouldVerify: false,
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         };
       }
     }
@@ -6532,17 +6437,7 @@ export class MongoDBDriver implements IDBDriver {
     return this.normalizeInlineFilterScalar(column, value);
   }
 
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: never,
-    value: string | [string, string] | undefined,
-    _paramIndex: number,
-  ) {
-    return {
-      sql: `${column.name}:${String(operator)}`,
-      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
-    };
-  }
+  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
 
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     const dotIdx = qualifiedTableName.indexOf(".");
@@ -6553,17 +6448,11 @@ export class MongoDBDriver implements IDBDriver {
     return `${this.buildCollectionRef(dbRef, coll)}.insertOne({ })`;
   }
 
-  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
-    return "?";
-  }
+  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
 
-  buildSetExpr(column: ColumnTypeMeta): string {
-    return `${column.name} = ?`;
-  }
+  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
 
-  materializePreviewSql(sql: string): string {
-    return sql;
-  }
+  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private buildUri(): string {
     if (this.config.mongoConnectionMode === "fields")
@@ -7357,7 +7246,7 @@ export class MongoDBDriver implements IDBDriver {
     return {
       columns,
       columnMeta: columns.map((column) => mongoQueryColumnMeta([row[column]])),
-      rows: [this.mapRowToQueryRow(row, columns)],
+      rows: [mapRowToQueryRow(row, columns)],
       rowCount: 1,
       affectedRows,
       executionTimeMs: Date.now() - startedAt,
@@ -7464,7 +7353,7 @@ export class MongoDBDriver implements IDBDriver {
       columnMeta: columns.map((column) =>
         mongoQueryColumnMeta(retainedDocs.map((doc) => doc[column])),
       ),
-      rows: rows.map((row) => this.mapRowToQueryRow(row, columns)),
+      rows: rows.map((row) => mapRowToQueryRow(row, columns)),
       exportRows: retainedDocs.map((document) =>
         this.mapBsonQueryExportRow(document, columns),
       ),
@@ -7507,17 +7396,6 @@ export class MongoDBDriver implements IDBDriver {
       });
     });
     return missing;
-  }
-
-  private mapRowToQueryRow(
-    row: Record<string, unknown>,
-    columns: string[],
-  ): Record<string, unknown> {
-    const mapped: Record<string, unknown> = {};
-    columns.forEach((columnName, index) => {
-      mapped[colKey(index)] = row[columnName];
-    });
-    return mapped;
   }
 
   private mapBsonQueryExportRow(

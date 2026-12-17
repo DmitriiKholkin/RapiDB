@@ -5,6 +5,7 @@ import {
   JsonNumericPrecisionError,
   parseJsonForWrite,
 } from "../utils/jsonWriteSafety";
+import { errorMessage } from "./nosqlUtils";
 
 export function stringifyElasticsearchJson(
   value: unknown,
@@ -87,10 +88,7 @@ export class ElasticsearchSerializer extends Serializer {
     try {
       return stringifyElasticsearchJson(object);
     } catch (error) {
-      throw new errors.SerializationError(
-        error instanceof Error ? error.message : String(error),
-        object,
-      );
+      throw new errors.SerializationError(errorMessage(error), object);
     }
   }
 

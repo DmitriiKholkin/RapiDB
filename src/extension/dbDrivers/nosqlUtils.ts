@@ -9,16 +9,54 @@ import type {
   ColumnTypeMeta,
   DriverSortConfig,
   ForeignKeyMeta,
+  PaginationResult,
+  QueryWriteReport,
   TableConstraintMeta,
   TriggerMeta,
 } from "./types";
-import { resolveFilterOperators } from "./types";
+import { colKey, resolveFilterOperators } from "./types";
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isPlainRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
 
 export function ownField(
   row: Record<string, unknown>,
   column: string,
 ): unknown {
   return Object.hasOwn(row, column) ? row[column] : undefined;
+}
+
+export function setOwnField(
+  record: Record<string, unknown>,
+  field: string,
+  value: unknown,
+): void {
+  Object.defineProperty(record, field, {
+    configurable: true,
+    enumerable: true,
+    value,
+    writable: true,
+  });
+}
+
+export function mapRecordValues<T, R>(
+  record: Record<string, T>,
+  map: (value: T) => R,
+): Record<string, R> {
+  return Object.fromEntries(
+    Object.entries(record).map(([key, value]) => [key, map(value)]),
+  );
 }
 
 function stringifyNested(
@@ -42,12 +80,28 @@ export function flattenRootRecord(
   record: Record<string, unknown>,
   stringify: (value: unknown) => string = JSON.stringify,
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [
-      key,
-      stringifyNested(value, stringify),
-    ]),
-  );
+  return mapRecordValues(record, (value) => stringifyNested(value, stringify));
+}
+
+export function mapRowToQueryRow(
+  row: Record<string, unknown>,
+  columns: string[],
+): Record<string, unknown> {
+  const mapped: Record<string, unknown> = {};
+  columns.forEach((columnName, index) => {
+    mapped[colKey(index)] = row[columnName];
+  });
+  return mapped;
+}
+
+export function sumWriteReportCounts(
+  reports: readonly QueryWriteReport[],
+): Record<string, number> {
+  return reports.reduce<Record<string, number>>((counts, report) => {
+    for (const [key, count] of Object.entries(report.counts ?? {}))
+      counts[key] = (counts[key] ?? 0) + count;
+    return counts;
+  }, {});
 }
 
 export function inferColumnsFromRows(
@@ -533,3 +587,39 @@ export function createNoSqlUnsupportedMetadataHandlers(driverName: string): {
       unsupported(`${driverName} routine definition`),
   };
 }
+
+export const NOSQL_DRIVER_DEFAULTS = {
+  quoteIdentifier(name: string): string {
+    return name;
+  },
+  buildPagination(
+    offset: number,
+    limit: number,
+    _paramIndex: number,
+  ): PaginationResult {
+    return {
+      sql: "LIMIT ? OFFSET ?",
+      params: [limit, offset],
+    };
+  },
+  buildFilterCondition(
+    column: ColumnTypeMeta,
+    operator: never,
+    value: string | [string, string] | undefined,
+    _paramIndex: number,
+  ) {
+    return {
+      sql: `${column.name}:${String(operator)}`,
+      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
+    };
+  },
+  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
+    return "?";
+  },
+  buildSetExpr(column: ColumnTypeMeta): string {
+    return `${column.name} = ?`;
+  },
+  materializePreviewSql(sql: string): string {
+    return sql;
+  },
+};

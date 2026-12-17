@@ -45,10 +45,16 @@ import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
+  createNoSqlUnsupportedMetadataHandlers,
+  errorMessage,
   flattenRootRecord,
   inferColumnsFromRows,
   isComparableAs,
+  isPlainRecord,
   isRangeCategory,
+  mapRecordValues,
+  mapRowToQueryRow,
+  NOSQL_DRIVER_DEFAULTS,
   pageRows,
   stringifyCommandPayload,
   unsupported,
@@ -96,21 +102,18 @@ import type {
   DriverUpdateRowOutcome,
   DriverUpdateRowsRequest,
   FilterExpression,
-  ForeignKeyMeta,
   IDBDriver,
   IndexMeta,
+  MutationPreviewData,
   NoSqlDeleteObservation,
-  PaginationResult,
   PreparedObservedDelete,
   QueryExecutionOptions,
   QueryResult,
   QueryWriteReport,
   SchemaInfo,
-  TableConstraintMeta,
   TableInfoList,
   TransactionContext,
   TransactionOperation,
-  TriggerMeta,
   TypeCategory,
 } from "./types";
 import { colKey, resolveFilterOperators } from "./types";
@@ -128,6 +131,9 @@ const REDIS_ENTITY_MANIFEST: DriverEntityManifest = {
     triggers: "not_applicable",
   },
 };
+
+const REDIS_UNSUPPORTED_METADATA =
+  createNoSqlUnsupportedMetadataHandlers("Redis");
 
 const REDIS_VALUE_TYPE_ORDER = [
   "string",
@@ -752,18 +758,8 @@ function formatRedisReplyValue(value: unknown): unknown {
       ]),
     );
   }
-  if (
-    value !== null &&
-    typeof value === "object" &&
-    Object.getPrototypeOf(value) === Object.prototype
-  ) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [
-        key,
-        formatRedisReplyValue(entry),
-      ]),
-    );
-  }
+  if (isPlainRecord(value))
+    return mapRecordValues(value, formatRedisReplyValue);
   return value;
 }
 
@@ -2050,9 +2046,7 @@ function decideRedisReadOnlyQuery(queryText: string) {
     }
     return allowReadOnlyQuery();
   } catch (error: unknown) {
-    return denyReadOnlyQuery(
-      error instanceof Error ? error.message : String(error),
-    );
+    return denyReadOnlyQuery(errorMessage(error));
   }
 }
 
@@ -2576,47 +2570,27 @@ export class RedisDriver implements IDBDriver {
     return [];
   }
 
-  async getForeignKeys(): Promise<ForeignKeyMeta[]> {
-    return [];
-  }
+  getForeignKeys = REDIS_UNSUPPORTED_METADATA.getForeignKeys;
 
-  async getConstraints(): Promise<TableConstraintMeta[]> {
-    return [];
-  }
+  getConstraints = REDIS_UNSUPPORTED_METADATA.getConstraints;
 
-  async getTriggers(): Promise<TriggerMeta[] | null> {
-    return null;
-  }
+  getTriggers = REDIS_UNSUPPORTED_METADATA.getTriggers;
 
-  async getConstraintDDL(): Promise<string> {
-    unsupported("Redis constraints DDL");
-  }
+  getConstraintDDL = REDIS_UNSUPPORTED_METADATA.getConstraintDDL;
 
   async getIndexDDL(): Promise<string> {
     unsupported("Redis index DDL");
   }
 
-  async getTriggerDDL(): Promise<string> {
-    unsupported("Redis trigger DDL");
-  }
+  getTriggerDDL = REDIS_UNSUPPORTED_METADATA.getTriggerDDL;
 
   async getCreateTableDDL(): Promise<string> {
     unsupported("Redis DDL");
   }
 
-  async getObjectDefinition(): Promise<string | null> {
-    return null;
-  }
+  getObjectDefinition = REDIS_UNSUPPORTED_METADATA.getObjectDefinition;
 
-  async getRoutineDefinition(
-    _database?: string,
-    _schema?: string,
-    _name?: string,
-    _kind?: "function" | "procedure",
-    _routineIdentity?: string,
-  ): Promise<string> {
-    unsupported("Redis routine definition");
-  }
+  getRoutineDefinition = REDIS_UNSUPPORTED_METADATA.getRoutineDefinition;
 
   query(
     sql: string,
@@ -2814,7 +2788,7 @@ export class RedisDriver implements IDBDriver {
             const cancelled = querySignal.aborted || epoch !== this.epoch;
             const failure = cancelled
               ? "was cancelled"
-              : `failed: ${stripTrailingPeriod(error instanceof Error ? error.message : String(error))}`;
+              : `failed: ${stripTrailingPeriod(errorMessage(error))}`;
             cancelledRead =
               cancelled &&
               !commands.slice(0, index + 1).some(redisCommandMayWrite);
@@ -2911,7 +2885,7 @@ export class RedisDriver implements IDBDriver {
                 : null,
           },
         ],
-        rows: [this.mapRowToQueryRow(row, columns)],
+        rows: [mapRowToQueryRow(row, columns)],
         rowCount: 1,
         executionTimeMs: Date.now() - startedAt,
         ...(partialError ? { error: partialError } : {}),
@@ -3797,13 +3771,7 @@ export class RedisDriver implements IDBDriver {
     _database: string,
     _schema: string,
     _table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): string {
     if (operation === "insert") {
       return this.buildRedisInsertPreview(
@@ -3821,13 +3789,7 @@ export class RedisDriver implements IDBDriver {
     database: string,
     _schema: string,
     _table: string,
-    data: {
-      primaryKeys?: Record<string, unknown>;
-      changes?: Record<string, unknown>;
-      originalValues?: Record<string, unknown>;
-      values?: Record<string, unknown>;
-      primaryKeyValuesList?: Array<Record<string, unknown>>;
-    },
+    data: MutationPreviewData,
   ): Promise<string[]> {
     if (operation === "delete") {
       return this.buildRedisDeletePreview(data);
@@ -3901,9 +3863,7 @@ export class RedisDriver implements IDBDriver {
     }
   }
 
-  quoteIdentifier(name: string): string {
-    return name;
-  }
+  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
 
   qualifiedTableName(
     _database: string,
@@ -3913,16 +3873,7 @@ export class RedisDriver implements IDBDriver {
     return table;
   }
 
-  buildPagination(
-    offset: number,
-    limit: number,
-    _paramIndex: number,
-  ): PaginationResult {
-    return {
-      sql: "LIMIT ? OFFSET ?",
-      params: [limit, offset],
-    };
-  }
+  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY key";
@@ -3956,17 +3907,7 @@ export class RedisDriver implements IDBDriver {
     return value;
   }
 
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: never,
-    value: string | [string, string] | undefined,
-    _paramIndex: number,
-  ) {
-    return {
-      sql: `${column.name}:${String(operator)}`,
-      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
-    };
-  }
+  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
 
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return stringifyCommandPayload("redis_insert", {
@@ -3974,17 +3915,11 @@ export class RedisDriver implements IDBDriver {
     });
   }
 
-  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
-    return "?";
-  }
+  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
 
-  buildSetExpr(column: ColumnTypeMeta): string {
-    return `${column.name} = ?`;
-  }
+  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
 
-  materializePreviewSql(sql: string): string {
-    return sql;
-  }
+  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): ReturnType<typeof createClient> {
     if (!this.client || !this.connected) {
@@ -5147,16 +5082,5 @@ export class RedisDriver implements IDBDriver {
     if (keys.size > limit || (cursor !== "0" && keys.size >= limit))
       options.onTruncated?.();
     return Number.isFinite(limit) ? [...keys].slice(0, limit) : [...keys];
-  }
-
-  private mapRowToQueryRow(
-    row: Record<string, unknown>,
-    columns: string[],
-  ): Record<string, unknown> {
-    const mapped: Record<string, unknown> = {};
-    columns.forEach((columnName, index) => {
-      mapped[`__col_${index}`] = row[columnName];
-    });
-    return mapped;
   }
 }
