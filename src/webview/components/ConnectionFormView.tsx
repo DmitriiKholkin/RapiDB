@@ -110,6 +110,22 @@ const TLS_MODE_COLORS: Record<ConnectionTlsMode, string> = {
   mutualTls: "#8b5cf6",
 };
 
+const MONO_FONT = "var(--vscode-editor-font-family, monospace)";
+
+const MONO_INPUT_STYLE: CSSProperties = { fontFamily: MONO_FONT };
+
+const TLS_FILE_INPUT_STYLE: CSSProperties = {
+  fontFamily: MONO_FONT,
+  fontSize: 12,
+};
+
+const PORT_INPUT_PROPS: InputHTMLAttributes<HTMLInputElement> = {
+  type: "text",
+  inputMode: "numeric",
+  pattern: "[0-9]*",
+  style: { fontFamily: MONO_FONT, MozAppearance: "textfield" } as CSSProperties,
+};
+
 interface TypeDraft {
   port: string;
   portTouched: boolean;
@@ -185,7 +201,7 @@ function FocusTextArea(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
         padding: "6px 8px",
         resize: "vertical",
         lineHeight: 1.45,
-        fontFamily: "var(--vscode-editor-font-family, monospace)",
+        fontFamily: MONO_FONT,
         ...(props.style ?? {}),
       }}
       onFocus={(e) => {
@@ -258,12 +274,80 @@ function Field({
   );
 }
 
-function Card({
-  children,
+type TextFieldProps = Omit<
+  InputHTMLAttributes<HTMLInputElement>,
+  "onChange"
+> & {
+  label: string;
+  hint?: string;
+  onChange: (value: string) => void;
+};
+
+function TextField({ label, hint, onChange, ...input }: TextFieldProps) {
+  return (
+    <Field label={label} hint={hint}>
+      <FocusInput {...input} onChange={(e) => onChange(e.target.value)} />
+    </Field>
+  );
+}
+
+function FilePathField({
+  label,
+  hint,
+  browseTarget,
+  onChange,
   style,
+  ...input
+}: TextFieldProps & { browseTarget: ConnectionFormBrowseTarget }) {
+  return (
+    <Field label={label} hint={hint}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <FocusInput
+          {...input}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ flex: 1, ...style }}
+        />
+        <button
+          type="button"
+          style={buildButtonStyle("secondary", { size: "sm" })}
+          onClick={() => postMessage("browseFile", { target: browseTarget })}
+        >
+          Browse…
+        </button>
+      </div>
+    </Field>
+  );
+}
+
+function SelectField<T extends string>({
+  label,
+  hint,
+  onChange,
+  ...select
+}: Omit<SelectHTMLAttributes<HTMLSelectElement>, "onChange" | "value"> & {
+  label: string;
+  hint?: string;
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <Field label={label} hint={hint}>
+      <FocusSelect
+        {...select}
+        onChange={(e) => onChange(e.target.value as T)}
+      />
+    </Field>
+  );
+}
+
+function Card({
+  icon,
+  label,
+  children,
 }: {
+  icon: string;
+  label: string;
   children: ReactNode;
-  style?: CSSProperties;
 }) {
   return (
     <div
@@ -272,38 +356,32 @@ function Card({
         borderRadius: 6,
         padding: "14px 16px 4px",
         marginBottom: 10,
-        ...style,
       }}
     >
-      {children}
-    </div>
-  );
-}
-
-function CardHeader({ icon, label }: { icon: string; label: string }) {
-  return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 6,
-        marginBottom: 14,
-        paddingBottom: 10,
-        borderBottom: "1px solid var(--vscode-panel-border)",
-      }}
-    >
-      <Icon name={icon} size={12} style={{ opacity: 0.5 }} />
-      <span
+      <div
         style={{
-          fontSize: 11,
-          fontWeight: 700,
-          textTransform: "uppercase",
-          letterSpacing: 0.7,
-          opacity: 0.5,
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          marginBottom: 14,
+          paddingBottom: 10,
+          borderBottom: "1px solid var(--vscode-panel-border)",
         }}
       >
-        {label}
-      </span>
+        <Icon name={icon} size={12} style={{ opacity: 0.5 }} />
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 700,
+            textTransform: "uppercase",
+            letterSpacing: 0.7,
+            opacity: 0.5,
+          }}
+        >
+          {label}
+        </span>
+      </div>
+      {children}
     </div>
   );
 }
@@ -740,6 +818,11 @@ export function ConnectionFormView({
   const redisUriUsesTls =
     redisUriMode && /^rediss:\/\//i.test(redisConnectionUri.trim());
   const isElasticsearch = type === "elasticsearch";
+  const elasticUsesHttps =
+    isElasticsearch &&
+    (elasticAddressMode === "cloud" ||
+      (elasticAddressMode === "endpoint" &&
+        /^https:\/\//i.test(elasticsearchEndpoint.trim())));
   const isDynamo = type === "dynamodb";
   const hasStoredSecret = existingHasStoredSecret && existing?.type === type;
   const hasAnyAwsCredentialInput =
@@ -763,10 +846,19 @@ export function ConnectionFormView({
   const tlsShouldShowConfigFields =
     tlsUsesCaFile || tlsUsesClientAuth || tlsShowsServerNameOverride;
   const effectiveSshEnabled = !isSQLite && sshEnabled;
-  const secretStorageLabel = "Store secrets in VS Code Secret Storage";
-  const secretStorageHint = useSecretStorage
-    ? "Secrets are saved in your OS keychain and will not appear in settings.json."
-    : "Secrets will be saved in plaintext in settings.json. Enable to store them securely.";
+  const secretStorageToggle = (
+    <Toggle
+      label="Store secrets in VS Code Secret Storage"
+      hint={
+        useSecretStorage
+          ? "Secrets are saved in your OS keychain and will not appear in settings.json."
+          : "Secrets will be saved in plaintext in settings.json. Enable to store them securely."
+      }
+      checked={useSecretStorage}
+      onChange={setUseSecretStorage}
+      disabled={saving}
+    />
+  );
   const secretStorageTarget = useSecretStorage
     ? "Will be stored securely in VS Code Secret Storage (OS keychain)."
     : "Will be stored in plaintext in settings.json.";
@@ -810,10 +902,7 @@ export function ConnectionFormView({
   const tlsModeHint =
     type === "pg" && pgTlsInherit
       ? "Uses PostgreSQL client defaults, including PGSSLMODE from the VS Code environment. Select an explicit mode to override them."
-      : isElasticsearch &&
-          (elasticAddressMode === "cloud" ||
-            (elasticAddressMode === "endpoint" &&
-              /^https:\/\//i.test(elasticsearchEndpoint.trim())))
+      : elasticUsesHttps
         ? tlsMode === "disabled"
           ? "HTTPS enables TLS with the client defaults. Select a TLS mode to configure certificate verification or client certificates."
           : standardTlsModeHint
@@ -1251,6 +1340,10 @@ export function ConnectionFormView({
   }, [payloadKey]);
 
   const validateSubmission = () => {
+    if (!name.trim()) {
+      setNameError("Name is required");
+      return false;
+    }
     const formRequirements: Array<[boolean, string]> = [
       [
         (isOracle ||
@@ -1327,10 +1420,6 @@ export function ConnectionFormView({
       postMessage("cancelTestConnection");
       return;
     }
-    if (!name.trim()) {
-      setNameError("Name is required");
-      return;
-    }
     if (!validateSubmission()) {
       return;
     }
@@ -1343,10 +1432,6 @@ export function ConnectionFormView({
 
   const handleSave = () => {
     if (savingRef.current || testState === "testing") return;
-    if (!name.trim()) {
-      setNameError("Name is required");
-      return;
-    }
     if (!validateSubmission()) {
       return;
     }
@@ -1368,8 +1453,7 @@ export function ConnectionFormView({
         border: 0,
       }}
     >
-      <Card>
-        <CardHeader icon="tag" label="Identity" />
+      <Card icon="tag" label="Identity">
         <Field label="Connection Name" error={nameError}>
           <div
             style={{
@@ -1469,26 +1553,21 @@ export function ConnectionFormView({
             </div>
           </div>
         </Field>
-        <Field
+        <TextField
           label="Folder"
           hint="Group this connection in the explorer. Leave empty to show at the root."
-        >
-          <FocusInput
-            aria-label="Connection folder"
-            value={folder}
-            onChange={(e) => setFolder(e.target.value)}
-            placeholder="Production"
-          />
-        </Field>
+          aria-label="Connection folder"
+          value={folder}
+          onChange={setFolder}
+          placeholder="Production"
+        />
       </Card>
 
-      <Card>
-        <CardHeader icon="database" label="Database Type" />
+      <Card icon="database" label="Database Type">
         <DBTypeSelector value={type} onChange={handleTypeChange} />
       </Card>
 
-      <Card>
-        <CardHeader icon="shield" label="Access" />
+      <Card icon="shield" label="Access">
         <Toggle
           label="Open connection as read-only"
           hint={readOnlyHint}
@@ -1528,8 +1607,7 @@ export function ConnectionFormView({
       </Card>
 
       {existing?.credentialBindingMismatch && (
-        <Card>
-          <CardHeader icon="warning" label="Saved Credentials" />
+        <Card icon="warning" label="Saved Credentials">
           <p role="status">
             Saved credentials do not match this connection's target. Re-enter
             them or explicitly remove them before testing or saving.
@@ -1538,8 +1616,7 @@ export function ConnectionFormView({
       )}
 
       {existing?.hasAmbiguousStoredUri && (
-        <Card>
-          <CardHeader icon="warning" label="Saved Connection URL" />
+        <Card icon="warning" label="Saved Connection URL">
           <Toggle
             label="Remove saved connection URL"
             hint="The saved connection URL has ambiguous credentials and is not shown. Enter it again with percent-encoded credentials, or turn this on to remove it."
@@ -1550,108 +1627,73 @@ export function ConnectionFormView({
         </Card>
       )}
 
-      <Card>
-        <CardHeader icon="plug" label="Connection" />
+      <Card icon="plug" label="Connection">
         {isSQLite ? (
-          <Field
+          <FilePathField
             label="Database File Path"
             hint="Test Connection opens existing files read-only and checks write permissions; SQLite may use WAL sidecars. A database needing recovery may require Connect. For a new file it checks the runtime and directory; creation happens on Connect."
-          >
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <FocusInput
-                aria-label="Database file path"
-                value={filePath}
-                onChange={(e) => setFilePath(e.target.value)}
-                placeholder="/absolute/path/to/database.db"
-                style={{ flex: 1 }}
-              />
-              <button
-                type="button"
-                style={buildButtonStyle("secondary", { size: "sm" })}
-                onClick={() =>
-                  postMessage("browseFile", { target: "filePath" })
-                }
-              >
-                Browse…
-              </button>
-            </div>
-          </Field>
+            browseTarget="filePath"
+            aria-label="Database file path"
+            value={filePath}
+            onChange={setFilePath}
+            placeholder="/absolute/path/to/database.db"
+          />
         ) : isDynamo ? (
           <>
-            <Field label="Region" hint="AWS region, for example us-east-1.">
-              <FocusInput
-                aria-label="AWS region"
-                value={awsRegion}
-                onChange={(e) => setAwsRegion(e.target.value)}
-                placeholder="us-east-1"
-              />
-            </Field>
-            <Field
+            <TextField
+              label="Region"
+              hint="AWS region, for example us-east-1."
+              aria-label="AWS region"
+              value={awsRegion}
+              onChange={setAwsRegion}
+              placeholder="us-east-1"
+            />
+            <SelectField
               label="Credentials"
               hint="Choose one source. Credentials from inactive methods are not used."
+              aria-label="AWS credential source"
+              value={awsCredentialMode}
+              onChange={setAwsCredentialMode}
             >
-              <FocusSelect
-                aria-label="AWS credential source"
-                value={awsCredentialMode}
-                onChange={(e) =>
-                  setAwsCredentialMode(e.target.value as AwsCredentialMode | "")
-                }
-              >
-                {awsCredentialMode === "" && (
-                  <option value="" disabled>
-                    Choose a credential source
-                  </option>
-                )}
-                <option value="default">Default AWS credential chain</option>
-                <option value="profile">AWS profile</option>
-                <option value="static">Access keys</option>
-              </FocusSelect>
-            </Field>
-            <Toggle
-              label={secretStorageLabel}
-              hint={secretStorageHint}
-              checked={useSecretStorage}
-              onChange={setUseSecretStorage}
-              disabled={saving}
-            />
+              {awsCredentialMode === "" && (
+                <option value="" disabled>
+                  Choose a credential source
+                </option>
+              )}
+              <option value="default">Default AWS credential chain</option>
+              <option value="profile">AWS profile</option>
+              <option value="static">Access keys</option>
+            </SelectField>
+            {secretStorageToggle}
             {awsCredentialMode === "profile" && (
-              <Field
+              <TextField
                 label="AWS Profile"
                 hint="Uses a configured AWS profile. Saved static keys are removed when this method is saved."
-              >
-                <FocusInput
-                  aria-label="AWS profile"
-                  value={awsProfile}
-                  onChange={(e) => setAwsProfile(e.target.value)}
-                  placeholder="default"
-                />
-              </Field>
+                aria-label="AWS profile"
+                value={awsProfile}
+                onChange={setAwsProfile}
+                placeholder="default"
+              />
             )}
-            <Field
+            <TextField
               label="Endpoint"
               hint="Optional custom endpoint for DynamoDB Local or AWS-compatible services."
-            >
-              <FocusInput
-                aria-label="DynamoDB endpoint"
-                value={dynamoEndpoint}
-                onChange={(e) => setDynamoEndpoint(e.target.value)}
-                placeholder="http://localhost:8000"
-              />
-            </Field>
-            <Field
+              aria-label="DynamoDB endpoint"
+              value={dynamoEndpoint}
+              onChange={setDynamoEndpoint}
+              placeholder="http://localhost:8000"
+            />
+            <TextField
               label="STS endpoint"
               hint="Optional. RapiDB verifies the AWS account of AWS endpoints through regional STS. If it is unreachable (for example a private subnet with an STS VPC endpoint without private DNS), enter that endpoint's HTTPS DNS name."
-            >
-              <FocusInput
-                aria-label="AWS STS endpoint"
-                value={awsStsEndpoint}
-                onChange={(e) => setAwsStsEndpoint(e.target.value)}
-                placeholder="https://vpce-….sts.us-east-1.vpce.amazonaws.com"
-              />
-            </Field>
+              aria-label="AWS STS endpoint"
+              value={awsStsEndpoint}
+              onChange={setAwsStsEndpoint}
+              placeholder="https://vpce-….sts.us-east-1.vpce.amazonaws.com"
+            />
             {awsCredentialMode === "static" && (
               <>
-                <Field
+                <TextField
                   label="Access Key ID"
                   hint={
                     hasStoredAwsKeyPair
@@ -1660,32 +1702,27 @@ export function ConnectionFormView({
                         : "The saved AWS key pair will not be reused for the new target. Enter both keys again."
                       : undefined
                   }
-                >
-                  <FocusInput
-                    aria-label="AWS access key id"
-                    value={awsAccessKeyId}
-                    onChange={(e) => setAwsAccessKeyId(e.target.value)}
-                    placeholder="AKIA..."
-                  />
-                </Field>
-                <Field label="Secret Access Key">
-                  <FocusInput
-                    aria-label="AWS secret access key"
-                    value={awsSecretAccessKey}
-                    onChange={(e) => setAwsSecretAccessKey(e.target.value)}
-                    type="password"
-                    placeholder="••••••••"
-                  />
-                </Field>
-                <Field label="Session Token (optional)">
-                  <FocusInput
-                    aria-label="AWS session token"
-                    value={awsSessionToken}
-                    onChange={(e) => setAwsSessionToken(e.target.value)}
-                    type="password"
-                    placeholder="IQoJ..."
-                  />
-                </Field>
+                  aria-label="AWS access key id"
+                  value={awsAccessKeyId}
+                  onChange={setAwsAccessKeyId}
+                  placeholder="AKIA..."
+                />
+                <TextField
+                  label="Secret Access Key"
+                  aria-label="AWS secret access key"
+                  value={awsSecretAccessKey}
+                  onChange={setAwsSecretAccessKey}
+                  type="password"
+                  placeholder="••••••••"
+                />
+                <TextField
+                  label="Session Token (optional)"
+                  aria-label="AWS session token"
+                  value={awsSessionToken}
+                  onChange={setAwsSessionToken}
+                  type="password"
+                  placeholder="IQoJ..."
+                />
                 {existing?.hasStoredAwsCredentials && (
                   <Toggle
                     label="Remove saved AWS credentials"
@@ -1706,77 +1743,57 @@ export function ConnectionFormView({
         ) : (
           <>
             {isElasticsearch && (
-              <Field label="Connection method">
-                <FocusSelect
-                  aria-label="Elasticsearch connection method"
-                  value={elasticAddressMode}
-                  onChange={(e) =>
-                    setElasticAddressMode(
-                      e.target.value as "server" | "endpoint" | "cloud",
-                    )
-                  }
-                >
-                  <option value="endpoint">Endpoint URL</option>
-                  <option value="server">Host / Port</option>
-                  <option value="cloud">Elastic Cloud ID</option>
-                </FocusSelect>
-              </Field>
+              <SelectField
+                label="Connection method"
+                aria-label="Elasticsearch connection method"
+                value={elasticAddressMode}
+                onChange={setElasticAddressMode}
+              >
+                <option value="endpoint">Endpoint URL</option>
+                <option value="server">Host / Port</option>
+                <option value="cloud">Elastic Cloud ID</option>
+              </SelectField>
             )}
             {isMongo && (
-              <Field
+              <SelectField
                 label="Connection method"
                 hint="Each method keeps its draft while this form is open. Only the selected method is saved."
+                aria-label="MongoDB connection method"
+                value={mongoConnectionMode}
+                onChange={setMongoConnectionMode}
               >
-                <FocusSelect
-                  aria-label="MongoDB connection method"
-                  value={mongoConnectionMode}
-                  onChange={(e) =>
-                    setMongoConnectionMode(e.target.value as "uri" | "fields")
-                  }
-                >
-                  <option value="fields">Parameters</option>
-                  <option value="uri">Connection string (URI)</option>
-                </FocusSelect>
-              </Field>
+                <option value="fields">Parameters</option>
+                <option value="uri">Connection string (URI)</option>
+              </SelectField>
             )}
             {isRedis && (
-              <Field
+              <SelectField
                 label="Connection method"
                 hint="Only the selected method is saved. URI mode uses credentials from the URI and clears separate username and password values. Saved URI credentials remain hidden while editing."
+                aria-label="Redis connection method"
+                value={redisConnectionMode}
+                onChange={setRedisConnectionMode}
               >
-                <FocusSelect
-                  aria-label="Redis connection method"
-                  value={redisConnectionMode}
-                  onChange={(e) =>
-                    setRedisConnectionMode(e.target.value as "uri" | "fields")
-                  }
-                >
-                  <option value="fields">Parameters</option>
-                  <option value="uri">Connection string (URI)</option>
-                </FocusSelect>
-              </Field>
+                <option value="fields">Parameters</option>
+                <option value="uri">Connection string (URI)</option>
+              </SelectField>
             )}
             {!mongoUriMode &&
               !redisUriMode &&
               (!isElasticsearch || elasticAddressMode === "server") && (
                 <>
                   {isMongo && (
-                    <Field label="Connection scheme">
-                      <FocusSelect
-                        aria-label="MongoDB scheme"
-                        value={mongoScheme}
-                        onChange={(e) =>
-                          setMongoScheme(
-                            e.target.value as "mongodb" | "mongodb+srv",
-                          )
-                        }
-                      >
-                        <option value="mongodb">Standard (mongodb://)</option>
-                        <option value="mongodb+srv">
-                          DNS seed list (mongodb+srv://)
-                        </option>
-                      </FocusSelect>
-                    </Field>
+                    <SelectField
+                      label="Connection scheme"
+                      aria-label="MongoDB scheme"
+                      value={mongoScheme}
+                      onChange={setMongoScheme}
+                    >
+                      <option value="mongodb">Standard (mongodb://)</option>
+                      <option value="mongodb+srv">
+                        DNS seed list (mongodb+srv://)
+                      </option>
+                    </SelectField>
                   )}
                   <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
                     <div style={{ flex: 1 }}>
@@ -1803,16 +1820,7 @@ export function ConnectionFormView({
                             setPortTouched(true);
                             setPort(e.target.value);
                           }}
-                          type="text"
-                          inputMode="numeric"
-                          pattern="[0-9]*"
-                          style={
-                            {
-                              fontFamily:
-                                "var(--vscode-editor-font-family, monospace)",
-                              MozAppearance: "textfield",
-                            } as CSSProperties
-                          }
+                          {...PORT_INPUT_PROPS}
                         />
                       </div>
                     )}
@@ -1831,20 +1839,17 @@ export function ConnectionFormView({
                     </div>
                   )}
                   {isOracle && (
-                    <Field
+                    <TextField
                       label="Service Name"
                       hint="Oracle service or PDB service name, for example XEPDB1. This field is not a SID."
-                    >
-                      <FocusInput
-                        aria-label="Oracle service name"
-                        value={oracleServiceName}
-                        onChange={(e) => setOracleServiceName(e.target.value)}
-                        placeholder="XEPDB1"
-                      />
-                    </Field>
+                      aria-label="Oracle service name"
+                      value={oracleServiceName}
+                      onChange={setOracleServiceName}
+                      placeholder="XEPDB1"
+                    />
                   )}
                   {!isElasticsearch && !isOracle && (
-                    <Field
+                    <TextField
                       label="Database"
                       hint={
                         type === "mysql"
@@ -1857,99 +1862,76 @@ export function ConnectionFormView({
                                 ? "Logical database number, for example 0."
                                 : undefined
                       }
-                    >
-                      <FocusInput
-                        aria-label="Database"
-                        value={database}
-                        onChange={(e) => setDatabase(e.target.value)}
-                        placeholder={isRedis ? "0" : "mydb"}
-                      />
-                    </Field>
+                      aria-label="Database"
+                      value={database}
+                      onChange={setDatabase}
+                      placeholder={isRedis ? "0" : "mydb"}
+                    />
                   )}
                   {isMongo && (
-                    <Field label="Authentication">
-                      <FocusSelect
-                        aria-label="MongoDB authentication"
-                        value={mongoAuthMethod}
-                        onChange={(e) =>
-                          setMongoAuthMethod(
-                            e.target.value as "none" | "password",
-                          )
-                        }
-                      >
-                        <option value="none">No authentication</option>
-                        <option value="password">Username / Password</option>
-                      </FocusSelect>
-                    </Field>
+                    <SelectField
+                      label="Authentication"
+                      aria-label="MongoDB authentication"
+                      value={mongoAuthMethod}
+                      onChange={setMongoAuthMethod}
+                    >
+                      <option value="none">No authentication</option>
+                      <option value="password">Username / Password</option>
+                    </SelectField>
                   )}
                   {!isElasticsearch &&
                     (!isMongo || mongoAuthMethod === "password") && (
-                      <Field label="Username">
-                        <FocusInput
-                          aria-label="Username"
-                          value={username}
-                          onChange={(e) => setUsername(e.target.value)}
-                          placeholder="admin"
-                        />
-                      </Field>
+                      <TextField
+                        label="Username"
+                        aria-label="Username"
+                        value={username}
+                        onChange={setUsername}
+                        placeholder="admin"
+                      />
                     )}
                   {isMongo && (
                     <>
                       {mongoAuthMethod === "password" && (
                         <>
-                          <Field
+                          <TextField
                             label="Authentication database"
                             hint={`Where the user was created. Automatic uses ${database.trim() || "admin"}. Set this to admin if the user was created in admin.`}
+                            aria-label="MongoDB authentication database"
+                            value={mongoAuthSource}
+                            onChange={setMongoAuthSource}
+                            placeholder="Automatic"
+                          />
+                          <SelectField
+                            label="Authentication mechanism"
+                            aria-label="MongoDB authentication mechanism"
+                            value={mongoAuthMechanism}
+                            onChange={setMongoAuthMechanism}
                           >
-                            <FocusInput
-                              aria-label="MongoDB authentication database"
-                              value={mongoAuthSource}
-                              onChange={(e) =>
-                                setMongoAuthSource(e.target.value)
-                              }
-                              placeholder="Automatic"
-                            />
-                          </Field>
-                          <Field label="Authentication mechanism">
-                            <FocusSelect
-                              aria-label="MongoDB authentication mechanism"
-                              value={mongoAuthMechanism}
-                              onChange={(e) =>
-                                setMongoAuthMechanism(e.target.value)
-                              }
-                            >
-                              <option value="">Automatic</option>
-                              <option value="SCRAM-SHA-256">
-                                SCRAM-SHA-256
-                              </option>
-                              <option value="SCRAM-SHA-1">SCRAM-SHA-1</option>
-                            </FocusSelect>
-                          </Field>
+                            <option value="">Automatic</option>
+                            <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
+                            <option value="SCRAM-SHA-1">SCRAM-SHA-1</option>
+                          </SelectField>
                         </>
                       )}
-                      <Field label="Replica set">
-                        <FocusInput
-                          aria-label="MongoDB replica set"
-                          value={mongoReplicaSet}
-                          onChange={(e) => setMongoReplicaSet(e.target.value)}
-                          placeholder="Optional"
-                        />
-                      </Field>
-                      <Field label="Direct connection">
-                        <FocusSelect
-                          aria-label="MongoDB direct connection"
-                          value={mongoDirectConnection}
-                          onChange={(e) =>
-                            setMongoDirectConnection(e.target.value)
-                          }
-                        >
-                          <option value="auto">Automatic</option>
-                          <option value="true">Enabled — single host</option>
-                          <option value="false">
-                            Disabled — discover topology
-                          </option>
-                        </FocusSelect>
-                      </Field>
+                      <TextField
+                        label="Replica set"
+                        aria-label="MongoDB replica set"
+                        value={mongoReplicaSet}
+                        onChange={setMongoReplicaSet}
+                        placeholder="Optional"
+                      />
+                      <SelectField
+                        label="Direct connection"
+                        aria-label="MongoDB direct connection"
+                        value={mongoDirectConnection}
+                        onChange={setMongoDirectConnection}
+                      >
+                        <option value="auto">Automatic</option>
+                        <option value="true">Enabled — single host</option>
+                        <option value="false">
+                          Disabled — discover topology
+                        </option>
+                      </SelectField>
                       <Field
                         label="Connection string preview"
                         hint="Password is hidden."
@@ -1969,42 +1951,33 @@ export function ConnectionFormView({
               )}
             {mongoUriMode && (
               <>
-                <Field
+                <TextField
                   label="Connection URI"
                   hint="The URI defines MongoDB hosts, credentials, authentication database and options. Supports mongodb:// and mongodb+srv://. Saved credentials are hidden when editing."
-                >
-                  <FocusInput
-                    aria-label="MongoDB connection URI"
-                    value={mongoConnectionUri}
-                    onChange={(e) => setMongoConnectionUri(e.target.value)}
-                    placeholder="mongodb://user:pass@localhost:27017/mydb"
-                  />
-                </Field>
-                <Field
+                  aria-label="MongoDB connection URI"
+                  value={mongoConnectionUri}
+                  onChange={setMongoConnectionUri}
+                  placeholder="mongodb://user:pass@localhost:27017/mydb"
+                />
+                <TextField
                   label="Working database override"
                   hint="Optional database for browsing and queries. Leaves the URI authentication database unchanged. Leave empty to use the URI database, or admin if none is specified."
-                >
-                  <FocusInput
-                    aria-label="MongoDB working database override"
-                    value={mongoUriDatabase}
-                    onChange={(e) => setMongoUriDatabase(e.target.value)}
-                    placeholder="Use URI database"
-                  />
-                </Field>
+                  aria-label="MongoDB working database override"
+                  value={mongoUriDatabase}
+                  onChange={setMongoUriDatabase}
+                  placeholder="Use URI database"
+                />
               </>
             )}
             {redisUriMode && (
-              <Field
+              <TextField
                 label="Connection URI"
                 hint="redis:// uses plain TCP unless a TLS mode is selected; rediss:// always enables TLS. TLS modes configure certificate handling. Saved credentials are hidden when editing."
-              >
-                <FocusInput
-                  aria-label="Redis connection URI"
-                  value={redisConnectionUri}
-                  onChange={(e) => setRedisConnectionUri(e.target.value)}
-                  placeholder="redis://user:pass@localhost:6379/0"
-                />
-              </Field>
+                aria-label="Redis connection URI"
+                value={redisConnectionUri}
+                onChange={setRedisConnectionUri}
+                placeholder="redis://user:pass@localhost:6379/0"
+              />
             )}
             {redisUriMode && existing?.hasStoredConnectionUriCredentials && (
               <Toggle
@@ -2028,19 +2001,14 @@ export function ConnectionFormView({
               <>
                 {elasticAddressMode === "endpoint" && (
                   <>
-                    <Field
+                    <TextField
                       label="Endpoint"
                       hint="Full HTTP or HTTPS URL, including the port when needed. HTTPS always enables TLS."
-                    >
-                      <FocusInput
-                        aria-label="Elasticsearch endpoint"
-                        value={elasticsearchEndpoint}
-                        onChange={(e) =>
-                          setElasticsearchEndpoint(e.target.value)
-                        }
-                        placeholder="http://localhost:9200"
-                      />
-                    </Field>
+                      aria-label="Elasticsearch endpoint"
+                      value={elasticsearchEndpoint}
+                      onChange={setElasticsearchEndpoint}
+                      placeholder="http://localhost:9200"
+                    />
                     {existing?.hasStoredConnectionUriCredentials && (
                       <Toggle
                         label="Keep saved endpoint credentials"
@@ -2053,61 +2021,50 @@ export function ConnectionFormView({
                   </>
                 )}
                 {elasticAddressMode === "cloud" && (
-                  <Field
+                  <TextField
                     label="Cloud ID"
                     hint="Elastic Cloud deployment identifier. HTTPS is configured by the client."
-                  >
-                    <FocusInput
-                      aria-label="Elasticsearch cloud id"
-                      value={elasticsearchCloudId}
-                      onChange={(e) => setElasticsearchCloudId(e.target.value)}
-                      placeholder="deployment-name:base64..."
-                    />
-                  </Field>
+                    aria-label="Elasticsearch cloud id"
+                    value={elasticsearchCloudId}
+                    onChange={setElasticsearchCloudId}
+                    placeholder="deployment-name:base64..."
+                  />
                 )}
-                <Field
+                <SelectField
                   label="Authentication"
                   hint={
                     elasticAuthMode === "none"
                       ? "No separate credentials are sent. Credentials embedded in the endpoint, if any, are used."
                       : undefined
                   }
+                  aria-label="Elasticsearch authentication"
+                  value={elasticAuthMode}
+                  onChange={setElasticAuthMode}
                 >
-                  <FocusSelect
-                    aria-label="Elasticsearch authentication"
-                    value={elasticAuthMode}
-                    onChange={(e) =>
-                      setElasticAuthMode(
-                        e.target.value as "none" | "password" | "apiKey",
-                      )
-                    }
-                  >
-                    <option value="none">None / endpoint credentials</option>
-                    <option value="password">Username / Password</option>
-                    <option value="apiKey">API key</option>
-                  </FocusSelect>
-                </Field>
+                  <option value="none">None / endpoint credentials</option>
+                  <option value="password">Username / Password</option>
+                  <option value="apiKey">API key</option>
+                </SelectField>
                 {elasticAuthMode === "password" && (
-                  <Field label="Username">
-                    <FocusInput
-                      aria-label="Username"
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder="elastic"
-                    />
-                  </Field>
+                  <TextField
+                    label="Username"
+                    aria-label="Username"
+                    value={username}
+                    onChange={setUsername}
+                    placeholder="elastic"
+                  />
                 )}
                 {elasticAuthMode === "apiKey" && (
                   <>
-                    <Field label="API Key" hint={elasticsearchApiKeyHint}>
-                      <FocusInput
-                        aria-label="Elasticsearch API key"
-                        value={elasticsearchApiKey}
-                        type="password"
-                        onChange={(e) => setElasticsearchApiKey(e.target.value)}
-                        placeholder="base64ApiKey"
-                      />
-                    </Field>
+                    <TextField
+                      label="API Key"
+                      hint={elasticsearchApiKeyHint}
+                      aria-label="Elasticsearch API key"
+                      value={elasticsearchApiKey}
+                      type="password"
+                      onChange={setElasticsearchApiKey}
+                      placeholder="base64ApiKey"
+                    />
                     {hasStoredApiKey && (
                       <Toggle
                         label="Remove saved API key"
@@ -2129,21 +2086,13 @@ export function ConnectionFormView({
       </Card>
 
       {!isSQLite && !isDynamo && (
-        <Card>
-          <CardHeader
-            icon="shield"
-            label={
-              isElasticsearch ? "Credentials & Security" : "Password & Security"
-            }
-          />
-
-          <Toggle
-            label={secretStorageLabel}
-            hint={secretStorageHint}
-            checked={useSecretStorage}
-            onChange={setUseSecretStorage}
-            disabled={saving}
-          />
+        <Card
+          icon="shield"
+          label={
+            isElasticsearch ? "Credentials & Security" : "Password & Security"
+          }
+        >
+          {secretStorageToggle}
 
           {(!isMongo || (!mongoUriMode && mongoAuthMethod === "password")) &&
             !redisUriMode &&
@@ -2172,8 +2121,7 @@ export function ConnectionFormView({
                       type="password"
                       placeholder="••••••••"
                       style={{
-                        fontFamily:
-                          "var(--vscode-editor-font-family, monospace)",
+                        fontFamily: MONO_FONT,
                         paddingRight: 34,
                         borderColor: useSecretStorage
                           ? "var(--vscode-testing-iconPassed, #4ec94e)"
@@ -2281,13 +2229,7 @@ export function ConnectionFormView({
                       {tlsSupport.modes.map((mode) => (
                         <option key={mode} value={mode}>
                           {mode === "disabled" &&
-                          (redisUriUsesTls ||
-                            (isElasticsearch &&
-                              (elasticAddressMode === "cloud" ||
-                                (elasticAddressMode === "endpoint" &&
-                                  /^https:\/\//i.test(
-                                    elasticsearchEndpoint.trim(),
-                                  )))))
+                          (redisUriUsesTls || elasticUsesHttps)
                             ? "URI defaults (TLS enabled)"
                             : TLS_MODE_LABELS[mode]}
                         </option>
@@ -2322,86 +2264,30 @@ export function ConnectionFormView({
                     }}
                   >
                     {tlsUsesCaFile && (
-                      <Field
+                      <FilePathField
                         label="CA Certificate"
                         hint="Optional PEM/CRT bundle used to validate the server certificate chain."
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 8,
-                            alignItems: "center",
-                          }}
-                        >
-                          <FocusInput
-                            aria-label="TLS CA certificate file"
-                            value={tlsCaFilePath}
-                            onChange={(e) => setTlsCaFilePath(e.target.value)}
-                            placeholder="/path/to/ca.pem"
-                            style={{
-                              flex: 1,
-                              fontFamily:
-                                "var(--vscode-editor-font-family, monospace)",
-                              fontSize: 12,
-                            }}
-                          />
-                          <button
-                            type="button"
-                            style={buildButtonStyle("secondary", {
-                              size: "sm",
-                            })}
-                            onClick={() =>
-                              postMessage("browseFile", { target: "tlsCaFile" })
-                            }
-                          >
-                            Browse…
-                          </button>
-                        </div>
-                      </Field>
+                        browseTarget="tlsCaFile"
+                        aria-label="TLS CA certificate file"
+                        value={tlsCaFilePath}
+                        onChange={setTlsCaFilePath}
+                        placeholder="/path/to/ca.pem"
+                        style={TLS_FILE_INPUT_STYLE}
+                      />
                     )}
 
                     {tlsUsesClientAuth &&
                       tlsSupport.supportsClientCertificate && (
-                        <Field
+                        <FilePathField
                           label="Client Certificate"
                           hint="PEM or CRT file presented to the server for mutual TLS."
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              gap: 8,
-                              alignItems: "center",
-                            }}
-                          >
-                            <FocusInput
-                              aria-label="TLS client certificate file"
-                              value={tlsCertFilePath}
-                              onChange={(e) =>
-                                setTlsCertFilePath(e.target.value)
-                              }
-                              placeholder="/path/to/client.crt"
-                              style={{
-                                flex: 1,
-                                fontFamily:
-                                  "var(--vscode-editor-font-family, monospace)",
-                                fontSize: 12,
-                              }}
-                            />
-                            <button
-                              type="button"
-                              style={buildButtonStyle("secondary", {
-                                size: "sm",
-                              })}
-                              onClick={() =>
-                                postMessage("browseFile", {
-                                  target: "tlsCertFile",
-                                })
-                              }
-                            >
-                              Browse…
-                            </button>
-                          </div>
-                        </Field>
+                          browseTarget="tlsCertFile"
+                          aria-label="TLS client certificate file"
+                          value={tlsCertFilePath}
+                          onChange={setTlsCertFilePath}
+                          placeholder="/path/to/client.crt"
+                          style={TLS_FILE_INPUT_STYLE}
+                        />
                       )}
                     {tlsUsesClientAuth && hasStoredTlsKeyPassphrase && (
                       <Toggle
@@ -2414,82 +2300,41 @@ export function ConnectionFormView({
                     )}
 
                     {tlsUsesClientAuth && tlsSupport.supportsClientKey && (
-                      <Field
+                      <FilePathField
                         label="Client Key"
                         hint="Private key file for mutual TLS."
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 8,
-                            alignItems: "center",
-                          }}
-                        >
-                          <FocusInput
-                            aria-label="TLS client key file"
-                            value={tlsKeyFilePath}
-                            onChange={(e) => setTlsKeyFilePath(e.target.value)}
-                            placeholder="/path/to/client.key"
-                            style={{
-                              flex: 1,
-                              fontFamily:
-                                "var(--vscode-editor-font-family, monospace)",
-                              fontSize: 12,
-                            }}
-                          />
-                          <button
-                            type="button"
-                            style={buildButtonStyle("secondary", {
-                              size: "sm",
-                            })}
-                            onClick={() =>
-                              postMessage("browseFile", {
-                                target: "tlsKeyFile",
-                              })
-                            }
-                          >
-                            Browse…
-                          </button>
-                        </div>
-                      </Field>
+                        browseTarget="tlsKeyFile"
+                        aria-label="TLS client key file"
+                        value={tlsKeyFilePath}
+                        onChange={setTlsKeyFilePath}
+                        placeholder="/path/to/client.key"
+                        style={TLS_FILE_INPUT_STYLE}
+                      />
                     )}
 
                     {tlsUsesClientAuth &&
                       tlsSupport.supportsClientKeyPassphrase && (
-                        <Field
+                        <TextField
                           label="Key Passphrase"
                           hint={tlsKeyPassphraseHint}
-                        >
-                          <FocusInput
-                            aria-label="TLS client key passphrase"
-                            value={tlsKeyPassphrase}
-                            onChange={(e) =>
-                              setTlsKeyPassphrase(e.target.value)
-                            }
-                            type="password"
-                            placeholder="Optional"
-                            style={{
-                              fontFamily:
-                                "var(--vscode-editor-font-family, monospace)",
-                            }}
-                          />
-                        </Field>
+                          aria-label="TLS client key passphrase"
+                          value={tlsKeyPassphrase}
+                          onChange={setTlsKeyPassphrase}
+                          type="password"
+                          placeholder="Optional"
+                          style={MONO_INPUT_STYLE}
+                        />
                       )}
 
                     {tlsShowsServerNameOverride && (
-                      <Field
+                      <TextField
                         label="Server Name Override"
                         hint={tlsServerNameOverrideHint}
-                      >
-                        <FocusInput
-                          aria-label="TLS server name override"
-                          value={tlsServerNameOverride}
-                          onChange={(e) =>
-                            setTlsServerNameOverride(e.target.value)
-                          }
-                          placeholder="db.example.com"
-                        />
-                      </Field>
+                        aria-label="TLS server name override"
+                        value={tlsServerNameOverride}
+                        onChange={setTlsServerNameOverride}
+                        placeholder="db.example.com"
+                      />
                     )}
                   </div>
                 )}
@@ -2500,8 +2345,7 @@ export function ConnectionFormView({
       )}
 
       {!isSQLite && (
-        <Card>
-          <CardHeader icon="server-process" label="SSH Tunnel" />
+        <Card icon="server-process" label="SSH Tunnel">
           <Toggle
             label="Connect through SSH bastion"
             hint="Tunnel the database connection through a bastion host. SSH credentials follow the Secret Storage setting."
@@ -2543,70 +2387,50 @@ export function ConnectionFormView({
                     aria-label="SSH port"
                     value={sshPort}
                     onChange={(e) => setSshPort(e.target.value)}
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    style={
-                      {
-                        fontFamily:
-                          "var(--vscode-editor-font-family, monospace)",
-                        MozAppearance: "textfield",
-                      } as CSSProperties
-                    }
+                    {...PORT_INPUT_PROPS}
                   />
                 </div>
               </div>
 
-              <Field label="SSH Username">
-                <FocusInput
-                  aria-label="SSH username"
-                  value={sshUsername}
-                  onChange={(e) => setSshUsername(e.target.value)}
-                  placeholder="tunnel"
-                />
-              </Field>
+              <TextField
+                label="SSH Username"
+                aria-label="SSH username"
+                value={sshUsername}
+                onChange={setSshUsername}
+                placeholder="tunnel"
+              />
 
-              <Field label="SSH Authentication">
-                <FocusSelect
-                  aria-label="SSH auth method"
-                  value={sshAuthMethod}
-                  onChange={(e) =>
-                    setSshAuthMethod(e.target.value as ConnectionSshAuthMethod)
-                  }
-                >
-                  <option value="privateKey">Private key</option>
-                  <option value="password">Password</option>
-                </FocusSelect>
-              </Field>
+              <SelectField
+                label="SSH Authentication"
+                aria-label="SSH auth method"
+                value={sshAuthMethod}
+                onChange={setSshAuthMethod}
+              >
+                <option value="privateKey">Private key</option>
+                <option value="password">Password</option>
+              </SelectField>
 
-              <Field label="SSH Host Verification">
-                <FocusSelect
-                  aria-label="SSH host verification mode"
-                  value={sshHostVerificationMode}
-                  onChange={(e) =>
-                    setSshHostVerificationMode(
-                      e.target.value as ConnectionSshHostVerificationMode,
-                    )
-                  }
-                >
-                  <option value="manual">Enter fingerprint manually</option>
-                  <option value="trustOnFirstUse">Trust on first use</option>
-                </FocusSelect>
-              </Field>
+              <SelectField
+                label="SSH Host Verification"
+                aria-label="SSH host verification mode"
+                value={sshHostVerificationMode}
+                onChange={setSshHostVerificationMode}
+              >
+                <option value="manual">Enter fingerprint manually</option>
+                <option value="trustOnFirstUse">Trust on first use</option>
+              </SelectField>
 
               {sshAuthMethod === "password" ? (
-                <Field label="SSH Password" hint={sshPasswordHint}>
-                  <FocusInput
-                    aria-label="SSH password"
-                    value={sshPassword}
-                    onChange={(e) => setSshPassword(e.target.value)}
-                    type="password"
-                    placeholder="••••••••"
-                    style={{
-                      fontFamily: "var(--vscode-editor-font-family, monospace)",
-                    }}
-                  />
-                </Field>
+                <TextField
+                  label="SSH Password"
+                  hint={sshPasswordHint}
+                  aria-label="SSH password"
+                  value={sshPassword}
+                  onChange={setSshPassword}
+                  type="password"
+                  placeholder="••••••••"
+                  style={MONO_INPUT_STYLE}
+                />
               ) : (
                 <>
                   <Field label="SSH Private Key" hint={sshPrivateKeyHint}>
@@ -2618,19 +2442,16 @@ export function ConnectionFormView({
                       spellCheck={false}
                     />
                   </Field>
-                  <Field label="SSH Passphrase" hint={sshPassphraseHint}>
-                    <FocusInput
-                      aria-label="SSH passphrase"
-                      value={sshPassphrase}
-                      onChange={(e) => setSshPassphrase(e.target.value)}
-                      type="password"
-                      placeholder="Optional"
-                      style={{
-                        fontFamily:
-                          "var(--vscode-editor-font-family, monospace)",
-                      }}
-                    />
-                  </Field>
+                  <TextField
+                    label="SSH Passphrase"
+                    hint={sshPassphraseHint}
+                    aria-label="SSH passphrase"
+                    value={sshPassphrase}
+                    onChange={setSshPassphrase}
+                    type="password"
+                    placeholder="Optional"
+                    style={MONO_INPUT_STYLE}
+                  />
                   {hasStoredSshPassphrase && (
                     <Toggle
                       label="Remove saved SSH passphrase"
@@ -2643,8 +2464,8 @@ export function ConnectionFormView({
                 </>
               )}
 
-              {sshHostVerificationMode === "manual" ? (
-                <Field label="SSH Host Fingerprint" hint={sshFingerprintHint}>
+              <Field label="SSH Host Fingerprint" hint={sshFingerprintHint}>
+                {sshHostVerificationMode === "manual" ? (
                   <FocusInput
                     aria-label="SSH host fingerprint SHA256"
                     value={sshHostFingerprintSha256}
@@ -2652,25 +2473,19 @@ export function ConnectionFormView({
                       setSshHostFingerprintSha256(e.target.value)
                     }
                     placeholder="SHA256:7lN2WRjpaHWna/5VrB0IlGDQRNZz4EA2TB76MLsK+X8"
-                    style={{
-                      fontFamily: "var(--vscode-editor-font-family, monospace)",
-                    }}
+                    style={MONO_INPUT_STYLE}
                   />
-                </Field>
-              ) : (
-                <Field label="SSH Host Fingerprint" hint={sshFingerprintHint}>
-                  {pinnedSshFingerprint ? (
-                    <button
-                      type="button"
-                      style={buildButtonStyle("secondary", { size: "sm" })}
-                      disabled={saving}
-                      onClick={() => setSshHostFingerprintSha256("")}
-                    >
-                      Reset pinned fingerprint
-                    </button>
-                  ) : null}
-                </Field>
-              )}
+                ) : pinnedSshFingerprint ? (
+                  <button
+                    type="button"
+                    style={buildButtonStyle("secondary", { size: "sm" })}
+                    disabled={saving}
+                    onClick={() => setSshHostFingerprintSha256("")}
+                  >
+                    Reset pinned fingerprint
+                  </button>
+                ) : null}
+              </Field>
             </>
           )}
         </Card>
