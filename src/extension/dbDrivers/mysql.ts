@@ -6313,12 +6313,6 @@ export class MySQLDriver extends BaseDBDriver {
     }
     return this.coerceInputValue(value, column);
   }
-  protected override coerceBooleanTrue(): unknown {
-    return 1;
-  }
-  protected override coerceBooleanFalse(): unknown {
-    return 0;
-  }
   override coerceInputValue(value: unknown, column: ColumnTypeMeta): unknown {
     if (value === null || value === undefined || value === "") return value;
     if (column.category === "json" && typeof value === "object") {

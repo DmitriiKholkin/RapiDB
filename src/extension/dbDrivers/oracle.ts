@@ -4643,9 +4643,6 @@ END;`,
   protected override supportsExactTextFilter(nativeType: string): boolean {
     return oracleTypeName(nativeType.toUpperCase().trim()) !== "XMLTYPE";
   }
-  override quoteIdentifier(name: string): string {
-    return `"${name.replace(/"/g, '""')}"`;
-  }
   buildTableDataOrderExpression(
     columnName: string,
     tableReference: string,
@@ -5088,15 +5085,6 @@ END;`,
           return formatSqlPreviewStringLiteral(value, "N");
         }
       }
-    }
-    if (Buffer.isBuffer(value)) {
-      return `HEXTORAW('${formatHexSqlPreviewLiteral(value)}')`;
-    }
-    if (value instanceof ArrayBuffer) {
-      return `HEXTORAW('${formatHexSqlPreviewLiteral(Buffer.from(new Uint8Array(value)))}')`;
-    }
-    if (ArrayBuffer.isView(value)) {
-      return `HEXTORAW('${formatHexSqlPreviewLiteral(Buffer.from(value.buffer, value.byteOffset, value.byteLength))}')`;
     }
     return this.formatPreviewSqlLiteral(value);
   }

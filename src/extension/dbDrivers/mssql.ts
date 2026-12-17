@@ -2190,12 +2190,6 @@ export class MSSQLDriver extends BaseDBDriver {
     if (column?.category === "text") return value;
     const trimmed = value.trim();
     if (trimmed === "") return value;
-    if (column && this.hasBooleanSemantics(column)) {
-      const normalized = this.parseBooleanInput(trimmed);
-      if (normalized !== null) {
-        return normalized;
-      }
-    }
     if (column && this.hasBitSemantics(column)) {
       const normalized = this.parseBooleanInput(trimmed);
       if (normalized !== null) {
@@ -5747,9 +5741,6 @@ export class MSSQLDriver extends BaseDBDriver {
         options,
       );
     }
-    if (this.hasBooleanSemantics(column)) {
-      return this.checkBooleanPersistedEdit(column, expectedValue, options);
-    }
     if (column.category === "uuid") {
       return this.checkUuidPersistedEdit(column, expectedValue, options);
     }
@@ -5881,7 +5872,7 @@ export class MSSQLDriver extends BaseDBDriver {
       };
     }
     if (
-      (this.hasBooleanSemantics(column) || this.hasBitSemantics(column)) &&
+      this.hasBitSemantics(column) &&
       (operator === "eq" || operator === "neq")
     ) {
       const strVal = (typeof val === "string" ? val : val[0]).toLowerCase();
@@ -5890,10 +5881,6 @@ export class MSSQLDriver extends BaseDBDriver {
         const boolVal = normalized ? 1 : 0;
         const sqlOp = operator === "neq" ? "<>" : "=";
         return { sql: `${col} ${sqlOp} ?`, params: [boolVal] };
-      }
-      if (this.hasBitSemantics(column) && (strVal === "0" || strVal === "1")) {
-        const sqlOp = operator === "neq" ? "<>" : "=";
-        return { sql: `${col} ${sqlOp} ?`, params: [Number(strVal)] };
       }
     }
     if (column.category === "spatial" && typeof val === "string") {

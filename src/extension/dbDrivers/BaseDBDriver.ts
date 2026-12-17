@@ -33,7 +33,6 @@ import {
   NUMBER_FILTER_FORMAT,
   TIME_FILTER_FORMAT,
 } from "./filterOperands";
-import { literalContainsPattern } from "./literalContains";
 import {
   canonicalizeExactNumericForPrecision,
   type ExactNumericPrecisionValue,
@@ -143,10 +142,6 @@ function escapePreviewSqlString(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function ensureSqlTerminator(sql: string): string {
-  const trimmed = sql.trimEnd();
-  return trimmed.endsWith(";") ? trimmed : `${trimmed};`;
-}
 function formatGenericPreviewSqlLiteral(value: unknown): string {
   if (value === null || value === undefined) {
     return "NULL";
@@ -770,18 +765,6 @@ export abstract class BaseDBDriver implements IDBDriver {
     nativeType: string,
     category: TypeCategory,
   ): ValueSemantics;
-  isBooleanType(nativeType: string): boolean {
-    return (
-      this.getValueSemantics(nativeType, this.mapTypeCategory(nativeType)) ===
-      "boolean"
-    );
-  }
-  isBitType(nativeType: string): boolean {
-    return (
-      this.getValueSemantics(nativeType, this.mapTypeCategory(nativeType)) ===
-      "bit"
-    );
-  }
   abstract isDatetimeWithTime(nativeType: string): boolean;
   async describeColumns(
     database: string,
@@ -964,39 +947,12 @@ export abstract class BaseDBDriver implements IDBDriver {
     const uniqueKeyword = index.unique ? "UNIQUE " : "";
     return `CREATE ${uniqueKeyword}INDEX ${this.quoteIdentifier(index.name)} ON ${qualifiedTableName} (${quotedColumns.join(", ")});`;
   }
-  async getTriggerDDL(
+  abstract getTriggerDDL(
     database: string,
     schema: string,
     table: string,
     triggerName: string,
-  ): Promise<string> {
-    const trigger = (await this.getTriggers(database, schema, table))?.find(
-      (entry) => entry.name === triggerName,
-    );
-    if (!trigger) {
-      throw new Error(`Trigger "${triggerName}" not found`);
-    }
-
-    if (trigger.definition?.trim()) {
-      return ensureSqlTerminator(trigger.definition);
-    }
-
-    const timing =
-      trigger.timing === "instead_of"
-        ? "INSTEAD OF"
-        : trigger.timing.toUpperCase();
-    const events = trigger.events
-      .map((event) => event.toUpperCase())
-      .join(" OR ");
-    const orientation =
-      trigger.orientation === "row"
-        ? " FOR EACH ROW"
-        : trigger.orientation === "statement"
-          ? " FOR EACH STATEMENT"
-          : "";
-    const ddl = `CREATE TRIGGER ${this.quoteIdentifier(trigger.name)} ${timing} ${events} ON ${this.qualifiedTableName(database, schema, table)}${orientation}\nBEGIN\n  -- trigger body is not available\nEND`;
-    return ensureSqlTerminator(ddl);
-  }
+  ): Promise<string>;
   protected enrichColumn(col: ColumnMeta): ColumnTypeMeta {
     const category = this.mapTypeCategory(col.type);
     const valueSemantics = this.getValueSemantics(col.type, category);
@@ -1169,34 +1125,10 @@ export abstract class BaseDBDriver implements IDBDriver {
   coerceInputValue(value: unknown, column: ColumnTypeMeta): unknown {
     if (value === null || value === undefined || value === "") return value;
     if (typeof value !== "string") return value;
-    const booleanValue = this.parseBooleanInput(value);
-    if (this.hasBooleanSemantics(column) && booleanValue !== null) {
-      return booleanValue
-        ? this.coerceBooleanTrue()
-        : this.coerceBooleanFalse();
-    }
-    if (this.hasBitSemantics(column)) {
-      const bitValue = this.coerceBitInputValue(value, column);
-      if (bitValue !== undefined) {
-        return bitValue;
-      }
-    }
     if (column.category === "binary" && isHexLike(value)) {
       return parseHexToBuffer(value);
     }
     return value;
-  }
-  protected coerceBooleanTrue(): unknown {
-    return true;
-  }
-  protected coerceBooleanFalse(): unknown {
-    return false;
-  }
-  protected coerceBitInputValue(
-    _value: string,
-    _column: ColumnTypeMeta,
-  ): unknown | undefined {
-    return undefined;
   }
   formatOutputValue(value: unknown, column: ColumnTypeMeta): unknown {
     if (value === null || value === undefined) return value;
@@ -1695,133 +1627,15 @@ export abstract class BaseDBDriver implements IDBDriver {
     );
   }
   /** Builds a filter once `buildFilterCondition` has handled null checks, quoting and trimming. */
-  protected buildPreparedFilterCondition(
+  protected abstract buildPreparedFilterCondition(
     column: ColumnTypeMeta,
     operator: FilterOperator,
     col: string,
     val: string | [string, string],
     paramIndex: number,
-  ): FilterConditionResult | null {
-    if (column.category === "array") {
-      if (operator !== "like" && operator !== "ilike") {
-        return null;
-      }
-      const arrayValue = typeof val === "string" ? val : val[0];
-      return this.buildArrayLikeFilter(col, arrayValue, paramIndex);
-    }
-    if (
-      column.category === "binary" &&
-      typeof val === "string" &&
-      (operator === "eq" || operator === "neq")
-    ) {
-      const sqlOp = operator === "neq" ? "!=" : "=";
-      return {
-        sql: `${col} ${sqlOp} ?`,
-        params: [this.coerceInputValue(val, column)],
-      };
-    }
-    if (
-      this.hasBooleanSemantics(column) &&
-      (operator === "eq" || operator === "neq")
-    ) {
-      const strVal = (typeof val === "string" ? val : val[0]).toLowerCase();
-      if (strVal === "true" || strVal === "false") {
-        return this.buildBooleanFilter(
-          col,
-          operator,
-          strVal === "true",
-          paramIndex,
-        );
-      }
-    }
-    if (
-      this.isNumericCategory(column.category) &&
-      typeof val === "string" &&
-      !Number.isNaN(Number(val)) &&
-      val !== ""
-    ) {
-      return this.buildNumericFilter(col, column, operator, val, paramIndex);
-    }
-    if (operator === "between" && Array.isArray(val)) {
-      return this.buildBetweenFilter(col, column, val, paramIndex);
-    }
-    return this.buildTextFilter(
-      col,
-      column,
-      operator,
-      typeof val === "string" ? val : val[0],
-      paramIndex,
-    );
-  }
+  ): FilterConditionResult | null;
   protected isNumericCategory(cat: TypeCategory): boolean {
     return cat === "integer" || cat === "float" || cat === "decimal";
-  }
-  protected buildBooleanFilter(
-    col: string,
-    operator: FilterOperator,
-    isTrue: boolean,
-    _paramIndex: number,
-  ): FilterConditionResult {
-    const op = operator === "neq" ? "!=" : "=";
-    return { sql: `${col} ${op} ?`, params: [isTrue ? 1 : 0] };
-  }
-  protected buildNumericFilter(
-    col: string,
-    _column: ColumnTypeMeta,
-    operator: FilterOperator,
-    val: string,
-    _paramIndex: number,
-  ): FilterConditionResult {
-    const num = Number(val);
-    const sqlOp = this.sqlOperator(operator);
-    return { sql: `${col} ${sqlOp} ?`, params: [num] };
-  }
-  protected buildBetweenFilter(
-    col: string,
-    _column: ColumnTypeMeta,
-    val: [string, string],
-    _paramIndex: number,
-  ): FilterConditionResult {
-    return { sql: `${col} BETWEEN ? AND ?`, params: [val[0], val[1]] };
-  }
-  protected buildTextFilter(
-    col: string,
-    _column: ColumnTypeMeta,
-    operator: FilterOperator,
-    val: string,
-    _paramIndex: number,
-  ): FilterConditionResult {
-    const sqlOp = this.sqlOperator(operator);
-    if (operator === "like" || operator === "ilike") {
-      return {
-        sql: `CAST(${col} AS CHAR) LIKE ? ESCAPE '!'`,
-        params: [literalContainsPattern(val)],
-      };
-    }
-    if (operator === "eq" || operator === "neq") {
-      return {
-        sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
-        params: [val],
-      };
-    }
-    if (operator === "in") {
-      const parts = splitSqlFilterList(val);
-      return {
-        sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
-        params: parts,
-      };
-    }
-    return { sql: `${col} ${sqlOp} ?`, params: [val] };
-  }
-  protected buildArrayLikeFilter(
-    col: string,
-    val: string,
-    _paramIndex: number,
-  ): FilterConditionResult {
-    return {
-      sql: `CAST(${col} AS CHAR) LIKE ? ESCAPE '!'`,
-      params: [literalContainsPattern(val)],
-    };
   }
   protected sqlOperator(op: FilterOperator): string {
     switch (op) {

@@ -1,6 +1,5 @@
 import mysql from "mysql2";
 import { describe, expect, it, vi } from "vitest";
-import { BaseDBDriver } from "../../src/extension/dbDrivers/BaseDBDriver";
 import { literalContainsPattern } from "../../src/extension/dbDrivers/literalContains";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -29,14 +28,6 @@ const drivers = [
   ["Oracle", () => new OracleDriver({ ...config, type: "oracle" })],
   ["MSSQL", () => new MSSQLDriver({ ...config, type: "mssql" })],
 ] as const;
-
-/** BaseDBDriver's own filter builder with real MySQL identifier quoting. */
-function baseDriverWithMysqlQuoting(): BaseDBDriver {
-  const mysqlDriver = new MySQLDriver({ ...config, type: "mysql" });
-  const driver: BaseDBDriver = Object.create(BaseDBDriver.prototype);
-  driver.quoteIdentifier = mysqlDriver.quoteIdentifier.bind(mysqlDriver);
-  return driver;
-}
 
 function column(
   category: ColumnTypeMeta["category"] = "text",
@@ -192,32 +183,6 @@ describe("H1 shared builders and dialect edge cases", () => {
     expect(condition).toEqual({
       sql: "CAST([value] AS NVARCHAR(MAX)) LIKE ? ESCAPE '!'",
       params: [expected],
-    });
-  });
-
-  it.each([
-    "text",
-  ] as const)("keeps BaseDBDriver %s Contains literal", (category) => {
-    const driver = baseDriverWithMysqlQuoting();
-    const meta = column(category);
-    const value = "!%_\\";
-    const expected = {
-      sql: "CAST(`value` AS CHAR) LIKE ? ESCAPE '!'",
-      params: [literalContainsPattern(value)],
-    };
-    expect(driver.buildFilterCondition(meta, "like", value, 1)).toEqual(
-      expected,
-    );
-  });
-
-  it.each([
-    "eq",
-  ] as const)("treats percent, underscore, and the escape character literally for BaseDBDriver %s filters", (operator) => {
-    const driver = baseDriverWithMysqlQuoting();
-    const value = "!%_";
-    expect(driver.buildFilterCondition(column(), operator, value, 1)).toEqual({
-      sql: `${driver.quoteIdentifier("value")} ${operator === "eq" ? "=" : "<>"} ?`,
-      params: [value],
     });
   });
 
