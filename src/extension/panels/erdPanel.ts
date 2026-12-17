@@ -196,19 +196,10 @@ export class ErdPanel {
       connectionManager.getConnection(scope.connectionId)?.name ??
       scope.connectionId;
 
-    if (scope.database && scope.schema) {
-      return `${scope.database}.${scope.schema} (ERD) [${connectionName}]`;
-    }
-
-    if (scope.database) {
-      return `${scope.database} (ERD) [${connectionName}]`;
-    }
-
-    if (scope.schema) {
-      return `${scope.schema} (ERD) [${connectionName}]`;
-    }
-
-    return `ERD [${connectionName}]`;
+    const scopeName = [scope.database, scope.schema].filter(Boolean).join(".");
+    return scopeName
+      ? `${scopeName} (ERD) [${connectionName}]`
+      : `ERD [${connectionName}]`;
   }
 
   private static key(scope: ErdPanelScope): string {

@@ -41,13 +41,6 @@ export const MONACO_SCROLLBAR_STYLES = `
   .monaco-editor .scrollbar .slider:hover { background: var(--vscode-scrollbarSlider-hoverBackground) !important; }
 `;
 
-interface WebviewResourceOptions {
-  context: vscode.ExtensionContext;
-  webview: vscode.Webview;
-  includeMediaRoot?: boolean;
-  extraLocalResourceRoots?: vscode.Uri[];
-}
-
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -65,19 +58,6 @@ function serializeInitialState(initialState: WebviewInitialState): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
-function configureWebviewResources({
-  context,
-  webview,
-  includeMediaRoot = false,
-  extraLocalResourceRoots = [],
-}: WebviewResourceOptions): void {
-  webview.options = webviewContentOptions({
-    extensionUri: context.extensionUri,
-    includeMediaRoot,
-    extraLocalResourceRoots,
-  });
-}
-
 export function createWebviewShell({
   context,
   webview,
@@ -91,9 +71,8 @@ export function createWebviewShell({
   rootStyles = "height: 100vh; overflow: auto;",
   extraStyles = "",
 }: WebviewShellOptions): string {
-  configureWebviewResources({
-    context,
-    webview,
+  webview.options = webviewContentOptions({
+    extensionUri: context.extensionUri,
     includeMediaRoot,
     extraLocalResourceRoots,
   });

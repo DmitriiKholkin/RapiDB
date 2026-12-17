@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
+import type { RegisterCommand } from "../activation/commandRegistrar";
 import type { McpService } from "../mcp/mcpService";
 import { showMcpActions } from "../mcp/mcpStatusBar";
 
@@ -9,10 +10,7 @@ export interface McpCommandContext {
 
 export function registerMcpCommands(
   ctx: McpCommandContext,
-  registerCommand: <TArgs extends unknown[]>(
-    command: string,
-    callback: (...args: TArgs) => unknown,
-  ) => vscode.Disposable,
+  registerCommand: RegisterCommand,
 ): void {
   const withService =
     (run: (mcpService: McpService) => Promise<void>) => async () => {

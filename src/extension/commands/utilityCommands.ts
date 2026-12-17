@@ -1,5 +1,5 @@
-import type * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
+import type { RegisterCommand } from "../activation/commandRegistrar";
 import type { ConnectionManager } from "../connectionManager";
 import type {
   ConnectionProvider,
@@ -14,10 +14,7 @@ export interface UtilityCommandContext {
 
 export function registerUtilityCommands(
   ctx: UtilityCommandContext,
-  registerCommand: <TArgs extends unknown[]>(
-    command: string,
-    callback: (...args: TArgs) => unknown,
-  ) => vscode.Disposable,
+  registerCommand: RegisterCommand,
 ): void {
   const { connectionManager, connectionProvider, refresh } = ctx;
 

@@ -8,11 +8,7 @@ export function getExplorerSchemaScopeForNode(
     return undefined;
   }
 
-  if (
-    node.kind === "connectionNode_connected" ||
-    node.kind === "connectionNode_connecting" ||
-    node.kind === "connectionNode_disconnected"
-  ) {
+  if (isConnectionRootNode(node)) {
     return { kind: "connectionRoot" };
   }
 

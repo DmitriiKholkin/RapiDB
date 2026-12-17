@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
+import type { RegisterCommand } from "../activation/commandRegistrar";
 import type { ConnectionManager } from "../connectionManager";
 import {
   confirmConnectionFolderRemoval,
@@ -22,10 +23,7 @@ export interface ConnectionCommandContext {
 
 export function registerConnectionCommands(
   ctx: ConnectionCommandContext,
-  registerCommand: <TArgs extends unknown[]>(
-    command: string,
-    callback: (...args: TArgs) => unknown,
-  ) => vscode.Disposable,
+  registerCommand: RegisterCommand,
 ): void {
   const { context, connectionManager, refresh } = ctx;
 

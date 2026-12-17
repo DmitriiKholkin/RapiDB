@@ -13,23 +13,10 @@ import type {
 import {
   CONNECTION_SECRET_KEYS,
   parseStoredConnectionSecretDocument,
+  type StoredConnectionSecrets,
 } from "./connectionSecretsData";
 
-export interface ConnectionSecretSnapshot {
-  password?: string;
-  apiKey?: string;
-  awsAccessKeyId?: string;
-  awsSecretAccessKey?: string;
-  awsSessionToken?: string;
-  connectionUri?: string;
-  uri?: string;
-  endpoint?: string;
-  awsEndpoint?: string;
-  sshPassword?: string;
-  sshPrivateKey?: string;
-  sshPassphrase?: string;
-  tlsKeyPassphrase?: string;
-}
+export type ConnectionSecretSnapshot = StoredConnectionSecrets;
 
 export interface ConnectionSecretClearOptions {
   sshPassphrase?: boolean;
@@ -263,6 +250,10 @@ function extractConnectionSecrets(
       ? (trimOptionalSecretValue(config.tls.keyPassphrase) ??
         previousSecrets?.tlsKeyPassphrase)
       : undefined;
+  const storesAwsKeys =
+    config.type === "dynamodb" &&
+    config.awsCredentialMode !== "profile" &&
+    config.awsCredentialMode !== "default";
 
   return {
     password:
@@ -279,27 +270,18 @@ function extractConnectionSecrets(
       config.type === "elasticsearch"
         ? (trimOptionalSecretValue(config.apiKey) ?? previousSecrets?.apiKey)
         : undefined,
-    awsAccessKeyId:
-      config.type === "dynamodb" &&
-      config.awsCredentialMode !== "profile" &&
-      config.awsCredentialMode !== "default"
-        ? (trimOptionalSecretValue(config.awsAccessKeyId) ??
-          previousSecrets?.awsAccessKeyId)
-        : undefined,
-    awsSecretAccessKey:
-      config.type === "dynamodb" &&
-      config.awsCredentialMode !== "profile" &&
-      config.awsCredentialMode !== "default"
-        ? (trimOptionalSecretValue(config.awsSecretAccessKey) ??
-          previousSecrets?.awsSecretAccessKey)
-        : undefined,
-    awsSessionToken:
-      config.type === "dynamodb" &&
-      config.awsCredentialMode !== "profile" &&
-      config.awsCredentialMode !== "default"
-        ? (trimOptionalSecretValue(config.awsSessionToken) ??
-          previousSecrets?.awsSessionToken)
-        : undefined,
+    awsAccessKeyId: storesAwsKeys
+      ? (trimOptionalSecretValue(config.awsAccessKeyId) ??
+        previousSecrets?.awsAccessKeyId)
+      : undefined,
+    awsSecretAccessKey: storesAwsKeys
+      ? (trimOptionalSecretValue(config.awsSecretAccessKey) ??
+        previousSecrets?.awsSecretAccessKey)
+      : undefined,
+    awsSessionToken: storesAwsKeys
+      ? (trimOptionalSecretValue(config.awsSessionToken) ??
+        previousSecrets?.awsSessionToken)
+      : undefined,
     connectionUri: resolvePersistedCredentialBearingUriSecret(
       config.connectionUri,
       config.type === "mongodb" && config.mongoUriHasCredentials === false
@@ -398,6 +380,19 @@ export function sanitizePersistedConnectionConfig(
     : { ...config };
 }
 
+export function sshSettingsWithoutSecrets(
+  ssh: NonNullable<ConnectionConfig["ssh"]>,
+) {
+  return {
+    host: ssh.host,
+    port: ssh.port,
+    username: ssh.username,
+    authMethod: ssh.authMethod,
+    hostVerificationMode: ssh.hostVerificationMode,
+    hostFingerprintSha256: ssh.hostFingerprintSha256,
+  };
+}
+
 export function sanitizeConnectionConfigForResponse(
   config: ConnectionConfig,
 ): ConnectionConfig {
@@ -423,20 +418,9 @@ export function sanitizeConnectionConfigForResponse(
         }
       : undefined;
 
-  const sanitizedSsh = _ssh
-    ? {
-        host: _ssh.host,
-        port: _ssh.port,
-        username: _ssh.username,
-        authMethod: _ssh.authMethod,
-        hostVerificationMode: _ssh.hostVerificationMode,
-        hostFingerprintSha256: _ssh.hostFingerprintSha256,
-      }
-    : undefined;
-
   return {
     ...rest,
-    ssh: sanitizedSsh,
+    ssh: _ssh ? sshSettingsWithoutSecrets(_ssh) : undefined,
     tls,
     connectionUri: sanitizeCredentialBearingUri(rawConnectionUri),
     uri: sanitizeCredentialBearingUri(rawUri),

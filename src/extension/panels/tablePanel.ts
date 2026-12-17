@@ -696,6 +696,10 @@ export class TablePanel {
     return this.knownConnectionName ?? this.connectionId;
   }
 
+  private connectionType() {
+    return this.connectionManager.getConnection(this.connectionId)?.type;
+  }
+
   private isDisconnected(): boolean {
     return (
       this.connectionManager.isConnected?.(this.connectionId) === false &&
@@ -1226,11 +1230,7 @@ export class TablePanel {
     filters: FilterExpression[],
     sort: SortConfig | null,
   ): AbortSignal | undefined {
-    if (
-      this.connectionManager.getConnection(this.connectionId)?.type !==
-      "elasticsearch"
-    )
-      return undefined;
+    if (this.connectionType() !== "elasticsearch") return undefined;
     const key = this.buildPageRequestKey(0, pageSize, filters, sort);
     if (this.browsingSnapshot?.key !== key) {
       this.resetBrowsingSnapshot();
@@ -1458,8 +1458,7 @@ export class TablePanel {
   }
 
   private getSQLiteAttachmentSchema(): string | undefined {
-    return this.connectionManager.getConnection(this.connectionId)?.type ===
-      "sqlite"
+    return this.connectionType() === "sqlite"
       ? sqliteAttachmentSchema(this.database, this.schema)
       : undefined;
   }
@@ -1487,8 +1486,7 @@ export class TablePanel {
   private verifyDynamoDBTarget(): Promise<void> | undefined {
     if (
       !this.connectionManager.verifyLiveDynamoDBTarget ||
-      this.connectionManager.getConnection(this.connectionId)?.type !==
-        "dynamodb"
+      this.connectionType() !== "dynamodb"
     )
       return;
     const driver = this.connectionManager.getDriver(this.connectionId);
@@ -1738,9 +1736,7 @@ export class TablePanel {
       const snapshotColumnNames = new Set(
         this.schemaSnapshot.columns.map((column) => column.name),
       );
-      const connectionType = this.connectionManager.getConnection(
-        this.connectionId,
-      )?.type;
+      const connectionType = this.connectionType();
       const pageScopedExtraColumns = connectionType === "dynamodb";
       let extraColumns: ColumnTypeMeta[] = [];
       if (pageScopedExtraColumns) {
@@ -1882,10 +1878,7 @@ export class TablePanel {
         );
         this.assertMutationSession(connectionGeneration);
       }
-      if (
-        this.connectionManager.getConnection(this.connectionId)?.type ===
-        "sqlite"
-      ) {
+      if (this.connectionType() === "sqlite") {
         assertSQLitePanelIdentities(
           (updates ?? []).map((row) => row.primaryKeys),
         );
@@ -2111,15 +2104,11 @@ export class TablePanel {
   }
 
   private requiresSqlDeleteObservation(): boolean {
-    return isSqlDeleteBackend(
-      this.connectionManager.getConnection(this.connectionId)?.type,
-    );
+    return isSqlDeleteBackend(this.connectionType());
   }
 
   private noSqlDeleteBackend() {
-    return observedNoSqlDeleteBackend(
-      this.connectionManager.getConnection(this.connectionId)?.type,
-    );
+    return observedNoSqlDeleteBackend(this.connectionType());
   }
 
   private canObserveSqlDelete(): boolean {
@@ -2147,10 +2136,7 @@ export class TablePanel {
         await this.postSchemaConflict(operationId, "deleteRows");
         return;
       }
-      if (
-        this.connectionManager.getConnection(this.connectionId)?.type ===
-        "sqlite"
-      ) {
+      if (this.connectionType() === "sqlite") {
         assertSQLitePanelIdentities(primaryKeysList);
       }
       const attachmentScope = this.getSQLiteAttachmentScope();
@@ -2230,9 +2216,7 @@ export class TablePanel {
     const normalizedLimitToPage = limitToPage
       ? this.normalizePageRequest(limitToPage.page, limitToPage.pageSize)
       : undefined;
-    const connectionType = this.connectionManager.getConnection(
-      this.connectionId,
-    )?.type;
+    const connectionType = this.connectionType();
     const observedColumns =
       connectionType === "dynamodb"
         ? columnOrder?.flatMap((name) => {
@@ -2328,17 +2312,7 @@ export class TablePanel {
           }
         : loadBoundChunks;
 
-    if (format === "csv") {
-      await exportTableDataAsCsv({
-        fileName,
-        loadChunks,
-        context: this.context,
-        secretContext,
-      });
-      return;
-    }
-
-    await exportTableDataAsJson({
+    await (format === "csv" ? exportTableDataAsCsv : exportTableDataAsJson)({
       fileName,
       loadChunks,
       context: this.context,
@@ -2632,9 +2606,7 @@ export class TablePanel {
         isView: this.isView,
         objectKind: this.objectKind,
         connectionReadOnly: this.isConnectionReadOnly(),
-        mongoRowIdentity:
-          this.connectionManager.getConnection(this.connectionId)?.type ===
-          "mongodb",
+        mongoRowIdentity: this.connectionType() === "mongodb",
         defaultPageSize: this.connectionManager.getDefaultPageSize(),
         panelRetentionMode: TABLE_PANEL_RETENTION_MODE,
         connectionSessionKey: this.sessionKey ?? undefined,
@@ -2653,9 +2625,6 @@ export class TablePanel {
   }
 
   private getDisplayTableName(): string {
-    return tableDisplayName(
-      this.connectionManager.getConnection(this.connectionId)?.type,
-      this.table,
-    );
+    return tableDisplayName(this.connectionType(), this.table);
   }
 }

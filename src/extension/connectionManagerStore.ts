@@ -93,11 +93,7 @@ export interface ConnectionManagerStore {
   getConnectionsSource(): ConnectionsSource;
   acceptCurrentConnections?(): Promise<void>;
   mutateConnections<TResult>(
-    mutate: (
-      current: StoredConnectionConfig[],
-    ) =>
-      | ConnectionStoreMutation<TResult>
-      | Promise<ConnectionStoreMutation<TResult>>,
+    mutate: ConnectionsMutator<TResult>,
   ): Promise<TResult>;
   readHistory(): HistoryEntry[];
   writeHistory(entries: HistoryEntry[]): Promise<void>;
@@ -152,6 +148,12 @@ export interface ConnectionStoreMutation<TResult> {
   commitSecretOnly?: () => Promise<void>;
   afterSettingsWrite?: () => Promise<void>;
 }
+
+export type ConnectionsMutator<TResult> = (
+  current: StoredConnectionConfig[],
+) =>
+  | ConnectionStoreMutation<TResult>
+  | Promise<ConnectionStoreMutation<TResult>>;
 
 interface ConnectionsConfigurationSnapshot {
   connections: StoredConnectionConfig[];
@@ -849,11 +851,7 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
   }
 
   async mutateConnections<TResult>(
-    mutate: (
-      current: StoredConnectionConfig[],
-    ) =>
-      | ConnectionStoreMutation<TResult>
-      | Promise<ConnectionStoreMutation<TResult>>,
+    mutate: ConnectionsMutator<TResult>,
   ): Promise<TResult> {
     return await this.withWriteDomain(async (original, fence) => {
       const expectedRevision = computeConnectionsRevision(

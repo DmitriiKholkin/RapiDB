@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { RAPIDB_COMMANDS as CMD } from "../../shared/commandIds";
 import { readQueryDatabaseScope } from "../../shared/queryDatabaseTarget";
 import { parseQueryTargetBinding } from "../../shared/webviewContracts/query";
+import type { RegisterCommand } from "../activation/commandRegistrar";
 import type {
   BookmarkEntry,
   ConnectionManager,
@@ -90,10 +91,7 @@ async function clearSavedEntries(
 
 export function registerSavedEntryCommands(
   ctx: SavedEntryCommandContext,
-  registerCommand: <TArgs extends unknown[]>(
-    command: string,
-    callback: (...args: TArgs) => unknown,
-  ) => vscode.Disposable,
+  registerCommand: RegisterCommand,
 ): void {
   const { context, connectionManager } = ctx;
 

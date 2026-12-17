@@ -12,6 +12,7 @@ import {
   resolveAwsCredentialMode,
   resolveConnectionTlsMode,
 } from "../shared/connectionConfig";
+import { DEFAULT_PORT_BY_CONNECTION_TYPE } from "../shared/connectionTypes";
 import { resolveMongoRemoteTarget } from "../shared/mongoConnection";
 import {
   type QueryDatabaseScope,
@@ -48,7 +49,6 @@ import type {
   ScopeAwareConnectionManagerApi,
   ScopedSchemaCacheEntry,
   ScopedSchemaFragment,
-  StoredConnectionConfig,
   TableDetailRequest,
   TableDetailState,
   TableStructureSnapshot,
@@ -58,7 +58,7 @@ import { confirmCurrentConnectionSettings } from "./connectionManagerPrompts";
 import {
   bindDynamoDBSshTarget,
   type ConnectionManagerStore,
-  type ConnectionStoreMutation,
+  type ConnectionsMutator,
   canonicalizeOracleServiceName,
   connectionSessionKey,
   connectionSessionSettings,
@@ -322,20 +322,9 @@ function createSchemaSnapshotState(
   isPartial: boolean,
   error?: string,
 ): SchemaSnapshotState {
-  if (error) {
-    return {
-      snapshot,
-      status,
-      isPartial,
-      error,
-    };
-  }
-
-  return {
-    snapshot,
-    status,
-    isPartial,
-  };
+  return error
+    ? { snapshot, status, isPartial, error }
+    : { snapshot, status, isPartial };
 }
 
 function createEmptySchemaSnapshotState(): SchemaSnapshotState {
@@ -344,22 +333,10 @@ function createEmptySchemaSnapshotState(): SchemaSnapshotState {
 
 function createEmptyTableStructureSnapshot(): TableStructureSnapshot {
   return {
-    columns: {
-      status: "idle",
-      items: [],
-    },
-    constraints: {
-      status: "idle",
-      items: [],
-    },
-    indexes: {
-      status: "idle",
-      items: [],
-    },
-    triggers: {
-      status: "idle",
-      items: [],
-    },
+    columns: { status: "idle", items: [] },
+    constraints: { status: "idle", items: [] },
+    indexes: { status: "idle", items: [] },
+    triggers: { status: "idle", items: [] },
   };
 }
 
@@ -700,64 +677,39 @@ function deriveAggregateSchemaState(
         }),
       ) as InternalScopedSchemaCacheEntry | undefined)
     : undefined;
+  const isPartial = snapshot.databases.length > 0;
+  const failed = (
+    error: string | undefined,
+  ): Omit<SchemaSnapshotState, "snapshot"> =>
+    error
+      ? { status: "error", isPartial, error }
+      : { status: "error", isPartial };
 
   if (!rootEntry || rootEntry.status === "idle") {
-    return {
-      status: "idle",
-      isPartial: false,
-    };
+    return { status: "idle", isPartial: false };
   }
 
-  if (rootEntry.status === "error") {
-    const state = {
-      status: "error",
-      isPartial: snapshot.databases.length > 0,
-    } satisfies Omit<SchemaSnapshotState, "snapshot">;
-    return rootEntry.error ? { ...state, error: rootEntry.error } : state;
-  }
+  if (rootEntry.status === "error") return failed(rootEntry.error);
 
-  if (rootEntry.status === "loading") {
-    return {
-      status: "loading",
-      isPartial: snapshot.databases.length > 0,
-    };
-  }
+  if (rootEntry.status === "loading") return { status: "loading", isPartial };
 
   if (entry.defaultDatabaseName) {
-    if (!baselineEntry || baselineEntry.status === "idle") {
-      return {
-        status: "loading",
-        isPartial: snapshot.databases.length > 0,
-      };
+    if (
+      !baselineEntry ||
+      baselineEntry.status === "idle" ||
+      baselineEntry.status === "loading"
+    ) {
+      return { status: "loading", isPartial };
     }
 
-    if (baselineEntry.status === "loading") {
-      return {
-        status: "loading",
-        isPartial: snapshot.databases.length > 0,
-      };
-    }
-
-    if (baselineEntry.status === "error") {
-      const state = {
-        status: "error",
-        isPartial: snapshot.databases.length > 0,
-      } satisfies Omit<SchemaSnapshotState, "snapshot">;
-      return baselineEntry.error
-        ? { ...state, error: baselineEntry.error }
-        : state;
-    }
+    if (baselineEntry.status === "error") return failed(baselineEntry.error);
   }
 
   const failedScope = [...entry.scopes.values()].find(
     (scope) => scope.status === "error",
   );
   return failedScope
-    ? {
-        status: "error",
-        isPartial: snapshot.databases.length > 0,
-        error: failedScope.error,
-      }
+    ? { status: "error", isPartial, error: failedScope.error }
     : { status: "loaded", isPartial: false };
 }
 
@@ -878,30 +830,32 @@ export class ConnectionManager
     string,
     AbortController
   >();
-  readonly onDidChangeConnections: vscode.Event<void>;
   private readonly _onDidChangeConnections = new vscode.EventEmitter<void>();
-  readonly onDidChangeHistory: vscode.Event<void>;
+  readonly onDidChangeConnections = this._onDidChangeConnections.event;
   private readonly _onDidChangeHistory = new vscode.EventEmitter<void>();
-  readonly onDidChangeBookmarks: vscode.Event<void>;
+  readonly onDidChangeHistory = this._onDidChangeHistory.event;
   private readonly _onDidChangeBookmarks = new vscode.EventEmitter<void>();
-  readonly onDidDisconnect: vscode.Event<string>;
+  readonly onDidChangeBookmarks = this._onDidChangeBookmarks.event;
   private readonly _onDidDisconnect = new vscode.EventEmitter<string>();
-  readonly onDidConnect: vscode.Event<void>;
+  readonly onDidDisconnect = this._onDidDisconnect.event;
   private readonly _onDidConnect = new vscode.EventEmitter<void>();
-  readonly onDidInvalidateConnectionMetadata: vscode.Event<string>;
+  readonly onDidConnect = this._onDidConnect.event;
   private readonly _onDidInvalidateConnectionMetadata =
     new vscode.EventEmitter<string>();
-  readonly onDidSchemaLoad: vscode.Event<string>;
+  readonly onDidInvalidateConnectionMetadata =
+    this._onDidInvalidateConnectionMetadata.event;
   private readonly _onDidSchemaLoad = new vscode.EventEmitter<string>();
-  readonly onDidChangeSchemaState: vscode.Event<string>;
+  readonly onDidSchemaLoad = this._onDidSchemaLoad.event;
   private readonly _onDidChangeSchemaState = new vscode.EventEmitter<string>();
-  readonly onDidRefreshSchemas: vscode.Event<string | undefined>;
+  readonly onDidChangeSchemaState = this._onDidChangeSchemaState.event;
   private readonly _onDidRefreshSchemas = new vscode.EventEmitter<
     string | undefined
   >();
-  readonly onDidChangeConnectionSession: vscode.Event<string>;
+  readonly onDidRefreshSchemas = this._onDidRefreshSchemas.event;
   private readonly _onDidChangeConnectionSession =
     new vscode.EventEmitter<string>();
+  readonly onDidChangeConnectionSession =
+    this._onDidChangeConnectionSession.event;
   private readonly _connectionSessionGenerations = new Map<string, number>();
   private readonly unpersistedSessionNonces = new Map<string, string>();
   private readonly credentialRevisions = new Map<string, string | undefined>();
@@ -960,18 +914,6 @@ export class ConnectionManager
     this.store = store;
     this.createSshRuntimeForConnection =
       dependencies.createSshRuntime ?? createSshRuntime;
-    this.onDidChangeConnections = this._onDidChangeConnections.event;
-    this.onDidChangeHistory = this._onDidChangeHistory.event;
-    this.onDidChangeBookmarks = this._onDidChangeBookmarks.event;
-    this.onDidConnect = this._onDidConnect.event;
-    this.onDidInvalidateConnectionMetadata =
-      this._onDidInvalidateConnectionMetadata.event;
-    this.onDidDisconnect = this._onDidDisconnect.event;
-    this.onDidSchemaLoad = this._onDidSchemaLoad.event;
-    this.onDidChangeSchemaState = this._onDidChangeSchemaState.event;
-    this.onDidRefreshSchemas = this._onDidRefreshSchemas.event;
-    this.onDidChangeConnectionSession =
-      this._onDidChangeConnectionSession.event;
     this.store.onDidChangeConfiguration(async (e) => {
       if (this._disposed) return;
       const previous = this.lastKnownConnections;
@@ -1657,11 +1599,7 @@ export class ConnectionManager
   }
 
   private async mutateConnectionsAsUser<TResult>(
-    mutate: (
-      current: StoredConnectionConfig[],
-    ) =>
-      | ConnectionStoreMutation<TResult>
-      | Promise<ConnectionStoreMutation<TResult>>,
+    mutate: ConnectionsMutator<TResult>,
   ): Promise<TResult> {
     try {
       return await this.store.mutateConnections<TResult>(mutate);
@@ -2432,7 +2370,14 @@ export class ConnectionManager
     ) {
       throw new Error("[RapiDB] SSH settings are incomplete.");
     }
-    const readyTimeoutMs = this.store.getTimeoutSettings().connectionTimeoutMs;
+    const settings: Omit<ConnectionSshSettings, "auth"> = {
+      host,
+      port,
+      username,
+      hostVerificationMode,
+      fingerprintSha256,
+      readyTimeoutMs: this.store.getTimeoutSettings().connectionTimeoutMs,
+    };
 
     if (ssh.authMethod === "password") {
       if (!ssh.password) {
@@ -2440,16 +2385,8 @@ export class ConnectionManager
       }
 
       return {
-        host,
-        port,
-        username,
-        hostVerificationMode,
-        fingerprintSha256,
-        readyTimeoutMs,
-        auth: {
-          kind: "password",
-          password: ssh.password,
-        },
+        ...settings,
+        auth: { kind: "password", password: ssh.password },
       };
     }
 
@@ -2458,25 +2395,13 @@ export class ConnectionManager
     }
 
     return {
-      host,
-      port,
-      username,
-      hostVerificationMode,
-      fingerprintSha256,
-      readyTimeoutMs,
+      ...settings,
       auth: {
         kind: "privateKey",
         privateKey: ssh.privateKey,
         passphrase: ssh.passphrase,
       },
     };
-  }
-
-  private resolveMongoRemoteTarget(config: ConnectionConfig): {
-    host: string;
-    port: number;
-  } {
-    return resolveMongoRemoteTarget(config);
   }
 
   private resolveRedisRemoteTarget(config: ConnectionConfig): {
@@ -2487,35 +2412,32 @@ export class ConnectionManager
       const parsed = new URL(config.connectionUri);
       return {
         host: parsed.hostname.replace(/^\[|\]$/g, ""),
-        port: parsed.port ? Number.parseInt(parsed.port, 10) : 6379,
+        port: parsed.port
+          ? Number.parseInt(parsed.port, 10)
+          : DEFAULT_PORT_BY_CONNECTION_TYPE.redis,
       };
     }
 
     return {
       host: config.host?.trim() || "127.0.0.1",
-      port: config.port ?? 6379,
+      port: config.port ?? DEFAULT_PORT_BY_CONNECTION_TYPE.redis,
     };
-  }
-
-  private resolveUrlRemoteTarget(
-    value: string | undefined,
-    defaultPort: number,
-  ): { host: string; port: number } | undefined {
-    return resolveUrlRemoteTarget(value, defaultPort);
   }
 
   private resolveElasticsearchRemoteTarget(
     config: ConnectionConfig,
   ): { host: string; port: number } | undefined {
     return (
-      this.resolveUrlRemoteTarget(
+      resolveUrlRemoteTarget(
         config.connectionUri ?? config.endpoint,
-        isConnectionTlsEnabled(resolveConnectionTlsMode(config)) ? 443 : 9200,
+        isConnectionTlsEnabled(resolveConnectionTlsMode(config))
+          ? 443
+          : DEFAULT_PORT_BY_CONNECTION_TYPE.elasticsearch,
       ) ??
       (config.host?.trim()
         ? {
             host: config.host.trim(),
-            port: config.port ?? 9200,
+            port: config.port ?? DEFAULT_PORT_BY_CONNECTION_TYPE.elasticsearch,
           }
         : undefined)
     );
@@ -2532,22 +2454,14 @@ export class ConnectionManager
           port: resolvePostgresPort(config.port),
         };
       case "mysql":
-        return {
-          host: config.host?.trim() || "localhost",
-          port: config.port ?? 3306,
-        };
       case "mssql":
-        return {
-          host: config.host?.trim() || "localhost",
-          port: config.port ?? 1433,
-        };
       case "oracle":
         return {
           host: config.host?.trim() || "localhost",
-          port: config.port ?? 1521,
+          port: config.port ?? DEFAULT_PORT_BY_CONNECTION_TYPE[config.type],
         };
       case "mongodb":
-        return this.resolveMongoRemoteTarget(config);
+        return resolveMongoRemoteTarget(config);
       case "redis":
         return this.resolveRedisRemoteTarget(config);
       case "elasticsearch": {
@@ -2572,25 +2486,17 @@ export class ConnectionManager
   private resolveSshRuntimeRequest(
     config: ConnectionConfig,
   ): SshRuntimeRequest {
+    if (config.type === "elasticsearch" && config.cloudId) {
+      return { kind: "httpAgent" };
+    }
     switch (config.type) {
       case "pg":
       case "mysql":
       case "mssql":
       case "oracle":
       case "mongodb":
-      case "redis": {
-        const remoteTarget = this.resolveTcpRemoteTarget(config);
-        return {
-          kind: "tcpForward",
-          remoteHost: remoteTarget.host,
-          remotePort: remoteTarget.port,
-        };
-      }
+      case "redis":
       case "elasticsearch": {
-        if (config.cloudId) {
-          return { kind: "httpAgent" };
-        }
-
         const remoteTarget = this.resolveTcpRemoteTarget(config);
         return {
           kind: "tcpForward",
@@ -2649,13 +2555,18 @@ export class ConnectionManager
       },
     };
 
+    const { localHost, localPort } = runtime.transport;
+    const toLocal = (uri: string | undefined) =>
+      this.rewriteUriHostPort(uri, localHost, localPort);
+    const withTlsServername = {
+      ...baseConfig.runtimeOverrides,
+      tlsServername: remoteTarget.host,
+    };
+
     switch (config.type) {
       case "pg":
       case "mysql":
-        baseConfig.runtimeOverrides = {
-          ...baseConfig.runtimeOverrides,
-          tlsServername: remoteTarget.host,
-        };
+        baseConfig.runtimeOverrides = withTlsServername;
         break;
       case "mssql":
         baseConfig.runtimeOverrides = {
@@ -2663,59 +2574,26 @@ export class ConnectionManager
           mssqlServerName: remoteTarget.host,
         };
         break;
-      case "mongodb": {
-        const rewrittenConnectionUri = this.rewriteUriHostPort(
-          config.connectionUri,
-          runtime.transport.localHost,
-          runtime.transport.localPort,
-        );
-        const rewrittenLegacyUri = this.rewriteUriHostPort(
-          config.uri,
-          runtime.transport.localHost,
-          runtime.transport.localPort,
-        );
-
+      case "mongodb":
         return {
           ...baseConfig,
-          runtimeOverrides: {
-            ...baseConfig.runtimeOverrides,
-            tlsServername: remoteTarget.host,
-          },
-          connectionUri: rewrittenConnectionUri,
-          uri: rewrittenLegacyUri,
+          runtimeOverrides: withTlsServername,
+          connectionUri: toLocal(config.connectionUri),
+          uri: toLocal(config.uri),
           directConnection: true,
         };
-      }
       case "redis":
         return {
           ...baseConfig,
-          runtimeOverrides: {
-            ...baseConfig.runtimeOverrides,
-            tlsServername: remoteTarget.host,
-          },
-          connectionUri: this.rewriteUriHostPort(
-            config.connectionUri,
-            runtime.transport.localHost,
-            runtime.transport.localPort,
-          ),
+          runtimeOverrides: withTlsServername,
+          connectionUri: toLocal(config.connectionUri),
         };
       case "elasticsearch":
         return {
           ...baseConfig,
-          runtimeOverrides: {
-            ...baseConfig.runtimeOverrides,
-            tlsServername: remoteTarget.host,
-          },
-          connectionUri: this.rewriteUriHostPort(
-            config.connectionUri,
-            runtime.transport.localHost,
-            runtime.transport.localPort,
-          ),
-          endpoint: this.rewriteUriHostPort(
-            config.endpoint,
-            runtime.transport.localHost,
-            runtime.transport.localPort,
-          ),
+          runtimeOverrides: withTlsServername,
+          connectionUri: toLocal(config.connectionUri),
+          endpoint: toLocal(config.endpoint),
         };
       default:
         break;
@@ -3680,11 +3558,12 @@ export class ConnectionManager
   }
 
   ensureTableDetailLoading(request: TableDetailRequest): void {
-    this.ensureSchemaScopeLoading(request.connectionId, {
+    const schemaScope: ExplorerSchemaScope = {
       kind: "schema",
       database: request.database,
       schema: request.schema,
-    });
+    };
+    this.ensureSchemaScopeLoading(request.connectionId, schemaScope);
 
     const driver = this.getDriver(request.connectionId);
     const config = this.getConnection(request.connectionId);
@@ -3698,11 +3577,7 @@ export class ConnectionManager
     );
     const schemaEntry = this._getOrCreateScopeEntry(
       entry,
-      {
-        kind: "schema",
-        database: request.database,
-        schema: request.schema,
-      },
+      schemaScope,
       getConfiguredDefaultDatabaseName(config) === request.database,
     );
     const tableDetailKey = getTableDetailCacheKey(request);
@@ -3736,6 +3611,14 @@ export class ConnectionManager
     tableDetailEntry.waitingForSchema = schemaEntry.loading;
     this._onDidChangeSchemaState.fire(request.connectionId);
 
+    const isLive = () =>
+      this._isLiveTableDetailEntry(
+        request.connectionId,
+        entry,
+        schemaEntry,
+        tableDetailKey,
+        tableDetailEntry,
+      );
     let loadPromise: Promise<void> | null = null;
     loadPromise = (async () => {
       try {
@@ -3746,15 +3629,7 @@ export class ConnectionManager
         }
         tableDetailEntry.waitingForSchema = null;
 
-        if (
-          !this._isLiveTableDetailEntry(
-            request.connectionId,
-            entry,
-            schemaEntry,
-            tableDetailKey,
-            tableDetailEntry,
-          )
-        ) {
+        if (!isLive()) {
           return;
         }
 
@@ -3774,15 +3649,7 @@ export class ConnectionManager
         }
 
         const nextState = await loadTableDetail(driver, request);
-        if (
-          !this._isLiveTableDetailEntry(
-            request.connectionId,
-            entry,
-            schemaEntry,
-            tableDetailKey,
-            tableDetailEntry,
-          )
-        ) {
+        if (!isLive()) {
           return;
         }
 
@@ -3791,15 +3658,7 @@ export class ConnectionManager
         tableDetailEntry.isPartial = nextState.isPartial;
         tableDetailEntry.error = nextState.error;
       } catch (err: unknown) {
-        if (
-          !this._isLiveTableDetailEntry(
-            request.connectionId,
-            entry,
-            schemaEntry,
-            tableDetailKey,
-            tableDetailEntry,
-          )
-        ) {
+        if (!isLive()) {
           return;
         }
 
@@ -3810,13 +3669,7 @@ export class ConnectionManager
       } finally {
         if (
           loadPromise &&
-          this._isLiveTableDetailEntry(
-            request.connectionId,
-            entry,
-            schemaEntry,
-            tableDetailKey,
-            tableDetailEntry,
-          ) &&
+          isLive() &&
           tableDetailEntry.loading === loadPromise
         ) {
           tableDetailEntry.loading = null;
@@ -4323,10 +4176,7 @@ export class ConnectionManager
       return;
     }
 
-    rootEntry.status = "loading";
-    rootEntry.isPartial = rootEntry.snapshot.databases.length > 0;
-    delete rootEntry.error;
-    this._commitAggregateSchemaState(connectionId, entry);
+    this._enterScopeLoadingState(connectionId, entry, rootEntry);
 
     let rootLoadPromise: Promise<void> | null = null;
     rootLoadPromise = (async () => {
@@ -4849,15 +4699,12 @@ export class ConnectionManager
     this.credentialRevisionReads.clear();
     this.credentialRevisions.clear();
 
-    for (const connectionId of this._connectingMap.keys()) {
+    for (const connectionId of [
+      ...this._connectingMap.keys(),
+      ...this.driverMap.keys(),
+      ...this._connectAbortControllerMap.keys(),
+    ]) {
       this._nextConnectionEpoch(connectionId);
-    }
-    for (const connectionId of this.driverMap.keys()) {
-      this._nextConnectionEpoch(connectionId);
-    }
-
-    for (const [id] of this._connectAbortControllerMap) {
-      this._nextConnectionEpoch(id);
     }
     for (const ac of this._connectAbortControllerMap.values()) {
       ac.abort();

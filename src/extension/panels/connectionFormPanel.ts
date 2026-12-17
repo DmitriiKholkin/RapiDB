@@ -44,6 +44,7 @@ import {
   restoreMongoUriCredentials,
   sanitizeConnectionConfigForResponse,
   sanitizeCredentialBearingUri,
+  sshSettingsWithoutSecrets,
   trimOptionalSecretValue,
   trimOptionalUriValue,
 } from "../connectionSecrets";
@@ -227,16 +228,10 @@ function sanitizeExistingForForm(
         }
       : undefined;
 
-  const sanitizedSsh = _ssh
-    ? {
-        host: _ssh.host,
-        port: _ssh.port,
-        username: _ssh.username,
-        authMethod: _ssh.authMethod,
-        hostVerificationMode: _ssh.hostVerificationMode,
-        hostFingerprintSha256: _ssh.hostFingerprintSha256,
-      }
-    : undefined;
+  const isStored = (secret: string | undefined, inline: string | undefined) =>
+    secret !== undefined ||
+    trimOptionalSecretValue(inline) !== undefined ||
+    undefined;
 
   return {
     id: existing.id,
@@ -278,7 +273,7 @@ function sanitizeExistingForForm(
           }),
         }
       : {}),
-    ssh: sanitizedSsh,
+    ssh: _ssh ? sshSettingsWithoutSecrets(_ssh) : undefined,
     tls,
     connectionUri: sanitizeCredentialBearingUri(
       existing.type === "mongodb"
@@ -313,14 +308,8 @@ function sanitizeExistingForForm(
       existing.type === "elasticsearch" ? existingElasticEndpoint : endpoint,
     ),
     awsEndpoint: sanitizeCredentialBearingUri(awsEndpoint),
-    hasStoredSecret:
-      storedSecrets.password !== undefined ||
-      trimOptionalSecretValue(_password) !== undefined ||
-      undefined,
-    hasStoredApiKey:
-      storedSecrets.apiKey !== undefined ||
-      trimOptionalSecretValue(_apiKey) !== undefined ||
-      undefined,
+    hasStoredSecret: isStored(storedSecrets.password, _password),
+    hasStoredApiKey: isStored(storedSecrets.apiKey, _apiKey),
     hasStoredAwsCredentials:
       storedSecrets.awsAccessKeyId !== undefined ||
       storedSecrets.awsSecretAccessKey !== undefined ||
@@ -330,22 +319,19 @@ function sanitizeExistingForForm(
       trimOptionalSecretValue(_awsSessionToken) !== undefined ||
       undefined,
     hasStoredAwsKeyPair: hasStoredAwsKeyPair || undefined,
-    hasStoredSshPassword:
-      storedSecrets.sshPassword !== undefined ||
-      trimOptionalSecretValue(_ssh?.password) !== undefined ||
-      undefined,
-    hasStoredSshPrivateKey:
-      storedSecrets.sshPrivateKey !== undefined ||
-      trimOptionalSecretValue(_ssh?.privateKey) !== undefined ||
-      undefined,
-    hasStoredSshPassphrase:
-      storedSecrets.sshPassphrase !== undefined ||
-      trimOptionalSecretValue(_ssh?.passphrase) !== undefined ||
-      undefined,
-    hasStoredTlsKeyPassphrase:
-      storedSecrets.tlsKeyPassphrase !== undefined ||
-      trimOptionalSecretValue(existing.tls?.keyPassphrase) !== undefined ||
-      undefined,
+    hasStoredSshPassword: isStored(storedSecrets.sshPassword, _ssh?.password),
+    hasStoredSshPrivateKey: isStored(
+      storedSecrets.sshPrivateKey,
+      _ssh?.privateKey,
+    ),
+    hasStoredSshPassphrase: isStored(
+      storedSecrets.sshPassphrase,
+      _ssh?.passphrase,
+    ),
+    hasStoredTlsKeyPassphrase: isStored(
+      storedSecrets.tlsKeyPassphrase,
+      existing.tls?.keyPassphrase,
+    ),
   };
 }
 
@@ -460,15 +446,9 @@ export class ConnectionFormPanel {
         );
         const { type, requestId } = readRawMessageIdentity(message);
         if (type === "saveConnection") {
-          this.panel.webview.postMessage({
-            type: "saveResult",
-            payload: { success: false, error: normalized.message },
-          });
+          this.postSaveFailure(normalized.message);
         } else if (type === "testConnection") {
-          this.panel.webview.postMessage({
-            type: "testResult",
-            payload: { requestId, success: false, error: normalized.message },
-          });
+          this.postTestFailure(requestId, normalized.message);
         } else {
           vscode.window.showErrorMessage(
             `[RapiDB] Unexpected error: ${normalized.message}`,
@@ -767,12 +747,7 @@ export class ConnectionFormPanel {
     } = payload;
     const ssh = submittedSsh
       ? {
-          host: submittedSsh.host,
-          port: submittedSsh.port,
-          username: submittedSsh.username,
-          authMethod: submittedSsh.authMethod,
-          hostVerificationMode: submittedSsh.hostVerificationMode,
-          hostFingerprintSha256: submittedSsh.hostFingerprintSha256,
+          ...sshSettingsWithoutSecrets(submittedSsh),
           password:
             submittedSsh.authMethod === "password"
               ? this.resolveSubmittedSecret(
@@ -910,6 +885,15 @@ export class ConnectionFormPanel {
               : resolvedStoredSecrets.endpoint,
             usesLegacyAwsEndpoint ? existing?.awsEndpoint : existing?.endpoint,
           );
+    const resolveAwsSecret = (
+      key: "awsAccessKeyId" | "awsSecretAccessKey" | "awsSessionToken",
+    ) =>
+      ignoreStaticAwsCredentials
+        ? undefined
+        : (trimOptionalSecretValue(payload[key]) ??
+          (!payload.clearAwsCredentials && !hasSubmittedAwsKeyMaterial
+            ? (resolvedStoredSecrets[key] ?? existing?.[key])
+            : undefined));
     const resolved = normalizeMongoConnectionConfig({
       ...rest,
       tls,
@@ -942,26 +926,9 @@ export class ConnectionFormPanel {
         (!payload.clearApiKey && !prefersElasticsearchBasicAuth
           ? existing?.apiKey
           : undefined),
-      awsAccessKeyId: ignoreStaticAwsCredentials
-        ? undefined
-        : (trimOptionalSecretValue(payload.awsAccessKeyId) ??
-          (!payload.clearAwsCredentials && !hasSubmittedAwsKeyMaterial
-            ? (resolvedStoredSecrets.awsAccessKeyId ?? existing?.awsAccessKeyId)
-            : undefined)),
-      awsSecretAccessKey: ignoreStaticAwsCredentials
-        ? undefined
-        : (trimOptionalSecretValue(payload.awsSecretAccessKey) ??
-          (!payload.clearAwsCredentials && !hasSubmittedAwsKeyMaterial
-            ? (resolvedStoredSecrets.awsSecretAccessKey ??
-              existing?.awsSecretAccessKey)
-            : undefined)),
-      awsSessionToken: ignoreStaticAwsCredentials
-        ? undefined
-        : (trimOptionalSecretValue(payload.awsSessionToken) ??
-          (!payload.clearAwsCredentials && !hasSubmittedAwsKeyMaterial
-            ? (resolvedStoredSecrets.awsSessionToken ??
-              existing?.awsSessionToken)
-            : undefined)),
+      awsAccessKeyId: resolveAwsSecret("awsAccessKeyId"),
+      awsSecretAccessKey: resolveAwsSecret("awsSecretAccessKey"),
+      awsSessionToken: resolveAwsSecret("awsSessionToken"),
       awsSessionTokenRequired:
         !ignoreStaticAwsCredentials &&
         !hasSubmittedAwsKeyMaterial &&
@@ -989,20 +956,27 @@ export class ConnectionFormPanel {
     return resolved;
   }
 
+  private postSaveFailure(error: string): void {
+    this.panel.webview.postMessage({
+      type: "saveResult",
+      payload: { success: false, error },
+    });
+  }
+
+  private postTestFailure(requestId: string | undefined, error: string): void {
+    this.panel.webview.postMessage({
+      type: "testResult",
+      payload: { requestId, success: false, error },
+    });
+  }
+
   private async handleMessage(msg: unknown): Promise<void> {
     if (this.disposed) return;
     const parsed = parseConnectionFormPanelMessage(msg);
     if (!parsed) {
       const { type, requestId } = readRawMessageIdentity(msg);
       if (type === "testConnection") {
-        this.panel.webview.postMessage({
-          type: "testResult",
-          payload: {
-            requestId,
-            success: false,
-            error: "Connection settings are invalid.",
-          },
-        });
+        this.postTestFailure(requestId, "Connection settings are invalid.");
       }
       return;
     }
@@ -1014,10 +988,7 @@ export class ConnectionFormPanel {
           return;
         }
         if (this.rejectsConnectionId(payload.id)) {
-          this.panel.webview.postMessage({
-            type: "saveResult",
-            payload: { success: false, error: CONNECTION_ID_MISMATCH_MESSAGE },
-          });
+          this.postSaveFailure(CONNECTION_ID_MISMATCH_MESSAGE);
           return;
         }
         this.saveInProgress = true;
@@ -1037,13 +1008,9 @@ export class ConnectionFormPanel {
             }
           } catch (error) {
             if (this.disposed) return;
-            this.panel.webview.postMessage({
-              type: "saveResult",
-              payload: {
-                success: false,
-                error: `SecretStorage unavailable: ${normalizeUnknownError(error).message}. Existing connection data was not changed.`,
-              },
-            });
+            this.postSaveFailure(
+              `SecretStorage unavailable: ${normalizeUnknownError(error).message}. Existing connection data was not changed.`,
+            );
             return;
           }
           if (this.disposed) return;
@@ -1053,14 +1020,9 @@ export class ConnectionFormPanel {
             this.savePrecondition.state &&
             !connectionEditStatesMatch(this.savePrecondition.state, state)
           ) {
-            this.panel.webview.postMessage({
-              type: "saveResult",
-              payload: {
-                success: false,
-                error:
-                  "This connection changed since the editor was opened. Reopen Edit Connection before saving.",
-              },
-            });
+            this.postSaveFailure(
+              "This connection changed since the editor was opened. Reopen Edit Connection before saving.",
+            );
             return;
           }
           const raw = this.resolveSubmittedConfig(
@@ -1076,10 +1038,7 @@ export class ConnectionFormPanel {
               payload.clearAmbiguousStoredUri,
             )
           ) {
-            this.panel.webview.postMessage({
-              type: "saveResult",
-              payload: { success: false, error: AMBIGUOUS_STORED_URI_MESSAGE },
-            });
+            this.postSaveFailure(AMBIGUOUS_STORED_URI_MESSAGE);
             return;
           }
           const validation = this.validationService.validate(raw);
@@ -1115,14 +1074,9 @@ export class ConnectionFormPanel {
             inlinePassword === undefined &&
             storedSecrets.password === undefined
           ) {
-            this.panel.webview.postMessage({
-              type: "saveResult",
-              payload: {
-                success: false,
-                error:
-                  "Existing stored password could not be loaded. Existing credentials were preserved; re-enter password to continue.",
-              },
-            });
+            this.postSaveFailure(
+              "Existing stored password could not be loaded. Existing credentials were preserved; re-enter password to continue.",
+            );
             return;
           }
 
@@ -1138,14 +1092,9 @@ export class ConnectionFormPanel {
               );
               if (this.disposed) return;
               if (consent !== "Save in Plaintext") {
-                this.panel.webview.postMessage({
-                  type: "saveResult",
-                  payload: {
-                    success: false,
-                    error:
-                      "Saving plaintext credentials was cancelled. Connection data was not changed.",
-                  },
-                });
+                this.postSaveFailure(
+                  "Saving plaintext credentials was cancelled. Connection data was not changed.",
+                );
                 return;
               }
             }
@@ -1193,13 +1142,7 @@ export class ConnectionFormPanel {
           } catch (err: unknown) {
             if (this.disposed) return;
             const error = normalizeUnknownError(err);
-            this.panel.webview.postMessage({
-              type: "saveResult",
-              payload: {
-                success: false,
-                error: `Could not save connection: ${error.message}`,
-              },
-            });
+            this.postSaveFailure(`Could not save connection: ${error.message}`);
             return;
           }
 
@@ -1221,14 +1164,7 @@ export class ConnectionFormPanel {
         }
         const { requestId, ...payload } = parsed.payload;
         if (this.rejectsConnectionId(payload.id)) {
-          this.panel.webview.postMessage({
-            type: "testResult",
-            payload: {
-              requestId,
-              success: false,
-              error: CONNECTION_ID_MISMATCH_MESSAGE,
-            },
-          });
+          this.postTestFailure(requestId, CONNECTION_ID_MISMATCH_MESSAGE);
           return;
         }
         this.testAbortController?.abort();
@@ -1282,14 +1218,7 @@ export class ConnectionFormPanel {
               payload.clearAmbiguousStoredUri,
             )
           ) {
-            this.panel.webview.postMessage({
-              type: "testResult",
-              payload: {
-                requestId,
-                success: false,
-                error: AMBIGUOUS_STORED_URI_MESSAGE,
-              },
-            });
+            this.postTestFailure(requestId, AMBIGUOUS_STORED_URI_MESSAGE);
             return;
           }
           const validation = this.validationService.validate(raw);
@@ -1327,10 +1256,7 @@ export class ConnectionFormPanel {
             "ConnectionFormPanel test error",
             error,
           );
-          this.panel.webview.postMessage({
-            type: "testResult",
-            payload: { requestId, success: false, error: normalized.message },
-          });
+          this.postTestFailure(requestId, normalized.message);
         } finally {
           if (this.testAbortController === controller) {
             this.testAbortController = null;

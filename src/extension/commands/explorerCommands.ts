@@ -15,6 +15,7 @@ import type {
   QueryEditorLanguage,
   QueryTargetBinding,
 } from "../../shared/webviewContracts";
+import type { RegisterCommand } from "../activation/commandRegistrar";
 import type { ConnectionManager } from "../connectionManager";
 import { connectionSessionKey } from "../connectionManagerStore";
 import { redisKeyspaceDisplayName } from "../dbDrivers/redisKeyspace";
@@ -173,10 +174,7 @@ function definitionDatabaseScope(
 
 export function registerExplorerCommands(
   ctx: ExplorerCommandContext,
-  registerCommand: <TArgs extends unknown[]>(
-    command: string,
-    callback: (...args: TArgs) => unknown,
-  ) => vscode.Disposable,
+  registerCommand: RegisterCommand,
 ): void {
   const { context, connectionManager, refresh } = ctx;
 

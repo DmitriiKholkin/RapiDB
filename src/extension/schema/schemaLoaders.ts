@@ -3,6 +3,7 @@ import type {
   ConnectionConfig,
   SchemaSnapshotSchemaEntry,
   TableDetailRequest,
+  TableDetailSectionKind,
   TableDetailState,
 } from "../connectionManagerModels";
 import {
@@ -263,42 +264,25 @@ export async function loadTableDetail(
     }
   };
 
+  const availability = (section: TableDetailSectionKind) =>
+    resolveDriverTableSectionAvailability(
+      manifest,
+      request.objectKind,
+      section,
+    );
+  const { database, schema, table } = request;
   const [columns, constraints, indexes, triggers] = await Promise.all([
-    loadSection(
-      resolveDriverTableSectionAvailability(
-        manifest,
-        request.objectKind,
-        "columns",
-      ),
-      async () =>
-        driver.describeColumns(request.database, request.schema, request.table),
+    loadSection(availability("columns"), async () =>
+      driver.describeColumns(database, schema, table),
     ),
-    loadSection(
-      resolveDriverTableSectionAvailability(
-        manifest,
-        request.objectKind,
-        "constraints",
-      ),
-      async () =>
-        driver.getConstraints(request.database, request.schema, request.table),
+    loadSection(availability("constraints"), async () =>
+      driver.getConstraints(database, schema, table),
     ),
-    loadSection(
-      resolveDriverTableSectionAvailability(
-        manifest,
-        request.objectKind,
-        "indexes",
-      ),
-      async () =>
-        driver.getIndexes(request.database, request.schema, request.table),
+    loadSection(availability("indexes"), async () =>
+      driver.getIndexes(database, schema, table),
     ),
-    loadSection(
-      resolveDriverTableSectionAvailability(
-        manifest,
-        request.objectKind,
-        "triggers",
-      ),
-      async () =>
-        driver.getTriggers(request.database, request.schema, request.table),
+    loadSection(availability("triggers"), async () =>
+      driver.getTriggers(database, schema, table),
     ),
   ]);
 

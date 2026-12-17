@@ -181,18 +181,15 @@ export class QueryPanel {
         void this.controller.handleSchemaLoaded(loadedConnectionId);
       },
     );
-    const connectWatcher = connectionManager.onDidConnect(() => {
+    const onConnectionsChanged = () =>
       this.controller.handleConnectionsChanged();
-    });
-    const disconnectWatcher = connectionManager.onDidDisconnect(() => {
-      this.controller.handleConnectionsChanged();
-    });
-    const schemaRefreshWatcher = connectionManager.onDidRefreshSchemas(() => {
-      this.controller.handleConnectionsChanged();
-    });
-    const sessionWatcher = connectionManager.onDidChangeConnectionSession?.(
-      () => this.controller.handleConnectionsChanged(),
-    );
+    const connectWatcher = connectionManager.onDidConnect(onConnectionsChanged);
+    const disconnectWatcher =
+      connectionManager.onDidDisconnect(onConnectionsChanged);
+    const schemaRefreshWatcher =
+      connectionManager.onDidRefreshSchemas(onConnectionsChanged);
+    const sessionWatcher =
+      connectionManager.onDidChangeConnectionSession?.(onConnectionsChanged);
     const bookmarksWatcher = connectionManager.onDidChangeBookmarks?.(() =>
       this.controller.handleBookmarksChanged(),
     );

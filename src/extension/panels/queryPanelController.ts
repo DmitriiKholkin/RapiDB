@@ -9,6 +9,7 @@ import type { ConnectionType } from "../../shared/connectionTypes";
 import { compareExactNumericValues } from "../../shared/exactNumericComparison";
 import {
   type QueryDatabaseScope,
+  queryDatabaseFields,
   queryDatabaseTarget,
 } from "../../shared/queryDatabaseTarget";
 import {
@@ -415,16 +416,9 @@ export class QueryPanelController {
         await this.pushSchema(parsed.payload?.connectionId);
         break;
       case "exportResultsCSV":
-        await this.handleExportResults(
-          "csv",
-          parsed.payload?.columnOrder,
-          parsed.payload?.sort,
-          parsed.payload?.resultSetIndex,
-        );
-        break;
       case "exportResultsJSON":
         await this.handleExportResults(
-          "json",
+          parsed.type === "exportResultsCSV" ? "csv" : "json",
           parsed.payload?.columnOrder,
           parsed.payload?.sort,
           parsed.payload?.resultSetIndex,
@@ -577,13 +571,11 @@ export class QueryPanelController {
   }
 
   private matchesRunPanel(run: QueryRunIdentity): boolean {
-    const target = queryDatabaseTarget(this.databaseScope);
+    const database = queryDatabaseFields(this.databaseScope);
     return (
       run.panelId === this.panelId &&
-      run.postgresDatabase ===
-        (target?.type === "pg" ? target.database : undefined) &&
-      run.mssqlDatabase ===
-        (target?.type === "mssql" ? target.database : undefined)
+      run.postgresDatabase === database.postgresDatabase &&
+      run.mssqlDatabase === database.mssqlDatabase
     );
   }
 
@@ -1474,18 +1466,20 @@ export class QueryPanelController {
         : !this.connectionManager.isConnected(connectionId)
           ? "Not connected."
           : undefined;
-    if (unavailable) {
-      if (!this.isCurrentSchemaRequest(requestToken)) {
-        return;
-      }
+    const postError = (error: string) =>
       this.view.postMessage({
         type: "schema",
         payload: {
           connectionId,
           schema: [],
-          error: unavailable,
+          error,
         } satisfies QuerySchemaPayload<SchemaObjectEntry>,
       });
+    if (unavailable) {
+      if (!this.isCurrentSchemaRequest(requestToken)) {
+        return;
+      }
+      postError(unavailable);
       return;
     }
 
@@ -1520,14 +1514,7 @@ export class QueryPanelController {
         error,
         secretContext,
       );
-      this.view.postMessage({
-        type: "schema",
-        payload: {
-          connectionId,
-          schema: [],
-          error: normalized.message,
-        } satisfies QuerySchemaPayload<SchemaObjectEntry>,
-      });
+      postError(normalized.message);
     }
   }
 
@@ -1726,12 +1713,9 @@ export class QueryPanelController {
       ? this.reorderResultColumns(sortedResult, columnOrder)
       : sortedResult;
 
-    if (format === "csv") {
-      await exportQueryResultsAsCsv(orderedResult, { context: this.context });
-      return;
-    }
-
-    await exportQueryResultsAsJson(orderedResult, { context: this.context });
+    await (format === "csv"
+      ? exportQueryResultsAsCsv
+      : exportQueryResultsAsJson)(orderedResult, { context: this.context });
   }
 
   private getCachedResultForExport(
@@ -1912,16 +1896,14 @@ export class QueryPanelController {
     requestId,
   }: QueryBookmarkPayload): void {
     if (!connectionId || !requestId || this.rejectsTarget(connectionId)) return;
-    const target = queryDatabaseTarget(this.databaseScope);
+    const database = queryDatabaseFields(this.databaseScope);
     const bookmarked = this.connectionManager
       .getBookmarks(connectionId)
       .some(
         (bookmark) =>
           bookmark.sql === queryText.trim() &&
-          bookmark.postgresDatabase ===
-            (target?.type === "pg" ? target.database : undefined) &&
-          bookmark.mssqlDatabase ===
-            (target?.type === "mssql" ? target.database : undefined) &&
+          bookmark.postgresDatabase === database.postgresDatabase &&
+          bookmark.mssqlDatabase === database.mssqlDatabase &&
           (bookmark.targetSessionKey === undefined ||
             bookmark.targetSessionKey === targetSessionKey),
       );

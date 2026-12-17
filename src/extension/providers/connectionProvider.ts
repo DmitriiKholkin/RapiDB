@@ -534,13 +534,7 @@ export class ConnectionProvider
   }
 
   markExplorerNodeExpanded(node: RapiDBNode): void {
-    if (
-      node.kind === "folder" ||
-      node.kind === "connectionNode_connected" ||
-      node.kind === "connectionNode_connecting" ||
-      node.kind === "connectionNode_disconnected" ||
-      !node.id
-    ) {
+    if (node.kind === "folder" || this.isConnectionNode(node) || !node.id) {
       return;
     }
 
@@ -553,12 +547,7 @@ export class ConnectionProvider
   }
 
   markExplorerNodeCollapsed(node: RapiDBNode): void {
-    if (
-      node.kind === "folder" ||
-      node.kind === "connectionNode_connected" ||
-      node.kind === "connectionNode_connecting" ||
-      node.kind === "connectionNode_disconnected"
-    ) {
+    if (node.kind === "folder" || this.isConnectionNode(node)) {
       return;
     }
 
@@ -623,7 +612,7 @@ export class ConnectionProvider
     const connectionIds = [
       ...new Set(
         source
-          .filter((node) => this.isDraggableConnectionNode(node))
+          .filter((node) => this.isConnectionNode(node))
           .map((node) => node.connectionId.trim())
           .filter((connectionId) => connectionId.length > 0),
       ),
@@ -744,7 +733,7 @@ export class ConnectionProvider
     ).map((connection) => this.makeConnectionNode(connection));
   }
 
-  private isDraggableConnectionNode(node: RapiDBNode): boolean {
+  private isConnectionNode(node: RapiDBNode): boolean {
     return (
       node.kind === "connectionNode_connected" ||
       node.kind === "connectionNode_connecting" ||
@@ -905,39 +894,17 @@ export class ConnectionProvider
         kind: "database",
         database: databaseName,
       });
-      const database = databaseState.snapshot.databases[0];
-      const schema = database?.schemas[0];
-      const categories =
-        database && schema
-          ? this.categoryNodes(
-              element.connectionId,
-              database.name,
-              schema,
-              this.getEntityManifest(element.connectionId),
-            )
-          : [];
       return this.appendStateNodes(
         element,
-        categories,
+        this.firstSchemaCategoryNodes(element.connectionId, databaseState),
         state.status === "error" ? state : databaseState,
         "Loading tables…",
       );
     }
     if (this.shouldFlattenConnectionLevel(element.connectionId, state)) {
-      const database = state.snapshot.databases[0];
-      const schema = database?.schemas[0];
-      const categories =
-        database && schema
-          ? this.categoryNodes(
-              element.connectionId,
-              database.name,
-              schema,
-              this.getEntityManifest(element.connectionId),
-            )
-          : [];
       return this.appendStateNodes(
         element,
-        categories,
+        this.firstSchemaCategoryNodes(element.connectionId, state),
         state,
         "Loading indices…",
       );
@@ -996,7 +963,6 @@ export class ConnectionProvider
           databaseName,
           findSnapshotSchema(schemaState, databaseName, schemas[0].name) ??
             schemas[0],
-          this.getEntityManifest(element.connectionId),
         ),
         state.status === "error" ? state : schemaState,
         `Loading ${databaseName}…`,
@@ -1013,7 +979,14 @@ export class ConnectionProvider
     );
   }
 
-  private async getSchemaChildren(element: RapiDBNode): Promise<RapiDBNode[]> {
+  private schemaChildNodes(
+    element: RapiDBNode,
+    nodes: (
+      schema: SchemaSnapshotSchemaEntry,
+      databaseName: string,
+      schemaName: string,
+    ) => RapiDBNode[],
+  ): RapiDBNode[] {
     const databaseName = element.database;
     const schemaName = element.schema;
     if (!databaseName || !schemaName) {
@@ -1032,14 +1005,15 @@ export class ConnectionProvider
 
     return this.appendStateNodes(
       element,
-      this.categoryNodes(
-        element.connectionId,
-        databaseName,
-        schema,
-        this.getEntityManifest(element.connectionId),
-      ),
+      nodes(schema, databaseName, schemaName),
       state,
       `Loading ${schemaName}…`,
+    );
+  }
+
+  private async getSchemaChildren(element: RapiDBNode): Promise<RapiDBNode[]> {
+    return this.schemaChildNodes(element, (schema, databaseName) =>
+      this.categoryNodes(element.connectionId, databaseName, schema),
     );
   }
 
@@ -1047,49 +1021,32 @@ export class ConnectionProvider
     element: RapiDBNode,
     kind: CategoryKind,
   ): Promise<RapiDBNode[]> {
-    const databaseName = element.database;
-    const schemaName = element.schema;
-    if (!databaseName || !schemaName) {
-      return [];
-    }
-
-    const state = this.getSchemaState(element.connectionId, {
-      kind: "schema",
-      database: databaseName,
-      schema: schemaName,
-    });
-    const schema = findSnapshotSchema(state, databaseName, schemaName);
-    if (!schema) {
-      return this.pendingStateNodes(element, state, `Loading ${schemaName}…`);
-    }
-
-    const filteredObjects = schema.objects.filter((object) =>
-      this.objectMatchesCategory(kind, object, element.connectionId),
-    );
-
-    element.description = `(${filteredObjects.length})`;
-
-    const manifest = this.getEntityManifest(element.connectionId);
-    const objectNodes = filteredObjects.map((object) =>
-      this.makeObjectNode(
-        object.type,
-        element.connectionId,
-        databaseName,
-        schemaName,
-        object.name,
-        object.routineIdentity,
-        manifest,
-      ),
-    );
-    if (schema.objectsTruncated && filteredObjects.length > 0) {
-      objectNodes.unshift(this.makeTruncatedObjectsNode(element));
-    }
-
-    return this.appendStateNodes(
+    return this.schemaChildNodes(
       element,
-      objectNodes,
-      state,
-      `Loading ${schemaName}…`,
+      (schema, databaseName, schemaName) => {
+        const filteredObjects = schema.objects.filter((object) =>
+          this.objectMatchesCategory(kind, object, element.connectionId),
+        );
+
+        element.description = `(${filteredObjects.length})`;
+
+        const manifest = this.getEntityManifest(element.connectionId);
+        const objectNodes = filteredObjects.map((object) =>
+          this.makeObjectNode(
+            object.type,
+            element.connectionId,
+            databaseName,
+            schemaName,
+            object.name,
+            object.routineIdentity,
+            manifest,
+          ),
+        );
+        if (schema.objectsTruncated && filteredObjects.length > 0) {
+          objectNodes.unshift(this.makeTruncatedObjectsNode(element));
+        }
+        return objectNodes;
+      },
     );
   }
 
@@ -1138,27 +1095,15 @@ export class ConnectionProvider
     this.connectionManager.ensureTableDetailLoading(request);
     const state = this.connectionManager.getTableDetailState(request);
 
-    if (state.status === "loading") {
-      return [
-        this.makeLoadingNode(
-          element,
-          `Loading ${this.getObjectDisplayName(request.connectionId, request.table)}…`,
-        ),
-      ];
-    }
-
-    if (state.status === "error") {
-      return this.makeErrorNodes(
-        element,
-        state.error ??
-          `Failed to load ${this.getObjectDisplayName(request.connectionId, request.table)}`,
-      );
-    }
-
-    return this.makeTableSectionNodes(
-      request,
-      state,
-      this.getEntityManifest(request.connectionId),
+    return (
+      this.pendingDetailNodes(element, state, () =>
+        this.getObjectDisplayName(request.connectionId, request.table),
+      ) ??
+      this.makeTableSectionNodes(
+        request,
+        state,
+        this.getEntityManifest(request.connectionId),
+      )
     );
   }
 
@@ -1182,44 +1127,21 @@ export class ConnectionProvider
 
     this.connectionManager.ensureTableDetailLoading(request);
     const state = this.connectionManager.getTableDetailState(request);
-
-    if (state.status === "loading") {
-      return [
-        this.makeLoadingNode(
-          element,
-          `Loading ${this.getObjectDisplayName(request.connectionId, request.table)}…`,
-        ),
-      ];
-    }
-
-    if (state.status === "error") {
-      return this.makeErrorNodes(
+    const section = element.section;
+    const pending =
+      this.pendingDetailNodes(element, state, () =>
+        this.getObjectDisplayName(request.connectionId, request.table),
+      ) ??
+      this.pendingDetailNodes(
         element,
-        state.error ??
-          `Failed to load ${this.getObjectDisplayName(request.connectionId, request.table)}`,
+        state.snapshot[section],
+        () => TABLE_SECTION_LABELS[section],
       );
+    if (pending) {
+      return pending;
     }
 
-    const sectionState = state.snapshot[element.section];
-
-    if (sectionState.status === "loading") {
-      return [
-        this.makeLoadingNode(
-          element,
-          `Loading ${TABLE_SECTION_LABELS[element.section]}…`,
-        ),
-      ];
-    }
-
-    if (sectionState.status === "error") {
-      return this.makeErrorNodes(
-        element,
-        sectionState.error ??
-          `Failed to load ${TABLE_SECTION_LABELS[element.section]}`,
-      );
-    }
-
-    switch (element.section) {
+    switch (section) {
       case "columns":
         return state.snapshot.columns.items.map((column) =>
           this.makeColumnDetailNode(request, column),
@@ -1266,6 +1188,25 @@ export class ConnectionProvider
     return nodes;
   }
 
+  private pendingDetailNodes(
+    parent: RapiDBNode,
+    state: { status: string; error?: string },
+    subject: () => string,
+  ): RapiDBNode[] | undefined {
+    if (state.status === "loading") {
+      return [this.makeLoadingNode(parent, `Loading ${subject()}…`)];
+    }
+
+    if (state.status === "error") {
+      return this.makeErrorNodes(
+        parent,
+        state.error ?? `Failed to load ${subject()}`,
+      );
+    }
+
+    return undefined;
+  }
+
   private pendingStateNodes(
     parent: RapiDBNode,
     state: SchemaSnapshotState,
@@ -1307,24 +1248,16 @@ export class ConnectionProvider
     const liveConnectionIds = new Set(
       connections.map((connection) => connection.id),
     );
-    for (const connectionId of this._connectionNodes.keys()) {
-      if (!liveConnectionIds.has(connectionId)) {
-        this._connectionNodes.delete(connectionId);
-      }
-    }
-    for (const connectionId of this._expandedConnectionRoots) {
-      if (!liveConnectionIds.has(connectionId)) {
-        this._expandedConnectionRoots.delete(connectionId);
-      }
-    }
-    for (const connectionId of this._expandedDescendantNodes.keys()) {
-      if (!liveConnectionIds.has(connectionId)) {
-        this._expandedDescendantNodes.delete(connectionId);
-      }
-    }
-    for (const connectionId of this._connectionNodeGenerations.keys()) {
-      if (!liveConnectionIds.has(connectionId)) {
-        this._connectionNodeGenerations.delete(connectionId);
+    for (const perConnection of [
+      this._connectionNodes,
+      this._expandedConnectionRoots,
+      this._expandedDescendantNodes,
+      this._connectionNodeGenerations,
+    ]) {
+      for (const connectionId of perConnection.keys()) {
+        if (!liveConnectionIds.has(connectionId)) {
+          perConnection.delete(connectionId);
+        }
       }
     }
   }
@@ -1737,10 +1670,14 @@ export class ConnectionProvider
     return [this.makeError(parent, message)];
   }
 
-  private makeLoadingNode(parent: RapiDBNode, label: string): RapiDBNode {
-    const node = new RapiDBNode(
+  private makeStatusNode(
+    parent: RapiDBNode,
+    label: string,
+    kind: "status_loading" | "status_info" | "status_error",
+  ): RapiDBNode {
+    return new RapiDBNode(
       label,
-      "status_loading",
+      kind,
       vscode.TreeItemCollapsibleState.None,
       parent.connectionId,
       undefined,
@@ -1750,6 +1687,10 @@ export class ConnectionProvider
       undefined,
       parent.id,
     );
+  }
+
+  private makeLoadingNode(parent: RapiDBNode, label: string): RapiDBNode {
+    const node = this.makeStatusNode(parent, label, "status_loading");
     node.contextValue = "_status";
     node.tooltip = label;
     return node;
@@ -1760,18 +1701,7 @@ export class ConnectionProvider
     const label = isRedis
       ? `Showing prefixes from the first ${REDIS_READ_BUDGET.maxScanKeys.toLocaleString("en-US")} keys — some may be missing`
       : "Object list is incomplete";
-    const node = new RapiDBNode(
-      label,
-      "status_info",
-      vscode.TreeItemCollapsibleState.None,
-      parent.connectionId,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      parent.id,
-    );
+    const node = this.makeStatusNode(parent, label, "status_info");
     node.contextValue = "_status";
     node.tooltip = isRedis
       ? `Key prefix discovery stopped after ${REDIS_READ_BUDGET.maxScanKeys.toLocaleString("en-US")} keys, so some prefixes may be missing. Open "All keys" to browse the full keyspace.`
@@ -1940,12 +1870,23 @@ export class ConnectionProvider
     ];
   }
 
+  private firstSchemaCategoryNodes(
+    connectionId: string,
+    state: SchemaSnapshotState,
+  ): RapiDBNode[] {
+    const database = state.snapshot.databases[0];
+    const schema = database?.schemas[0];
+    return database && schema
+      ? this.categoryNodes(connectionId, database.name, schema)
+      : [];
+  }
+
   private categoryNodes(
     connectionId: string,
     database: string,
     schema: SchemaSnapshotSchemaEntry,
-    manifest: DriverEntityManifest,
   ): RapiDBNode[] {
+    const manifest = this.getEntityManifest(connectionId);
     const connectionType = this.getConnectionType(connectionId);
     const supportedKinds = new Set(manifest.dbObjectKinds);
     const visibleCategoryIds = EXPLORER_CATEGORY_ORDER.filter((categoryId) =>
@@ -2075,18 +2016,7 @@ export class ConnectionProvider
   }
 
   private makeError(parent: RapiDBNode, message: string): RapiDBNode {
-    const node = new RapiDBNode(
-      message,
-      "status_error",
-      vscode.TreeItemCollapsibleState.None,
-      parent.connectionId,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      parent.id,
-    );
+    const node = this.makeStatusNode(parent, message, "status_error");
     node.iconPath = new vscode.ThemeIcon(
       "error",
       new vscode.ThemeColor("notificationsErrorIcon.foreground"),
