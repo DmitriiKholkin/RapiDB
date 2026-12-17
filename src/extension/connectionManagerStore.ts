@@ -91,12 +91,7 @@ export interface ConnectionManagerStore {
   ): void;
   getConnections(): StoredConnectionConfig[];
   getConnectionsSource(): ConnectionsSource;
-  getConnectionsRevision(): string;
   acceptCurrentConnections?(): Promise<void>;
-  saveConnectionsIfRevision(
-    expectedRevision: string,
-    connections: ConnectionConfig[],
-  ): Promise<boolean>;
   mutateConnections<TResult>(
     mutate: (
       current: StoredConnectionConfig[],
@@ -847,47 +842,6 @@ export class VSCodeConnectionManagerStore implements ConnectionManagerStore {
 
   getConnectionsSource(): ConnectionsSource {
     return this.readConnectionsSnapshot().source;
-  }
-
-  getConnectionsRevision(): string {
-    return this.editRevision(this.readConnectionsSnapshot());
-  }
-
-  private editRevision(snapshot: ConnectionsConfigurationSnapshot): string {
-    return JSON.stringify([
-      snapshot.target,
-      snapshot.singleFolder,
-      snapshot.resource?.toString(),
-      snapshot.revision,
-    ]);
-  }
-
-  async saveConnectionsIfRevision(
-    expectedRevision: string,
-    connections: ConnectionConfig[],
-  ): Promise<boolean> {
-    return await this.withWriteDomain(async (snapshot, fence) => {
-      if (this.editRevision(snapshot) !== expectedRevision) {
-        return false;
-      }
-
-      const normalizedRevision = computeConnectionsRevision(
-        this.getNormalization(snapshot).connections,
-      );
-      await this.persistNormalization(snapshot, fence);
-      const current = this.readConnectionsSnapshot();
-      if (
-        current.revision !== normalizedRevision ||
-        current.target !== snapshot.target ||
-        current.singleFolder !== snapshot.singleFolder ||
-        current.resource?.toString() !== snapshot.resource?.toString()
-      ) {
-        return false;
-      }
-      await this.writeConnections(current, connections, fence);
-      this.normalizedCache = undefined;
-      return true;
-    });
   }
 
   async acceptCurrentConnections(): Promise<void> {

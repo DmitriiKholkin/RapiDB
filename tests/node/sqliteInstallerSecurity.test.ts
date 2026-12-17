@@ -36,7 +36,6 @@ import {
   setSQLiteHostForTests,
 } from "../../src/extension/utils/sqliteInstaller";
 import {
-  detectSQLiteLinuxLibc,
   resolveSQLiteNativeTarget,
   SQLITE_NATIVE_TARGETS,
   type SQLiteHostProbe,
@@ -105,13 +104,13 @@ describe("SQLite native target selection", () => {
       "glibc loader, report unavailable",
       "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
       undefined,
-      "glibc",
+      "linux-x64",
     ],
     [
       "musl loader, report unavailable",
       "/lib/ld-musl-aarch64.so.1",
       undefined,
-      "musl",
+      "linuxmusl-x64",
     ],
     [
       "both loaders mapped",
@@ -120,8 +119,8 @@ describe("SQLite native target selection", () => {
       null,
     ],
   ])("detects libc for %s", (_name, maps, report, expected) => {
-    expect(
-      detectSQLiteLinuxLibc({
+    const resolve = () =>
+      resolveSQLiteNativeTarget({
         platform: "linux",
         arch: "x64",
         readProcessMaps: () => {
@@ -129,8 +128,12 @@ describe("SQLite native target selection", () => {
           return maps;
         },
         glibcVersionRuntime: () => report,
-      }),
-    ).toBe(expected);
+      });
+    if (expected === null) {
+      expect(resolve).toThrow(/could not reliably determine/);
+    } else {
+      expect(resolve()).toBe(expected);
+    }
   });
 
   it("fails closed instead of guessing an ambiguous Linux C library", () => {

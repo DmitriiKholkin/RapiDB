@@ -100,12 +100,6 @@ function inspectLinuxLibc(probe: SQLiteHostProbe): LinuxLibcSignals {
   return { libc, maps, glibcVersionRuntime: report };
 }
 
-export function detectSQLiteLinuxLibc(
-  probe: SQLiteHostProbe,
-): SQLiteLinuxLibc | null {
-  return inspectLinuxLibc(probe).libc;
-}
-
 export interface SQLiteNativeHost {
   target: SQLiteNativeTarget;
   glibcVersionRuntime: string | null;

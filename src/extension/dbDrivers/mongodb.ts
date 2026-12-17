@@ -2936,11 +2936,6 @@ function formatMongoScalarValue(
 
   const tag = bsonTypeTag(value);
 
-  if (value instanceof Binary && value.sub_type === 4) {
-    const bytes = bsonBinaryBytes(value);
-    return bytes ? hexFromBuffer(bytes) : String(value);
-  }
-
   switch (tag) {
     case "Binary": {
       const bytes = bsonBinaryBytes(value);
@@ -2995,8 +2990,6 @@ function formatMongoScalarValue(
       return "MinKey()";
     case "MaxKey":
       return "MaxKey()";
-    case "ObjectId":
-      return String(value);
     default:
       return MONGO_SCALAR_MISS;
   }
@@ -3149,9 +3142,6 @@ function inferMongoSchemaType(value: unknown): MongoSchemaType {
   }
 
   const tag = bsonTypeTag(value);
-  if (value instanceof Binary && value.sub_type === 4) {
-    return { category: "binary", nativeType: "binData", bsonSubtype: 4 };
-  }
 
   switch (tag) {
     case "Binary": {
@@ -3181,8 +3171,6 @@ function inferMongoSchemaType(value: unknown): MongoSchemaType {
       return { category: "other", nativeType: "maxKey" };
     case "MinKey":
       return { category: "other", nativeType: "minKey" };
-    case "ObjectId":
-      return { category: "text", nativeType: "objectId" };
     case "BSONRegExp":
       return { category: "other", nativeType: "regex" };
     case "BSONSymbol":

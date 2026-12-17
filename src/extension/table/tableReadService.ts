@@ -831,9 +831,6 @@ export class TableReadService {
 
     while (true) {
       assertSession?.();
-      if (signal?.aborted) {
-        throw new DOMException("Export cancelled by user", "AbortError");
-      }
 
       let rowCount = 0;
       let emptyColumns: ColumnTypeMeta[] | undefined;
@@ -1157,9 +1154,6 @@ export class TableReadService {
 
     while (true) {
       assertSession?.();
-      if (signal?.aborted) {
-        throw new DOMException("Export cancelled by user", "AbortError");
-      }
 
       const { clause: baseWhereClause, params: baseWhereParams } = buildWhere(
         driver,

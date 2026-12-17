@@ -1812,18 +1812,6 @@ export function useTableMutationController({
     [commitMixedBatchEdits],
   );
 
-  const commitBatchDraftCellEdits = useCallback(
-    (
-      rowIdx: number,
-      edits: Array<{ column: ColumnMeta; newVal: string | null }>,
-    ) =>
-      commitMixedBatchEdits(
-        edits.map(({ column, newVal }) => ({ rowIdx, column, newVal })),
-        [],
-      ),
-    [commitMixedBatchEdits],
-  );
-
   const handleStartEdit = useCallback(
     (rowIdx: number, column: ColumnMeta) => {
       if (
@@ -2252,7 +2240,6 @@ export function useTableMutationController({
     applyStatus,
     applyConflictRefreshRequired: reconciliation?.applyConflict === true,
     commitBatchCellEdits,
-    commitBatchDraftCellEdits,
     commitMixedBatchEdits,
     commitCellEdit,
     commitDraftCellEdit,

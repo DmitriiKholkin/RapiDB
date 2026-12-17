@@ -18,9 +18,6 @@ function usesSqlPreviewFormatting(
 
 function ensureStatementTerminator(sql: string): string {
   const trimmed = sql.trim();
-  if (trimmed === "") {
-    return trimmed;
-  }
   return trimmed.endsWith(";") ? trimmed : `${trimmed};`;
 }
 
@@ -50,7 +47,6 @@ export function formatMutationPreviewSql(
   const language = editorPresentation?.sqlDialect ?? "sql";
   return nonEmptyTrimmed(statements)
     .map(ensureStatementTerminator)
-    .filter((s) => s.length > 0)
     .map((s) => formatSqlSafely(s, language))
     .join("\n\n");
 }

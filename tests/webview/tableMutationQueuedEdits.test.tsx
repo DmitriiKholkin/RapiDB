@@ -117,9 +117,10 @@ describe("queued table edits", () => {
         text: "not staged",
       });
       expect(
-        result.current.commitBatchDraftCellEdits(0, [
-          { column, newVal: "not staged" },
-        ]),
+        result.current.commitMixedBatchEdits(
+          [{ rowIdx: 0, column, newVal: "not staged" }],
+          [],
+        ),
       ).toEqual([
         { kind: "blocked", message: expect.stringMatching(/in progress/) },
       ]);
@@ -158,7 +159,10 @@ describe("queued table edits", () => {
       result.current.commitDraftCellEdit(0, column, "B");
       if (kind === "single") result.current.commitDraftCellEdit(0, column, "A");
       else
-        result.current.commitBatchDraftCellEdits(0, [{ column, newVal: "A" }]);
+        result.current.commitMixedBatchEdits(
+          [{ rowIdx: 0, column, newVal: "A" }],
+          [],
+        );
     });
     expect(result.current.newRows[0].value.value).toBe("A");
     act(() => result.current.undoAction());

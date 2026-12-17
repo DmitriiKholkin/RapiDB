@@ -97,8 +97,6 @@ const DIALECT_ALLOWLISTS: Readonly<
   postgresql: new Set(["show", "table", "values", "explain"]),
   mysql: new Set(["show", "describe", "desc", "explain"]),
   sqlite: new Set(["pragma", "values", "explain"]),
-  transactsql: new Set(["values"]),
-  plsql: new Set([]),
   sql: new Set(["values", "explain"]),
 };
 
@@ -272,24 +270,6 @@ const POSTGRES_EXPLAIN_OPTIONS = new Set([
   "timing",
   "verbose",
   "wal",
-]);
-
-const TSQL_STATEMENT_KEYWORDS = new Set([
-  "shutdown",
-  "dbcc",
-  "reconfigure",
-  "deny",
-  "waitfor",
-  "enable",
-  "disable",
-  "writetext",
-  "updatetext",
-  "receive",
-  "send",
-  "move",
-  "open",
-  "close",
-  "deallocate",
 ]);
 
 const MYSQL_DELIMITER_DIRECTIVE = /(?:^|[\r\n])\s*DELIMITER\b/i;
@@ -1667,13 +1647,7 @@ function isReadOnlySqlStatement(
   if (hasTransactionControlStatement(tokens, dialect)) {
     return false;
   }
-  if (
-    (dialect === "transactsql" || dialect === "mysql") &&
-    hasSequenceAdvance(tokens, dialect)
-  ) {
-    return false;
-  }
-  if (dialect === "transactsql" && hasTsqlStatementStarter(tokens)) {
+  if (dialect === "mysql" && hasSequenceAdvance(tokens, dialect)) {
     return false;
   }
 
@@ -1745,15 +1719,6 @@ function isTransactionControlStatementAt(
     return false;
   }
   return isSqlStatementStartPosition(tokens, index);
-}
-
-function hasTsqlStatementStarter(tokens: string[]): boolean {
-  return tokens.some(
-    (token, index) =>
-      index > 0 &&
-      TSQL_STATEMENT_KEYWORDS.has(token.toLowerCase()) &&
-      isSqlStatementStartPosition(tokens, index),
-  );
 }
 
 function hasSequenceAdvance(
