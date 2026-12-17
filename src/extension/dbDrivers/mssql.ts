@@ -1084,6 +1084,23 @@ function formatMssqlDateTimeParts(
   return `${formatMssqlDateParts(date.year, date.month, date.day)} ${formatMssqlTimeParts(time.hours, time.minutes, time.seconds, time.fraction ?? "")}${offset ?? ""}`;
 }
 
+function formatMssqlLocalDate(value: Date): string {
+  return formatMssqlDateParts(
+    value.getFullYear(),
+    value.getMonth() + 1,
+    value.getDate(),
+  );
+}
+
+function formatMssqlLocalTime(value: Date): string {
+  return formatMssqlTimeParts(
+    value.getHours(),
+    value.getMinutes(),
+    value.getSeconds(),
+    formatMssqlFractionFromMilliseconds(value.getMilliseconds()),
+  );
+}
+
 function canonicalizeMssqlTemporalPersistedEditValue(
   value: unknown,
   baseType: string,
@@ -1441,9 +1458,9 @@ function readTediousLegacyDateTimeValue(
     ? buf.readUInt16LE(offset + 2) * 60_000
     : Math.round((buf.readUInt32LE(offset + 4) * 10) / 3);
   const date = new Date(Date.UTC(1900, 0, 1 + days) + milliseconds);
-  const ms = date.getUTCMilliseconds();
-  const fraction =
-    ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
+  const fraction = formatMssqlFractionFromMilliseconds(
+    date.getUTCMilliseconds(),
+  );
   return new helpers.Result(
     formatMssqlDateTimeParts(
       {
@@ -2299,7 +2316,6 @@ export class MSSQLDriver extends BaseDBDriver {
     columnMeta: MssqlArrayColumnMeta | undefined,
   ): unknown {
     const typeName = columnTypeName(columnMeta);
-    const pad = (n: number) => String(n).padStart(2, "0");
     if (typeName === "Bit") {
       if (value === true || value === 1 || value === "1") {
         return 1;
@@ -2313,40 +2329,16 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
       if (typeName === "DateTime" || typeName === "SmallDateTime") {
-        return formatMssqlDateTimeParts(
-          {
-            year: value.getFullYear(),
-            month: value.getMonth() + 1,
-            day: value.getDate(),
-          },
-          {
-            hours: value.getHours(),
-            minutes: value.getMinutes(),
-            seconds: value.getSeconds(),
-            fraction: formatMssqlFractionFromMilliseconds(
-              value.getMilliseconds(),
-            ),
-          },
-        );
+        return `${formatMssqlLocalDate(value)} ${formatMssqlLocalTime(value)}`;
       }
       if (typeName === "Date") {
-        return `${formatMssqlYear(value.getFullYear())}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+        return formatMssqlLocalDate(value);
       }
       if (typeName === "Time") {
-        const ms = value.getMilliseconds();
-        const frac =
-          ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
-        return `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}${frac}`;
+        return formatMssqlLocalTime(value);
       }
       if (typeName === "DateTimeOffset") {
-        const ms = value.getMilliseconds();
-        const frac =
-          ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
-        const offsetMinutes = -value.getTimezoneOffset();
-        return (
-          `${formatMssqlYear(value.getFullYear())}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ` +
-          `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}${frac}${formatMssqlOffsetMinutes(offsetMinutes)}`
-        );
+        return `${formatMssqlLocalDate(value)} ${formatMssqlLocalTime(value)}${formatMssqlOffsetMinutes(-value.getTimezoneOffset())}`;
       }
     }
     return value;
@@ -2446,6 +2438,13 @@ export class MSSQLDriver extends BaseDBDriver {
 
   async recycleConnectionAfterTimeout(): Promise<void> {
     await this.recycleAfterTimeout();
+  }
+
+  private tableRequest(schema: string, table: string): mssql.Request {
+    return this.requirePool()
+      .request()
+      .input("schema", mssql.NVarChar, schema)
+      .input("table", mssql.NVarChar, table);
   }
 
   private async executeTrackedRequest<T>(
@@ -2574,11 +2573,8 @@ export class MSSQLDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
-      .query<DescribeColumnRow>(`SELECT
+    const request = this.tableRequest(schema, table);
+    const res = await request.query<DescribeColumnRow>(`SELECT
            c.name                                                AS COLUMN_NAME,
            ut.name                                              AS DATA_TYPE,
            CASE WHEN ut.is_assembly_type = 1 THEN ut.name
@@ -3593,19 +3589,14 @@ export class MSSQLDriver extends BaseDBDriver {
       }
     });
   }
-  override getCapabilities() {
-    return { ...super.getCapabilities(), boundedQueryResults: true };
-  }
   async getIndexes(
     database: string,
     schema: string,
     table: string,
   ): Promise<import("./types").IndexMeta[]> {
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
-      .query<IndexRow>(`SELECT i.name AS idx_name, c.name AS col_name,
+    const request = this.tableRequest(schema, table);
+    const res =
+      await request.query<IndexRow>(`SELECT i.name AS idx_name, c.name AS col_name,
                 i.is_unique AS is_unique, i.is_primary_key AS is_pk,
                 i.is_unique_constraint AS is_uq,
                 i.has_filter AS has_filter,
@@ -3669,10 +3660,7 @@ export class MSSQLDriver extends BaseDBDriver {
     indexName: string,
     qualifiedTableName: string,
   ): Promise<string> {
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
+    const res = await this.tableRequest(schema, table)
       .input("index", mssql.NVarChar, indexName)
       .query<IndexDdlRow>(`SELECT i.type AS index_type, i.type_desc, i.is_unique,
                 i.is_primary_key, i.is_unique_constraint, i.ignore_dup_key,
@@ -3759,10 +3747,7 @@ export class MSSQLDriver extends BaseDBDriver {
     table: string,
     constraintName?: string,
   ): Promise<ForeignKeyRow[]> {
-    const request = this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table);
+    const request = this.tableRequest(schema, table);
     if (constraintName !== undefined) {
       request.input("constraint", mssql.NVarChar, constraintName);
     }
@@ -3918,10 +3903,7 @@ export class MSSQLDriver extends BaseDBDriver {
     table: string,
     constraintName?: string,
   ): Promise<CheckConstraintRow[]> {
-    const request = this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table);
+    const request = this.tableRequest(schema, table);
     if (constraintName !== undefined)
       request.input("constraint", mssql.NVarChar, constraintName);
     const res =
@@ -3961,19 +3943,15 @@ export class MSSQLDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<import("./types").TriggerMeta[] | null> {
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
-      .query<{
-        trigger_name: string;
-        is_disabled: boolean | number | null;
-        is_instead_of_trigger: boolean | number | null;
-        is_insert: boolean | number | null;
-        is_update: boolean | number | null;
-        is_delete: boolean | number | null;
-        definition: string | null;
-      }>(`SELECT tr.name AS trigger_name,
+    const res = await this.tableRequest(schema, table).query<{
+      trigger_name: string;
+      is_disabled: boolean | number | null;
+      is_instead_of_trigger: boolean | number | null;
+      is_insert: boolean | number | null;
+      is_update: boolean | number | null;
+      is_delete: boolean | number | null;
+      definition: string | null;
+    }>(`SELECT tr.name AS trigger_name,
                tr.is_disabled,
                tr.is_instead_of_trigger,
                CASE WHEN EXISTS (SELECT 1 FROM [${escapeMssqlId(database)}].sys.trigger_events te
@@ -4019,10 +3997,7 @@ export class MSSQLDriver extends BaseDBDriver {
     table: string,
     triggerName: string,
   ): Promise<string> {
-    const res = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
+    const res = await this.tableRequest(schema, table)
       .input("triggerName", mssql.NVarChar, triggerName)
       .query<{ definition: string | null }>(
         `SELECT sm.definition AS definition
@@ -4045,11 +4020,8 @@ export class MSSQLDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<string> {
-    const objectTypeRes = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .input("table", mssql.NVarChar, table)
-      .query<ObjectTypeRow>(`SELECT TABLE_TYPE
+    const request = this.tableRequest(schema, table);
+    const objectTypeRes = await request.query<ObjectTypeRow>(`SELECT TABLE_TYPE
          FROM [${escapeMssqlId(database)}].INFORMATION_SCHEMA.TABLES
          WHERE TABLE_SCHEMA = @schema AND TABLE_NAME = @table`);
     if (objectTypeRes.recordset[0]?.TABLE_TYPE === "VIEW") {
@@ -5438,10 +5410,6 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     return super.buildCursorComparison(column, operator, rawValue, paramIndex);
   }
-  override buildSetExpr(column: ColumnTypeMeta, _paramIndex: number): string {
-    const expr = this.buildInsertValueExpr(column, _paramIndex);
-    return `${this.quoteIdentifier(column.name)} = ${expr}`;
-  }
   override buildOriginalValueComparison(
     column: ColumnTypeMeta,
     paramIndex: number,
@@ -5574,28 +5542,17 @@ export class MSSQLDriver extends BaseDBDriver {
     if (typeof value === "bigint") return value.toString();
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
       const ct = baseTypeName(column.nativeType);
-      const pad = (n: number) => String(n).padStart(2, "0");
       if (ct === "date") {
-        return `${formatMssqlYear(value.getFullYear())}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+        return formatMssqlLocalDate(value);
       }
       if (ct === "time") {
-        const ms = value.getMilliseconds();
-        const frac =
-          ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
-        return `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}${frac}`;
+        return formatMssqlLocalTime(value);
       }
       if (ct === "datetimeoffset") {
-        const ms = value.getMilliseconds();
-        const frac =
-          ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
-        const offsetMinutes = -value.getTimezoneOffset();
-        return `${formatMssqlYear(value.getFullYear())}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}${frac}${formatMssqlOffsetMinutes(offsetMinutes)}`;
+        return `${formatMssqlLocalDate(value)} ${formatMssqlLocalTime(value)}${formatMssqlOffsetMinutes(-value.getTimezoneOffset())}`;
       }
       if (ct === "datetime" || ct === "datetime2" || ct === "smalldatetime") {
-        const ms = value.getMilliseconds();
-        const frac =
-          ms > 0 ? `.${String(ms).padStart(3, "0").replace(/0+$/, "")}` : "";
-        return `${formatMssqlYear(value.getFullYear())}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}${frac}`;
+        return `${formatMssqlLocalDate(value)} ${formatMssqlLocalTime(value)}`;
       }
       const formatted = formatDatetimeForDisplay(value);
       if (formatted !== null) return formatted;

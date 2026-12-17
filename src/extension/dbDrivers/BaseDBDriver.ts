@@ -735,6 +735,7 @@ export abstract class BaseDBDriver implements IDBDriver {
       readOnlyQueryGuard: createSqlReadOnlyQueryGuard(
         this.getQueryEditorSqlDialect(),
       ),
+      boundedQueryResults: true,
     };
   }
 
@@ -1037,8 +1038,8 @@ export abstract class BaseDBDriver implements IDBDriver {
       params: [this.coerceInputValue(rawValue, column)],
     };
   }
-  buildSetExpr(column: ColumnTypeMeta, _paramIndex: number): string {
-    return `${this.quoteIdentifier(column.name)} = ?`;
+  buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string {
+    return `${this.quoteIdentifier(column.name)} = ${this.buildInsertValueExpr(column, paramIndex)}`;
   }
   buildOriginalValueComparison(
     column: ColumnTypeMeta,

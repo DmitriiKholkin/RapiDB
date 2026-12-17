@@ -226,12 +226,12 @@ function sqliteNumericFilterBind(value: string): number | bigint | null {
 function normalizeSqliteIntegerTrailingDot(value: string): string {
   return value.replace(/^(\s*[+-]?\d+)\.(?=([eE][+-]?\d+)?\s*$)/, "$1");
 }
-function findClosingSqliteParen(sql: string, openIndex: number): number {
-  let depth = 0;
+/** Yields each index of `sql` from `start` that is outside quotes and comments. */
+function* sqliteCodeIndexes(sql: string, start: number): Generator<number> {
   let quote: "'" | '"' | "`" | "]" | null = null;
   let lineComment = false;
   let blockComment = false;
-  for (let index = openIndex; index < sql.length; index += 1) {
+  for (let index = start; index < sql.length; index += 1) {
     const char = sql[index];
     const next = sql[index + 1];
     if (lineComment) {
@@ -268,8 +268,14 @@ function findClosingSqliteParen(sql: string, openIndex: number): number {
       quote = "]";
       continue;
     }
-    if (char === "(") depth += 1;
-    else if (char === ")" && --depth === 0) return index;
+    yield index;
+  }
+}
+function findClosingSqliteParen(sql: string, openIndex: number): number {
+  let depth = 0;
+  for (const index of sqliteCodeIndexes(sql, openIndex)) {
+    if (sql[index] === "(") depth += 1;
+    else if (sql[index] === ")" && --depth === 0) return index;
   }
   return -1;
 }
@@ -278,47 +284,10 @@ function extractSqliteCheckConstraints(
   sql: string,
 ): Array<{ name?: string; expression: string }> {
   const checks: Array<{ name?: string; expression: string }> = [];
-  let quote: "'" | '"' | "`" | "]" | null = null;
-  let lineComment = false;
-  let blockComment = false;
-  for (let index = 0; index < sql.length; index += 1) {
-    const char = sql[index];
-    const next = sql[index + 1];
-    if (lineComment) {
-      if (char === "\n" || char === "\r") lineComment = false;
-      continue;
-    }
-    if (blockComment) {
-      if (char === "*" && next === "/") {
-        blockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (quote) {
-      if (char === quote && next === quote) index += 1;
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "-" && next === "-") {
-      lineComment = true;
-      index += 1;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      blockComment = true;
-      index += 1;
-      continue;
-    }
-    if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      continue;
-    }
-    if (char === "[") {
-      quote = "]";
-      continue;
-    }
+  let lastCloseIndex = -1;
+  for (const index of sqliteCodeIndexes(sql, 0)) {
     if (
+      index <= lastCloseIndex ||
       sql.slice(index, index + 5).toUpperCase() !== "CHECK" ||
       /[\w$]/.test(sql[index - 1] ?? "") ||
       /[\w$]/.test(sql[index + 5] ?? "")
@@ -350,7 +319,7 @@ function extractSqliteCheckConstraints(
       ...(name ? { name } : {}),
       expression: sql.slice(openIndex + 1, closeIndex).trim(),
     });
-    index = closeIndex;
+    lastCloseIndex = closeIndex;
   }
   return checks;
 }
@@ -587,12 +556,7 @@ function nextSqlKeyword(
     index = skipSqlTrivia(sql, index);
     if (index >= sql.length) return null;
     const current = sql[index];
-    if (
-      current === '"' ||
-      current === "'" ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       index = skipQuotedSql(sql, index);
       continue;
     }
@@ -601,6 +565,9 @@ function nextSqlKeyword(
     index++;
   }
   return null;
+}
+function isSqlQuoteOpener(char: string | undefined): boolean {
+  return char === '"' || char === "'" || char === "`" || char === "[";
 }
 function skipQuotedSql(sql: string, start: number): number {
   const opener = sql[start];
@@ -625,12 +592,7 @@ function skipBalancedParens(sql: string, start: number): number {
   let index = start;
   while (index < sql.length) {
     const current = sql[index];
-    if (
-      current === "'" ||
-      current === '"' ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       index = skipQuotedSql(sql, index);
       continue;
     }
@@ -657,12 +619,7 @@ function skipBalancedParens(sql: string, start: number): number {
 function skipSqlIdentifier(sql: string, start: number): number {
   const index = skipSqlTrivia(sql, start);
   const current = sql[index];
-  if (
-    current === '"' ||
-    current === "'" ||
-    current === "`" ||
-    current === "["
-  ) {
+  if (isSqlQuoteOpener(current)) {
     return skipQuotedSql(sql, index);
   }
   const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(sql.slice(index));
@@ -778,12 +735,7 @@ function stripSqliteComments(sql: string): string {
   let index = 0;
   while (index < sql.length) {
     const current = sql[index];
-    if (
-      current === '"' ||
-      current === "'" ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       const end = skipQuotedSql(sql, index);
       stripped += sql.slice(index, end);
       index = end;
@@ -807,12 +759,7 @@ function sqliteSplitCreateDefinitions(rawCreateSql: string): string[] {
   let openParenIndex = -1;
   for (let index = 0; index < createSql.length; ) {
     const current = createSql[index];
-    if (
-      current === '"' ||
-      current === "'" ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       index = skipQuotedSql(createSql, index);
       continue;
     }
@@ -836,12 +783,7 @@ function sqliteSplitCreateDefinitions(rawCreateSql: string): string[] {
   let index = 0;
   while (index < body.length) {
     const current = body[index];
-    if (
-      current === '"' ||
-      current === "'" ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       index = skipQuotedSql(body, index);
       continue;
     }
@@ -875,12 +817,7 @@ function sqlitePartialIndexPredicate(rawCreateSql: string): string | undefined {
   let index = 0;
   while (index < createSql.length && createSql[index] !== "(") {
     const current = createSql[index];
-    if (
-      current === '"' ||
-      current === "'" ||
-      current === "`" ||
-      current === "["
-    ) {
+    if (isSqlQuoteOpener(current)) {
       index = skipQuotedSql(createSql, index);
       continue;
     }
@@ -1046,13 +983,24 @@ function normalizeSqliteDatetimeLiteral(value: string): string | null {
 function sqliteDatetimeKeyExpression(column: string): string {
   return `COALESCE(RAPIDB_DATETIME_KEY(${column}), RAPIDB_DATETIME_KEY(DATETIME(${column})))`;
 }
+const SQLITE_TEMPORAL_FILTERS = {
+  time: {
+    normalizeLiteral: normalizeSqliteTimeLiteral,
+    columnKey: sqliteTimeKeyExpression,
+    operandKey: "RAPIDB_TIME_KEY(?)",
+  },
+  datetime: {
+    normalizeLiteral: normalizeSqliteDatetimeLiteral,
+    columnKey: sqliteDatetimeKeyExpression,
+    operandKey: "RAPIDB_DATETIME_KEY(?)",
+  },
+};
 export function isSqliteStoredTextTemporalOperand(
   category: "date" | "time" | "datetime",
   value: string,
 ): boolean {
   if (category === "date") return !looksLikeDateInput(value);
-  if (category === "time") return normalizeSqliteTimeLiteral(value) === null;
-  return normalizeSqliteDatetimeLiteral(value) === null;
+  return SQLITE_TEMPORAL_FILTERS[category].normalizeLiteral(value) === null;
 }
 function splitSqliteDecimalOperands(
   operator: FilterOperator,
@@ -2116,9 +2064,6 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       scriptFailure,
     );
   }
-  override getCapabilities() {
-    return { ...super.getCapabilities(), boundedQueryResults: true };
-  }
   async getIndexes(
     database: string,
     schema: string,
@@ -2980,24 +2925,26 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (normalized === undefined) {
       return normalized;
     }
-    if (column.category === "time") {
+    if (column.category === "time" || column.category === "datetime") {
+      const typeName = column.category;
+      const { normalizeLiteral } = SQLITE_TEMPORAL_FILTERS[typeName];
       if (operator === "between" && Array.isArray(normalized)) {
-        const startLiteral = normalizeSqliteTimeLiteral(normalized[0]);
-        const endLiteral = normalizeSqliteTimeLiteral(normalized[1]);
+        const startLiteral = normalizeLiteral(normalized[0]);
+        const endLiteral = normalizeLiteral(normalized[1]);
         if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, "time");
+          throw invalidSqliteTemporalFilterError(column.name, typeName);
         }
         return [startLiteral, endLiteral];
       }
       if (operator === "in" && typeof normalized === "string") {
         const parts = splitSqlFilterList(normalized);
         if (parts.length === 0) {
-          throw invalidSqliteTemporalFilterError(column.name, "time");
+          throw invalidSqliteTemporalFilterError(column.name, typeName);
         }
         const literals = parts.map((part) => {
-          const literal = normalizeSqliteTimeLiteral(part);
+          const literal = normalizeLiteral(part);
           if (!literal) {
-            throw invalidSqliteTemporalFilterError(column.name, "time");
+            throw invalidSqliteTemporalFilterError(column.name, typeName);
           }
           return literal;
         });
@@ -3007,49 +2954,12 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
         typeof normalized === "string"
       ) {
-        const literal = normalizeSqliteTimeLiteral(normalized);
+        const literal = normalizeLiteral(normalized);
         if (literal) {
           return literal;
         }
         if (operator !== "eq" && operator !== "neq") {
-          throw invalidSqliteTemporalFilterError(column.name, "time");
-        }
-        return normalized;
-      }
-    }
-    if (column.category === "datetime") {
-      if (operator === "between" && Array.isArray(normalized)) {
-        const startLiteral = normalizeSqliteDatetimeLiteral(normalized[0]);
-        const endLiteral = normalizeSqliteDatetimeLiteral(normalized[1]);
-        if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, "datetime");
-        }
-        return [startLiteral, endLiteral];
-      }
-      if (operator === "in" && typeof normalized === "string") {
-        const parts = splitSqlFilterList(normalized);
-        if (parts.length === 0) {
-          throw invalidSqliteTemporalFilterError(column.name, "datetime");
-        }
-        const literals = parts.map((part) => {
-          const literal = normalizeSqliteDatetimeLiteral(part);
-          if (!literal) {
-            throw invalidSqliteTemporalFilterError(column.name, "datetime");
-          }
-          return literal;
-        });
-        return literals.join(", ");
-      }
-      if (
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
-        typeof normalized === "string"
-      ) {
-        const literal = normalizeSqliteDatetimeLiteral(normalized);
-        if (literal) {
-          return literal;
-        }
-        if (operator !== "eq" && operator !== "neq") {
-          throw invalidSqliteTemporalFilterError(column.name, "datetime");
+          throw invalidSqliteTemporalFilterError(column.name, typeName);
         }
         return normalized;
       }
@@ -3262,33 +3172,37 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         };
       }
     }
-    if (column.category === "time") {
+    if (column.category === "time" || column.category === "datetime") {
+      const typeName = column.category;
+      const temporal = SQLITE_TEMPORAL_FILTERS[typeName];
+      const columnKey = temporal.columnKey(col);
+      const { normalizeLiteral, operandKey } = temporal;
       if (operator === "between" && Array.isArray(val)) {
-        const startLiteral = normalizeSqliteTimeLiteral(val[0]);
-        const endLiteral = normalizeSqliteTimeLiteral(val[1]);
+        const startLiteral = normalizeLiteral(val[0]);
+        const endLiteral = normalizeLiteral(val[1]);
         if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, "time");
+          throw invalidSqliteTemporalFilterError(column.name, typeName);
         }
         return {
-          sql: `${sqliteTimeKeyExpression(col)} BETWEEN RAPIDB_TIME_KEY(?) AND RAPIDB_TIME_KEY(?)`,
+          sql: `${columnKey} BETWEEN ${operandKey} AND ${operandKey}`,
           params: [startLiteral, endLiteral],
         };
       }
       if (operator === "in" && typeof val === "string") {
         const parts = splitSqlFilterList(val);
-        if (parts.length === 0) {
-          throw invalidSqliteTemporalFilterError(column.name, "time");
+        if (typeName === "time" && parts.length === 0) {
+          throw invalidSqliteTemporalFilterError(column.name, typeName);
         }
         return sqliteTemporalInCondition(
-          "time",
+          typeName,
           col,
-          sqliteTimeKeyExpression(col),
-          "RAPIDB_TIME_KEY(?)",
+          columnKey,
+          operandKey,
           parts,
           (part) => {
-            const literal = normalizeSqliteTimeLiteral(part);
+            const literal = normalizeLiteral(part);
             if (!literal) {
-              throw invalidSqliteTemporalFilterError(column.name, "time");
+              throw invalidSqliteTemporalFilterError(column.name, typeName);
             }
             return [literal];
           },
@@ -3298,11 +3212,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
         typeof val === "string"
       ) {
-        const literal = normalizeSqliteTimeLiteral(val);
+        const literal = normalizeLiteral(val);
         if (literal) {
           const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
           return {
-            sql: `${sqliteTimeKeyExpression(col)} ${sqlOp} RAPIDB_TIME_KEY(?)`,
+            sql: `${columnKey} ${sqlOp} ${operandKey}`,
             params: [literal],
           };
         }
@@ -3312,56 +3226,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             params: [val],
           };
         }
-        throw invalidSqliteTemporalFilterError(column.name, "time");
-      }
-    }
-    if (column.category === "datetime") {
-      if (operator === "between" && Array.isArray(val)) {
-        const startLiteral = normalizeSqliteDatetimeLiteral(val[0]);
-        const endLiteral = normalizeSqliteDatetimeLiteral(val[1]);
-        if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, "datetime");
-        }
-        return {
-          sql: `${sqliteDatetimeKeyExpression(col)} BETWEEN RAPIDB_DATETIME_KEY(?) AND RAPIDB_DATETIME_KEY(?)`,
-          params: [startLiteral, endLiteral],
-        };
-      }
-      if (operator === "in" && typeof val === "string") {
-        return sqliteTemporalInCondition(
-          "datetime",
-          col,
-          sqliteDatetimeKeyExpression(col),
-          "RAPIDB_DATETIME_KEY(?)",
-          splitSqlFilterList(val),
-          (part) => {
-            const literal = normalizeSqliteDatetimeLiteral(part);
-            if (!literal) {
-              throw invalidSqliteTemporalFilterError(column.name, "datetime");
-            }
-            return [literal];
-          },
-        );
-      }
-      if (
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
-        typeof val === "string"
-      ) {
-        const literal = normalizeSqliteDatetimeLiteral(val);
-        if (literal) {
-          const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
-          return {
-            sql: `${sqliteDatetimeKeyExpression(col)} ${sqlOp} RAPIDB_DATETIME_KEY(?)`,
-            params: [literal],
-          };
-        }
-        if (operator === "eq" || operator === "neq") {
-          return {
-            sql: `${col} ${operator === "neq" ? "<>" : "="} ?`,
-            params: [val],
-          };
-        }
-        throw invalidSqliteTemporalFilterError(column.name, "datetime");
+        throw invalidSqliteTemporalFilterError(column.name, typeName);
       }
     }
     if (

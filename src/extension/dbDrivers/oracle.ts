@@ -738,6 +738,18 @@ function oracleNumberBind(value: unknown): unknown {
     : value;
 }
 
+/** End of the comment that starts at `start`, or undefined when no comment starts there. */
+function oracleCommentEnd(sql: string, start: number): number | undefined {
+  const terminator = sql.startsWith("/*", start)
+    ? "*/"
+    : sql.startsWith("--", start)
+      ? "\n"
+      : undefined;
+  if (terminator === undefined) return undefined;
+  const end = sql.indexOf(terminator, start + 2);
+  return end === -1 ? sql.length : end + terminator.length;
+}
+
 function replacePositionalParams(
   sql: string,
   params: unknown[],
@@ -751,7 +763,6 @@ function replacePositionalParams(
   const len = sql.length;
   while (i < len) {
     const char = sql[i];
-    const nextChar = sql[i + 1];
     const alternativeEnd = oracleAlternativeQuoteEnd(sql, i);
     if (alternativeEnd !== undefined) {
       resultSql += sql.slice(i, alternativeEnd);
@@ -788,26 +799,10 @@ function replacePositionalParams(
       }
       continue;
     }
-    if (char === "/" && nextChar === "*") {
-      const endIdx = sql.indexOf("*/", i + 2);
-      if (endIdx === -1) {
-        resultSql += sql.slice(i);
-        i = len;
-      } else {
-        resultSql += sql.slice(i, endIdx + 2);
-        i = endIdx + 2;
-      }
-      continue;
-    }
-    if (char === "-" && nextChar === "-") {
-      const endIdx = sql.indexOf("\n", i + 2);
-      if (endIdx === -1) {
-        resultSql += sql.slice(i);
-        i = len;
-      } else {
-        resultSql += sql.slice(i, endIdx + 1);
-        i = endIdx + 1;
-      }
+    const commentEnd = oracleCommentEnd(sql, i);
+    if (commentEnd !== undefined) {
+      resultSql += sql.slice(i, commentEnd);
+      i = commentEnd;
       continue;
     }
     if (char === "?") {
@@ -853,20 +848,19 @@ function usesOracleJsonTextValues(nativeType: string): boolean {
     type === "JSON" || (type !== "BLOB" && /\bIS\s+JSON\s*$/i.test(nativeType))
   );
 }
+const ORACLE_OBJECT_NUMERIC_TYPES = [
+  "NUMBER",
+  "INTEGER",
+  "SMALLINT",
+  "PLS_INTEGER",
+  "BINARY_INTEGER",
+  "FLOAT",
+  "BINARY_FLOAT",
+  "BINARY_DOUBLE",
+];
 function oracleObjectJsonReturnType(nativeType: string): string {
   const type = oracleTypeName(nativeType);
-  if (
-    [
-      "NUMBER",
-      "INTEGER",
-      "SMALLINT",
-      "PLS_INTEGER",
-      "BINARY_INTEGER",
-      "FLOAT",
-      "BINARY_FLOAT",
-      "BINARY_DOUBLE",
-    ].includes(type)
-  ) {
+  if (ORACLE_OBJECT_NUMERIC_TYPES.includes(type)) {
     return "NUMBER";
   }
   if (["CHAR", "NCHAR", "VARCHAR2", "NVARCHAR2"].includes(type)) {
@@ -927,16 +921,7 @@ function parseOracleObjectRecord(
     const type = oracleTypeName(attribute.nativeType);
     oracleObjectJsonReturnType(attribute.nativeType);
     if (entry !== null) {
-      const isNumeric = [
-        "NUMBER",
-        "INTEGER",
-        "SMALLINT",
-        "PLS_INTEGER",
-        "BINARY_INTEGER",
-        "FLOAT",
-        "BINARY_FLOAT",
-        "BINARY_DOUBLE",
-      ].includes(type);
+      const isNumeric = ORACLE_OBJECT_NUMERIC_TYPES.includes(type);
       const valid = isNumeric
         ? (typeof entry === "number" &&
             Number.isFinite(entry) &&
@@ -991,16 +976,7 @@ function canonicalOracleObjectValue(
       const entry = record[attribute.name];
       if (entry === null) return [attribute.name, null];
       const type = oracleTypeName(attribute.nativeType);
-      const isNumeric = [
-        "NUMBER",
-        "INTEGER",
-        "SMALLINT",
-        "PLS_INTEGER",
-        "BINARY_INTEGER",
-        "FLOAT",
-        "BINARY_FLOAT",
-        "BINARY_DOUBLE",
-      ].includes(type);
+      const isNumeric = ORACLE_OBJECT_NUMERIC_TYPES.includes(type);
       return [
         attribute.name,
         isNumeric
@@ -1404,15 +1380,9 @@ function oracleStatementCode(stmt: string, limit = Infinity): string {
   let i = 0;
   const len = stmt.length;
   while (i < len && code.length < limit) {
-    if (stmt.startsWith("/*", i)) {
-      const end = stmt.indexOf("*/", i + 2);
-      i = end === -1 ? len : end + 2;
-      if (code) code += " ";
-      continue;
-    }
-    if (stmt.startsWith("--", i)) {
-      const end = stmt.indexOf("\n", i + 2);
-      i = end === -1 ? len : end + 1;
+    const commentEnd = oracleCommentEnd(stmt, i);
+    if (commentEnd !== undefined) {
+      i = commentEnd;
       if (code) code += " ";
       continue;
     }
@@ -1535,26 +1505,10 @@ export function splitOracleStatements(src: string): string[] {
   let i = 0;
   const len = src.length;
   while (i < len) {
-    if (src[i] === "/" && src[i + 1] === "*") {
-      const end = src.indexOf("*/", i + 2);
-      if (end === -1) {
-        cur += src.slice(i);
-        i = len;
-      } else {
-        cur += src.slice(i, end + 2);
-        i = end + 2;
-      }
-      continue;
-    }
-    if (src[i] === "-" && src[i + 1] === "-") {
-      const end = src.indexOf("\n", i + 2);
-      if (end === -1) {
-        cur += src.slice(i);
-        i = len;
-      } else {
-        cur += src.slice(i, end + 1);
-        i = end + 1;
-      }
+    const commentEnd = oracleCommentEnd(src, i);
+    if (commentEnd !== undefined) {
+      cur += src.slice(i, commentEnd);
+      i = commentEnd;
       continue;
     }
     const alternativeEnd = oracleAlternativeQuoteEnd(src, i);
@@ -1642,6 +1596,20 @@ function checkOracleQueryOperation(operation: OracleQueryOperation): void {
     throw new Error("Oracle query deadline exceeded.");
 }
 
+interface OracleTableColumnRow {
+  COLUMN_NAME: string;
+  DATA_TYPE: string;
+  DATA_PRECISION: number | null;
+  DATA_SCALE: number | null;
+  DATA_LENGTH: number;
+  CHAR_LENGTH: number | null;
+  CHAR_USED: string | null;
+  NULLABLE: string;
+  DATA_DEFAULT: string | null;
+  VIRTUAL_COLUMN: string;
+  COLUMN_ID: number;
+}
+
 interface OracleSelectDescription {
   statementType?: number;
   metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
@@ -1683,9 +1651,6 @@ function oracleReadColumn({
   };
 }
 export class OracleDriver extends BaseDBDriver {
-  override getCapabilities() {
-    return { ...super.getCapabilities(), boundedQueryResults: true };
-  }
   protected override getQueryEditorSqlDialect() {
     return "plsql" as const;
   }
@@ -1903,6 +1868,17 @@ export class OracleDriver extends BaseDBDriver {
     }
   }
 
+  private async withConnection<T>(
+    run: (conn: oracledb.Connection) => Promise<T>,
+  ): Promise<T> {
+    const conn = await this.getConnection();
+    try {
+      return await run(conn);
+    } finally {
+      await conn.close();
+    }
+  }
+
   private async readStructuredConstraintKinds(
     conn: oracledb.Connection,
     schema: string,
@@ -2004,8 +1980,7 @@ export class OracleDriver extends BaseDBDriver {
     }
   }
   async listObjects(_database: string, schema: string): Promise<TableInfo[]> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const objects: TableInfo[] = [];
       const materializedViewRes = await conn.execute<{
         MVIEW_NAME: string;
@@ -2077,17 +2052,14 @@ export class OracleDriver extends BaseDBDriver {
         });
       }
       return objects;
-    } finally {
-      await conn.close();
-    }
+    });
   }
   async describeTable(
     _database: string,
     schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const colRows = await this._readTableColumnsWithVirtualFallback(
         conn,
         schema,
@@ -2304,9 +2276,7 @@ export class OracleDriver extends BaseDBDriver {
           isForeignKey: fkCols.has(r.COLUMN_NAME),
         };
       });
-    } finally {
-      await conn.close();
-    }
+    });
   }
   readonly rowIdentityOrderIsUnique = true;
   async getTableRowIdentityOrderExpressions(
@@ -2314,8 +2284,7 @@ export class OracleDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<string[]> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const res = await conn.execute<{ CNT: number }>(
         `SELECT COUNT(*) AS cnt
          FROM all_tables t
@@ -2330,23 +2299,18 @@ export class OracleDriver extends BaseDBDriver {
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
       return Number(res.rows?.[0]?.CNT ?? 0) > 0 ? ["ROWID"] : [];
-    } finally {
-      await conn.close();
-    }
+    });
   }
   async getIndexes(
     _database: string,
     schema: string,
     table: string,
   ): Promise<IndexMeta[]> {
-    const conn = await this.getConnection();
-    try {
-      return (await this._readIndexes(conn, schema, table)).map(
+    return this.withConnection(async (conn) =>
+      (await this._readIndexes(conn, schema, table)).map(
         (entry) => entry.index,
-      );
-    } finally {
-      await conn.close();
-    }
+      ),
+    );
   }
   override async getIndexDDL(
     _database: string,
@@ -2354,8 +2318,7 @@ export class OracleDriver extends BaseDBDriver {
     table: string,
     indexName: string,
   ): Promise<string> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const entry = (await this._readIndexes(conn, schema, table)).find(
         (candidate) => candidate.index.name === indexName,
       );
@@ -2380,9 +2343,7 @@ export class OracleDriver extends BaseDBDriver {
         return `ALTER TABLE ${qualifiedTableName} ADD PRIMARY KEY (${columns});`;
       }
       return `CREATE ${index.unique ? "UNIQUE " : ""}INDEX ${this.quoteIdentifier(entry.owner)}.${this.quoteIdentifier(entry.indexName)} ON ${qualifiedTableName} (${columns});`;
-    } finally {
-      await conn.close();
-    }
+    });
   }
   private async _readIndexes(
     conn: oracledb.Connection,
@@ -2442,12 +2403,9 @@ export class OracleDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<ForeignKeyMeta[]> {
-    const conn = await this.getConnection();
-    try {
-      return await this._readForeignKeys(conn, schema, table);
-    } finally {
-      await conn.close();
-    }
+    return this.withConnection((conn) =>
+      this._readForeignKeys(conn, schema, table),
+    );
   }
   private async _readForeignKeys(
     conn: oracledb.Connection,
@@ -2493,8 +2451,7 @@ export class OracleDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<import("./types").TableConstraintMeta[]> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const keyRes = await conn.execute<{
         CONSTRAINT_NAME: string;
         CONSTRAINT_TYPE: string;
@@ -2594,17 +2551,14 @@ export class OracleDriver extends BaseDBDriver {
           source: "catalog" as const,
         }));
       return [...constraints.values(), ...checkConstraints];
-    } finally {
-      await conn.close();
-    }
+    });
   }
   async getTriggers(
     _database: string,
     schema: string,
     table: string,
   ): Promise<import("./types").TriggerMeta[] | null> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const res = await conn.execute<{
         TRIGGER_NAME: string;
         TRIGGER_TYPE: string;
@@ -2652,9 +2606,7 @@ export class OracleDriver extends BaseDBDriver {
           definition: row.TRIGGER_BODY ?? undefined,
         };
       });
-    } finally {
-      await conn.close();
-    }
+    });
   }
   override async getTriggerDDL(
     _database: string,
@@ -2662,8 +2614,7 @@ export class OracleDriver extends BaseDBDriver {
     table: string,
     triggerName: string,
   ): Promise<string> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const res = await conn.execute<{
         OWNER: string;
         DESCRIPTION: string | null;
@@ -2706,9 +2657,7 @@ export class OracleDriver extends BaseDBDriver {
         ...(whenClause ? [`WHEN (${whenClause})`] : []),
         body,
       ].join("\n");
-    } finally {
-      await conn.close();
-    }
+    });
   }
   async getCreateTableDDL(
     _database: string,
@@ -2765,8 +2714,7 @@ export class OracleDriver extends BaseDBDriver {
     name: string,
     kind: DdlOnlyDbObjectKind,
   ): Promise<string | null> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       if (kind === "sequence") {
         const metadataDdl = await this._getMetadataDDL(
           conn,
@@ -2782,9 +2730,7 @@ export class OracleDriver extends BaseDBDriver {
       }
 
       return await this._getMetadataDDL(conn, "TYPE", schema, name);
-    } finally {
-      await conn.close();
-    }
+    });
   }
   private async _resolveDdlObjectType(
     conn: oracledb.Connection,
@@ -3098,37 +3044,11 @@ export class OracleDriver extends BaseDBDriver {
     conn: oracledb.Connection,
     schema: string,
     table: string,
-  ): Promise<
-    Array<{
-      COLUMN_NAME: string;
-      DATA_TYPE: string;
-      DATA_PRECISION: number | null;
-      DATA_SCALE: number | null;
-      DATA_LENGTH: number;
-      CHAR_LENGTH: number | null;
-      CHAR_USED: string | null;
-      NULLABLE: string;
-      DATA_DEFAULT: string | null;
-      VIRTUAL_COLUMN: string;
-      COLUMN_ID: number;
-    }>
-  > {
+  ): Promise<OracleTableColumnRow[]> {
     const owner = schema;
     const tableName = table;
     try {
-      const res = await conn.execute<{
-        COLUMN_NAME: string;
-        DATA_TYPE: string;
-        DATA_PRECISION: number | null;
-        DATA_SCALE: number | null;
-        DATA_LENGTH: number;
-        CHAR_LENGTH: number | null;
-        CHAR_USED: string | null;
-        NULLABLE: string;
-        DATA_DEFAULT: string | null;
-        VIRTUAL_COLUMN: string;
-        COLUMN_ID: number;
-      }>(
+      const res = await conn.execute<OracleTableColumnRow>(
         `SELECT column_name, data_type, data_precision, data_scale,
                 data_length, char_length, char_used, nullable, data_default, virtual_column, column_id
          FROM all_tab_cols
@@ -3149,18 +3069,9 @@ export class OracleDriver extends BaseDBDriver {
       if (!isOracleInvalidIdentifierError(error)) {
         throw error;
       }
-      const res = await conn.execute<{
-        COLUMN_NAME: string;
-        DATA_TYPE: string;
-        DATA_PRECISION: number | null;
-        DATA_SCALE: number | null;
-        DATA_LENGTH: number;
-        CHAR_LENGTH: number | null;
-        CHAR_USED: string | null;
-        NULLABLE: string;
-        DATA_DEFAULT: string | null;
-        COLUMN_ID: number;
-      }>(
+      const res = await conn.execute<
+        Omit<OracleTableColumnRow, "VIRTUAL_COLUMN">
+      >(
         `SELECT column_name, data_type, data_precision, data_scale,
                 data_length, char_length, char_used, nullable, data_default, column_id
          FROM all_tab_columns
@@ -3182,8 +3093,7 @@ export class OracleDriver extends BaseDBDriver {
     kind: "function" | "procedure",
     routineIdentity?: string,
   ): Promise<string> {
-    const conn = await this.getConnection();
-    try {
+    return this.withConnection(async (conn) => {
       const parsedIdentity = parseOracleRoutineIdentity(routineIdentity);
       if (kind === "procedure" && parsedIdentity?.kind === "package") {
         const metadataDdl = await this._getMetadataDDL(
@@ -3235,9 +3145,7 @@ export class OracleDriver extends BaseDBDriver {
         return `-- Source not available for ${kind} ${schema}.${name}`;
       }
       return `CREATE OR REPLACE ${lines.join("")}`;
-    } finally {
-      await conn.close();
-    }
+    });
   }
 
   private async prepareReadOnlySelect(
@@ -4892,9 +4800,6 @@ END;`,
       ),
       params: [rawValue],
     };
-  }
-  override buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string {
-    return `${this.quoteIdentifier(column.name)} = ${this.buildInsertValueExpr(column, paramIndex)}`;
   }
   override buildOriginalValueComparison(
     column: ColumnTypeMeta,

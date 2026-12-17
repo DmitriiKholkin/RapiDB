@@ -3325,6 +3325,13 @@ export class MySQLDriver extends BaseDBDriver {
       : undefined;
   }
 
+  private diagnosticDeadline(): number {
+    return (
+      Date.now() +
+      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs())
+    );
+  }
+
   private diagnosticRows(
     connection: PoolConnection,
     deadline: number,
@@ -3388,9 +3395,7 @@ export class MySQLDriver extends BaseDBDriver {
     connection: PoolConnection,
     sql: string,
   ): Promise<boolean> {
-    const deadline =
-      Date.now() +
-      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    const deadline = this.diagnosticDeadline();
     const read = (text: string) =>
       this.diagnosticRows(connection, deadline, text);
     if (!sql.trim()) return false;
@@ -3417,9 +3422,7 @@ export class MySQLDriver extends BaseDBDriver {
     | { warnings: { level: string; code: number }[]; complete: boolean }
     | undefined
   > {
-    const deadline =
-      Date.now() +
-      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    const deadline = this.diagnosticDeadline();
     try {
       const rows = await this.diagnosticRows(
         connection,
@@ -3523,9 +3526,7 @@ export class MySQLDriver extends BaseDBDriver {
     databasesOfChecked?: (string | null | undefined)[],
   ): Promise<boolean | { unseenTriggers: string[] }> {
     if (databasesOfChecked?.includes(undefined)) return true;
-    const deadline =
-      Date.now() +
-      Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs());
+    const deadline = this.diagnosticDeadline();
     const read = (sql: string, values?: unknown[]) =>
       this.diagnosticRows(connection, deadline, sql, values);
     try {
@@ -3583,10 +3584,6 @@ export class MySQLDriver extends BaseDBDriver {
     }
   }
 
-  override getCapabilities() {
-    return { ...super.getCapabilities(), boundedQueryResults: true };
-  }
-
   private async executeBoundedScript(
     connection: PoolConnection,
     statements: string[],
@@ -3642,11 +3639,7 @@ export class MySQLDriver extends BaseDBDriver {
       try {
         const [row] = await this.diagnosticRows(
           connection,
-          Date.now() +
-            Math.min(
-              MYSQL_DIAGNOSTIC_BUDGET_MS,
-              this.getDbOperationTimeoutMs(),
-            ),
+          this.diagnosticDeadline(),
           "SELECT @@SESSION.sql_mode",
         );
         const mode: unknown = Array.isArray(row) ? row[0] : undefined;
@@ -3673,11 +3666,7 @@ export class MySQLDriver extends BaseDBDriver {
       try {
         const [row] = await this.diagnosticRows(
           connection,
-          Date.now() +
-            Math.min(
-              MYSQL_DIAGNOSTIC_BUDGET_MS,
-              this.getDbOperationTimeoutMs(),
-            ),
+          this.diagnosticDeadline(),
           "SELECT DATABASE()",
         );
         const name: unknown = Array.isArray(row) ? row[0] : undefined;
@@ -3695,8 +3684,7 @@ export class MySQLDriver extends BaseDBDriver {
     const readNotesOn = () => {
       notesOn ??= this.diagnosticRows(
         connection,
-        Date.now() +
-          Math.min(MYSQL_DIAGNOSTIC_BUDGET_MS, this.getDbOperationTimeoutMs()),
+        this.diagnosticDeadline(),
         "SELECT @@SESSION.sql_notes",
       ).then(
         ([row]) => (Array.isArray(row) ? Number(row[0]) === 1 : undefined),
@@ -6000,11 +5988,11 @@ export class MySQLDriver extends BaseDBDriver {
     }
     return "?";
   }
-  override buildSetExpr(column: ColumnTypeMeta, _paramIndex: number): string {
+  override buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string {
     if (column.category === "decimal") {
       return `${this.quoteIdentifier(column.name)} = ?`;
     }
-    return `${this.quoteIdentifier(column.name)} = ${this.buildInsertValueExpr(column, _paramIndex)}`;
+    return super.buildSetExpr(column, paramIndex);
   }
   private isTimestampKey(column: ColumnTypeMeta): boolean {
     return (

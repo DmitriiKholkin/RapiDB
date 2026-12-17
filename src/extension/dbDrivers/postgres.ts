@@ -2780,10 +2780,6 @@ export class PostgresDriver extends BaseDBDriver {
     }
     return output as QueryResult;
   }
-  override getCapabilities() {
-    return { ...super.getCapabilities(), boundedQueryResults: true };
-  }
-
   private async acquirePoolClient(
     operation: PostgresPoolWaitOperation,
     pool: Pool,
@@ -3924,9 +3920,6 @@ export class PostgresDriver extends BaseDBDriver {
       return `${parameter}::${column.nativeType}`;
     }
     return parameter;
-  }
-  override buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string {
-    return `${this.quoteIdentifier(column.name)} = ${this.buildInsertValueExpr(column, paramIndex)}`;
   }
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string | null {
     if (column.postgresIntervalPrimaryKey) {
