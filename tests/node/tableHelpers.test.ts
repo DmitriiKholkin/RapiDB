@@ -19,6 +19,7 @@ import {
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import {
   applyChangesTransactional,
@@ -202,11 +203,11 @@ function postgresManager(
   driver: IDBDriver,
   connection: ConnectionConfig = fakePostgresConnection,
 ) {
-  return {
+  return createFakeConnectionManager({
     getDriver: (id: string) => (id === connection.id ? driver : undefined),
     getConnection: (id: string) =>
       id === connection.id ? connection : undefined,
-  };
+  });
 }
 
 describe("table helpers", () => {
@@ -229,10 +230,10 @@ describe("table helpers", () => {
         : {}),
       coerceInputValue: (value) => (value === "null-display" ? null : value),
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "conn" }),
       getDriver: () => driver,
-    } as never;
+    });
     const service = new TableMutationService(manager, {
       getColumns: async () => columns,
     });
@@ -298,10 +299,12 @@ describe("table helpers", () => {
             ),
           }),
     };
-    const service = new TableReadService({
-      getConnection: () => ({ id: "conn" }),
-      getDriver: () => driver,
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "conn" }),
+        getDriver: () => driver,
+      }),
+    );
     const chunks = [];
     for await (const chunk of service.exportAll(
       "conn",
@@ -469,9 +472,9 @@ describe("table helpers", () => {
 
   it("blocks the whole batch before preview when persisted-edit prevalidation fails", () => {
     const result = prepareApplyChangesPlan(
-      {
+      createFakeConnectionManager({
         getDriver: () => fakeDriver,
-      } as never,
+      }),
       "conn-1",
       "main",
       "public",
@@ -539,10 +542,10 @@ describe("table helpers", () => {
     const runTransaction = vi.fn(async () => undefined);
     const driver = { ...fakeDriver, runTransaction };
     const result = await executeAtomicSqlApplyPlan(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ readOnly: false }),
         getDriver: () => driver,
-      } as never,
+      }),
       {
         connectionId: "conn-1",
         database: "main",
@@ -703,7 +706,7 @@ describe("table helpers", () => {
 
     expect(() =>
       prepareApplyChangesPlan(
-        { getDriver: () => fakeDriver } as never,
+        createFakeConnectionManager({ getDriver: () => fakeDriver }),
         "conn-1",
         "main",
         "public",
@@ -877,10 +880,10 @@ describe("table helpers", () => {
 
   it("requires the full primary key for delete previews", async () => {
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ id: "conn-1" }),
         getDriver: () => fakeDriver,
-      } as never,
+      }),
       {
         getColumns: async () => compositePrimaryKeyColumns,
       },
@@ -913,10 +916,10 @@ describe("table helpers", () => {
       deleteRows: async () => ({ affectedRows: 1 }),
     };
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ id: "conn-1" }),
         getDriver: () => driver,
-      } as never,
+      }),
       {
         getColumns: async () => compositePrimaryKeyColumns,
       },
@@ -952,9 +955,9 @@ describe("table helpers", () => {
     };
 
     const prepared = prepareApplyChangesPlan(
-      {
+      createFakeConnectionManager({
         getDriver: () => driver,
-      } as never,
+      }),
       "conn-1",
       "main",
       "public",
@@ -984,9 +987,9 @@ describe("table helpers", () => {
     ]);
 
     const result = await executePreparedApplyPlan(
-      {
+      createFakeConnectionManager({
         getDriver: () => driver,
-      } as never,
+      }),
       prepared.plan,
     );
 
@@ -1024,7 +1027,7 @@ describe("table helpers", () => {
       },
     };
     const prepared = prepareApplyChangesPlan(
-      { getDriver: () => driver } as never,
+      createFakeConnectionManager({ getDriver: () => driver }),
       "conn-1",
       "main",
       "public",
@@ -1035,7 +1038,7 @@ describe("table helpers", () => {
     if (!prepared.executable) throw new Error("Expected executable plan");
 
     const result = await executePreparedApplyPlan(
-      { getDriver: () => driver } as never,
+      createFakeConnectionManager({ getDriver: () => driver }),
       prepared.plan,
     );
 
@@ -1054,9 +1057,9 @@ describe("table helpers", () => {
     };
 
     const prepared = prepareApplyChangesPlan(
-      {
+      createFakeConnectionManager({
         getDriver: () => driver,
-      } as never,
+      }),
       "conn-1",
       "main",
       "public",
@@ -1085,9 +1088,9 @@ describe("table helpers", () => {
     expect(prepared.plan.skippedRows).toEqual([0]);
 
     const result = await executePreparedApplyPlan(
-      {
+      createFakeConnectionManager({
         getDriver: () => driver,
-      } as never,
+      }),
       prepared.plan,
     );
 
@@ -1158,10 +1161,10 @@ describe("table helpers", () => {
     const insertRowSpy = vi.spyOn(driver, "insertRow");
     const deleteRowsSpy = vi.spyOn(driver, "deleteRows");
 
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "conn-1" }),
       getDriver: () => driver,
-    } as never;
+    });
     const mutationService = new TableMutationService(manager, {
       getColumns: async () => columns,
     });
@@ -1256,10 +1259,10 @@ describe("table helpers", () => {
 
     expect(
       await applyChangesTransactional(
-        {
+        createFakeConnectionManager({
           getConnection: () => ({ id: "conn-1" }),
           getDriver: () => driver,
-        } as never,
+        }),
         "conn-1",
         "main",
         "public",
@@ -1277,14 +1280,14 @@ describe("table helpers", () => {
   });
 
   it("blocks readonly connections in prepare-time mutation paths", async () => {
-    const readonlyManager = {
+    const readonlyManager = createFakeConnectionManager({
       getConnection: () => ({
         id: "conn-1",
         name: "Readonly",
         readOnly: true,
       }),
       getDriver: () => fakeDriver,
-    };
+    });
     const readonlyMutationService = new TableMutationService(
       readonlyManager as never,
       {
@@ -1331,22 +1334,22 @@ describe("table helpers", () => {
   });
 
   it("blocks readonly connections in prepared execution paths", async () => {
-    const writableManager = {
+    const writableManager = createFakeConnectionManager({
       getConnection: () => ({
         id: "conn-1",
         name: "Writable",
         readOnly: false,
       }),
       getDriver: () => fakeDriver,
-    };
-    const readonlyManager = {
+    });
+    const readonlyManager = createFakeConnectionManager({
       getConnection: () => ({
         id: "conn-1",
         name: "Readonly",
         readOnly: true,
       }),
       getDriver: () => fakeDriver,
-    };
+    });
     const writableMutationService = new TableMutationService(
       writableManager as never,
       {
@@ -1444,14 +1447,14 @@ describe("table helpers", () => {
     };
 
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({
           id: "conn-1",
           name: "Writable",
           readOnly: false,
         }),
         getDriver: () => driver,
-      } as never,
+      }),
       {
         getColumns: async () => columns,
       },
@@ -1500,7 +1503,7 @@ describe("table helpers", () => {
   it("deletes each MySQL single-key row with its own exact affected-row expectation", async () => {
     const getMutationAtomicityRisk = vi.fn(async () => null);
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({
           id: "conn-1",
           name: "Writable",
@@ -1508,7 +1511,7 @@ describe("table helpers", () => {
           readOnly: false,
         }),
         getDriver: () => ({ ...fakeDriver, getMutationAtomicityRisk }),
-      } as never,
+      }),
       { getColumns: async () => columns },
     );
 
@@ -1544,7 +1547,7 @@ describe("table helpers", () => {
   it("batches PostgreSQL single-key deletes with a unique-key guard and exact counts", async () => {
     const getMutationAtomicityRisk = vi.fn(async () => null);
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({
           id: "conn-1",
           name: "Writable",
@@ -1552,7 +1555,7 @@ describe("table helpers", () => {
           readOnly: false,
         }),
         getDriver: () => ({ ...fakeDriver, getMutationAtomicityRisk }),
-      } as never,
+      }),
       { getColumns: async () => columns },
     );
 
@@ -1585,7 +1588,7 @@ describe("table helpers", () => {
 
   it("blocks risky multi-statement delete plans before execution", async () => {
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({
           id: "conn-1",
           name: "Writable",
@@ -1595,7 +1598,7 @@ describe("table helpers", () => {
           ...fakeDriver,
           getMutationAtomicityRisk: async () => "non-transactional table",
         }),
-      } as never,
+      }),
       { getColumns: async () => compositePrimaryKeyColumns },
     );
 

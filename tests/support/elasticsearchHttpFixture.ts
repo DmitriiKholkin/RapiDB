@@ -1,6 +1,5 @@
 import { createServer, type ServerResponse } from "node:http";
 import { Client } from "@elastic/elasticsearch";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import {
   createDriverTimeoutSettingsSnapshot,
@@ -8,6 +7,7 @@ import {
 } from "../../src/extension/dbDrivers/timeout";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import { deferred } from "./elasticsearchPitMock";
+import { createFakeConnectionManager } from "./fakeConnectionManager";
 
 export async function createElasticsearchHttpFixture(options?: {
   denySettings?: boolean;
@@ -155,10 +155,12 @@ export async function createElasticsearchHttpFixture(options?: {
   );
   Object.assign(driver, { client, connected: true });
   const wrappedDriver = createTimeoutAwareDriver(driver, timeoutSettings);
-  const service = new TableReadService({
-    getConnection: () => ({ id: "es-http" }),
-    getDriver: () => wrappedDriver,
-  } as unknown as ConnectionManager);
+  const service = new TableReadService(
+    createFakeConnectionManager({
+      getConnection: () => ({ id: "es-http" }),
+      getDriver: () => wrappedDriver,
+    }),
+  );
   return {
     client,
     driver,

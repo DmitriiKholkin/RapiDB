@@ -225,7 +225,7 @@ export class TableReadService {
         `Row identity lookup failed, reading without a row tie-breaker: ${
           normalizeUnknownError(
             error,
-            this.connectionManager.getConnectionDiagnosticContext?.(
+            this.connectionManager.getConnectionDiagnosticContext(
               connectionId,
               driver,
             ),
@@ -964,7 +964,7 @@ export class TableReadService {
             ? "COUNT_FAILED"
             : normalizeUnknownError(
                 error,
-                this.connectionManager.getConnectionDiagnosticContext?.(
+                this.connectionManager.getConnectionDiagnosticContext(
                   connectionId,
                   driver,
                 ),

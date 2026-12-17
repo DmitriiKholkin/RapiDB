@@ -46,10 +46,9 @@ async function showSavedQuery(
     return;
   }
 
-  const initializing =
-    connectionManager.initializeConnectionCredentialRevision?.(
-      entry.connectionId,
-    );
+  const initializing = connectionManager.initializeConnectionCredentialRevision(
+    entry.connectionId,
+  );
   if (initializing && !(await initializing)) {
     vscode.window.showErrorMessage(
       "[RapiDB] Could not verify the connection's saved credentials. Unlock Secret Storage and retry.",

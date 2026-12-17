@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { FilterExpression } from "../../../src/shared/tableTypes";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { createDriver } from "../../support/liveDbHarness";
 
 describe("mysql BIT(64) and BIGINT UNSIGNED filter precision", () => {
@@ -30,10 +31,12 @@ describe("mysql BIT(64) and BIGINT UNSIGNED filter precision", () => {
           `INSERT INTO ${qualified} VALUES (${id}, ${value}, ${value})`,
         );
       }
-      const service = new TableReadService({
-        getDriver: () => driver,
-        getConnection: () => config,
-      } as never);
+      const service = new TableReadService(
+        createFakeConnectionManager({
+          getDriver: () => driver,
+          getConnection: () => config,
+        }),
+      );
       const check = async (filter: FilterExpression, expected: number[]) => {
         const page = await service.getPage(
           config.id,

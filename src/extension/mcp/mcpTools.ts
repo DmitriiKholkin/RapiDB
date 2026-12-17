@@ -62,10 +62,7 @@ import { splitSqlFilterList } from "../dbDrivers/sqlFilterPrelude";
 import { SQLiteDriver } from "../dbDrivers/sqlite";
 import { isSqliteStoredTextTemporalOperand } from "../dbDrivers/sqliteCore";
 import { sqliteFileIdentity } from "../dbDrivers/sqliteFileIdentity";
-import {
-  DriverTimeoutError,
-  getDefaultDriverTimeoutSettings,
-} from "../dbDrivers/timeout";
+import { DriverTimeoutError } from "../dbDrivers/timeout";
 import {
   type ColumnTypeMetaList,
   colKey,
@@ -169,18 +166,13 @@ export type McpConnectionManager = Pick<
   | "refreshSchemaCache"
   | "getConnectionLoss"
   | "checkConnection"
-> &
-  Partial<
-    Pick<
-      ConnectionManager,
-      | "isConnectionWritableByMcp"
-      | "getConnectionSessionGeneration"
-      | "getDriverTimeoutSettings"
-      | "onDidChangeConnections"
-      | "onDidChangeConnectionSession"
-      | "registerConnectionReleaseParticipant"
-    >
-  >;
+  | "isConnectionWritableByMcp"
+  | "getConnectionSessionGeneration"
+  | "getDriverTimeoutSettings"
+  | "onDidChangeConnections"
+  | "onDidChangeConnectionSession"
+  | "registerConnectionReleaseParticipant"
+>;
 
 type McpTableReader = Pick<TableReadService, "getColumns" | "getPage">;
 
@@ -1445,20 +1437,17 @@ export class McpToolService {
             countFailureLog: "code",
           },
         ));
-    for (const subscription of [
-      manager.onDidChangeConnections?.(() => {
+    this.subscriptions.push(
+      manager.onDidChangeConnections(() => {
         void this.closeStaleSqliteSessions();
       }),
-      manager.onDidChangeConnectionSession?.((id) => {
+      manager.onDidChangeConnectionSession((id) => {
         void this.sqliteSessions.close(id);
       }),
-      manager.registerConnectionReleaseParticipant?.(
-        (id, closed, outgoingFile) =>
-          this.releaseSqliteHandles(id, closed, outgoingFile),
+      manager.registerConnectionReleaseParticipant((id, closed, outgoingFile) =>
+        this.releaseSqliteHandles(id, closed, outgoingFile),
       ),
-    ]) {
-      if (subscription) this.subscriptions.push(subscription);
-    }
+    );
   }
 
   get sqliteSessionCount(): number {
@@ -1547,9 +1536,8 @@ export class McpToolService {
               connected: this.connectionManager.isConnected(connection.id),
               runQuery: !isAnonymousSQLiteDatabase(connection),
               writes:
-                this.connectionManager.isConnectionWritableByMcp?.(
-                  connection,
-                ) === true && !isAnonymousSQLiteDatabase(connection),
+                this.connectionManager.isConnectionWritableByMcp(connection) &&
+                !isAnonymousSQLiteDatabase(connection),
             })),
           budget,
         );
@@ -2753,7 +2741,7 @@ export class McpToolService {
     try {
       const connection = this.requireConnection(connectionId);
       label = `execute_write on "${connection.name}"`;
-      if (manager.isConnectionWritableByMcp?.(connection) !== true) {
+      if (!manager.isConnectionWritableByMcp(connection)) {
         let readPointer: string | undefined;
         try {
           readPointer =
@@ -2847,7 +2835,7 @@ export class McpToolService {
       holdsDialog = true;
 
       const sessionKey = await this.writeSessionKey(connection, signal);
-      const generation = manager.getConnectionSessionGeneration?.(connectionId);
+      const generation = manager.getConnectionSessionGeneration(connectionId);
       const file =
         connection.type === "sqlite"
           ? sqliteFileIdentity(connection.filePath ?? "")
@@ -2896,13 +2884,12 @@ export class McpToolService {
           !current ||
           current.type !== connection.type ||
           !this.isExposed(current) ||
-          manager.isConnectionWritableByMcp?.(current) !== true
+          !manager.isConnectionWritableByMcp(current)
         ) {
           return WRITE_CONNECTION_CHANGED;
         }
         return manager.getQueryTargetSessionKey(connectionId) === sessionKey &&
-          manager.getConnectionSessionGeneration?.(connectionId) ===
-            generation &&
+          manager.getConnectionSessionGeneration(connectionId) === generation &&
           (file === undefined ||
             sqliteFileIdentity(connection.filePath ?? "") === file)
           ? undefined
@@ -3634,9 +3621,7 @@ export class McpToolService {
         ...connection,
         expectedFileIdentity: write.file,
       };
-      const settings = () =>
-        manager.getDriverTimeoutSettings?.() ??
-        getDefaultDriverTimeoutSettings();
+      const settings = () => manager.getDriverTimeoutSettings();
       const driver =
         this.createSqliteDriver?.(config, settings) ??
         new SQLiteDriver(config, settings);
@@ -3945,10 +3930,11 @@ export class McpToolService {
           "query refused by the read-only pre-flight",
         );
       }
-      const refusal =
-        this.connectionManager.isConnectionWritableByMcp?.(connection) === true
-          ? describeRunQueryRefusal(preflight.error)
-          : preflight.error;
+      const refusal = this.connectionManager.isConnectionWritableByMcp(
+        connection,
+      )
+        ? describeRunQueryRefusal(preflight.error)
+        : preflight.error;
       const redisCommand =
         connection.type === "redis" &&
         /^\[RapiDB\] /.test(refusal) &&

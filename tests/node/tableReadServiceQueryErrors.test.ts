@@ -6,6 +6,7 @@ import {
   installLoggerSink,
   type LogRecord,
 } from "../../src/extension/utils/logger";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 describe("TableReadService query errors", () => {
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
@@ -24,11 +25,13 @@ describe("TableReadService query errors", () => {
       buildPagination: vi.fn(() => ({ sql: "LIMIT 26", params: [] })),
       query,
     };
-    const service = new TableReadService({
-      getConnection: () => ({ id: "conn-1" }),
-      getDriver: () => driver,
-      getConnectionDiagnosticContext: () => ({ password }),
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "conn-1" }),
+        getDriver: () => driver,
+        getConnectionDiagnosticContext: () => ({ password }),
+      }),
+    );
     const logs: LogRecord[] = [];
     const restore = installLoggerSink((record) => logs.push(record));
     try {
@@ -91,10 +94,12 @@ describe("TableReadService query errors", () => {
       })),
       query,
     };
-    const service = new TableReadService({
-      getConnection: vi.fn(() => ({ id: "mssql-qa" })),
-      getDriver: vi.fn(() => driver),
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: vi.fn(() => ({ id: "mssql-qa" })),
+        getDriver: vi.fn(() => driver),
+      }),
+    );
 
     await expect(
       service.getPage("mssql-qa", "db", "dbo", "events", 1, 25, [
@@ -136,10 +141,12 @@ describe("TableReadService query errors", () => {
       rowCount: 0,
       executionTimeMs: 1,
     });
-    const service = new TableReadService({
-      getConnection: vi.fn(() => ({ id: "oracle-filter-validation" })),
-      getDriver: vi.fn(() => driver),
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: vi.fn(() => ({ id: "oracle-filter-validation" })),
+        getDriver: vi.fn(() => driver),
+      }),
+    );
 
     await expect(
       service.getPage(
@@ -215,10 +222,12 @@ describe("TableReadService query errors", () => {
       rowCount: 0,
       executionTimeMs: 1,
     });
-    const service = new TableReadService({
-      getConnection: vi.fn(() => ({ id: "oracle-filter-validation" })),
-      getDriver: vi.fn(() => driver),
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: vi.fn(() => ({ id: "oracle-filter-validation" })),
+        getDriver: vi.fn(() => driver),
+      }),
+    );
 
     await expect(
       service.getPage(

@@ -200,7 +200,7 @@ export class TableMutationPreviewController {
             isMutationNotExecutedError(error) ||
             (error instanceof TransactionVerificationError &&
               error.rollbackConfirmed) ||
-            (this.connectionManager.getConnection?.(this.connectionId)?.type ===
+            (this.connectionManager.getConnection(this.connectionId)?.type ===
               "pg" &&
               (isPostgresStatementRejection(error) ||
                 isPostgresStatementRejectedAndRolledBack(error)));
@@ -326,7 +326,7 @@ export class TableMutationPreviewController {
           error.rollbackConfirmed
         ) &&
         !(
-          this.connectionManager.getConnection?.(this.connectionId)?.type ===
+          this.connectionManager.getConnection(this.connectionId)?.type ===
             "pg" &&
           (isPostgresStatementRejection(error) ||
             isPostgresStatementRejectedAndRolledBack(error))
@@ -395,8 +395,7 @@ export class TableMutationPreviewController {
       preview.kind === "deleteRows" &&
       preview.plan.executionMode === "sequential" &&
       preview.plan.verificationCriteriaList.length > 1 &&
-      this.connectionManager.getConnection?.(this.connectionId)?.type ===
-        "redis"
+      this.connectionManager.getConnection(this.connectionId)?.type === "redis"
         ? "Redis deletes keys one at a time. If a key has changed or an operation fails, the result may be partial. Successful deletions are not rolled back."
         : undefined;
 

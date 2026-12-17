@@ -9,6 +9,7 @@ import {
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { insertTableRow } from "../../support/tableMutations";
 
 async function withTable(
@@ -37,10 +38,10 @@ async function withTable(
     await driver.query(
       `CREATE TABLE ${table} (${useVariantAlias ? definition.replace("sql_variant", alias) : definition})`,
     );
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => config,
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const service = new TableReadService(manager);
     await test({
       driver,

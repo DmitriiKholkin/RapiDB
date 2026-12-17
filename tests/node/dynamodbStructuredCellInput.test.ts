@@ -5,7 +5,6 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import { NumberValueImpl } from "@aws-sdk/util-dynamodb";
 import { describe, expect, it, vi } from "vitest";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
@@ -14,6 +13,7 @@ import {
   getDynamoDbNativeCellValidationError,
 } from "../../src/shared/dynamodbCellInput";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
   applyChangesTransactional,
   insertTableRow,
@@ -58,10 +58,10 @@ function createWriteFixture(nativeType: string) {
     isPrimaryKey: true,
   } as ColumnTypeMeta;
   const columns = [key, column];
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnection: () => config,
     getDriver: () => localDriver,
-  } as unknown as ConnectionManager;
+  });
   const service = new TableMutationService(manager, {
     getColumns: async () => columns,
   });
@@ -108,10 +108,10 @@ describe("DynamoDB structured display/edit contract", () => {
     const columns = [key, value];
     const config = { id: "qa", name: "QA", type: "dynamodb" as const };
     const localDriver = new DynamoDBDriver(config);
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => config,
       getDriver: () => localDriver,
-    } as unknown as ConnectionManager;
+    });
     expect(localDriver.formatOutputValue(text, value)).toBe(text);
     for (const [before, after] of [
       ["before", text],

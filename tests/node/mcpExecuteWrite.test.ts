@@ -46,6 +46,7 @@ import {
   PRIVATE_HOST,
   postgresInterruptedHarness,
 } from "../helpers/sqlInterruptedWriteHarness";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 vi.mock("vscode", () => ({}));
 
@@ -168,7 +169,7 @@ function createHarness(
     keySuffix: "",
   };
   const find = (id: string) => connections.find((entry) => entry.id === id);
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnections: () => connections,
     getConnection: (id: string) => find(id),
     isConnectionExposedToMcp: (config: ConnectionConfig | undefined) =>
@@ -206,7 +207,7 @@ function createHarness(
     checkConnection: vi.fn<McpConnectionManager["checkConnection"]>(
       async () => undefined,
     ),
-  } satisfies McpConnectionManager;
+  } satisfies Partial<McpConnectionManager>);
   const tools = new McpToolService({
     connectionManager: manager,
     limits: { ...MCP_LIMITS, ...limits },
@@ -1911,9 +1912,13 @@ describe("execute_write", () => {
         close: vi.fn(async (_options?: unknown) => {}),
         break: vi.fn(async () => {}),
       };
-      Reflect.set(engine, "pool", {
-        getConnection: vi.fn(async () => session),
-      });
+      Reflect.set(
+        engine,
+        "pool",
+        createFakeConnectionManager({
+          getConnection: vi.fn(async () => session),
+        }),
+      );
       return engine;
     }
 

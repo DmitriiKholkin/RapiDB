@@ -4,6 +4,7 @@ import { TableMutationService } from "../../../src/extension/table/tableMutation
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { rowsFromQuery, shortLiveTimeouts } from "../../support/liveDbHarness";
 import {
   applyChangesTransactional,
@@ -17,7 +18,10 @@ it("targets the exact PostgreSQL interval key across different session styles", 
   const database = config.database ?? "";
   const schema = `interval_identity_${process.pid}`;
   const qualified = `${schema}.items`;
-  const manager = { getDriver: () => driver, getConnection: () => config };
+  const manager = createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+  });
   const service = new TableReadService(manager as never);
   const mutations = new TableMutationService(manager as never, service);
   await driver.connect();
@@ -146,10 +150,10 @@ it.each([
   const database = config.database ?? "";
   const schema = `interval_index_${process.pid}`;
   const qualified = `${schema}.items`;
-  const manager = {
+  const manager = createFakeConnectionManager({
     getDriver: () => driver,
     getConnection: () => config,
-  } as never;
+  });
   const service = new TableReadService(manager);
   const mutations = new TableMutationService(manager, service);
   await driver.connect();
@@ -233,7 +237,10 @@ it.each([
   const database = config.database ?? "";
   const schema = `qa_interval_baseline_${process.pid}`;
   const qualified = `${schema}.items`;
-  const manager = { getDriver: () => driver, getConnection: () => config };
+  const manager = createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+  });
   const service = new TableReadService(manager as never);
   await driver.connect();
   try {

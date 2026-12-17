@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import { ErdGraphService } from "../../../src/extension/services/erdGraphService";
 import { createProjectTempDir } from "../../runtime/tempDirectories";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 
 const drivers: SQLiteDriver[] = [];
 afterEach(async () => {
@@ -74,13 +75,15 @@ describe("real SQLite ERD metadata", () => {
       generatedName: true,
     });
 
-    const service = new ErdGraphService({
-      getConnection: () => ({ id: "erd-rowid", type: "sqlite" }),
-      getDriver: () => driver,
-      getSchemaSnapshotAsync: async () => ({ databases: [] }),
-      onDidDisconnect: () => ({ dispose: () => undefined }),
-      onDidRefreshSchemas: () => ({ dispose: () => undefined }),
-    } as never);
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "erd-rowid", type: "sqlite" }),
+        getDriver: () => driver,
+        getSchemaSnapshotAsync: async () => ({ databases: [] }),
+        onDidDisconnect: () => ({ dispose: () => undefined }),
+        onDidRefreshSchemas: () => ({ dispose: () => undefined }),
+      }),
+    );
     try {
       const { graph, partial } = await service.getGraph({
         connectionId: "erd-rowid",
@@ -163,7 +166,7 @@ describe("real SQLite ERD metadata", () => {
       "vec_items",
     ]);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => ({ id: "erd-sqlite", type: "sqlite" }),
       getDriver: () => driver,
       getSchemaSnapshotAsync: async () => ({
@@ -185,7 +188,7 @@ describe("real SQLite ERD metadata", () => {
       }),
       onDidDisconnect: vi.fn(() => ({ dispose: () => undefined })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: () => undefined })),
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const { graph, partial } = await service.getGraph({

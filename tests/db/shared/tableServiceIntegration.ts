@@ -23,6 +23,7 @@ import {
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { DbEngineId } from "../../contracts/testingContracts";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import {
   createDriver,
   createLiveDriverHarness,
@@ -84,11 +85,11 @@ function createManagerLike(
   driver: IDBDriver | undefined,
   connection = { id: connectionId },
 ): ConnectionManager {
-  return {
+  return createFakeConnectionManager({
     getConnection: (id: string) =>
       id === connectionId ? connection : undefined,
     getDriver: (id: string) => (id === connectionId ? driver : undefined),
-  } as unknown as ConnectionManager;
+  });
 }
 
 export function registerTableServiceIntegrationTests(

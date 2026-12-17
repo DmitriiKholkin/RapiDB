@@ -7,6 +7,7 @@ import type {
 } from "../../src/extension/dbDrivers/types";
 import { loadSchemaScope } from "../../src/extension/schema/schemaLoaders";
 import { ErdGraphService } from "../../src/extension/services/erdGraphService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 function createEventSource<T>() {
   const listeners = new Set<(value: T) => void>();
@@ -56,13 +57,13 @@ function redisConnectionManager(
   driver = redisMetadataDriver(),
   loadSnapshot: () => Promise<SchemaSnapshot> = async () => ({ databases: [] }),
 ) {
-  return {
+  return createFakeConnectionManager({
     getConnection: () => ({ type: "redis" }),
     getDriver: () => driver,
     getSchemaSnapshotAsync: vi.fn(loadSnapshot),
     onDidDisconnect: createEventSource<string>().event,
     onDidRefreshSchemas: createEventSource<string>().event,
-  };
+  });
 }
 
 describe("ErdGraphService", () => {
@@ -300,7 +301,7 @@ describe("ErdGraphService", () => {
       getForeignKeys: vi.fn(async () => []),
       getIndexes: vi.fn(async () => []),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: names.map((name) => ({
@@ -313,7 +314,7 @@ describe("ErdGraphService", () => {
       })),
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       for (const database of names) {
@@ -394,7 +395,7 @@ describe("ErdGraphService", () => {
       getIndexes: vi.fn(async () => []),
     };
     const warmSchemaScope = vi.fn();
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => snapshot),
       onDidDisconnect: createEventSource<string>().event,
@@ -407,7 +408,7 @@ describe("ErdGraphService", () => {
             warmSchemaScope,
             onDidChangeSchemaState: createEventSource<string>().event,
           }),
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const { graph } = await service.getGraph({
@@ -447,7 +448,7 @@ describe("ErdGraphService", () => {
 
   it("uses exact foreign-key schema names and falls back only for an empty schema", async () => {
     const schemas = ["source", "sales", " sales ", "   "];
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns: vi.fn(async () => []),
         getIndexes: vi.fn(async () => []),
@@ -476,7 +477,7 @@ describe("ErdGraphService", () => {
       })),
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const { graph } = await service.getGraph({
@@ -495,7 +496,7 @@ describe("ErdGraphService", () => {
 
   it("preserves quoted case-sensitive and special column names in nodes and foreign keys", async () => {
     const names = ["Foo", "foo", "FOO", "%", "%25", "列/Имя 🐘"];
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns: vi.fn(async () =>
           names.map((name, index) => ({
@@ -535,7 +536,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const { graph } = await service.getGraph({
@@ -566,7 +567,7 @@ describe("ErdGraphService", () => {
   });
 
   it("marks every edge of a composite foreign key nullable when any column is nullable", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns: vi.fn(async () => [
           {
@@ -611,7 +612,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const { graph } = await service.getGraph({
@@ -667,7 +668,7 @@ describe("ErdGraphService", () => {
       return [];
     });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns,
         getForeignKeys,
@@ -692,7 +693,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -739,7 +740,7 @@ describe("ErdGraphService", () => {
     const refresh = createEventSource<void>();
     const schemaState = createEventSource<string>();
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns: vi.fn(async () => [
           {
@@ -807,7 +808,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -854,7 +855,7 @@ describe("ErdGraphService", () => {
       },
     ]);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns,
         getForeignKeys: vi.fn(async () => []),
@@ -876,7 +877,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
     const request = {
@@ -922,7 +923,7 @@ describe("ErdGraphService", () => {
       },
     ]);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         describeColumns,
         getForeignKeys: vi.fn(async () => []),
@@ -944,7 +945,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
     const request = {
@@ -970,13 +971,13 @@ describe("ErdGraphService", () => {
     const refresh = createEventSource<void>();
     const schemaState = createEventSource<string>();
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => undefined),
       getSchemaSnapshotAsync: vi.fn(),
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -994,7 +995,7 @@ describe("ErdGraphService", () => {
     const refresh = createEventSource<void>();
     const schemaState = createEventSource<string>();
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         listSchemas: vi.fn(async () => [{ name: "dbo" }]),
         listObjects: vi.fn(async () => [
@@ -1024,7 +1025,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -1126,7 +1127,7 @@ describe("ErdGraphService", () => {
       },
     );
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         listSchemas: vi.fn(async () => [{ name: "public" }, { name: "audit" }]),
         describeColumns: vi.fn(async (_database, schema, table) => [
@@ -1167,7 +1168,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -1205,7 +1206,7 @@ describe("ErdGraphService", () => {
     const refresh = createEventSource<void>();
     const schemaState = createEventSource<string>();
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         listSchemas: vi.fn(async () => [{ name: "public" }]),
         listObjects: vi.fn(async () => [{ name: "users", type: "table" }]),
@@ -1246,7 +1247,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -1286,7 +1287,7 @@ describe("ErdGraphService", () => {
         isPartial: false,
       });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => ({
         isConnected: () => true,
         listSchemas: vi.fn(async () => [{ name: "public" }]),
@@ -1314,7 +1315,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -1348,7 +1349,7 @@ describe("ErdGraphService", () => {
       getIndexes: vi.fn(async () => []),
     };
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => liveDriver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [{ name: "archive_db", schemas: [] }],
@@ -1365,7 +1366,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
 
     const service = new ErdGraphService(connectionManager as never);
 
@@ -1397,7 +1398,7 @@ describe("ErdGraphService", () => {
       getForeignKeys: vi.fn(async () => []),
       getIndexes: vi.fn(async () => []),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [
@@ -1415,7 +1416,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     const pending = service.getGraph({
       connectionId: "conn-1",
@@ -1443,7 +1444,7 @@ describe("ErdGraphService", () => {
       getIndexes: vi.fn(async () => []),
     };
     const tables = Array.from({ length: 10 }, (_, index) => `t${index}`);
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [
@@ -1465,7 +1466,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     const request = {
       connectionId: "conn-1",
@@ -1517,7 +1518,7 @@ describe("ErdGraphService", () => {
         },
       ],
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => snapshot),
       getSchemaSnapshot: vi.fn(() => snapshot),
@@ -1532,7 +1533,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     try {
       const pending = service.getGraph(
@@ -1569,7 +1570,7 @@ describe("ErdGraphService", () => {
       getForeignKeys: vi.fn(async () => []),
       getIndexes: vi.fn(async () => []),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [
@@ -1587,7 +1588,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: disconnect.event,
       onDidRefreshSchemas: refresh.event,
       onDidChangeSchemaState: schemaState.event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     const pending = service.getGraph({
       connectionId: "conn-1",
@@ -1630,7 +1631,7 @@ describe("ErdGraphService", () => {
         getForeignKeys: vi.fn(async () => []),
         getIndexes: vi.fn(async () => []),
       };
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         getDriver: vi.fn(() => driver),
         getSchemaSnapshotAsync: vi.fn(async () => snapshot),
         getSchemaSnapshot: vi.fn(() => snapshot),
@@ -1649,7 +1650,7 @@ describe("ErdGraphService", () => {
         onDidDisconnect: createEventSource<string>().event,
         onDidRefreshSchemas: createEventSource<void>().event,
         onDidChangeSchemaState: createEventSource<string>().event,
-      };
+      });
       const service = new ErdGraphService(connectionManager as never);
       const request = { connectionId: "conn-1", database: "app_db" };
 
@@ -1709,7 +1710,7 @@ describe("ErdGraphService", () => {
         getForeignKeys: vi.fn(async () => []),
         getIndexes: vi.fn(async () => []),
       };
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         getDriver: vi.fn(() => driver),
         getSchemaSnapshotAsync: vi.fn(async () => snapshot),
         getSchemaSnapshot: vi.fn(() => snapshot),
@@ -1723,7 +1724,7 @@ describe("ErdGraphService", () => {
         onDidDisconnect: createEventSource<string>().event,
         onDidRefreshSchemas: createEventSource<void>().event,
         onDidChangeSchemaState: createEventSource<string>().event,
-      };
+      });
       const service = new ErdGraphService(connectionManager as never);
 
       const pending = service.getGraph(
@@ -1778,7 +1779,7 @@ describe("ErdGraphService", () => {
       getForeignKeys: vi.fn(async () => []),
       getIndexes: vi.fn(async () => []),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => snapshot),
       getSchemaSnapshot: vi.fn(() => snapshot),
@@ -1792,7 +1793,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
     const request = { connectionId: "conn-1", database: "app_db" };
 
@@ -1841,7 +1842,7 @@ describe("ErdGraphService", () => {
       getForeignKeys: vi.fn(async () => []),
       getIndexes: vi.fn(async () => []),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => snapshot),
       getSchemaSnapshot: vi.fn(() => snapshot),
@@ -1857,7 +1858,7 @@ describe("ErdGraphService", () => {
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
       onDidChangeSchemaState: createEventSource<string>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
 
     const result = await service.getGraph({
@@ -1885,7 +1886,7 @@ describe("ErdGraphService", () => {
       getIndexes: vi.fn(async () => []),
     };
     let service!: ErdGraphService;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => {
         service.dispose();
@@ -1893,7 +1894,7 @@ describe("ErdGraphService", () => {
       }),
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
-    };
+    });
     service = new ErdGraphService(connectionManager as never);
 
     await expect(
@@ -1944,7 +1945,7 @@ describe("ErdGraphService", () => {
         table === "profiles" ? indexes : [],
       ),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [
@@ -1965,7 +1966,7 @@ describe("ErdGraphService", () => {
       })),
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
 
     const result = await service.getGraph({
@@ -2018,7 +2019,7 @@ describe("ErdGraphService", () => {
           : [],
       ),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getDriver: vi.fn(() => driver),
       getSchemaSnapshotAsync: vi.fn(async () => ({
         databases: [
@@ -2039,7 +2040,7 @@ describe("ErdGraphService", () => {
       })),
       onDidDisconnect: createEventSource<string>().event,
       onDidRefreshSchemas: createEventSource<void>().event,
-    };
+    });
     const service = new ErdGraphService(connectionManager as never);
 
     const result = await service.getGraph({

@@ -1,6 +1,5 @@
 import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import {
   buildDeleteResult,
   getDeleteEvidence,
@@ -19,6 +18,7 @@ import {
   deferred,
   elasticsearchResponseError,
 } from "../support/elasticsearchPitMock";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
   applyChangesTransactional,
   insertTableRow,
@@ -303,10 +303,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
     const { driver, client } = fixture();
     const page = await driver.readTablePage(request);
     client.update.mockResolvedValueOnce({ result: "noop" });
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ type: "elasticsearch", readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const columns = [
       ...page.columns,
       {
@@ -371,10 +371,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
         }),
       );
     } else client.update.mockRejectedValueOnce(new Error("Connection lost"));
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ type: "elasticsearch", readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const result = await applyChangesTransactional(
       manager,
       "es-identity",
@@ -489,10 +489,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
   it("preserves the read-only identity through Viewer apply and delete preflight", async () => {
     const { driver, client } = fixture();
     const page = await driver.readTablePage(request);
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ type: "elasticsearch", readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const updates = [
       {
         primaryKeys: primaryKeys(page),
@@ -553,10 +553,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
       "indices",
       "current",
     );
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ type: "elasticsearch", readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const service = new TableMutationService(manager, {
       getColumns: async () => columns,
     });
@@ -650,10 +650,10 @@ describe("Elasticsearch read-to-mutation identity", () => {
       "indices",
       "current",
     );
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const prepared = prepareApplyChangesPlan(
       manager,
       "es-identity",

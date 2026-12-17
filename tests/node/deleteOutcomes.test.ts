@@ -22,6 +22,7 @@ import {
   elasticsearchIndexSettings,
   elasticsearchKeys,
 } from "../support/elasticsearchIdentity";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
 
@@ -215,10 +216,10 @@ describe.each(engines)("B12 %s delete evidence", (engine) => {
 
 function service(driver: Pick<IDBDriver, "deleteRows" | "runTransaction">) {
   return new TableMutationService(
-    {
+    createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ ...config, type: "mongodb" }),
-    } as never,
+    }),
     { getColumns: async () => [] },
   );
 }
@@ -508,9 +509,9 @@ describe("B12 service and preview results", () => {
     const controller = new TableMutationPreviewController({
       connectionId: config.id,
       tableName: "items",
-      connectionManager: {
+      connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
-      } as never,
+      }),
       tableDataService: {
         executePreparedDeletePlan: svc.executePreparedDeletePlan.bind(svc),
         executePreparedInsertPlan: vi.fn(),
@@ -545,9 +546,9 @@ describe("B12 service and preview results", () => {
     const controller = new TableMutationPreviewController({
       connectionId: config.id,
       tableName: "items",
-      connectionManager: {
+      connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
-      } as never,
+      }),
       tableDataService: {
         executePreparedDeletePlan: execute,
         executePreparedInsertPlan: vi.fn(),
@@ -595,11 +596,11 @@ describe("B12 service and preview results", () => {
       rowCount: 0,
       executionTimeMs: 0,
     });
-    const manager = {
+    const manager = createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ ...config, type: "pg" }),
       getQueryEditorPresentation: () => undefined,
-    };
+    });
     const tableMutationService = new TableMutationService(manager as never, {
       getColumns: async () => [postgresIdColumn],
     });
@@ -704,10 +705,10 @@ describe("B12 service and preview results", () => {
       }
       return [postgresIdColumn];
     });
-    const manager = {
+    const manager = createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ ...config, type: "pg" }),
-    };
+    });
     const tableMutationService = new TableMutationService(manager as never, {
       getColumns,
     });

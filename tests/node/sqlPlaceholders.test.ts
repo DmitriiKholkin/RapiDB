@@ -8,6 +8,7 @@ import {
 } from "../../src/extension/dbDrivers/sqlPlaceholders";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const previewDriver = new SQLiteDriver({
   id: "sql-placeholders-preview",
@@ -145,10 +146,10 @@ describe("preview backslash policy", () => {
       filterOperators: ["eq"],
     };
     const service = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getDriver: () => driver,
         getConnection: () => ({ id: "preview", type: backend }),
-      } as never,
+      }),
       { getColumns: async () => [column] },
     );
     const plan = await service.prepareDeleteRowsPlan(

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import type { ConnectionManager } from "../../../src/extension/connectionManager";
 import { OracleDriver } from "../../../src/extension/dbDrivers/oracle";
 import type { TablePage } from "../../../src/extension/table/tableDataContracts";
 import {
@@ -10,6 +9,7 @@ import {
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { insertTableRow } from "../../support/tableMutations";
 
 const sameDisplay = "0001-02-03 04:05:06";
@@ -49,10 +49,10 @@ async function withTable(
   try {
     await driver.query(`CREATE TABLE ${table} (${definition})`);
     created = true;
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => config,
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const service = new TableReadService(manager);
     await test({
       driver,

@@ -3,6 +3,7 @@ import type { ConnectionConfig } from "../../src/extension/connectionManager";
 import { bindConnectionSecret } from "../../src/extension/connectionSecretBinding";
 import { withConnectionCredentialRevision } from "../../src/extension/connectionSecretsData";
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
   createExtensionContextStub,
   FakeConnectionManagerStore,
@@ -1380,7 +1381,7 @@ describe("QueryPanel", () => {
   });
 
   it("preserves driver-owned formatOnOpen defaults when no explicit override is provided", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-1",
         name: "Primary",
@@ -1399,7 +1400,7 @@ describe("QueryPanel", () => {
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
       getConnectedCount: vi.fn(() => 1),
-    };
+    });
 
     const { createWebviewShell } = await import(
       "../../src/extension/panels/webviewShell"
@@ -1444,7 +1445,7 @@ describe("QueryPanel", () => {
     "qp_42",
     "qp_701acb27-3ee6-4ff9-8424-477d65022fb2",
   ])("restores serialized query panel %s using retained webview state", async (panelId) => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((connectionId: string) =>
         connectionId === "conn-2"
           ? { id: "conn-2", name: "Secondary", type: "pg" }
@@ -1456,7 +1457,7 @@ describe("QueryPanel", () => {
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
       getConnections: vi.fn(() => []),
-    };
+    });
     const { QueryPanel } = await import(
       "../../src/extension/panels/queryPanel"
     );
@@ -1535,7 +1536,7 @@ describe("QueryPanel", () => {
     const schemaLoad = createEventSource<string>();
     const cancelCurrentOperation = vi.fn(async () => undefined);
     const driver = { query, cancelCurrentOperation };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((id) => (id === primary.id ? primary : secondary)),
       getQueryEditorPresentation: vi.fn(() => undefined),
       onDidSchemaLoad: schemaLoad.event,
@@ -1560,7 +1561,7 @@ describe("QueryPanel", () => {
         },
       ]),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
     QueryPanel.registerSerializer(context, connectionManager as never);
     const serializer = vscodeMock.serializers.get("rapidb.queryPanel") as {
       deserializeWebviewPanel(panel: unknown, state: unknown): Promise<void>;
@@ -1744,7 +1745,7 @@ describe("QueryPanel", () => {
   });
 
   it("opens a new query when a restored panel has switched away from the requested connection", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((connectionId: string) =>
         connectionId === "conn-2"
           ? { id: "conn-2", name: "Secondary", type: "pg" }
@@ -1756,7 +1757,7 @@ describe("QueryPanel", () => {
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
       getConnections: vi.fn(() => []),
-    };
+    });
     const context = { extensionUri: {} } as never;
     const { QueryPanel } = await import(
       "../../src/extension/panels/queryPanel"
@@ -1795,7 +1796,7 @@ describe("QueryPanel", () => {
   ])("keeps both panels registered when a legacy panel restores lazily and %s closes first", async (closedFirst) => {
     vi.resetModules();
     const context = { extensionUri: {} } as never;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-lazy",
         name: "Primary",
@@ -1806,7 +1807,7 @@ describe("QueryPanel", () => {
       onDidConnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { createWebviewShell } = await import(
       "../../src/extension/panels/webviewShell"
     );
@@ -1877,7 +1878,7 @@ describe("QueryPanel", () => {
   });
 
   it("passes editor language overrides through the webview initial state", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-1",
         name: "Mongo",
@@ -1895,7 +1896,7 @@ describe("QueryPanel", () => {
         { id: "conn-1", name: "Mongo", type: "mongodb" },
       ]),
       getConnectedCount: vi.fn(() => 1),
-    };
+    });
 
     const { createWebviewShell } = await import(
       "../../src/extension/panels/webviewShell"
@@ -1935,7 +1936,7 @@ describe("QueryPanel", () => {
     let disconnectListener: (() => void) | undefined;
     let connected = false;
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-1",
         name: "Primary",
@@ -1966,7 +1967,7 @@ describe("QueryPanel", () => {
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
       getConnectedCount: vi.fn(() => (connected ? 1 : 0)),
-    };
+    });
 
     const { QueryPanel } = await import(
       "../../src/extension/panels/queryPanel"
@@ -2060,7 +2061,7 @@ describe("QueryPanel", () => {
       },
     ];
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-1",
         name: "Primary",
@@ -2079,7 +2080,7 @@ describe("QueryPanel", () => {
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
       getConnectedCount: vi.fn(() => 1),
-    };
+    });
 
     const { QueryPanel } = await import(
       "../../src/extension/panels/queryPanel"
@@ -2129,7 +2130,7 @@ describe("QueryPanel", () => {
   });
 
   it("disposes the controller so panel-owned queries are cancelled", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-dispose",
         name: "Primary",
@@ -2140,7 +2141,7 @@ describe("QueryPanel", () => {
       onDidConnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { QueryPanelController } = await import(
       "../../src/extension/panels/queryPanelController"
     );
@@ -2165,7 +2166,7 @@ describe("QueryPanel", () => {
   });
 
   it("assigns distinct IDs to separate query panels", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-namespace",
         name: "Primary",
@@ -2176,7 +2177,7 @@ describe("QueryPanel", () => {
       onDidConnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { createWebviewShell } = await import(
       "../../src/extension/panels/webviewShell"
     );
@@ -2208,7 +2209,7 @@ describe("QueryPanel", () => {
   });
 
   it("swallows postMessage failures without unhandled rejection", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-pm",
         name: "Primary",
@@ -2219,7 +2220,7 @@ describe("QueryPanel", () => {
       onDidConnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { QueryPanel } = await import(
       "../../src/extension/panels/queryPanel"
     );
@@ -2242,7 +2243,7 @@ describe("QueryPanel", () => {
   });
 
   it("survives controller dispose rejection on panel dispose", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "conn-dispose-err",
         name: "Primary",
@@ -2253,7 +2254,7 @@ describe("QueryPanel", () => {
       onDidConnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { QueryPanelController } = await import(
       "../../src/extension/panels/queryPanelController"
     );

@@ -17,11 +17,10 @@ import { hasExecutableMysqlComment } from "./sqlStatementScan";
 export const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
   "[RapiDB] MySQL/MariaDB executable comments are blocked because the server executes their contents. Remove the `/*!...*/` or `/*M!...*/` wrapper and run the intended statement explicitly.";
 
-type QueryPreflightConnectionManager = {
-  getConnection?: ConnectionManager["getConnection"];
-  getDriverCapabilities?: ConnectionManager["getDriverCapabilities"];
-  getDriver?: ConnectionManager["getDriver"];
-};
+type QueryPreflightConnectionManager = Pick<
+  ConnectionManager,
+  "getConnection" | "getDriverCapabilities" | "getDriver"
+>;
 
 export interface QueryPreflightOptions {
   forceReadOnly?: boolean;
@@ -59,8 +58,8 @@ export function mayQueryChangeSchema(
   connectionId: string,
   queryText: string,
 ): boolean {
-  const capabilities = connectionManager.getDriverCapabilities?.(connectionId);
-  const type = connectionManager.getConnection?.(connectionId)?.type;
+  const capabilities = connectionManager.getDriverCapabilities(connectionId);
+  const type = connectionManager.getConnection(connectionId)?.type;
   return (
     capabilities?.schemaMutationGuard?.(queryText) ??
     mayChangeDatabaseSchema(
@@ -90,7 +89,7 @@ export function getQueryExecutionBlockReason(
   queryText: string,
   options: QueryPreflightOptions = {},
 ): string | undefined {
-  const connection = connectionManager.getConnection?.(connectionId);
+  const connection = connectionManager.getConnection(connectionId);
   if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
     return MYSQL_EXECUTABLE_COMMENT_MESSAGE;
   }
@@ -147,7 +146,7 @@ export function boundQueryToRowLimit(
   return {
     hardCapProbeLimit: rowLimit + 1,
     driverBounded:
-      connectionManager.getDriverCapabilities?.(connectionId)
+      connectionManager.getDriverCapabilities(connectionId)
         ?.boundedQueryResults === true,
   };
 }

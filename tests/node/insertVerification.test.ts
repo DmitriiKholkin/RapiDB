@@ -16,6 +16,7 @@ import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
 import { prepareInsertVerification } from "../../src/extension/table/insertVerification";
 import { executeAtomicSqlApplyPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import { mysqlLockedMutationMetadata } from "../support/mysqlLockedMutationMetadata";
 
@@ -242,11 +243,11 @@ function harness(
     break: cancel,
   };
   const lease = vi.fn(async () => connection);
-  (driver as unknown as { pool: unknown }).pool = {
+  (driver as unknown as { pool: unknown }).pool = createFakeConnectionManager({
     connect: lease,
     getConnection: lease,
     config: { options: {} },
-  };
+  });
   if (engine === "mssql") {
     vi.spyOn(mssql.Transaction.prototype, "begin").mockImplementation(
       (async () => {
@@ -281,10 +282,10 @@ function harness(
     .spyOn(driver, "query")
     .mockRejectedValue(new Error("No outside transaction reads"));
   vi.spyOn(driver, "getMutationAtomicityRisk").mockResolvedValue(null);
-  const manager = {
+  const manager = createFakeConnectionManager({
     getDriver: () => driver,
     getConnection: () => config,
-  } as never;
+  });
   const service = new TableMutationService(manager, {
     getColumns: async () =>
       engine === "oracle"
@@ -377,10 +378,10 @@ describe("INSERT verification contracts (B02)", () => {
   it("MSSQL preserves identifiers containing the old clause-replacement pattern", async () => {
     const { service, driver } = harness("mssql");
     const weird = { ...columns[1], name: "note) VALUES (suffix" };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ type: "mssql" }),
       getDriver: () => driver,
-    } as never;
+    });
     const mutation = new TableMutationService(manager, {
       getColumns: async () => [columns[0], weird],
     });

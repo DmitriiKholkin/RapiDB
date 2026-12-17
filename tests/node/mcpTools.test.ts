@@ -48,6 +48,7 @@ import {
   installLoggerSink,
   type LogRecord,
 } from "../../src/extension/utils/logger";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { MockEventEmitter } from "../support/mockVscode";
 
 vi.mock("vscode", () => ({}));
@@ -219,13 +220,15 @@ function createHarness(
   const participants: Array<
     (id: string | undefined, closed: Promise<void>) => Promise<void>
   > = [];
-  const manager: Harness["manager"] = {
+  const manager: Harness["manager"] = createFakeConnectionManager({
     getConnections: () => connections,
-    isConnectionExposedToMcp: (config) =>
+    isConnectionExposedToMcp: (config?: Pick<ConnectionConfig, "mcpAccess">) =>
       config?.mcpAccess === "readOnly" && source.value === "user",
     onDidChangeConnections: events.connections.event,
     onDidChangeConnectionSession: events.session.event,
-    registerConnectionReleaseParticipant: (participant) => {
+    registerConnectionReleaseParticipant: (
+      participant: (typeof participants)[number],
+    ) => {
       participants.push(participant);
       return { dispose: () => participants.splice(0) };
     },
@@ -254,7 +257,7 @@ function createHarness(
     disconnectFrom: vi.fn(),
     getConnectionLoss: () => undefined,
     checkConnection: vi.fn(async () => undefined),
-  };
+  });
   const reader: Harness["reader"] = {
     getColumns: vi.fn(async () => []),
     getPage: vi.fn(async () => ({ columns: [], rows: [], totalCount: 0 })),

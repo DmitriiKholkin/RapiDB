@@ -341,11 +341,10 @@ function isKnownMutatingFunctionName(
   );
 }
 
-type ConnectionManagerLike = {
-  getConnection?: ConnectionManager["getConnection"];
-  getDriverCapabilities?: ConnectionManager["getDriverCapabilities"];
-  getDriver?: ConnectionManager["getDriver"];
-};
+type ConnectionManagerLike = Pick<
+  ConnectionManager,
+  "getConnection" | "getDriverCapabilities" | "getDriver"
+>;
 
 export function allowReadOnlyQuery(): ReadOnlyQueryDecision {
   return ALLOWED_READ_ONLY_QUERY;
@@ -359,7 +358,7 @@ export function isConnectionReadOnly(
   connectionManager: ConnectionManagerLike,
   connectionId: string,
 ): boolean {
-  return connectionManager.getConnection?.(connectionId)?.readOnly === true;
+  return connectionManager.getConnection(connectionId)?.readOnly === true;
 }
 
 export function assertConnectionWritable(
@@ -372,8 +371,7 @@ export function assertConnectionWritable(
   }
 
   const label =
-    connectionManager.getConnection?.(connectionId)?.name?.trim() ||
-    connectionId;
+    connectionManager.getConnection(connectionId)?.name?.trim() || connectionId;
   throw new Error(
     `[RapiDB] Cannot ${operationName}: connection "${label}" is read-only.`,
   );
@@ -392,7 +390,7 @@ export function decideReadOnlyQueryExecution(
     return allowReadOnlyQuery();
   }
 
-  const type = connectionManager.getConnection?.(connectionId)?.type;
+  const type = connectionManager.getConnection(connectionId)?.type;
   if (type === "mssql" || type === "oracle")
     return sqlReadOnlyQueryGuard(
       queryText,
@@ -676,7 +674,7 @@ function resolveReadOnlyQueryGuard(
   connectionId: string,
 ): ReadOnlyQueryGuard {
   const capabilities =
-    connectionManager.getDriverCapabilities?.(connectionId) ??
+    connectionManager.getDriverCapabilities(connectionId) ??
     resolveDriverCapabilities(connectionManager, connectionId);
 
   return capabilities?.readOnlyQueryGuard ?? sqlReadOnlyQueryGuard;
@@ -686,7 +684,7 @@ function resolveDriverCapabilities(
   connectionManager: ConnectionManagerLike,
   connectionId: string,
 ): DriverCapabilities | undefined {
-  const driver = connectionManager.getDriver?.(connectionId);
+  const driver = connectionManager.getDriver(connectionId);
   return driver?.getCapabilities?.();
 }
 

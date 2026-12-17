@@ -9,6 +9,7 @@ import { TableMutationService } from "../../src/extension/table/tableMutationSer
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 
 function column(
@@ -195,10 +196,10 @@ describe("generated and computed column mutation plans", () => {
         generatedKind: "stored",
       }),
     ];
-    const manager = {
+    const manager = createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ id: "generated-pg", type: "pg" }),
-    };
+    });
     const service = new TableMutationService(manager as never, {
       getColumns: async () => columns,
     });
@@ -245,10 +246,10 @@ describe("generated and computed column mutation plans", () => {
   it("rejects unknown SQL insert typos before they can become default-only inserts", async () => {
     const driver = new PostgresDriver(postgresConfig);
     const columns = [column("label", { type: "text", nativeType: "text" })];
-    const manager = {
+    const manager = createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ id: "generated-pg", type: "pg" }),
-    };
+    });
     const service = new TableMutationService(manager as never, {
       getColumns: async () => columns,
     });

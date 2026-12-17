@@ -1331,7 +1331,7 @@ export class ConnectionFormPanel {
     context: vscode.ExtensionContext,
     existing?: ConnectionFormExistingState,
   ): string {
-    const source = this.connectionManager.getConnectionsSource?.();
+    const source = this.connectionManager.getConnectionsSource();
     const canOfferMcpAccess =
       source === "user" ||
       (!existing &&

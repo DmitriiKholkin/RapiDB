@@ -1,6 +1,5 @@
 import { Decimal128, Long } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
@@ -9,6 +8,7 @@ import { TableMutationService } from "../../src/extension/table/tableMutationSer
 import { parseJsonForWrite } from "../../src/extension/utils/jsonWriteSafety";
 import { NUMERIC_COMPARISON_LIMITS } from "../../src/shared/numericNormalization";
 import { elasticsearchKeys } from "../support/elasticsearchIdentity";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
 import { applyChangesTransactional } from "../support/tableMutations";
 
@@ -131,10 +131,10 @@ describe("JSON numeric write safety", () => {
         ? '{"amount":1000000000000000100}'
         : "[1000000000000000100]";
     const newText = category === "json" ? '{"amount":42}' : "[42]";
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ readOnly: false }),
       getDriver: () => mongo,
-    } as unknown as ConnectionManager;
+    });
     const result = await applyChangesTransactional(
       manager,
       "mongo",
@@ -175,10 +175,10 @@ describe("JSON numeric write safety", () => {
       type: "elasticsearch",
     });
     const columns = await es.describeColumns("db", "", "items");
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ readOnly: false }),
       getDriver: () => es,
-    } as unknown as ConnectionManager;
+    });
     expect(
       prepareApplyChangesPlan(
         manager,
@@ -234,10 +234,10 @@ describe("JSON numeric write safety", () => {
   )("rejects inserts, updates and whole batches before driver writes (%s)", async (driver) => {
     const insert = vi.spyOn(driver, "insertRow");
     const update = vi.spyOn(driver, "updateRows");
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "test", readOnly: false }),
       getDriver: () => driver,
-    } as unknown as ConnectionManager;
+    });
     const service = new TableMutationService(manager, {
       getColumns: async () => [column],
     });

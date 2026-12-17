@@ -12,6 +12,7 @@ import {
 } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import { deleteTableRows } from "../support/tableMutations";
 
@@ -208,23 +209,24 @@ const poolFor = (database: string) => {
   if (!pool) throw new Error(`Missing pool ${database}`);
   return pool;
 };
-const managerFor = (driver: PostgresDriver) => ({
-  getDriver: () => driver,
-  getConnection: () => config,
-  getSchemaSnapshotAsync: async () => ({
-    databases: ["a", "b"].map((name) => ({
-      name,
-      schemas: [
-        {
-          name: "public",
-          objects: [{ name: "items", type: "table", columns: [] }],
-        },
-      ],
-    })),
-  }),
-  onDidDisconnect: () => ({ dispose() {} }),
-  onDidRefreshSchemas: () => ({ dispose() {} }),
-});
+const managerFor = (driver: PostgresDriver) =>
+  createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+    getSchemaSnapshotAsync: async () => ({
+      databases: ["a", "b"].map((name) => ({
+        name,
+        schemas: [
+          {
+            name: "public",
+            objects: [{ name: "items", type: "table", columns: [] }],
+          },
+        ],
+      })),
+    }),
+    onDidDisconnect: () => ({ dispose() {} }),
+    onDidRefreshSchemas: () => ({ dispose() {} }),
+  });
 
 const enumEditColumns: ColumnTypeMeta[] = [
   {

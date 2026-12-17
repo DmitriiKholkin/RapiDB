@@ -13,6 +13,7 @@ import {
   installLoggerSink,
   type LogRecord,
 } from "../../src/extension/utils/logger";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const host = vi.hoisted(() => {
   type Listener<T> = (value: T) => void;
@@ -213,7 +214,7 @@ describe("McpService", () => {
     );
     const service = new Service(
       createContext() as never,
-      { getConnections: () => [] } as never,
+      createFakeConnectionManager({ getConnections: () => [] }),
       { portRetryMs },
     );
     services.push(service);
@@ -993,7 +994,7 @@ describe("McpService", () => {
     );
     const service = new Service(
       createContext() as never,
-      {
+      createFakeConnectionManager({
         getConnections: () => [exposed],
         getConnection: () => exposed,
         isConnectionExposedToMcp: () => true,
@@ -1007,7 +1008,7 @@ describe("McpService", () => {
           boundedQueryResults: true,
         }),
         getConnectionDiagnosticContext: () => exposed,
-      } as never,
+      }),
     );
     services.push(service);
     await service.refresh();
@@ -1064,7 +1065,7 @@ describe("McpService", () => {
       );
       const service = new Service(
         createContext() as never,
-        {
+        createFakeConnectionManager({
           getConnections: () => [writable],
           getConnection: () => writable,
           isConnectionExposedToMcp: () => true,
@@ -1081,7 +1082,7 @@ describe("McpService", () => {
           getConnectionDiagnosticContext: () => writable,
           addToHistory: vi.fn(async () => undefined),
           refreshSchemaCache: vi.fn(),
-        } as never,
+        }),
       );
       services.push(service);
       await service.refresh();

@@ -14,6 +14,7 @@ import {
   type LogRecord,
 } from "../../src/extension/utils/logger";
 import type { TableMutationPreviewPayload } from "../../src/shared/webviewContracts";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
   createExtensionContextStub,
   FakeConnectionManagerStore,
@@ -415,7 +416,7 @@ describe("TablePanel", () => {
 
   async function openSchemaRefreshPath() {
     let refreshListener: ((connectionId?: string) => void) | undefined;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main", type: "pg" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
@@ -436,7 +437,7 @@ describe("TablePanel", () => {
       })),
       addToHistory: vi.fn(async () => undefined),
       getSkipTableMutationPreview: vi.fn(() => false),
-    };
+    });
     getColumnsMock.mockResolvedValue([
       { name: "id", isPrimaryKey: true },
       { name: "name", isPrimaryKey: false },
@@ -560,7 +561,7 @@ describe("TablePanel", () => {
     const invalidationListeners = new Set<(id: string) => void>();
     const disconnectListeners = new Set<(id: string) => void>();
     const context = { extensionUri: {} };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main", type: "pg" })),
       getDefaultPageSize: vi.fn(() => 25),
       isConnected: vi.fn(() => true),
@@ -580,7 +581,7 @@ describe("TablePanel", () => {
         disconnectListeners.add(listener);
         return { dispose: () => disconnectListeners.delete(listener) };
       },
-    };
+    });
     const initialState = {
       view: "table",
       connectionId: "conn-1",
@@ -721,7 +722,7 @@ describe("TablePanel", () => {
     let readOnly = true;
     const columns = [{ name: "id", isPrimaryKey: true }];
     const driver = { describeColumns: vi.fn(async () => columns) };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Restored", type: "pg", readOnly })),
       getDefaultPageSize: vi.fn(() => 25),
       isConnected: vi.fn((id: string) => connected.has(id)),
@@ -747,7 +748,7 @@ describe("TablePanel", () => {
         disconnectListeners.add(listener);
         return { dispose: vi.fn(() => disconnectListeners.delete(listener)) };
       }),
-    };
+    });
     const { TableReadService } = await vi.importActual<
       typeof import("../../src/extension/table/tableReadService")
     >("../../src/extension/table/tableReadService");
@@ -2206,12 +2207,12 @@ describe("TablePanel", () => {
   });
 
   it("normalizes fetchPage pagination before querying data service", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -2293,7 +2294,7 @@ describe("TablePanel", () => {
     const columns = [{ name: "id", isPrimaryKey: true }];
     getColumnsMock.mockResolvedValueOnce(columns);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         name: "Readonly",
         type,
@@ -2303,7 +2304,7 @@ describe("TablePanel", () => {
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 50),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -2375,7 +2376,7 @@ describe("TablePanel", () => {
           }),
       );
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         name: "Main",
         type: "pg",
@@ -2391,7 +2392,7 @@ describe("TablePanel", () => {
         },
       ),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -2431,7 +2432,7 @@ describe("TablePanel", () => {
   });
 
   it("reuses existing panel on reveal without re-creating or re-initializing data", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         name: "Main",
         type: "pg",
@@ -2440,7 +2441,7 @@ describe("TablePanel", () => {
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -2483,12 +2484,12 @@ describe("TablePanel", () => {
         }),
     );
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -2545,13 +2546,13 @@ describe("TablePanel", () => {
   });
 
   it("scopes Elasticsearch pages per viewer and resets on query changes, refresh and disposal", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => ({ name: "ES", type: "elasticsearch" }),
       getDriver: vi.fn(() => ({})),
       getDefaultPageSize: () => 25,
       getConnectionLoss: () => undefined,
       onDidDisconnect: () => ({ dispose: vi.fn() }),
-    };
+    });
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
       connectionManager as never,
@@ -2609,13 +2610,13 @@ describe("TablePanel", () => {
   });
 
   it("routes deleteRows through mutation preview when prepared plan exists", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => false),
-    };
+    });
 
     prepareDeleteRowsPlanMock.mockResolvedValueOnce({
       connectionId: "conn-1",
@@ -2662,13 +2663,13 @@ describe("TablePanel", () => {
   });
 
   it("executes deleteRows immediately when preview skipping is enabled", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
-    };
+    });
 
     prepareDeleteRowsPlanMock.mockResolvedValueOnce({
       connectionId: "conn-1",
@@ -2719,13 +2720,13 @@ describe("TablePanel", () => {
   });
 
   it("executes insertRow immediately when preview skipping is enabled", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
-    };
+    });
 
     prepareInsertRowMock.mockResolvedValueOnce({
       connectionId: "conn-1",
@@ -2774,14 +2775,14 @@ describe("TablePanel", () => {
   });
 
   it("executes applyChanges immediately when preview skipping is enabled", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => true),
       getDriver: vi.fn(() => undefined),
-    };
+    });
 
     prepareApplyChangesPlanMock.mockReturnValueOnce({
       executable: true,
@@ -2848,14 +2849,14 @@ describe("TablePanel", () => {
     supportsAtomicUpdateRows,
     refused,
   }) => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Mongo", type: "mongodb" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
       getSkipTableMutationPreview: vi.fn(() => false),
       getDriver: vi.fn(() => ({ supportsAtomicUpdateRows })),
-    };
+    });
     const updates = [
       { primaryKeys: { _id: 1 }, changes: { name: "Ada" } },
       { primaryKeys: { _id: 2 }, changes: { name: "Grace" } },
@@ -2904,12 +2905,12 @@ describe("TablePanel", () => {
   });
 
   it("returns immediate success when prepared delete plan is empty", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     prepareDeleteRowsPlanMock.mockResolvedValueOnce(null);
 
@@ -2947,12 +2948,12 @@ describe("TablePanel", () => {
   });
 
   it("returns delete failure when preparing delete preview plan throws", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     prepareDeleteRowsPlanMock.mockRejectedValueOnce(new Error("Plan failed"));
 
@@ -2999,12 +3000,12 @@ describe("TablePanel", () => {
   });
 
   it("uses connection-specific object labels in the tab title", () => {
-    const redisManager = {
+    const redisManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Cache", type: "redis" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -3049,12 +3050,12 @@ describe("TablePanel", () => {
 
     TablePanel.disposeAll();
 
-    const mongoManager = {
+    const mongoManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Docs", type: "mongodb" })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -3081,14 +3082,14 @@ describe("TablePanel", () => {
     getPageMock.mockRejectedValueOnce(new Error(message));
     const isTableFilterError = vi.fn((value: string) => value === message);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
       getConnectionDiagnosticContext: () => ({ password }),
       getDriverCapabilities: vi.fn(() => ({ isTableFilterError })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getDefaultPageSize: vi.fn(() => 25),
-    };
+    });
 
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
@@ -3132,7 +3133,7 @@ describe("TablePanel", () => {
     const logs: LogRecord[] = [];
     const restoreLogger = installLoggerSink((record) => logs.push(record));
     try {
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         getConnection: () => ({ name: "Main", type: "pg" }),
         getConnectionDiagnosticContext: () => ({ password }),
         getDefaultPageSize: () => 25,
@@ -3141,7 +3142,7 @@ describe("TablePanel", () => {
         },
         getConnectionLoss: () => undefined,
         onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
-      };
+      });
       TablePanel.createOrShow(
         { extensionUri: {} } as never,
         connectionManager as never,

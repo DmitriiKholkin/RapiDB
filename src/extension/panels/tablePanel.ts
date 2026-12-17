@@ -205,7 +205,7 @@ function currentConnectionSessionKey(
     }
     return connectionSessionKey(
       connectionManager.getConnection(connectionId),
-      connectionManager.getConnectionSessionNonce?.(connectionId),
+      connectionManager.getConnectionSessionNonce(connectionId),
     );
   } catch {
     return null;
@@ -386,17 +386,17 @@ export class TablePanel {
 
     this.panel.webview.html = this.buildHtml(context);
 
-    const connectSubscription = connectionManager.onDidConnect?.(() => {
+    const connectSubscription = connectionManager.onDidConnect(() => {
       void this.retryInitializationAfterConnect();
     });
     const metadataInvalidationSubscription =
-      connectionManager.onDidInvalidateConnectionMetadata?.((id) => {
+      connectionManager.onDidInvalidateConnectionMetadata((id) => {
         if (this.disposed || id !== connectionId) return;
         this.invalidateConnection();
         if (this.holdIfTargetChanged()) return;
         void this.postConnectionNotice();
       });
-    const schemaRefreshSubscription = connectionManager.onDidRefreshSchemas?.(
+    const schemaRefreshSubscription = connectionManager.onDidRefreshSchemas(
       (refreshedConnectionId) => {
         if (this.disposed) return;
         if (refreshedConnectionId && refreshedConnectionId !== connectionId) {
@@ -405,19 +405,18 @@ export class TablePanel {
         this.refreshMetadata();
       },
     );
-    const sessionSubscription =
-      connectionManager.onDidChangeConnectionSession?.(
-        (changedConnectionId) => {
-          if (changedConnectionId === connectionId) this.holdIfTargetChanged();
-        },
-      );
-    const connectionsSubscription = connectionManager.onDidChangeConnections?.(
+    const sessionSubscription = connectionManager.onDidChangeConnectionSession(
+      (changedConnectionId) => {
+        if (changedConnectionId === connectionId) this.holdIfTargetChanged();
+      },
+    );
+    const connectionsSubscription = connectionManager.onDidChangeConnections(
       () => {
         if (
           this.disposed ||
           !this.connectingNoticeShown ||
           this.initializationAttempt?.waitingForConnect ||
-          connectionManager.isConnecting?.(connectionId)
+          connectionManager.isConnecting(connectionId)
         )
           return;
         void this.postConnectionNotice();
@@ -426,15 +425,15 @@ export class TablePanel {
     this.panel.onDidDispose(() => {
       if (this.disposed) return;
       this.disposed = true;
-      connectionsSubscription?.dispose();
+      connectionsSubscription.dispose();
       this.messageEpoch++;
       this.pageReadAbortController.abort();
       this.noSqlDeletePages.length = 0;
       this.resetBrowsingSnapshot();
-      connectSubscription?.dispose();
-      metadataInvalidationSubscription?.dispose();
-      schemaRefreshSubscription?.dispose();
-      sessionSubscription?.dispose();
+      connectSubscription.dispose();
+      metadataInvalidationSubscription.dispose();
+      schemaRefreshSubscription.dispose();
+      sessionSubscription.dispose();
       this.previewController.clear();
       this.previewSchemas.clear();
       this.deleteOperations.clear();
@@ -495,7 +494,7 @@ export class TablePanel {
   }
 
   private diagnosticContext(): unknown {
-    return this.connectionManager.getConnectionDiagnosticContext?.(
+    return this.connectionManager.getConnectionDiagnosticContext(
       this.connectionId,
     );
   }
@@ -528,7 +527,7 @@ export class TablePanel {
         }
         const target = { ...saved, isView: saved.isView ?? false };
         const initializing =
-          connectionManager.initializeConnectionCredentialRevision?.(
+          connectionManager.initializeConnectionCredentialRevision(
             saved.connectionId,
           );
         const credentialsVerified = !initializing || (await initializing);
@@ -556,7 +555,7 @@ export class TablePanel {
             (hasDraft &&
               (!credentialsVerified ||
                 (saved.connectionSessionKey === undefined
-                  ? connectionManager.getConnectionSessionNonce?.(
+                  ? connectionManager.getConnectionSessionNonce(
                       saved.connectionId,
                     ) !== undefined
                   : saved.connectionSessionKey !== currentSessionKey))))
@@ -645,10 +644,8 @@ export class TablePanel {
   }
 
   private currentSessionGeneration(): number {
-    return (
-      this.connectionManager.getConnectionSessionGeneration?.(
-        this.connectionId,
-      ) ?? 0
+    return this.connectionManager.getConnectionSessionGeneration(
+      this.connectionId,
     );
   }
 
@@ -680,8 +677,8 @@ export class TablePanel {
 
   private isDisconnected(): boolean {
     return (
-      this.connectionManager.isConnected?.(this.connectionId) === false &&
-      !this.connectionManager.isConnecting?.(this.connectionId)
+      !this.connectionManager.isConnected(this.connectionId) &&
+      !this.connectionManager.isConnecting(this.connectionId)
     );
   }
 
@@ -705,13 +702,13 @@ export class TablePanel {
         action: "reload",
       };
     }
-    if (this.connectionManager.isConnected?.(this.connectionId)) {
+    if (this.connectionManager.isConnected(this.connectionId)) {
       return {
         message: `Connection "${name}" is connected again. Refresh to load the current data.`,
         action: "refresh",
       };
     }
-    if (this.connectionManager.isConnecting?.(this.connectionId)) {
+    if (this.connectionManager.isConnecting(this.connectionId)) {
       return { message: `Connecting to "${name}"…` };
     }
     const reconnectCaveats = `${
@@ -747,8 +744,8 @@ export class TablePanel {
     const notice = this.connectionNotice(failure);
     this.connectingNoticeShown =
       this.heldTarget === undefined &&
-      this.connectionManager.isConnected?.(this.connectionId) === false &&
-      this.connectionManager.isConnecting?.(this.connectionId) === true;
+      !this.connectionManager.isConnected(this.connectionId) &&
+      this.connectionManager.isConnecting(this.connectionId);
     this.schemaRefreshError = notice.message;
     let message: { type: string; payload: unknown } | undefined;
     if (this.initialized) {
@@ -1084,8 +1081,8 @@ export class TablePanel {
       generation === this.connectionGeneration &&
       (!this.initiallyBoundDynamoTarget || !this.targetChanged()) &&
       this.heldTarget === undefined &&
-      this.connectionManager.isConnected?.(this.connectionId) !== false &&
-      this.connectionManager.isConnecting?.(this.connectionId) !== true
+      this.connectionManager.isConnected(this.connectionId) &&
+      !this.connectionManager.isConnecting(this.connectionId)
     );
   }
 
@@ -1477,7 +1474,7 @@ export class TablePanel {
     let generation: number | undefined;
     try {
       const initializing =
-        this.connectionManager.initializeConnectionCredentialRevision?.(
+        this.connectionManager.initializeConnectionCredentialRevision(
           this.connectionId,
         );
       if (initializing) {
@@ -1489,11 +1486,11 @@ export class TablePanel {
         if (!isCurrent() || this.holdIfTargetChanged()) return;
       }
       const reconnectBlock =
-        this.connectionManager.getAutomaticReconnectBlockReason?.(
+        this.connectionManager.getAutomaticReconnectBlockReason(
           this.connectionId,
         );
       if (reconnectBlock) throw new Error(reconnectBlock);
-      if (this.connectionManager.isConnected?.(this.connectionId) === false) {
+      if (!this.connectionManager.isConnected(this.connectionId)) {
         attempt.waitingForConnect = true;
         try {
           await this.connectionManager.connectTo(

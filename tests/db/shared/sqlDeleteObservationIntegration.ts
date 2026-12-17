@@ -8,6 +8,7 @@ import { TableReadService } from "../../../src/extension/table/tableReadService"
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import type { ComposeBackedDbEngineId } from "../../contracts/testingContracts";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { createDriver } from "../../support/liveDbHarness";
 
 export function registerSqlDeleteObservationIntegration(
@@ -63,10 +64,10 @@ export function registerSqlDeleteObservationIntegration(
     const scope = [config.id, database, schema, table] as const;
     const driver = createDriver(engine, config);
     const external = createDriver(engine, config);
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => config,
       getDriver: () => driver,
-    } as never;
+    });
     const service = new TableReadService(manager);
     const mutations = new TableMutationService(manager, service);
     const qualified = driver.qualifiedTableName(database, schema, table);

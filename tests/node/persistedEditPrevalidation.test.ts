@@ -7,6 +7,7 @@ import {
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import {
   applyChangesTransactional,
@@ -60,10 +61,10 @@ function setup(hooks = false) {
   const hookInsert = vi.fn();
   if (hooks)
     Object.assign(driver, { updateRows: hookUpdate, insertRow: hookInsert });
-  const manager = {
+  const manager = createFakeConnectionManager({
     getDriver: () => driver,
     getConnection: () => ({ id: "prevalidation", type: "pg" }),
-  };
+  });
   const service = new TableMutationService(manager as never, {
     getColumns: async () => columns,
   });

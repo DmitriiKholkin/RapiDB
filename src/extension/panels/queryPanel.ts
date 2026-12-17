@@ -189,8 +189,8 @@ export class QueryPanel {
     const schemaRefreshWatcher =
       connectionManager.onDidRefreshSchemas(onConnectionsChanged);
     const sessionWatcher =
-      connectionManager.onDidChangeConnectionSession?.(onConnectionsChanged);
-    const bookmarksWatcher = connectionManager.onDidChangeBookmarks?.(() =>
+      connectionManager.onDidChangeConnectionSession(onConnectionsChanged);
+    const bookmarksWatcher = connectionManager.onDidChangeBookmarks(() =>
       this.controller.handleBookmarksChanged(),
     );
 
@@ -201,8 +201,8 @@ export class QueryPanel {
       connectWatcher,
       disconnectWatcher,
       schemaRefreshWatcher,
-      ...(sessionWatcher ? [sessionWatcher] : []),
-      ...(bookmarksWatcher ? [bookmarksWatcher] : []),
+      sessionWatcher,
+      bookmarksWatcher,
     );
     this.panel.onDidDispose(() => {
       void this.controller.dispose().catch((error: unknown) => {
@@ -275,7 +275,7 @@ export class QueryPanel {
                 ? draft.activeConnectionId
                 : restored.connectionId));
         const initializing =
-          connectionManager.initializeConnectionCredentialRevision?.(
+          connectionManager.initializeConnectionCredentialRevision(
             activeConnectionId,
           );
         const credentialsVerified = !initializing || (await initializing);

@@ -9,12 +9,12 @@ import {
 } from "../../../src/extension/dbDrivers/types";
 import { MCP_LIMITS } from "../../../src/extension/mcp/mcpLimits";
 import {
-  type McpConnectionManager,
   type McpToolOutcome,
   McpToolService,
 } from "../../../src/extension/mcp/mcpTools";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { createDriver } from "../../support/liveDbHarness";
 
 type Engine = "postgres" | "mysql";
@@ -79,7 +79,7 @@ export function registerMcpForcedReadOnly(engine: Engine) {
       service.runQuery({ connectionId: config.id, query });
 
     function createTools(limits: Partial<typeof MCP_LIMITS> = {}) {
-      const manager = {
+      const manager = createFakeConnectionManager({
         getConnections: () => [config],
         getConnection: () => config,
         isConnectionExposedToMcp: () => true,
@@ -95,7 +95,7 @@ export function registerMcpForcedReadOnly(engine: Engine) {
         getConnectionDiagnosticContext: () => config,
         getConnectionLoss: () => undefined,
         checkConnection: async () => undefined,
-      } as unknown as McpConnectionManager;
+      });
       return new McpToolService({
         connectionManager: manager,
         limits: { ...MCP_LIMITS, ...limits },

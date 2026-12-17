@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import {
   applyChangesTransactional,
   insertTableRow,
@@ -25,7 +26,10 @@ async function setup(strict = false) {
   await driver.query(
     `CREATE TABLE edits (id INTEGER PRIMARY KEY, amount INTEGER, bytes BLOB)${strict ? " STRICT" : ""}; INSERT INTO edits VALUES(1,0,NULL)`,
   );
-  const manager = { getDriver: () => driver, getConnection: () => config };
+  const manager = createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+  });
   const service = new TableReadService(manager as never);
   const mutations = new TableMutationService(manager as never, service);
   const columns = await service.getColumns(config.id, "", "main", "edits");

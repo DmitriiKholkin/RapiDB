@@ -77,12 +77,12 @@ export class ErdPanel {
       }
     });
 
-    const connectSubscription = connectionManager.onDidConnect?.(() => {
-      void this.retryAfterConnect();
-    });
-    if (connectSubscription) {
-      attachPanelDisposables(this.panel, connectSubscription);
-    }
+    attachPanelDisposables(
+      this.panel,
+      connectionManager.onDidConnect(() => {
+        void this.retryAfterConnect();
+      }),
+    );
 
     attachPanelMessageHandler(
       this.panel,
@@ -247,8 +247,8 @@ export class ErdPanel {
   private isConnectionReady(): boolean {
     const { connectionId } = this.scope;
     return (
-      !this.connectionManager.isConnecting?.(connectionId) &&
-      this.connectionManager.isConnected?.(connectionId) !== false
+      !this.connectionManager.isConnecting(connectionId) &&
+      this.connectionManager.isConnected(connectionId)
     );
   }
 

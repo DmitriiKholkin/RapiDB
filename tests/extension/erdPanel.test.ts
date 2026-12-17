@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const getGraphMock = vi.hoisted(() => vi.fn());
 const tableCreateOrShowMock = vi.hoisted(() => vi.fn());
@@ -125,10 +126,10 @@ describe("ErdPanel", () => {
   it("loads graph on ready", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -184,10 +185,10 @@ describe("ErdPanel", () => {
       "../../src/extension/panels/webviewShell"
     );
     const context = { extensionUri: {} } as never;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
     try {
       const names = [undefined, "sales", " sales ", "   "];
       for (const [index, name] of names.entries()) {
@@ -245,10 +246,10 @@ describe("ErdPanel", () => {
   it("reloads the graph when requested", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -306,10 +307,10 @@ describe("ErdPanel", () => {
       partial: true,
     });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -357,10 +358,10 @@ describe("ErdPanel", () => {
       partial: true,
     });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -388,10 +389,10 @@ describe("ErdPanel", () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
     getGraphMock.mockRejectedValueOnce(new Error("Metadata fetch failed"));
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -422,10 +423,10 @@ describe("ErdPanel", () => {
   it("delegates table data actions", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -475,10 +476,10 @@ describe("ErdPanel", () => {
       throw new Error("table open failed");
     });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -520,10 +521,10 @@ describe("ErdPanel", () => {
   it("uses database.schema title format for schema-level ERD", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -548,10 +549,10 @@ describe("ErdPanel", () => {
   it("uses database title format for database-level ERD", async () => {
     const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -584,10 +585,10 @@ describe("ErdPanel", () => {
         });
       },
     );
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -650,10 +651,10 @@ describe("ErdPanel", () => {
         };
       },
     );
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       getConnection: vi.fn(() => ({ name: "Primary" })),
-    };
+    });
 
     ErdPanel.createOrShow(
       { extensionUri: {} } as never,
@@ -712,10 +713,10 @@ describe("ErdPanel", () => {
     it("restores a persisted ERD panel for its saved scope", async () => {
       const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
       const context = { extensionUri: {} } as never;
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
         getConnection: vi.fn(() => ({ name: "Primary" })),
-      };
+      });
 
       try {
         ErdPanel.registerSerializer(context, connectionManager as never);
@@ -770,10 +771,10 @@ describe("ErdPanel", () => {
       ],
     ])("disposes a revived panel with %s", async (_label, state) => {
       const { ErdPanel } = await import("../../src/extension/panels/erdPanel");
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
         getConnection: vi.fn(() => ({ name: "Primary" })),
-      };
+      });
 
       try {
         ErdPanel.registerSerializer(
@@ -931,7 +932,7 @@ describe("ErdPanel", () => {
 function createConnectingManager() {
   const connectListeners = new Set<() => void>();
   const connected = new Set<string>();
-  return {
+  return createFakeConnectionManager({
     onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
     onDidConnect: vi.fn((listener: () => void) => {
       connectListeners.add(listener);
@@ -952,7 +953,7 @@ function createConnectingManager() {
       }
     },
     connectListenerCount: () => connectListeners.size,
-  };
+  });
 }
 
 async function flushMicrotasks(): Promise<void> {

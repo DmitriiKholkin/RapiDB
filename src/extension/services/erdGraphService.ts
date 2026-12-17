@@ -140,16 +140,16 @@ export class ErdGraphService {
         }
       }),
     ];
-    const metadataInvalidation =
-      this.connectionManager.onDidInvalidateConnectionMetadata?.(
+    this.subscriptions.push(
+      this.connectionManager.onDidInvalidateConnectionMetadata(
         (connectionId) => {
           this.bumpConnectionGeneration(connectionId);
           this.bumpConnectionLifecycleGeneration(connectionId);
           this.bumpConnectionInvalidationGeneration(connectionId);
           this.invalidateConnection(connectionId);
         },
-      );
-    if (metadataInvalidation) this.subscriptions.push(metadataInvalidation);
+      ),
+    );
   }
 
   dispose(): void {
@@ -175,8 +175,8 @@ export class ErdGraphService {
     const normalized = this.normalizeRequest(request);
     const cacheKey = this.makeCacheKey(normalized);
     if (
-      this.connectionManager.isConnecting?.(normalized.connectionId) ||
-      this.connectionManager.isConnected?.(normalized.connectionId) === false
+      this.connectionManager.isConnecting(normalized.connectionId) ||
+      !this.connectionManager.isConnected(normalized.connectionId)
     ) {
       throw new Error("Not connected");
     }
@@ -191,7 +191,7 @@ export class ErdGraphService {
         };
       }
     } else {
-      this.connectionManager.refreshSchemaCache?.({
+      this.connectionManager.refreshSchemaCache({
         connectionId: normalized.connectionId,
         reason: "manual",
       });
@@ -364,7 +364,7 @@ export class ErdGraphService {
     const discoveryTruncated =
       driverDiscoveryTruncated || truncatedSchemas.size > 0;
     partial ||= discoveryTruncated;
-    const connectionType = this.connectionManager.getConnection?.(
+    const connectionType = this.connectionManager.getConnection(
       request.connectionId,
     )?.type;
     const catalog: Pick<ErdGraph, "scope" | "discoveryTruncated"> = {

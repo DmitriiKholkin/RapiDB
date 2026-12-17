@@ -17,6 +17,7 @@ import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutation
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { parseDynamoDbNativeQueryInputs } from "../../src/shared/dynamodbNative";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { applyChangesTransactional } from "../support/tableMutations";
 
 const emptyBinaryCellMarker = "0x (empty binary)";
@@ -203,10 +204,10 @@ function applyRowUpdate(
   changes: Record<string, unknown>,
 ) {
   return applyChangesTransactional(
-    {
+    createFakeConnectionManager({
       getConnection: () => ({ id: "conn-ddb" }),
       getDriver: () => driver,
-    } as never,
+    }),
     "conn-ddb",
     "us-east-1",
     "us-east-1",
@@ -1430,10 +1431,10 @@ describe("DynamoDBDriver native API", () => {
 
   it("uses each DynamoDB row's original type when preparing edit previews", () => {
     const { driver } = createDriver();
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "conn-ddb", readOnly: false }),
       getDriver: () => driver,
-    } as never;
+    });
     const ageColumn = createColumns().find((column) => column.name === "age");
     expect(ageColumn).toBeDefined();
     const preview = vi.spyOn(driver, "buildMutationPreviewStatement");
@@ -1496,10 +1497,10 @@ describe("DynamoDBDriver native API", () => {
   it("coerces edited DynamoDB values into native types before building previews", async () => {
     const { driver } = createDriver();
     const mutationService = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ id: "conn-ddb" }),
         getDriver: () => driver,
-      } as never,
+      }),
       {
         getColumns: async () => [
           ...createColumns(),

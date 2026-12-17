@@ -5,6 +5,7 @@ import { TableReadService } from "../../../src/extension/table/tableReadService"
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { rowsFromQuery } from "../../support/liveDbHarness";
 import {
   applyChangesTransactional,
@@ -19,7 +20,10 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
   let mutations: TableMutationService;
   let database: string;
   const schema = `array_identity_${process.pid}_${Date.now().toString(36)}`;
-  const manager = { getDriver: () => driver, getConnection: () => config };
+  const manager = createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+  });
 
   beforeAll(async () => {
     config = await resolveConnectionSeed("postgres");

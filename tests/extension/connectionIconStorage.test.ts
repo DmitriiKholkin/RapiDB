@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 vi.mock("vscode", () => {
   class EventEmitter<T> {
@@ -60,7 +61,7 @@ async function connectionNode(
   color: string | undefined,
   connected = false,
 ) {
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnections: vi.fn(() => [
       { id: "conn", name: "Colored", type: "pg", color },
     ]),
@@ -72,7 +73,7 @@ async function connectionNode(
     onDidChangeConnections: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
     onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-  };
+  });
   const { ConnectionProvider } = await import(
     "../../src/extension/providers/connectionProvider"
   );

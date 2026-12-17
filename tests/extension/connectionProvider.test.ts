@@ -3,6 +3,7 @@ import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
 } from "../../src/extension/dbDrivers/redisKeyspace";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 vi.mock("vscode", () => {
   class EventEmitter<T> {
@@ -258,7 +259,7 @@ describe("ConnectionProvider", () => {
         },
       ],
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn:1", name: "Primary", type: "pg", folder: "Team:DB" },
       ]),
@@ -280,7 +281,7 @@ describe("ConnectionProvider", () => {
       onDidChangeConnections: vi.fn(() => ({ dispose: vi.fn() })),
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { ConnectionProvider, RapiDBNode } = await import(
       "../../src/extension/providers/connectionProvider"
     );
@@ -344,7 +345,7 @@ describe("ConnectionProvider", () => {
     let pending = false;
     let cached = false;
     let error = "Metadata unavailable";
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn:1", name: "Primary", type: "pg" },
       ]),
@@ -372,7 +373,7 @@ describe("ConnectionProvider", () => {
       onDidChangeConnections: vi.fn(() => ({ dispose: vi.fn() })),
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { ConnectionProvider, RapiDBNode } = await import(
       "../../src/extension/providers/connectionProvider"
     );
@@ -456,7 +457,7 @@ describe("ConnectionProvider", () => {
 
   it.each(["error"] as const)("scopes %s section-level IDs", async (status) => {
     let pending = false;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn:1", name: "Primary", type: "pg" },
       ]),
@@ -503,7 +504,7 @@ describe("ConnectionProvider", () => {
       onDidChangeConnections: vi.fn(() => ({ dispose: vi.fn() })),
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
     );
@@ -565,7 +566,7 @@ describe("ConnectionProvider", () => {
       ],
     };
     let status = "error";
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [{ id: "conn-1", name: "Primary", type }]),
       getConnection: vi.fn(() => ({ id: "conn-1", name: "Primary", type })),
       isConnected: vi.fn(() => true),
@@ -585,7 +586,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
-    };
+    });
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
     );
@@ -645,13 +646,15 @@ describe("ConnectionProvider", () => {
     const connections = createEventSource<void>();
     const schemaState = createEventSource<string>();
     const refreshSchemas = createEventSource<void>();
-    const provider = new ConnectionProvider({
-      onDidConnect: connect.event,
-      onDidDisconnect: disconnect.event,
-      onDidChangeConnections: connections.event,
-      onDidChangeSchemaState: schemaState.event,
-      onDidRefreshSchemas: refreshSchemas.event,
-    } as never);
+    const provider = new ConnectionProvider(
+      createFakeConnectionManager({
+        onDidConnect: connect.event,
+        onDidDisconnect: disconnect.event,
+        onDidChangeConnections: connections.event,
+        onDidChangeSchemaState: schemaState.event,
+        onDidRefreshSchemas: refreshSchemas.event,
+      }),
+    );
     const treeChangeSpy = vi.fn();
     provider.onDidChangeTreeData(treeChangeSpy);
 
@@ -685,7 +688,7 @@ describe("ConnectionProvider", () => {
     vi.useFakeTimers();
 
     const schemaState = createEventSource<string>();
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
         { id: "conn-2", name: "Audit", type: "mysql" },
@@ -703,7 +706,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: schemaState.event,
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -726,7 +729,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("groups folder connections ahead of ungrouped roots and preserves folder metadata", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-b", name: "Zeta", type: "pg", folder: "Team" },
         { id: "conn-c", name: "Solo", type: "sqlite" },
@@ -745,7 +748,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -797,7 +800,7 @@ describe("ConnectionProvider", () => {
         return movedCount;
       },
     );
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => connections),
       moveConnectionsToFolder,
       isConnected: vi.fn(() => false),
@@ -813,7 +816,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -880,7 +883,7 @@ describe("ConnectionProvider", () => {
       "../../src/extension/providers/connectionProvider"
     );
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-d", name: "DragMe", type: "pg", folder: "Team" },
       ]),
@@ -898,7 +901,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const provider = new ConnectionProvider(connectionManager as never);
     const roots = await provider.getChildren();
@@ -945,7 +948,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("uses canonical context values for connected and disconnected connection nodes", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-can", name: "Connected PG", type: "pg" },
         { id: "conn-no", name: "Disconnected Redis", type: "redis" },
@@ -983,7 +986,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1024,7 +1027,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("keeps a connection root expanded when its root state is tracked", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         {
           id: "conn-1",
@@ -1050,7 +1053,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1067,7 +1070,7 @@ describe("ConnectionProvider", () => {
     vi.useFakeTimers();
 
     const disconnectState = createEventSource<string>();
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         {
           id: "conn-1",
@@ -1093,7 +1096,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1120,7 +1123,7 @@ describe("ConnectionProvider", () => {
         connected = true;
       }),
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         {
           id: "conn-1",
@@ -1147,7 +1150,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1169,7 +1172,7 @@ describe("ConnectionProvider", () => {
       isNew: true,
       promise: Promise.reject(new Error("Failed to connect")),
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         {
           id: "conn-1",
@@ -1196,7 +1199,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1228,7 +1231,7 @@ describe("ConnectionProvider", () => {
       options.beginConnect ??
         (() => ({ isNew: true, promise: new Promise<void>(() => {}) })),
     );
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
@@ -1251,7 +1254,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: schemaState.event,
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
     return { connectionManager, schemaState, disconnectState, beginConnect };
   }
 
@@ -1348,7 +1351,7 @@ describe("ConnectionProvider", () => {
       { id: "conn-mysql", name: "MySQL", type: "mysql" },
       { id: "conn-redis", name: "Redis", type: "redis" },
     ];
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => connections),
       isConnected: vi.fn(() => true),
       isConnecting: vi.fn(() => false),
@@ -1370,7 +1373,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1394,7 +1397,7 @@ describe("ConnectionProvider", () => {
   it("renders Redis virtual keyspaces separately from real prefixes", async () => {
     const connection = { id: "conn-redis", name: "Redis", type: "redis" };
     let detailsLoading = true;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [connection]),
       getConnection: vi.fn(() => connection),
       isConnected: vi.fn(() => true),
@@ -1443,7 +1446,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1490,7 +1493,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("renders multi-schema databases from the shared schema snapshot", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
@@ -1530,7 +1533,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1571,7 +1574,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("flattens MongoDB schema level and shows Collections category", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-mongo", name: "Mongo", type: "mongodb" },
       ]),
@@ -1606,7 +1609,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1652,7 +1655,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("flattens Redis schema level and hides Elasticsearch virtual database and schema levels", async () => {
-    const redisManager = {
+    const redisManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-redis", name: "redis-conn", type: "redis" },
       ]),
@@ -1692,9 +1695,9 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
-    const elasticsearchManager = {
+    const elasticsearchManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         {
           id: "conn-elasticsearch",
@@ -1738,7 +1741,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1780,7 +1783,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("opens DynamoDB tables directly from the connection root", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-ddb", name: "Dynamo", type: "dynamodb" },
       ]),
@@ -1818,7 +1821,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1849,7 +1852,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("flattens single-schema databases when schema name matches the database", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "mysql" },
       ]),
@@ -1891,7 +1894,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -1950,7 +1953,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("preserves object node ids, tooltips, and command wiring", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "mysql" },
       ]),
@@ -1992,7 +1995,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2075,7 +2078,7 @@ describe("ConnectionProvider", () => {
 
   it("returns a loading status node immediately instead of awaiting the full schema load", async () => {
     const getSchemaSnapshotAsync = vi.fn(() => new Promise(() => {}));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
@@ -2093,7 +2096,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2135,7 +2138,7 @@ describe("ConnectionProvider", () => {
         return loadedState({ databases: [] });
       },
     );
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
@@ -2152,7 +2155,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2181,7 +2184,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("returns an error node when loading connection children fails", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "pg" },
       ]),
@@ -2198,7 +2201,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2221,7 +2224,7 @@ describe("ConnectionProvider", () => {
   it("keeps table click wiring and exposes cached detail sections under expanded tables", async () => {
     const ensureTableDetailLoading = vi.fn();
     const getTableDetailState = vi.fn(() => loadedTableDetailState());
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "mysql" },
       ]),
@@ -2254,7 +2257,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2335,7 +2338,7 @@ describe("ConnectionProvider", () => {
   it("shows a single table-level loader until all table detail sections are ready", async () => {
     const ensureTableDetailLoading = vi.fn();
     const getTableDetailState = vi.fn(() => loadingTableDetailState());
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "mysql" },
       ]),
@@ -2368,7 +2371,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2406,7 +2409,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("filters schema category nodes using the driver entity manifest from manager", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "mysql" },
       ]),
@@ -2458,7 +2461,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2479,7 +2482,7 @@ describe("ConnectionProvider", () => {
   it("hides non-applicable table sections", async () => {
     const ensureTableDetailLoading = vi.fn();
     const getTableDetailState = vi.fn(() => loadedTableDetailState());
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-1", name: "Primary", type: "redis" },
       ]),
@@ -2521,7 +2524,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2541,7 +2544,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("injects a Packages category after Procedures for Oracle connections with procedures", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-oracle", name: "Oracle", type: "oracle" },
       ]),
@@ -2582,7 +2585,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2604,7 +2607,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("shows only connected connections at root when connected-only mode is active", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-a", name: "Alpha", type: "pg", folder: "Team" },
         { id: "conn-b", name: "Beta", type: "mysql" },
@@ -2623,7 +2626,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2648,7 +2651,7 @@ describe("ConnectionProvider", () => {
   });
 
   it("restores normal tree with folders when connected-only mode is deactivated", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-a", name: "Alpha", type: "pg", folder: "Team" },
         { id: "conn-b", name: "Beta", type: "mysql" },
@@ -2666,7 +2669,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
@@ -2687,7 +2690,7 @@ describe("ConnectionProvider", () => {
 
     const connectEvents = createEventSource<void>();
     let connectedIds = new Set(["conn-a"]);
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
         { id: "conn-a", name: "Alpha", type: "pg" },
         { id: "conn-b", name: "Beta", type: "mysql" },
@@ -2705,7 +2708,7 @@ describe("ConnectionProvider", () => {
       onDidChangeSchemaState: vi.fn(() => ({ dispose: vi.fn() })),
       isSchemaScopeExpanded: vi.fn(() => false),
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
-    };
+    });
 
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"

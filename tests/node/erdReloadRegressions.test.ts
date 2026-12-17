@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ErdGraphService } from "../../src/extension/services/erdGraphService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 function createEventSource<T>() {
   const listeners = new Set<(value: T) => void>();
@@ -55,7 +56,7 @@ function createManager(serverTables: { current: string[] }) {
     getForeignKeys: vi.fn(async () => []),
     getIndexes: vi.fn(async () => []),
   };
-  const manager = {
+  const manager = createFakeConnectionManager({
     getDriver: vi.fn(() => driver),
     getSchemaSnapshotAsync: vi.fn(async () => snapshot),
     getSchemaSnapshot: vi.fn(() => snapshot),
@@ -78,7 +79,7 @@ function createManager(serverTables: { current: string[] }) {
     onDidChangeSchemaState: schemaState.event,
     driver,
     disconnected,
-  };
+  });
   return manager;
 }
 

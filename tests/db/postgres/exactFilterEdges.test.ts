@@ -7,6 +7,7 @@ import { TableMutationService } from "../../../src/extension/table/tableMutation
 import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import { rowsFromQuery } from "../../support/liveDbHarness";
 import {
   applyChangesTransactional,
@@ -20,7 +21,10 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
   let mutations: TableMutationService;
   const schema = `exact_edges_${process.pid}_${Date.now().toString(36)}`;
   const q = (name: string) => `"${schema}"."${name}"`;
-  const manager = { getDriver: () => driver, getConnection: () => config };
+  const manager = createFakeConnectionManager({
+    getDriver: () => driver,
+    getConnection: () => config,
+  });
   const database = () => config.database ?? "";
   let longName: string;
 
@@ -110,10 +114,12 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
       );
       created = true;
       await latin1.connect();
-      const service = new TableReadService({
-        getDriver: () => latin1,
-        getConnection: () => ({ ...config, database: target }),
-      } as never);
+      const service = new TableReadService(
+        createFakeConnectionManager({
+          getDriver: () => latin1,
+          getConnection: () => ({ ...config, database: target }),
+        }),
+      );
       await latin1.query("CREATE TABLE n (id integer PRIMARY KEY, value name)");
       const fit = "é".repeat(40);
       const nameLimit = await latin1.query("SHOW max_identifier_length");

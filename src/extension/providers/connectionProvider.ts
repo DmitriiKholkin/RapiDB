@@ -45,10 +45,7 @@ import type {
   TableConstraintMeta,
   TriggerMeta,
 } from "../dbDrivers/types";
-import {
-  DEFAULT_DRIVER_ENTITY_MANIFEST as DEFAULT_ENTITY_MANIFEST,
-  resolveDriverTableSectionAvailability,
-} from "../dbDrivers/types";
+import { resolveDriverTableSectionAvailability } from "../dbDrivers/types";
 import { logger } from "../utils/logger";
 import {
   composeOpenDdlAwareContextValue,
@@ -272,13 +269,13 @@ type ConnectionProviderManager = ScopeAwareConnectionManagerApi & {
     connectionIds: readonly string[],
     folderName?: string,
   ): Promise<number>;
-  beginConnect?(connectionId: string): {
+  beginConnect(connectionId: string): {
     promise: Promise<void>;
     isNew: boolean;
   };
   isConnected(connectionId: string): boolean;
   isConnecting(connectionId: string): boolean;
-  getAutomaticReconnectBlockReason?(connectionId: string): string | undefined;
+  getAutomaticReconnectBlockReason(connectionId: string): string | undefined;
   onDidConnect(listener: () => void): vscode.Disposable;
   onDidDisconnect(listener: (connectionId: string) => void): vscode.Disposable;
   onDidChangeConnections(listener: () => void): vscode.Disposable;
@@ -288,10 +285,10 @@ type ConnectionProviderManager = ScopeAwareConnectionManagerApi & {
   onDidRefreshSchemas(
     listener: (connectionId?: string) => void,
   ): vscode.Disposable;
-  getConnection?(id: string): ConnectionConfig | undefined;
-  getDriverEntityManifest?(id: string): DriverEntityManifest;
-  isConnectionExposedToMcp?(connection: ConnectionConfig): boolean;
-  isConnectionWritableByMcp?(connection: ConnectionConfig): boolean;
+  getConnection(id: string): ConnectionConfig | undefined;
+  getDriverEntityManifest(id: string): DriverEntityManifest;
+  isConnectionExposedToMcp(connection: ConnectionConfig): boolean;
+  isConnectionWritableByMcp(connection: ConnectionConfig): boolean;
 };
 
 export class RapiDBNode extends vscode.TreeItem {
@@ -792,7 +789,7 @@ export class ConnectionProvider
   ): Promise<void> {
     if (!claimConnectFailureReport(error)) return;
     const name =
-      this.connectionManager.getConnection?.(element.connectionId)?.name ??
+      this.connectionManager.getConnection(element.connectionId)?.name ??
       element.connectionId;
     const normalized = logger.error(
       `Automatic connect failed for ${name}`,
@@ -800,7 +797,7 @@ export class ConnectionProvider
     );
     const action = await vscode.window.showErrorMessage(
       `[RapiDB] The last attempt to connect to "${name}" failed: ${normalized.message}`,
-      ...(this.connectionManager.getAutomaticReconnectBlockReason?.(
+      ...(this.connectionManager.getAutomaticReconnectBlockReason(
         element.connectionId,
       )
         ? ["Connect"]
@@ -826,48 +823,36 @@ export class ConnectionProvider
         return [];
       }
 
-      const attempt = this.connectionManager.beginConnect?.(
-        element.connectionId,
-      );
-      if (attempt) {
-        const collapseConnectionNode = () => {
-          this._connectionNodeGenerations.set(
-            element.connectionId,
-            (this._connectionNodeGenerations.get(element.connectionId) ?? 0) +
-              1,
-          );
-          this.markConnectionRootExpanded(element.connectionId, false);
-          this.refresh();
-        };
-        void attempt.promise.then(
-          () => {
-            if (
-              !this.connectionManager.isConnected(element.connectionId) &&
-              !this.connectionManager.isConnecting(element.connectionId)
-            ) {
-              collapseConnectionNode();
-            }
-          },
-          (error: unknown) => {
-            collapseConnectionNode();
-            if (attempt.isNew) {
-              void this.reportAutomaticConnectFailure(element, error);
-            }
-          },
+      const attempt = this.connectionManager.beginConnect(element.connectionId);
+      const collapseConnectionNode = () => {
+        this._connectionNodeGenerations.set(
+          element.connectionId,
+          (this._connectionNodeGenerations.get(element.connectionId) ?? 0) + 1,
         );
-      }
+        this.markConnectionRootExpanded(element.connectionId, false);
+        this.refresh();
+      };
+      void attempt.promise.then(
+        () => {
+          if (
+            !this.connectionManager.isConnected(element.connectionId) &&
+            !this.connectionManager.isConnecting(element.connectionId)
+          ) {
+            collapseConnectionNode();
+          }
+        },
+        (error: unknown) => {
+          collapseConnectionNode();
+          if (attempt.isNew) {
+            void this.reportAutomaticConnectFailure(element, error);
+          }
+        },
+      );
 
-      if (attempt?.isNew) {
+      if (attempt.isNew) {
         queueMicrotask(() => {
           this.refreshConnectionTree(element.connectionId);
         });
-      }
-
-      if (
-        !attempt &&
-        !this.connectionManager.isConnecting(element.connectionId)
-      ) {
-        return [];
       }
 
       this.markConnectionRootExpanded(element.connectionId, true);
@@ -1639,7 +1624,7 @@ export class ConnectionProvider
   private getConnectionType(
     connectionId: string,
   ): ConnectionConfig["type"] | undefined {
-    const directMatch = this.connectionManager.getConnection?.(connectionId);
+    const directMatch = this.connectionManager.getConnection(connectionId);
     if (directMatch?.type) {
       return directMatch.type;
     }
@@ -1792,8 +1777,8 @@ export class ConnectionProvider
     config: ConnectionConfig,
   ): "read-only" | "read-write" | undefined {
     const manager = this.connectionManager;
-    if (manager.isConnectionExposedToMcp?.(config) !== true) return undefined;
-    return manager.isConnectionWritableByMcp?.(config) === true
+    if (!manager.isConnectionExposedToMcp(config)) return undefined;
+    return manager.isConnectionWritableByMcp(config)
       ? "read-write"
       : "read-only";
   }
@@ -2009,10 +1994,7 @@ export class ConnectionProvider
   }
 
   private getEntityManifest(connectionId: string): DriverEntityManifest {
-    return (
-      this.connectionManager.getDriverEntityManifest?.(connectionId) ??
-      DEFAULT_ENTITY_MANIFEST
-    );
+    return this.connectionManager.getDriverEntityManifest(connectionId);
   }
 
   private makeError(parent: RapiDBNode, message: string): RapiDBNode {

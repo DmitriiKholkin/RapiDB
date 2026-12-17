@@ -9,19 +9,20 @@ import {
   preflightQuery,
 } from "../../src/extension/utils/queryPreflight";
 import { createSqlReadOnlyQueryGuard } from "../../src/extension/utils/readOnlyGuards";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 function manager(
   connection: Partial<ConnectionConfig> & { type: ConnectionConfig["type"] },
   capabilities?: Partial<DriverCapabilities>,
 ) {
-  return {
+  return createFakeConnectionManager({
     getConnection: () =>
       ({ id: "c", name: "Connection", ...connection }) as ConnectionConfig,
     getDriverCapabilities: () =>
       capabilities
         ? ({ tabularRead: "sql", ...capabilities } as DriverCapabilities)
         : undefined,
-  };
+  });
 }
 
 describe("query pre-flight", () => {

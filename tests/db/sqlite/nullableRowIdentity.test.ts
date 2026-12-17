@@ -6,6 +6,7 @@ import {
 } from "../../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import {
   applyChangesTransactional,
   deleteTableRows,
@@ -28,10 +29,10 @@ async function setup(ddl: string) {
   drivers.push(driver);
   await driver.connect();
   await driver.query(ddl);
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnection: () => ({ id: "identity", type: "sqlite" }),
     getDriver: () => driver,
-  } as never;
+  });
   const read = new TableReadService(manager);
   const service = new TableMutationService(manager, read);
   const columns = await read.getColumns("identity", "", "main", "items");

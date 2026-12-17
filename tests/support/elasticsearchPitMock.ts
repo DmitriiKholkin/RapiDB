@@ -1,9 +1,9 @@
 import { errors } from "@elastic/elasticsearch";
 import { vi } from "vitest";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import type { DriverTimeoutSettingsProvider } from "../../src/extension/dbDrivers/timeout";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import { createFakeConnectionManager } from "./fakeConnectionManager";
 
 type Hit = {
   _index: string;
@@ -113,10 +113,10 @@ export function createElasticsearchPitMock(
     timeoutSettingsProvider,
   );
   Object.assign(driver, { connected: true, client });
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnection: () => ({ id: "es-pit" }),
     getDriver: () => driver,
-  } as unknown as ConnectionManager;
+  });
   const service = new TableReadService(manager);
   return { driver, service, client, documents, snapshots };
 }

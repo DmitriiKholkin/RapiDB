@@ -6,6 +6,7 @@ import {
 import { ConnectionFormPanel } from "../../src/extension/panels/connectionFormPanel";
 import { createWebviewShell } from "../../src/extension/panels/webviewShell";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { SSH_HOST_FINGERPRINT_SHA256 } from "../support/sshFingerprints";
 
 const vscodeMock = vi.hoisted(() => {
@@ -134,13 +135,13 @@ describe("ConnectionFormPanel", () => {
           }),
       },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       saveConnection: vi.fn(async (config: ConnectionConfig) => {
         if (stage === "write") await pause();
         return config;
       }),
-    };
+    });
     if (stage === "consent") {
       vscodeMock.module.window.showWarningMessage.mockImplementationOnce(
         async () => {
@@ -186,14 +187,14 @@ describe("ConnectionFormPanel", () => {
     const reached = deferred<void>();
     const release = deferred<void>();
     const context = { secrets: { get: vi.fn() } };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(),
       saveConnection: vi.fn(async () => {
         reached.resolve();
         await release.promise;
         throw new Error("Delayed failure");
       }),
-    };
+    });
     const result = ConnectionFormPanel.show(context as never, manager as never);
     const panel = createdPanel();
     if (!panel) throw new Error("Expected form");
@@ -251,7 +252,7 @@ describe("ConnectionFormPanel", () => {
       tlsKeyPassphrase: "old-tls",
     });
     const context = { secrets: { get: vi.fn(async () => secrets) } };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(async (_config: ConnectionConfig) => ({
         success: true,
@@ -262,7 +263,7 @@ describe("ConnectionFormPanel", () => {
           _clear: ConnectionSecretClearOptions,
         ) => undefined,
       ),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -313,11 +314,11 @@ describe("ConnectionFormPanel", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -349,11 +350,11 @@ describe("ConnectionFormPanel", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(),
       testConnection: vi.fn(async () => ({ success: true })),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -457,11 +458,11 @@ describe("ConnectionFormPanel", () => {
               }
             : { connectionUri: "mongodb://localhost/app" }),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -525,11 +526,11 @@ describe("ConnectionFormPanel", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -565,11 +566,11 @@ describe("ConnectionFormPanel", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(async () => ({ success: true })),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -636,7 +637,7 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => ({
         id: "conn-1",
@@ -648,7 +649,7 @@ describe("ConnectionFormPanel", () => {
         useSecretStorage: true,
       })),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -767,11 +768,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -846,11 +847,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -891,11 +892,11 @@ describe("ConnectionFormPanel", () => {
         }),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(async () => ({ success: true })),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -963,11 +964,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(async () => ({ success: true })),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1011,7 +1012,7 @@ describe("ConnectionFormPanel", () => {
   ] as const)("aborts an active connection test on %s", async (action) => {
     let resolveTest!: (result: { success: boolean }) => void;
     let receivedSignal: AbortSignal | undefined;
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(async (_config: unknown, signal: AbortSignal) => {
@@ -1020,7 +1021,7 @@ describe("ConnectionFormPanel", () => {
           resolveTest = resolve;
         });
       }),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       {
         secrets: {
@@ -1074,11 +1075,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1133,11 +1134,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1185,11 +1186,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(async () => ({ success: true })),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1237,11 +1238,11 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1303,7 +1304,7 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => ({
         id: "conn-ssh",
@@ -1322,7 +1323,7 @@ describe("ConnectionFormPanel", () => {
         useSecretStorage: true,
       })),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1414,7 +1415,7 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => ({
         id: "conn-legacy",
@@ -1423,7 +1424,7 @@ describe("ConnectionFormPanel", () => {
         useSecretStorage: true,
       })),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1481,7 +1482,7 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => ({
         id: "conn-secret-read-failed",
@@ -1490,7 +1491,7 @@ describe("ConnectionFormPanel", () => {
         useSecretStorage: true,
       })),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1547,7 +1548,7 @@ describe("ConnectionFormPanel", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(async () => {
         throw new Error("config write failed");
       }),
@@ -1558,7 +1559,7 @@ describe("ConnectionFormPanel", () => {
         useSecretStorage: true,
       })),
       testConnection: vi.fn(),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,
@@ -1641,7 +1642,7 @@ describe("MongoDB form credential lifecycle", () => {
         delete: vi.fn(),
       },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(async (_config: Record<string, unknown>) => ({
         success: true,
@@ -1649,7 +1650,7 @@ describe("MongoDB form credential lifecycle", () => {
       saveConnection: vi.fn(
         async (_config: Record<string, unknown>) => undefined,
       ),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -1722,11 +1723,11 @@ describe("Redis and Elasticsearch URI credential editing", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
       saveConnection: vi.fn(async (_config: ConnectionConfig) => undefined),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -1778,11 +1779,11 @@ describe("Redis and Elasticsearch URI credential editing", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
       saveConnection: vi.fn(async (_config: ConnectionConfig) => undefined),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -1846,7 +1847,7 @@ describe("Redis and Elasticsearch URI credential editing", () => {
           delete: vi.fn(),
         },
       };
-      const manager = {
+      const manager = createFakeConnectionManager({
         getConnection: vi.fn(() => existing),
         testConnection: vi.fn(async (_config: Record<string, unknown>) => ({
           success: true,
@@ -1854,7 +1855,7 @@ describe("Redis and Elasticsearch URI credential editing", () => {
         saveConnection: vi.fn(
           async (_config: Record<string, unknown>) => undefined,
         ),
-      };
+      });
       const pending = ConnectionFormPanel.show(
         context as never,
         manager as never,
@@ -1916,7 +1917,7 @@ describe("explicit saved credential removal", () => {
     const context = {
       secrets: { get: vi.fn(), store: vi.fn(), delete: vi.fn() },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(async (_config: ConnectionConfig) => ({
         success: true,
@@ -1927,7 +1928,7 @@ describe("explicit saved credential removal", () => {
           _options: ConnectionSecretClearOptions,
         ) => undefined,
       ),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -2013,7 +2014,7 @@ describe("explicit saved credential removal", () => {
         delete: vi.fn(),
       },
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(async (_config: Record<string, unknown>) => ({
         success: true,
@@ -2021,7 +2022,7 @@ describe("explicit saved credential removal", () => {
       saveConnection: vi.fn(
         async (_config: Record<string, unknown>) => undefined,
       ),
-    };
+    });
     const pending = ConnectionFormPanel.show(
       context as never,
       manager as never,
@@ -2079,11 +2080,11 @@ describe("uniform secret storage choice", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => undefined),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -2126,11 +2127,11 @@ describe("uniform secret storage choice", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -2183,11 +2184,11 @@ describe("uniform secret storage choice", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -2237,11 +2238,11 @@ describe("uniform secret storage choice", () => {
         delete: vi.fn(),
       },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn().mockResolvedValue(undefined),
       getConnection: vi.fn(() => existing),
       testConnection: vi.fn(),
-    };
+    });
     const promise = ConnectionFormPanel.show(
       context as never,
       connectionManager as never,
@@ -2294,7 +2295,7 @@ describe("ConnectionFormPanel MCP access availability", () => {
     }));
     const promise = ConnectionFormPanel.show(
       { secrets: { get: vi.fn().mockResolvedValue(undefined) } } as never,
-      { getConnectionsSource: () => "unknown" } as never,
+      createFakeConnectionManager({ getConnectionsSource: () => "unknown" }),
       edit ? { id: "existing", name: "Existing", type: "pg" } : undefined,
     );
     try {
@@ -2326,7 +2327,7 @@ describe("ConnectionFormPanel MCP access availability", () => {
     };
     const pending = ConnectionFormPanel.show(
       { secrets: { get: vi.fn().mockResolvedValue(undefined) } } as never,
-      {} as never,
+      createFakeConnectionManager(),
       existing,
     );
     await vi.waitFor(() =>
@@ -2349,12 +2350,12 @@ describe("ConnectionFormPanel MCP access availability", () => {
     const context = {
       secrets: { get: vi.fn().mockResolvedValue(undefined) },
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       saveConnection: vi.fn(),
       getConnection: vi.fn(),
       testConnection: vi.fn(),
       ...(source ? { getConnectionsSource: () => source } : {}),
-    };
+    });
 
     const promise = ConnectionFormPanel.show(
       context as never,

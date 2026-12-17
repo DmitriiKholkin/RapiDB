@@ -6,6 +6,7 @@ import {
   REDIS_UNPREFIXED_KEYS_TABLE,
 } from "../../src/extension/dbDrivers/redisKeyspace";
 import { createProjectTempDir } from "../runtime/tempDirectories";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { createExtensionContextStub } from "../support/fakeConnectionManagerStore";
 import { createMockVscodeModule } from "../support/mockVscode";
 
@@ -83,7 +84,9 @@ describe("extension activation", () => {
     });
     vi.doMock("vscode", () => vscodeMock.module);
 
-    connectionManagerInstance = {
+    connectionManagerInstance = createFakeConnectionManager<
+      Record<string, unknown>
+    >({
       getConnectedCount: vi.fn(() => 2),
       getConnections: vi.fn(() => []),
       moveConnectionsToFolder: vi.fn().mockResolvedValue(0),
@@ -138,7 +141,7 @@ describe("extension activation", () => {
       getDriver: vi.fn(),
       getConnectedDriverSessionKey: vi.fn(() => "source-session"),
       initializeConnectionCredentialRevision: vi.fn(() => undefined),
-    };
+    });
 
     function ConnectionManagerMock() {
       return connectionManagerInstance;

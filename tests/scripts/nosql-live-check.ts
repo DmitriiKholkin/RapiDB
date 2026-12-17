@@ -34,6 +34,7 @@ import type {
   QueryResult,
 } from "../../src/extension/dbDrivers/types.ts";
 import { TableReadService } from "../../src/extension/table/tableReadService.ts";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager.ts";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const REDIS_URL = `redis://:redis_pass123@${LOOPBACK_HOST}:6379`;
@@ -500,10 +501,10 @@ async function verifyRedisDefaultPrefix(driver: RedisDriver): Promise<void> {
   const id = `b09_${process.pid}_${Date.now().toString(36)}`;
   const orphan = `${id}_orphan`;
   const keys = [orphan, `default:${id}:a`, `default:${id}:b`, `users:${id}`];
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnection: () => ({ id: "redis-b09", type: "redis" }),
     getDriver: () => driver,
-  };
+  });
   const read = new TableReadService(manager as never);
   try {
     await seed.set(keys[0], "outside");

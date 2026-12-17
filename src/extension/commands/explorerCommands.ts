@@ -82,7 +82,7 @@ async function ensureConnectionReady(
     const error = logger.error(
       failureContext,
       err,
-      connectionManager.getConnectionDiagnosticContext?.(connectionId),
+      connectionManager.getConnectionDiagnosticContext(connectionId),
     );
     vscode.window.showErrorMessage(`[RapiDB] Cannot connect: ${error.message}`);
     return false;
@@ -377,7 +377,7 @@ export function registerExplorerCommands(
       const error = logger.error(
         `Load DDL failed for ${node.objectName}`,
         err,
-        connectionManager.getConnectionDiagnosticContext?.(
+        connectionManager.getConnectionDiagnosticContext(
           node.connectionId,
           driver,
         ) ?? connection,
@@ -532,7 +532,7 @@ export function registerExplorerCommands(
       const error = logger.error(
         `Load routine definition failed for ${node.objectName}`,
         err,
-        connectionManager.getConnectionDiagnosticContext?.(
+        connectionManager.getConnectionDiagnosticContext(
           node.connectionId,
           driver,
         ),

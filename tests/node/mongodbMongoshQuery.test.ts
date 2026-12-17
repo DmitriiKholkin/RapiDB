@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockMongoCursorIterator } from "../support/mockMongoCursorIterator";
 import { applyChangesTransactional } from "../support/tableMutations";
 
@@ -740,10 +741,10 @@ describe("MongoDB table mutations", () => {
       filterOperators: ["eq"],
       valueSemantics: "plain",
     };
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "test", name: "test", type: "mongodb" }),
       getDriver: () => driver,
-    };
+    });
     const service = new TableMutationService(manager as never, {
       getColumns: async () => [idColumn],
     });
@@ -928,7 +929,10 @@ describe("MongoDB table mutations", () => {
     const config = { id: "test", name: "MongoDB", type: "mongodb" } as const;
     const columns = await driver.describeColumns("testdb", "", "users");
     const service = new TableMutationService(
-      { getConnection: () => config, getDriver: () => driver } as never,
+      createFakeConnectionManager({
+        getConnection: () => config,
+        getDriver: () => driver,
+      }),
       { getColumns: async () => columns },
     );
     const prepare = () =>
@@ -1024,10 +1028,10 @@ describe("MongoDB table mutations", () => {
     expect(page.rows.map((row) => row._id)).toEqual([id, id]);
     expect(page.mongoIdTypes).toEqual(["objectId", "string"]);
 
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "test", type: "mongodb" }),
       getDriver: () => driver,
-    } as never;
+    });
     const service = new TableMutationService(manager, {
       getColumns: async () => [idColumn, nameColumn],
     });
@@ -1088,10 +1092,10 @@ describe("MongoDB table mutations", () => {
       valueSemantics: "plain",
     };
     const service = new TableMutationService(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ id: "test", type: "mongodb" }),
         getDriver: () => driver,
-      } as never,
+      }),
       { getColumns: async () => [idColumn] },
     );
     await expect(

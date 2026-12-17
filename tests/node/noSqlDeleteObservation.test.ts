@@ -10,7 +10,6 @@ import {
   ObjectId,
 } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
-import type { ConnectionManager } from "../../src/extension/connectionManager";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import {
@@ -24,6 +23,7 @@ import type {
 } from "../../src/extension/dbDrivers/types";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
 
 const table = "items";
@@ -55,10 +55,10 @@ function harness(
   ];
   vi.spyOn(driver, "describeColumns").mockResolvedValue(columns);
   let current = driver;
-  const manager = {
+  const manager = createFakeConnectionManager({
     getConnection: () => ({ id: type, type }),
     getDriver: () => current,
-  } as unknown as ConnectionManager;
+  });
   const service = new TableReadService(manager);
   const mutations = new TableMutationService(manager, service);
   return {

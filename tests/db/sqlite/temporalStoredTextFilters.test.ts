@@ -6,6 +6,7 @@ import type {
   FilterExpression,
   FilterOperator,
 } from "../../../src/shared/tableTypes";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 
 const drivers: SQLiteCoreDriver[] = [];
 afterEach(async () => {
@@ -35,10 +36,12 @@ describe.each([
     await driver.query(
       "INSERT INTO t VALUES (1, 'word', 'word', 'word'), (2, '2024-01-02', '2024-01-02 10:00:00', '10:00:00'), (3, NULL, NULL, NULL)",
     );
-    const service = new TableReadService({
-      getConnection: () => config,
-      getDriver: () => driver,
-    } as never);
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => config,
+        getDriver: () => driver,
+      }),
+    );
     const ids = async (
       column: string,
       operator: FilterOperator,

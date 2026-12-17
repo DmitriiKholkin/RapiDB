@@ -8,6 +8,7 @@ import { TransactionVerificationError } from "../../src/extension/dbDrivers/tran
 import { TableMutationPreviewController } from "../../src/extension/panels/tableMutationPreviewController";
 import type { PreparedInsertPlan } from "../../src/extension/table/tableDataContracts";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const config = { id: "insert-outcome", name: "insert-outcome" };
 
@@ -30,11 +31,11 @@ async function confirmSingleDriverInsert(
     throw error;
   });
   const driver = { insertRow };
-  const connectionManager = {
+  const connectionManager = createFakeConnectionManager({
     getConnection: () => ({ ...config, type, readOnly: false }),
     getDriver: () => driver,
     getQueryEditorPresentation: () => undefined,
-  };
+  });
   const tableDataService = new TableMutationService(
     connectionManager as never,
     { getColumns: async () => [] },
@@ -83,11 +84,11 @@ async function confirmSingleVerifiedInsert(options: {
       if (options.transactionError) throw options.transactionError;
     }),
   };
-  const connectionManager = {
+  const connectionManager = createFakeConnectionManager({
     getConnection: () => ({ ...config, type: "postgres", readOnly: false }),
     getDriver: () => driver,
     getQueryEditorPresentation: () => undefined,
-  };
+  });
   const tableDataService = new TableMutationService(
     connectionManager as never,
     { getColumns: async () => [] },
@@ -227,10 +228,10 @@ describe("mutation outcome semantics", () => {
     const controller = new TableMutationPreviewController({
       connectionId: config.id,
       tableName: "items",
-      connectionManager: {
+      connectionManager: createFakeConnectionManager({
         getConnection: () => ({ ...config, type: "pg", readOnly: false }),
         getQueryEditorPresentation: () => undefined,
-      } as never,
+      }),
       tableDataService: {
         executePreparedInsertPlan: vi.fn().mockRejectedValue(error),
         executePreparedDeletePlan: vi.fn(),
@@ -302,9 +303,9 @@ describe("mutation outcome semantics", () => {
     const controller = new TableMutationPreviewController({
       connectionId: config.id,
       tableName: "items",
-      connectionManager: {
+      connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
-      } as never,
+      }),
       tableDataService: {
         executePreparedInsertPlan,
         executePreparedDeletePlan: vi.fn(),
@@ -357,7 +358,7 @@ describe("mutation outcome semantics", () => {
         query: vi.fn(),
         runTransaction: vi.fn(),
       };
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         getConnection: () =>
           rejected && reason === "missing"
             ? undefined
@@ -371,7 +372,7 @@ describe("mutation outcome semantics", () => {
         getAutomaticReconnectBlockReason: () =>
           rejected && reason === "blocked" ? "Reconnect is blocked" : undefined,
         getQueryEditorPresentation: () => undefined,
-      };
+      });
       const service = new TableMutationService(connectionManager as never, {
         getColumns: async () => [],
       });

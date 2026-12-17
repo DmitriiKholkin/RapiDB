@@ -979,7 +979,7 @@ export class TableMutationService {
   private writableDriver(connectionId: string, action: string): IDBDriver {
     assertConnectionWritable(this.connectionManager, connectionId, action);
     const reconnectBlock =
-      this.connectionManager.getAutomaticReconnectBlockReason?.(connectionId);
+      this.connectionManager.getAutomaticReconnectBlockReason(connectionId);
     if (reconnectBlock) throw new Error(reconnectBlock);
     const connection = this.connectionManager.getConnection(connectionId);
     const driver = this.connectionManager.getDriver(connectionId);

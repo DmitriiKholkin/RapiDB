@@ -7,6 +7,7 @@ import type {
   QueryRunIdentity,
   QueryRunStatus,
 } from "../../src/shared/webviewContracts";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
   MONGO_ERROR_URI,
   mongoCredentialError,
@@ -82,7 +83,7 @@ describe("QueryPanelController", () => {
         query: vi.fn(async () => result),
         cancelCurrentOperation: vi.fn(async () => undefined),
       };
-      const manager = {
+      const manager = createFakeConnectionManager({
         getConnection: () => ({ id: connectionId, type }),
         getConnections: () => [
           { id: connectionId, name: "Primary", type },
@@ -96,7 +97,7 @@ describe("QueryPanelController", () => {
         getDriverForQuery: vi.fn(async () => driver),
         getQueryRowLimit: () => 100,
         addToHistory: vi.fn(async () => undefined),
-      };
+      });
       const view = {
         getActiveConnectionId: () => connectionId,
         getInitialConnectionId: () => connectionId,
@@ -426,7 +427,7 @@ describe("QueryPanelController", () => {
       type: "mongodb",
       connectionUri: uri,
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => connection,
       isConnected: () => route === "query",
       connectTo: vi.fn(async () => {
@@ -436,7 +437,7 @@ describe("QueryPanelController", () => {
       getDriver: () => ({ query }),
       addToHistory: vi.fn(async () => undefined),
       refreshSchemaCache: vi.fn(),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "mongo",
       getInitialConnectionId: () => "mongo",
@@ -491,7 +492,7 @@ describe("QueryPanelController", () => {
     );
     let activeConnectionId = "active";
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((connectionId: string) => ({
         id: connectionId,
         name: "Primary",
@@ -512,7 +513,7 @@ describe("QueryPanelController", () => {
       getDriverEntityManifest: vi.fn(() => undefined),
       getDriverCapabilities: vi.fn(() => undefined),
       getSkipTableMutationPreview: vi.fn(() => false),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => activeConnectionId),
@@ -944,14 +945,14 @@ describe("QueryPanelController", () => {
       ],
     };
     const query = vi.fn(async () => raw);
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => ({ id: "qa", type: "pg" }),
       getDriver: () => ({ query }),
       getDriverCapabilities: () => ({ boundedQueryResults: true }),
       isConnected: () => true,
       getQueryRowLimit: () => 10000,
       addToHistory: vi.fn(async () => undefined),
-    };
+    });
     let cached: ReturnType<typeof actual.formatQueryResult> | null = null;
     const view = {
       getActiveConnectionId: () => "qa",
@@ -1002,7 +1003,7 @@ describe("QueryPanelController", () => {
   });
 
   it("warns and skips both exports when cached results are empty", async () => {
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       isConnected: vi.fn(() => true),
       connectTo: vi.fn(async () => undefined),
       addToHistory: vi.fn(async () => undefined),
@@ -1011,7 +1012,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -1080,13 +1081,13 @@ describe("QueryPanelController", () => {
       query: vi.fn(() => pendingQuery),
       ...(cancellation === "unavailable" ? {} : { cancelCurrentOperation }),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => ({ id: "active", name: "Primary", type: "pg" }),
       isConnected: () => true,
       addToHistory: vi.fn(async () => undefined),
       getDriver: () => driver,
       getQueryRowLimit: () => 100,
-    };
+    });
     const view = {
       getActiveConnectionId: () => "active",
       getInitialConnectionId: () => "active",
@@ -1200,14 +1201,14 @@ describe("QueryPanelController", () => {
       }),
       isConnected: () => outcome !== "lost",
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => ({ id: "db", name: "DB", type, filePath }),
       getDriverCapabilities: () => ({ boundedQueryResults: true }),
       isConnected: () => true,
       addToHistory: vi.fn(async () => undefined),
       getDriver: () => driver,
       getQueryRowLimit: () => 100,
-    };
+    });
     const view = {
       getActiveConnectionId: () => "db",
       getInitialConnectionId: () => "db",
@@ -1272,14 +1273,14 @@ describe("QueryPanelController", () => {
           }),
       ),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: () => ({ id: "db", name: "DB", type: "mongodb" }),
       getDriverCapabilities: () => ({}),
       isConnected: () => true,
       addToHistory: vi.fn(async () => undefined),
       getDriver: () => driver,
       getQueryRowLimit: () => 100,
-    };
+    });
     const view = {
       getActiveConnectionId: () => "db",
       getInitialConnectionId: () => "db",
@@ -1333,7 +1334,7 @@ describe("QueryPanelController", () => {
       rowCount: 0,
       executionTimeMs: 1,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Primary",
@@ -1345,7 +1346,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       getDriver: vi.fn(() => ({ query })),
       getQueryRowLimit: vi.fn(() => 100),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
       getInitialConnectionId: vi.fn(() => "active"),
@@ -1504,14 +1505,14 @@ describe("QueryPanelController", () => {
       "../../src/extension/panels/queryPanelController"
     );
     const controller = new QueryPanelController(
-      {
+      createFakeConnectionManager({
         getConnection: () => ({ id: "mysql", type: "mysql" }),
         isConnected: () => true,
         getQueryRowLimit: () => 100,
         getDriver: () => ({ query }),
         addToHistory: vi.fn(async () => undefined),
         refreshSchemaCache: vi.fn(),
-      } as never,
+      }),
       view,
     );
     await controller.handleMessage({
@@ -1638,7 +1639,7 @@ describe("QueryPanelController", () => {
       rowCount: 1,
       executionTimeMs: 2,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Primary",
@@ -1653,7 +1654,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 50_000),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -1702,7 +1703,7 @@ describe("QueryPanelController", () => {
       ...(bounded ? { truncated: true, affectedRows: 100 } : {}),
       executionTimeMs: 1,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ id: "active", name: "Primary", type })),
       isConnected: vi.fn(() => true),
       connectTo: vi.fn(),
@@ -1713,7 +1714,7 @@ describe("QueryPanelController", () => {
       ),
       getQueryRowLimit: vi.fn(() => 10),
       refreshSchemaCache: vi.fn(),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "active",
       getInitialConnectionId: () => "active",
@@ -1816,7 +1817,7 @@ describe("QueryPanelController", () => {
       if (fails) throw new Error("Later native command failed");
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
     });
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => connection,
       isConnected: () => true,
       getDriver: () => ({ query }),
@@ -1824,7 +1825,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: () => 100,
       addToHistory: vi.fn(async () => undefined),
       refreshSchemaCache: vi.fn(),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "mongo",
       getInitialConnectionId: () => "mongo",
@@ -1863,7 +1864,7 @@ describe("QueryPanelController", () => {
         executionTimeMs: 2,
       }));
       const addToHistory = vi.fn(async () => undefined);
-      const connectionManager = {
+      const connectionManager = createFakeConnectionManager({
         getConnection: vi.fn(() => ({
           id: "active",
           name: "Primary",
@@ -1879,7 +1880,7 @@ describe("QueryPanelController", () => {
         getSchemaAsync: vi.fn(async () => []),
         getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
         refreshSchemaCache: vi.fn(),
-      };
+      });
       const view = {
         getActiveConnectionId: vi.fn(() => "active"),
         getInitialConnectionId: vi.fn(() => "initial"),
@@ -1981,10 +1982,10 @@ describe("QueryPanelController", () => {
         columns: [],
       },
     ]);
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getSchema,
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "conn-2"),
@@ -2040,7 +2041,7 @@ describe("QueryPanelController", () => {
   }) => {
     let connection = { id: "active", name: "Primary", type, readOnly: false };
     const query = vi.fn(async () => ({ columns: [], rows: [], rowCount: 0 }));
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnection: () => connection,
       isConnected: () => false,
       connectTo: vi.fn(async () => {
@@ -2054,7 +2055,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: () => 100,
       addToHistory: vi.fn(async () => undefined),
       refreshSchemaCache: vi.fn(),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "active",
       getInitialConnectionId: () => "active",
@@ -2097,7 +2098,7 @@ describe("QueryPanelController", () => {
       rowCount: 1,
       executionTimeMs: 5,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Readonly",
@@ -2122,7 +2123,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2192,7 +2193,7 @@ describe("QueryPanelController", () => {
       rowCount: 0,
       executionTimeMs: 0,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Readonly",
@@ -2207,7 +2208,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       getDriver: vi.fn(() => ({ query })),
       getQueryRowLimit: vi.fn(() => 100),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
       getInitialConnectionId: vi.fn(() => "active"),
@@ -2259,7 +2260,7 @@ describe("QueryPanelController", () => {
       rowCount: 1,
       executionTimeMs: 1,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "oracle",
         name: "Oracle",
@@ -2279,7 +2280,7 @@ describe("QueryPanelController", () => {
       getDriver: vi.fn(() => ({ query })),
       getQueryRowLimit: vi.fn(() => 100),
       refreshSchemaCache: vi.fn(),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "oracle",
       getInitialConnectionId: () => "oracle",
@@ -2334,7 +2335,7 @@ describe("QueryPanelController", () => {
       rowCount: 1,
       executionTimeMs: 1,
     }));
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "sql-readonly",
         name: "Readonly SQL",
@@ -2348,7 +2349,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       isConnected: vi.fn(() => true),
       getDriver: vi.fn(() => ({ query })),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => "sql-readonly"),
       getInitialConnectionId: vi.fn(() => "sql-readonly"),
@@ -2381,7 +2382,7 @@ describe("QueryPanelController", () => {
 
   it("posts a query error instead of silently returning when the driver is unavailable", async () => {
     const addToHistory = vi.fn(async () => undefined);
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Primary",
@@ -2395,7 +2396,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2450,11 +2451,11 @@ describe("QueryPanelController", () => {
       });
     });
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       isConnected: vi.fn(() => true),
       getSchemaAsync,
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "conn-1"),
@@ -2523,7 +2524,7 @@ describe("QueryPanelController", () => {
     }));
     const addToHistory = vi.fn(async () => undefined);
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Writable",
@@ -2539,7 +2540,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2615,7 +2616,7 @@ describe("QueryPanelController", () => {
     };
     const cancelCurrentOperation = vi.spyOn(driver, "cancelCurrentOperation");
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Writable",
@@ -2631,7 +2632,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2705,7 +2706,7 @@ describe("QueryPanelController", () => {
         executionTimeMs: 1,
       }));
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Writable",
@@ -2721,7 +2722,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2804,7 +2805,7 @@ describe("QueryPanelController", () => {
         executionTimeMs: 1,
       }));
 
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({
         id: "active",
         name: "Writable",
@@ -2821,7 +2822,7 @@ describe("QueryPanelController", () => {
       getQueryRowLimit: vi.fn(() => 100),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "active"),
@@ -2887,7 +2888,7 @@ describe("QueryPanelController", () => {
   it("flags schema load failures recorded by the shared schema cache", async () => {
     const apiKey = "synthetic-schema-api-key-11";
     const partialSchema = [{ object: "users" }];
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       isConnected: vi.fn(() => true),
       getConnectionDiagnosticContext: () => ({ apiKey }),
       getSchemaAsync: vi.fn(async () => partialSchema),
@@ -2895,7 +2896,7 @@ describe("QueryPanelController", () => {
         status: "error",
         error: `permission denied for schema audit: ${apiKey}`,
       })),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => "conn-1"),
       getInitialConnectionId: vi.fn(() => "conn-1"),
@@ -2935,13 +2936,13 @@ describe("QueryPanelController", () => {
     const password = "synthetic-schema-password-11";
     const schemaError = new Error(`schema failed for ${password}`);
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       isConnected: vi.fn(() => true),
       getConnectionDiagnosticContext: () => ({ password }),
       getSchemaAsync: vi.fn(async () => {
         throw schemaError;
       }),
-    };
+    });
 
     const view = {
       getActiveConnectionId: vi.fn(() => "conn-1"),
@@ -3010,14 +3011,14 @@ describe("QueryPanelController", () => {
     };
     formatQueryResult.mockImplementationOnce((result) => result);
     const getConnectionDiagnosticContext = vi.fn(() => ({ password }));
-    const manager = {
+    const manager = createFakeConnectionManager({
       getConnectionDiagnosticContext,
       getConnection: () => ({ type: "pg" }),
       getQueryRowLimit: () => 100,
       isConnected: () => true,
       getDriver: () => driver,
       addToHistory: vi.fn(async () => undefined),
-    };
+    });
     const view = {
       getActiveConnectionId: () => "other-conn",
       getInitialConnectionId: () => "other-conn",
@@ -3072,7 +3073,7 @@ describe("QueryPanelController", () => {
       },
     };
     const cancelCurrentOperation = vi.spyOn(driver, "cancelCurrentOperation");
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((id: string) => ({
         id,
         name: id,
@@ -3086,7 +3087,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => activeConnectionId),
       getInitialConnectionId: vi.fn(() => "conn-1"),
@@ -3177,7 +3178,7 @@ describe("QueryPanelController", () => {
       }));
       const driver = { query: vi.fn(async () => ({ columns: [], rows: [] })) };
       const verification = new Map<string, Promise<boolean>>();
-      const manager = {
+      const manager = createFakeConnectionManager({
         getConnections: () => connections,
         getConnection: (id: string) =>
           connections.find((connection) => connection.id === id),
@@ -3190,7 +3191,7 @@ describe("QueryPanelController", () => {
         isConnected: () => false,
         addToHistory: vi.fn(async () => undefined),
         addBookmark: vi.fn(async () => undefined),
-      };
+      });
       let activeConnectionId = "a";
       const view = {
         getActiveConnectionId: () => activeConnectionId,
@@ -3357,7 +3358,7 @@ describe("QueryPanelController", () => {
           }),
       ),
     };
-    const connectionManager = {
+    const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn((id: string) => ({ id, name: id, type: "pg" })),
       getConnections: vi.fn(() => []),
       getQueryEditorPresentation: vi.fn(() => undefined),
@@ -3368,7 +3369,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
+    });
     const view = {
       getActiveConnectionId: vi.fn(() => activeConnectionId),
       getInitialConnectionId: vi.fn(() => "conn-1"),

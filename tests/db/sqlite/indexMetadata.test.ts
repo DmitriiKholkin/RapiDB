@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
 import { ErdGraphService } from "../../../src/extension/services/erdGraphService";
+import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 
 const drivers: SQLiteCoreDriver[] = [];
 afterEach(async () => {
@@ -157,29 +158,31 @@ describe.each([
   it("does not draw one-to-one edges from partial or expression unique indexes", async () => {
     const { config, driver } = await connect(mode);
     const event = vi.fn(() => ({ dispose: () => undefined }));
-    const service = new ErdGraphService({
-      getConnection: vi.fn(() => config),
-      getDriver: vi.fn(() => driver),
-      getSchemaSnapshotAsync: vi.fn(async () => ({
-        databases: [
-          {
-            name: "",
-            schemas: [
-              {
-                name: "main",
-                objects: ["profiles", "users"].map((name) => ({
-                  name,
-                  type: "table",
-                  columns: [],
-                })),
-              },
-            ],
-          },
-        ],
-      })),
-      onDidDisconnect: event,
-      onDidRefreshSchemas: event,
-    } as never);
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: vi.fn(() => config),
+        getDriver: vi.fn(() => driver),
+        getSchemaSnapshotAsync: vi.fn(async () => ({
+          databases: [
+            {
+              name: "",
+              schemas: [
+                {
+                  name: "main",
+                  objects: ["profiles", "users"].map((name) => ({
+                    name,
+                    type: "table",
+                    columns: [],
+                  })),
+                },
+              ],
+            },
+          ],
+        })),
+        onDidDisconnect: event,
+        onDidRefreshSchemas: event,
+      }),
+    );
     try {
       const result = await service.getGraph({
         connectionId: config.id,

@@ -175,7 +175,7 @@ export function currentQueryTargetSessionKey(
   return (
     connectionSessionKey(
       manager.getConnection(connectionId),
-      manager.getConnectionSessionNonce?.(connectionId),
+      manager.getConnectionSessionNonce(connectionId),
     ) ?? null
   );
 }
@@ -401,7 +401,7 @@ export class QueryPanelController {
             )
             .flatMap(({ id }) => {
               const pending =
-                this.connectionManager.initializeConnectionCredentialRevision?.(
+                this.connectionManager.initializeConnectionCredentialRevision(
                   id,
                 );
               return pending ? [pending] : [];
@@ -485,7 +485,7 @@ export class QueryPanelController {
       try {
         if (sessionKey && !this.rejectsTarget(connectionId)) {
           const initializing =
-            this.connectionManager.initializeConnectionCredentialRevision?.(
+            this.connectionManager.initializeConnectionCredentialRevision(
               connectionId,
             );
           verified = !initializing || (await initializing);
@@ -504,7 +504,7 @@ export class QueryPanelController {
         logger.error(
           "Failed to verify query target",
           error,
-          this.connectionManager.getConnectionDiagnosticContext?.(connectionId),
+          this.connectionManager.getConnectionDiagnosticContext(connectionId),
         );
       }
       if (changeToken !== this.connectionChangeToken) return;
@@ -726,7 +726,7 @@ export class QueryPanelController {
     this.acceptedQueryRequestToken =
       this.queryRequestToken === requestToken ? requestToken : 0;
     const reconnectBlock =
-      this.connectionManager.getAutomaticReconnectBlockReason?.(connectionId);
+      this.connectionManager.getAutomaticReconnectBlockReason(connectionId);
     if (reconnectBlock) {
       this.postQueryError(reconnectBlock, requestToken, resultIdentity);
       return;
@@ -797,7 +797,7 @@ export class QueryPanelController {
       if (rejectIfTargetChanged() || pendingExecution.cancelRequested) return;
       const normalized = normalizeUnknownError(
         error,
-        this.connectionManager.getConnectionDiagnosticContext?.(connectionId) ??
+        this.connectionManager.getConnectionDiagnosticContext(connectionId) ??
           connection,
       );
       this.postQueryError(
@@ -841,14 +841,14 @@ export class QueryPanelController {
     const executionConnection =
       this.connectionManager.getConnection(connectionId);
     const secretContext =
-      this.connectionManager.getConnectionDiagnosticContext?.(
+      this.connectionManager.getConnectionDiagnosticContext(
         connectionId,
         driver,
       ) ?? executionConnection;
     const executionBlock =
       executionConnection?.type !== connectionType
         ? "[RapiDB] Connection type changed while preparing the query. Execute it again."
-        : (this.connectionManager.getAutomaticReconnectBlockReason?.(
+        : (this.connectionManager.getAutomaticReconnectBlockReason(
             connectionId,
           ) ??
           getQueryExecutionBlockReason(
@@ -1484,7 +1484,7 @@ export class QueryPanelController {
     }
 
     const secretContext =
-      this.connectionManager.getConnectionDiagnosticContext?.(connectionId);
+      this.connectionManager.getConnectionDiagnosticContext(connectionId);
     try {
       const schema = !this.pinnedTarget
         ? await this.connectionManager.getSchemaAsync(connectionId)
@@ -1535,7 +1535,7 @@ export class QueryPanelController {
         ? {
             error: redactDiagnosticText(
               schemaState.error ?? "Schema loading failed.",
-              this.connectionManager.getConnectionDiagnosticContext?.(
+              this.connectionManager.getConnectionDiagnosticContext(
                 connectionId,
               ),
             ),
