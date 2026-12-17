@@ -35,6 +35,8 @@ const OPERATOR_META: Record<FilterOperator, { token: string; label: string }> =
     is_not_null: { token: "!N", label: "Is NOT NULL" },
   };
 
+const NO_FILTER_META = { token: "x", label: "No filter" };
+
 const rootStyle: CSSProperties = {
   position: "relative",
   display: "flex",
@@ -226,7 +228,7 @@ export function ColumnFilterControl({
     normalizedDraft?.operator ?? getPreferredOperator(column);
   const selectedMeta = selectedOperator
     ? OPERATOR_META[selectedOperator]
-    : { token: "x", label: "No filter" };
+    : NO_FILTER_META;
   const hasMenu = availableOperators.length > 0;
   const isBetween = selectedOperator === "between";
   const scalarOperator =
@@ -235,6 +237,10 @@ export function ColumnFilterControl({
       : null;
   const usesExactText =
     column.category === "text" || column.category === "enum";
+  const locked =
+    !scalarOperator ||
+    selectedOperator === "is_null" ||
+    selectedOperator === "is_not_null";
 
   useLayoutEffect(() => {
     if (!focusExactValueRef.current || scalarOperator === null) return;
@@ -325,26 +331,15 @@ export function ColumnFilterControl({
           aria-label={`${column.name} filter operators`}
           style={menuStyle}
         >
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={normalizedDraft === undefined}
-            onClick={() => handleOperatorSelect(CLEAR_FILTER)}
-            style={{
-              ...menuItemStyle,
-              background:
-                normalizedDraft === undefined
-                  ? "var(--vscode-list-activeSelectionBackground, rgba(128,128,128,0.16))"
-                  : "transparent",
-            }}
-          >
-            <span style={tokenStyle}>x</span>
-            <span>No filter</span>
-          </button>
-
-          {availableOperators.map((operator) => {
-            const meta = OPERATOR_META[operator];
-            const isSelected = normalizedDraft?.operator === operator;
+          {([CLEAR_FILTER, ...availableOperators] as const).map((operator) => {
+            const meta =
+              operator === CLEAR_FILTER
+                ? NO_FILTER_META
+                : OPERATOR_META[operator];
+            const isSelected =
+              operator === CLEAR_FILTER
+                ? normalizedDraft === undefined
+                : normalizedDraft?.operator === operator;
             return (
               <button
                 key={operator}
@@ -377,54 +372,33 @@ export function ColumnFilterControl({
             height: "100%",
           }}
         >
-          <input
-            aria-label={`${column.name} filter start`}
-            value={betweenValue[0]}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || isImeComposing(event)) return;
-              event.preventDefault();
-              event.stopPropagation();
-              onChange(
-                {
-                  operator: "between",
-                  value: [event.currentTarget.value, betweenValue[1]],
-                },
-                { applyImmediately: true },
-              );
-            }}
-            onChange={(event) =>
-              onChange({
-                operator: "between",
-                value: [event.target.value, betweenValue[1]],
-              })
-            }
-            placeholder="from"
-            style={inputStyle}
-          />
-          <input
-            aria-label={`${column.name} filter end`}
-            value={betweenValue[1]}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || isImeComposing(event)) return;
-              event.preventDefault();
-              event.stopPropagation();
-              onChange(
-                {
-                  operator: "between",
-                  value: [betweenValue[0], event.currentTarget.value],
-                },
-                { applyImmediately: true },
-              );
-            }}
-            onChange={(event) =>
-              onChange({
-                operator: "between",
-                value: [betweenValue[0], event.target.value],
-              })
-            }
-            placeholder="to"
-            style={inputStyle}
-          />
+          {(["start", "end"] as const).map((edge, index) => {
+            const withValue = (value: string): FilterDraft => ({
+              operator: "between",
+              value:
+                index === 0
+                  ? [value, betweenValue[1]]
+                  : [betweenValue[0], value],
+            });
+            return (
+              <input
+                key={edge}
+                aria-label={`${column.name} filter ${edge}`}
+                value={betweenValue[index]}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || isImeComposing(event)) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onChange(withValue(event.currentTarget.value), {
+                    applyImmediately: true,
+                  });
+                }}
+                onChange={(event) => onChange(withValue(event.target.value))}
+                placeholder={index === 0 ? "from" : "to"}
+                style={inputStyle}
+              />
+            );
+          })}
         </div>
       ) : (scalarOperator === "eq" || scalarOperator === "neq") &&
         usesExactText ? (
@@ -474,11 +448,7 @@ export function ColumnFilterControl({
                 ? "NOT NULL"
                 : scalarValue
           }
-          disabled={
-            !scalarOperator ||
-            selectedOperator === "is_null" ||
-            selectedOperator === "is_not_null"
-          }
+          disabled={locked}
           onChange={(event) => {
             if (!scalarOperator) {
               return;
@@ -496,14 +466,7 @@ export function ColumnFilterControl({
                 ? "filter"
                 : ""
           }
-          style={{
-            ...inputStyle,
-            ...(!scalarOperator ||
-            selectedOperator === "is_null" ||
-            selectedOperator === "is_not_null"
-              ? lockedInputStyle
-              : null),
-          }}
+          style={{ ...inputStyle, ...(locked ? lockedInputStyle : null) }}
         />
       )}
     </div>

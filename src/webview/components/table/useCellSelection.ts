@@ -6,15 +6,24 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  type CellRange,
+  isCellInRange,
+  normalizeRange,
+} from "../../utils/cellSelectionBorders";
 import { isEditableElement } from "../../utils/editableElement";
 import { serializeTsv } from "../../utils/pasteUtils";
 import { formatScalarValueForDisplay } from "../../utils/valueFormatting";
 
-export interface CellRange {
-  anchorRow: number;
-  anchorCol: number;
-  activeRow: number;
-  activeCol: number;
+export type { CellRange };
+
+function cellRange(row: number, col: number): CellRange {
+  return { anchorRow: row, anchorCol: col, activeRow: row, activeCol: col };
+}
+
+function extendTo(row: number, col: number) {
+  return (prev: CellRange | null): CellRange | null =>
+    prev ? { ...prev, activeRow: row, activeCol: col } : null;
 }
 
 export interface UseCellSelectionOptions {
@@ -79,20 +88,6 @@ export function getCellFromPoint(
   const col = Number.parseInt(td.getAttribute("data-col") ?? "", 10);
   if (Number.isNaN(row) || Number.isNaN(col)) return null;
   return { row, col };
-}
-
-function normalizeRange(range: CellRange): {
-  minRow: number;
-  maxRow: number;
-  minCol: number;
-  maxCol: number;
-} {
-  return {
-    minRow: Math.min(range.anchorRow, range.activeRow),
-    maxRow: Math.max(range.anchorRow, range.activeRow),
-    minCol: Math.min(range.anchorCol, range.activeCol),
-    maxCol: Math.max(range.anchorCol, range.activeCol),
-  };
 }
 
 function serializeToTsv(
@@ -218,15 +213,7 @@ export function useCellSelection({
 
           const updatedCell = getCellFromPoint(clientX, clientY);
           if (updatedCell) {
-            setRange((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    activeRow: updatedCell.row,
-                    activeCol: updatedCell.col,
-                  }
-                : null,
-            );
+            setRange(extendTo(updatedCell.row, updatedCell.col));
           }
         }
       }, 16);
@@ -252,15 +239,7 @@ export function useCellSelection({
 
       const cell = getCellFromPoint(event.clientX, event.clientY);
       if (cell) {
-        setRange((prev) =>
-          prev
-            ? {
-                ...prev,
-                activeRow: cell.row,
-                activeCol: cell.col,
-              }
-            : null,
-        );
+        setRange(extendTo(cell.row, cell.col));
       }
 
       startAutoScroll(event.clientX, event.clientY);
@@ -303,29 +282,8 @@ export function useCellSelection({
 
           contextMenuCellRef.current = { row: rowIndex, col: colIndex };
 
-          if (range) {
-            const { minRow, maxRow, minCol, maxCol } = normalizeRange(range);
-            const inside =
-              rowIndex >= minRow &&
-              rowIndex <= maxRow &&
-              colIndex >= minCol &&
-              colIndex <= maxCol;
-
-            if (!inside) {
-              setRange({
-                anchorRow: rowIndex,
-                anchorCol: colIndex,
-                activeRow: rowIndex,
-                activeCol: colIndex,
-              });
-            }
-          } else {
-            setRange({
-              anchorRow: rowIndex,
-              anchorCol: colIndex,
-              activeRow: rowIndex,
-              activeCol: colIndex,
-            });
+          if (!range || !isCellInRange(range, rowIndex, colIndex)) {
+            setRange(cellRange(rowIndex, colIndex));
           }
         }
         return;
@@ -349,12 +307,7 @@ export function useCellSelection({
           activeCol: colIndex,
         });
       } else {
-        setRange({
-          anchorRow: rowIndex,
-          anchorCol: colIndex,
-          activeRow: rowIndex,
-          activeCol: colIndex,
-        });
+        setRange(cellRange(rowIndex, colIndex));
         isMouseDownRef.current = true;
         mouseDownPosRef.current = { x: event.clientX, y: event.clientY };
         isDraggingRef.current = false;
@@ -369,15 +322,7 @@ export function useCellSelection({
         return;
       }
 
-      setRange((prev) =>
-        prev
-          ? {
-              ...prev,
-              activeRow: rowIndex,
-              activeCol: colIndex,
-            }
-          : null,
-      );
+      setRange(extendTo(rowIndex, colIndex));
     },
     [],
   );
@@ -423,79 +368,51 @@ export function useCellSelection({
 
     const { activeRow, activeCol } = currentRange;
 
-    const scrollToCell = (row: number, col: number) => {
-      if (currentOnCellNavigate) {
-        currentOnCellNavigate(row, col);
-      }
+    const moveTo = (row: number, col: number, extend = false) => {
+      if (row === activeRow && col === activeCol) return;
+      setRange(
+        extend
+          ? { ...currentRange, activeRow: row, activeCol: col }
+          : cellRange(row, col),
+      );
+      currentOnCellNavigate?.(row, col);
     };
 
     switch (event.key) {
       case "ArrowUp": {
         event.preventDefault();
-        const newRow = Math.max(currentMinRow, activeRow - 1);
-        if (newRow === activeRow) break;
-        if (event.shiftKey) {
-          setRange({ ...currentRange, activeRow: newRow });
-        } else {
-          setRange({
-            anchorRow: newRow,
-            anchorCol: activeCol,
-            activeRow: newRow,
-            activeCol: activeCol,
-          });
-        }
-        scrollToCell(newRow, activeCol);
+        moveTo(
+          Math.max(currentMinRow, activeRow - 1),
+          activeCol,
+          event.shiftKey,
+        );
         break;
       }
       case "ArrowDown": {
         event.preventDefault();
-        const newRow = Math.min(currentRowCount - 1, activeRow + 1);
-        if (newRow === activeRow) break;
-        if (event.shiftKey) {
-          setRange({ ...currentRange, activeRow: newRow });
-        } else {
-          setRange({
-            anchorRow: newRow,
-            anchorCol: activeCol,
-            activeRow: newRow,
-            activeCol: activeCol,
-          });
-        }
-        scrollToCell(newRow, activeCol);
+        moveTo(
+          Math.min(currentRowCount - 1, activeRow + 1),
+          activeCol,
+          event.shiftKey,
+        );
         break;
       }
       case "ArrowLeft": {
         event.preventDefault();
-        const newCol = Math.max(currentMinCol, activeCol - 1);
-        if (newCol === activeCol) break;
-        if (event.shiftKey) {
-          setRange({ ...currentRange, activeCol: newCol });
-        } else {
-          setRange({
-            anchorRow: activeRow,
-            anchorCol: newCol,
-            activeRow: activeRow,
-            activeCol: newCol,
-          });
-        }
-        scrollToCell(activeRow, newCol);
+        moveTo(
+          activeRow,
+          Math.max(currentMinCol, activeCol - 1),
+          event.shiftKey,
+        );
         break;
       }
       case "ArrowRight": {
         event.preventDefault();
-        const newCol = Math.min(currentColCount - 1, activeCol + 1);
-        if (newCol === activeCol) break;
-        if (event.shiftKey) {
-          setRange({ ...currentRange, activeCol: newCol });
-        } else {
-          setRange({
-            anchorRow: activeRow,
-            anchorCol: newCol,
-            activeRow: activeRow,
-            activeCol: newCol,
-          });
-        }
-        scrollToCell(activeRow, newCol);
+        moveTo(
+          activeRow,
+          Math.min(currentColCount - 1, activeCol + 1),
+          event.shiftKey,
+        );
         break;
       }
       case "Tab": {
@@ -505,46 +422,16 @@ export function useCellSelection({
           : Math.min(currentColCount - 1, activeCol + 1);
         if (newCol === activeCol) break;
         event.preventDefault();
-        setRange({
-          anchorRow: activeRow,
-          anchorCol: newCol,
-          activeRow: activeRow,
-          activeCol: newCol,
-        });
-        scrollToCell(activeRow, newCol);
+        moveTo(activeRow, newCol);
         break;
       }
       case "Enter": {
         event.preventDefault();
-        const newRow = Math.min(currentRowCount - 1, activeRow + 1);
-        if (newRow === activeRow) break;
-        setRange({
-          anchorRow: newRow,
-          anchorCol: activeCol,
-          activeRow: newRow,
-          activeCol: activeCol,
-        });
-        scrollToCell(newRow, activeCol);
+        moveTo(Math.min(currentRowCount - 1, activeRow + 1), activeCol);
         break;
       }
       case "c":
-      case "C": {
-        if (event.ctrlKey || event.metaKey) {
-          event.preventDefault();
-          const text = serializeToTsv(
-            currentRange,
-            currentGetCellValue,
-            currentIsColumnCollapsed,
-            currentOnAbsentCopy,
-          );
-          if (text && currentOnCopy) {
-            currentOnCopy(text);
-          } else if (text) {
-            navigator.clipboard.writeText(text).catch(() => {});
-          }
-        }
-        break;
-      }
+      case "C":
       case "x":
       case "X": {
         if (event.ctrlKey || event.metaKey) {
@@ -582,16 +469,7 @@ export function useCellSelection({
 
   const isCellSelected = useCallback(
     (rowIndex: number, colIndex: number): boolean => {
-      if (!range) {
-        return false;
-      }
-      const { minRow, maxRow, minCol, maxCol } = normalizeRange(range);
-      return (
-        rowIndex >= minRow &&
-        rowIndex <= maxRow &&
-        colIndex >= minCol &&
-        colIndex <= maxCol
-      );
+      return range !== null && isCellInRange(range, rowIndex, colIndex);
     },
     [range],
   );

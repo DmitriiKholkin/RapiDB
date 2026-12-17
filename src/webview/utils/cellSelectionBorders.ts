@@ -5,27 +5,12 @@ export interface CellRange {
   activeCol: number;
 }
 
-export interface CellBorders {
-  top: boolean;
-  bottom: boolean;
-  left: boolean;
-  right: boolean;
-}
-
-export interface CellSelectionState extends CellBorders {
-  selected: boolean;
-  anchor: boolean;
-}
-
-function normalizeBounds(range: CellRange | null): {
+export function normalizeRange(range: CellRange): {
   minRow: number;
   maxRow: number;
   minCol: number;
   maxCol: number;
-} | null {
-  if (!range) {
-    return null;
-  }
+} {
   return {
     minRow: Math.min(range.anchorRow, range.activeRow),
     maxRow: Math.max(range.anchorRow, range.activeRow),
@@ -34,83 +19,78 @@ function normalizeBounds(range: CellRange | null): {
   };
 }
 
-export function classifyCellSelection(
-  range: CellRange | null,
+export function isCellInRange(
+  range: CellRange,
   rowIndex: number,
   colIndex: number,
-  isSelected: boolean,
-  isAnchor: boolean,
-): CellSelectionState {
-  const bounds = normalizeBounds(range);
-  if (!bounds) {
-    return {
-      selected: false,
-      anchor: false,
-      top: false,
-      bottom: false,
-      left: false,
-      right: false,
-    };
-  }
-  return {
-    selected: isSelected,
-    anchor: isAnchor,
-    top: isSelected && rowIndex === bounds.minRow,
-    bottom: isSelected && rowIndex === bounds.maxRow,
-    left: isSelected && colIndex === bounds.minCol,
-    right: isSelected && colIndex === bounds.maxCol,
-  };
+): boolean {
+  const { minRow, maxRow, minCol, maxCol } = normalizeRange(range);
+  return (
+    rowIndex >= minRow &&
+    rowIndex <= maxRow &&
+    colIndex >= minCol &&
+    colIndex <= maxCol
+  );
 }
 
-const TABLE_SELECTED_CLASS = "rdb-tcell-selected";
-const TABLE_ANCHOR_CLASS = "rdb-tcell-anchor";
-const TABLE_TOP_BORDER_CLASS = "rdb-tcell-border-top";
-const TABLE_BOTTOM_BORDER_CLASS = "rdb-tcell-border-bottom";
-const TABLE_LEFT_BORDER_CLASS = "rdb-tcell-border-left";
-const TABLE_RIGHT_BORDER_CLASS = "rdb-tcell-border-right";
-
-const RESULTS_SELECTED_CLASS = "rdb-rcell-selected";
-const RESULTS_ANCHOR_CLASS = "rdb-rcell-anchor";
-const RESULTS_TOP_BORDER_CLASS = "rdb-rcell-border-top";
-const RESULTS_BOTTOM_BORDER_CLASS = "rdb-rcell-border-bottom";
-const RESULTS_LEFT_BORDER_CLASS = "rdb-rcell-border-left";
-const RESULTS_RIGHT_BORDER_CLASS = "rdb-rcell-border-right";
-
-export type CellSelectionClassSet = "table" | "results";
+type CellClassPrefix = "rdb-tcell" | "rdb-rcell";
 
 export function buildCellSelectionClassName(
-  state: CellSelectionState,
-  options:
-    | string
-    | { baseClass?: string; classSet?: CellSelectionClassSet } = "table",
+  baseClass: string,
+  prefix: CellClassPrefix,
+  selection:
+    | {
+        range: CellRange | null;
+        isCellSelected: (rowIndex: number, colIndex: number) => boolean;
+        isCellAnchor: (rowIndex: number, colIndex: number) => boolean;
+      }
+    | undefined,
+  rowIndex: number,
+  colIndex: number,
 ): string {
-  const { baseClass = "rdb-trow-cell", classSet = "table" } =
-    typeof options === "string" ? { baseClass: options } : options;
-
-  const isResults = classSet === "results";
-  const selectedClass = isResults
-    ? RESULTS_SELECTED_CLASS
-    : TABLE_SELECTED_CLASS;
-  const anchorClass = isResults ? RESULTS_ANCHOR_CLASS : TABLE_ANCHOR_CLASS;
-  const topClass = isResults
-    ? RESULTS_TOP_BORDER_CLASS
-    : TABLE_TOP_BORDER_CLASS;
-  const bottomClass = isResults
-    ? RESULTS_BOTTOM_BORDER_CLASS
-    : TABLE_BOTTOM_BORDER_CLASS;
-  const leftClass = isResults
-    ? RESULTS_LEFT_BORDER_CLASS
-    : TABLE_LEFT_BORDER_CLASS;
-  const rightClass = isResults
-    ? RESULTS_RIGHT_BORDER_CLASS
-    : TABLE_RIGHT_BORDER_CLASS;
-
-  const classes: string[] = [baseClass];
-  if (state.selected) classes.push(selectedClass);
-  if (state.anchor) classes.push(anchorClass);
-  if (state.top) classes.push(topClass);
-  if (state.bottom) classes.push(bottomClass);
-  if (state.left) classes.push(leftClass);
-  if (state.right) classes.push(rightClass);
+  const range = selection?.range;
+  if (!selection || !range) return baseClass;
+  const classes = [baseClass];
+  const selected = selection.isCellSelected(rowIndex, colIndex);
+  if (selected) classes.push(`${prefix}-selected`);
+  if (selection.isCellAnchor(rowIndex, colIndex)) {
+    classes.push(`${prefix}-anchor`);
+  }
+  if (selected) {
+    const { minRow, maxRow, minCol, maxCol } = normalizeRange(range);
+    if (rowIndex === minRow) classes.push(`${prefix}-border-top`);
+    if (rowIndex === maxRow) classes.push(`${prefix}-border-bottom`);
+    if (colIndex === minCol) classes.push(`${prefix}-border-left`);
+    if (colIndex === maxCol) classes.push(`${prefix}-border-right`);
+  }
   return classes.join(" ");
+}
+
+export function buildGridRowCss(
+  rowSelector: string,
+  hoverSelector: string,
+  prefix: CellClassPrefix,
+): string {
+  const edge = (selector: string, offset: string) =>
+    `${selector} { box-shadow: inset ${offset} 0 var(--vscode-focusBorder, #007fd4); }`;
+  const top = `.${prefix}-border-top`;
+  const bottom = `.${prefix}-border-bottom`;
+  const left = `.${prefix}-border-left`;
+  const right = `.${prefix}-border-right`;
+  return [
+    `${rowSelector} { transition: background 60ms; }`,
+    `${rowSelector}[data-even="true"]  { background: var(--vscode-editor-background); }`,
+    `${rowSelector}[data-even="false"] { background: var(--vscode-list-inactiveSelectionBackground, rgba(128,128,128,0.04)); }`,
+    `${hoverSelector} { background: var(--vscode-list-hoverBackground); }`,
+    `.${prefix}-selected { background: var(--vscode-editor-selectionBackground, rgba(38, 79, 120, 0.6)) !important; }`,
+    `.${prefix}-anchor { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: -2px; }`,
+    edge(top, "0 2px"),
+    edge(bottom, "0 -2px"),
+    edge(left, "2px 0"),
+    edge(right, "-2px 0"),
+    edge(top + left, "2px 2px"),
+    edge(top + right, "-2px 2px"),
+    edge(bottom + left, "2px -2px"),
+    edge(bottom + right, "-2px -2px"),
+  ].join("\n");
 }

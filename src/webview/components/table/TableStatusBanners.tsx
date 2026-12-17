@@ -1,5 +1,6 @@
 import type React from "react";
 import type { TableConnectionAction } from "../../../shared/webviewContracts";
+import { isMac } from "../../utils/platform";
 import { Icon } from "../Icon";
 import {
   type PendingRestoreEntry,
@@ -23,6 +24,11 @@ const warningBannerToneStyle: React.CSSProperties = {
   borderBottom:
     "1px solid var(--vscode-inputValidation-warningBorder, rgba(180,120,0,0.4))",
   color: "var(--vscode-editorWarning-foreground, #CCA700)",
+};
+
+const warningBannerStyle: React.CSSProperties = {
+  ...bannerLayoutStyle,
+  ...warningBannerToneStyle,
 };
 
 const errorBannerToneStyle: React.CSSProperties = {
@@ -95,10 +101,7 @@ export function TableStatusBanners({
   return (
     <>
       {schemaWarning && (
-        <div
-          role="alert"
-          style={{ ...bannerLayoutStyle, ...warningBannerToneStyle }}
-        >
+        <div role="alert" style={warningBannerStyle}>
           <span style={{ flex: 1 }}>{schemaWarning}</span>
           {schemaWarningAction && onSchemaWarningAction && (
             <button
@@ -113,11 +116,7 @@ export function TableStatusBanners({
         </div>
       )}
       {filterError && (
-        <div
-          role="status"
-          aria-live="polite"
-          style={{ ...bannerLayoutStyle, ...warningBannerToneStyle }}
-        >
+        <div role="status" aria-live="polite" style={warningBannerStyle}>
           <span style={{ fontWeight: 600 }}>⚠ Filter:</span>
           <span style={{ flex: 1 }}>{filterError}</span>
           <BannerDismissButton
@@ -140,10 +139,7 @@ export function TableStatusBanners({
         </div>
       )}
       {(rowMutationBlockReason || showMissingPrimaryKeyNotice) && (
-        <div
-          role="alert"
-          style={{ ...bannerLayoutStyle, ...warningBannerToneStyle }}
-        >
+        <div role="alert" style={warningBannerStyle}>
           <Icon name="warning" size={13} style={{ flexShrink: 0 }} />
           <span>
             {rowMutationBlockReason ??
@@ -155,11 +151,44 @@ export function TableStatusBanners({
   );
 }
 
-function platformShortcutLabel(): string {
-  const isMac =
-    typeof navigator !== "undefined" &&
-    navigator.platform.toUpperCase().includes("MAC");
-  return isMac ? "⌘" : "Ctrl+";
+function HistoryButton({
+  label,
+  title,
+  icon,
+  available,
+  blocked,
+  onClick,
+}: {
+  label: string;
+  title: string;
+  icon: string;
+  available: boolean;
+  blocked: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={title}
+      disabled={!available || blocked}
+      style={{
+        background: "none",
+        border: "none",
+        cursor: available && !blocked ? "pointer" : "default",
+        color: available
+          ? "var(--vscode-editorWarning-foreground, #cca700)"
+          : "var(--vscode-descriptionForeground, #888)",
+        opacity: available ? 0.9 : 0.4,
+        padding: "0 2px",
+        display: "flex",
+        alignItems: "center",
+      }}
+      onClick={onClick}
+    >
+      <Icon name={icon} size={14} />
+    </button>
+  );
 }
 
 interface TableMutationStatusBarProps {
@@ -217,16 +246,14 @@ export function TableMutationStatusBar({
   onUndo,
   onRedo,
 }: TableMutationStatusBarProps) {
-  const shortcut = platformShortcutLabel();
+  const shortcut = isMac() ? "⌘" : "Ctrl+";
+  const historyBlocked = applying || loading || reconciliationPending;
   const hasHistory = !readOnlyTable && (canUndo || canRedo);
 
   return (
     <>
       {unresolvedPendingCount > 0 && (
-        <div
-          role="alert"
-          style={{ ...bannerLayoutStyle, ...warningBannerToneStyle }}
-        >
+        <div role="alert" style={warningBannerStyle}>
           <Icon name="warning" size={13} style={{ flexShrink: 0 }} />
           <span style={{ flex: 1 }}>
             {conflictDrafts.length === unresolvedPendingCount
@@ -334,58 +361,22 @@ export function TableMutationStatusBar({
           {(hasHistory || (!readOnlyTable && unsavedRowCount > 0)) &&
             applyStatus?.tone !== "error" && (
               <>
-                <button
-                  type="button"
-                  aria-label="Undo"
+                <HistoryButton
+                  label="Undo"
                   title={`Undo (${shortcut}Z)`}
-                  disabled={
-                    !canUndo || applying || loading || reconciliationPending
-                  }
-                  style={{
-                    background: "none",
-                    border: "none",
-                    cursor:
-                      canUndo && !applying && !loading && !reconciliationPending
-                        ? "pointer"
-                        : "default",
-                    color: canUndo
-                      ? "var(--vscode-editorWarning-foreground, #cca700)"
-                      : "var(--vscode-descriptionForeground, #888)",
-                    opacity: canUndo ? 0.9 : 0.4,
-                    padding: "0 2px",
-                    display: "flex",
-                    alignItems: "center",
-                  }}
+                  icon="discard"
+                  available={canUndo}
+                  blocked={historyBlocked}
                   onClick={onUndo}
-                >
-                  <Icon name="discard" size={14} />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Redo"
+                />
+                <HistoryButton
+                  label="Redo"
                   title={`Redo (${shortcut}Shift+Z)`}
-                  disabled={
-                    !canRedo || applying || loading || reconciliationPending
-                  }
-                  style={{
-                    background: "none",
-                    border: "none",
-                    cursor:
-                      canRedo && !applying && !loading && !reconciliationPending
-                        ? "pointer"
-                        : "default",
-                    color: canRedo
-                      ? "var(--vscode-editorWarning-foreground, #cca700)"
-                      : "var(--vscode-descriptionForeground, #888)",
-                    opacity: canRedo ? 0.9 : 0.4,
-                    padding: "0 2px",
-                    display: "flex",
-                    alignItems: "center",
-                  }}
+                  icon="redo"
+                  available={canRedo}
+                  blocked={historyBlocked}
                   onClick={onRedo}
-                >
-                  <Icon name="redo" size={14} />
-                </button>
+                />
                 <span
                   style={{
                     width: 1,

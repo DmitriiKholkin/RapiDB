@@ -38,6 +38,7 @@ import {
   type PasteError,
   type PasteValidationError,
 } from "../../utils/pasteUtils";
+import { isMac } from "../../utils/platform";
 import { isArrayOf } from "../../utils/replyShape";
 import { updateWebviewState } from "../../utils/vscodeState";
 import { toEditValue } from "./EditInput";
@@ -294,6 +295,34 @@ interface PersistedCellEdit extends DraftCellEdit {
   originalVal: unknown;
 }
 
+function isNoopPersistedEdit(
+  pending: PendingEdits,
+  { rowIdx, column, newVal, originalVal }: PersistedCellEdit,
+): boolean {
+  return persistedEditMatchesOriginal(newVal, originalVal)
+    ? !pending.get(rowIdx)?.has(column.name)
+    : pending.get(rowIdx)?.get(column.name) === newVal;
+}
+
+function stagePersistedEdit(
+  nextPending: PendingEdits,
+  edit: PersistedCellEdit,
+): void {
+  if (isNoopPersistedEdit(nextPending, edit)) return;
+  const { rowIdx, column, newVal, originalVal } = edit;
+  const nextRowMap = new Map(nextPending.get(rowIdx) ?? []);
+  if (!persistedEditMatchesOriginal(newVal, originalVal)) {
+    nextRowMap.set(column.name, newVal);
+  } else {
+    nextRowMap.delete(column.name);
+    if (nextRowMap.size === 0) {
+      nextPending.delete(rowIdx);
+      return;
+    }
+  }
+  nextPending.set(rowIdx, nextRowMap);
+}
+
 function persistedEditMatchesOriginal(
   newVal: string | null,
   originalVal: unknown,
@@ -513,6 +542,23 @@ export function useTableMutationController({
   mutationPreviewRef.current = mutationPreview;
   structuredCellDialogRef.current = structuredCellDialog;
 
+  const buildCurrentRestoreState = useCallback(
+    (
+      edits = pendingEditsRef.current,
+      unresolved = unresolvedPendingEditsRef.current,
+    ) =>
+      buildPendingRestoreState(
+        edits,
+        rowsRef.current,
+        pkColsRef.current,
+        mongoIdTypesRef.current,
+        mongoRowIdentity,
+        unresolved,
+        rowValueTypesRef.current,
+      ),
+    [mongoRowIdentity, rowsRef, pkColsRef, mongoIdTypesRef, rowValueTypesRef],
+  );
+
   const persistDraft = useCallback(
     (
       mutation?: PersistedTableMutation,
@@ -523,16 +569,7 @@ export function useTableMutationController({
     ) => {
       if (!tableDraftKey) return;
       const restoreState =
-        preservedState ??
-        buildPendingRestoreState(
-          edits,
-          rowsRef.current,
-          pkColsRef.current,
-          mongoIdTypesRef.current,
-          mongoRowIdentity,
-          unresolved,
-          rowValueTypesRef.current,
-        );
+        preservedState ?? buildCurrentRestoreState(edits, unresolved);
       const hasDraft =
         restoreState.entries.length > 0 ||
         inserts.length > 0 ||
@@ -552,15 +589,32 @@ export function useTableMutationController({
         return next;
       });
     },
-    [
-      mongoRowIdentity,
-      rowsRef,
-      pkColsRef,
-      mongoIdTypesRef,
-      rowValueTypesRef,
-      tableDraftKey,
-    ],
+    [buildCurrentRestoreState, tableDraftKey],
   );
+
+  const persistUnknownMutation = useCallback(
+    (kind: "apply" | "delete", operationId: string) => {
+      const marker: PersistedTableMutation = {
+        kind,
+        unknown: true,
+        operationId,
+      };
+      setPersistedMutation(marker);
+      persistDraft(marker);
+    },
+    [persistDraft],
+  );
+
+  const pushHistory = useCallback(() => {
+    history.push(
+      buildUndoRedoSnapshot(
+        pendingEditsRef.current,
+        newRowsRef.current,
+        null,
+        unresolvedPendingEditsRef.current,
+      ),
+    );
+  }, [history]);
 
   useEffect(() => {
     if (!didHydrateDraftRef.current) return;
@@ -971,15 +1025,7 @@ export function useTableMutationController({
             return signature ?? `unresolved-row:${rowIndex}`;
           }),
         );
-        const restore = buildPendingRestoreState(
-          pendingEditsRef.current,
-          rowsRef.current,
-          pkColsRef.current,
-          mongoIdTypesRef.current,
-          mongoRowIdentity,
-          unresolvedPendingEditsRef.current,
-          rowValueTypesRef.current,
-        );
+        const restore = buildCurrentRestoreState();
         restore.entries = restore.entries.map((entry) =>
           signatures.has(entry.originalSignature)
             ? { ...entry, applyConflict: true }
@@ -1035,15 +1081,7 @@ export function useTableMutationController({
             : null,
         );
 
-        const restoreState = buildPendingRestoreState(
-          nextPending,
-          rowsRef.current,
-          pkColsRef.current,
-          mongoIdTypesRef.current,
-          mongoRowIdentity,
-          unresolvedPendingEditsRef.current,
-          rowValueTypesRef.current,
-        );
+        const restoreState = buildCurrentRestoreState(nextPending);
         pendingRestoreRef.current =
           restoreState.entries.length > 0 ? restoreState : null;
 
@@ -1076,15 +1114,7 @@ export function useTableMutationController({
             pasteStructureEpochRef.current++;
             setNewRows([]);
           }
-          const restoreState = buildPendingRestoreState(
-            failedPending,
-            rowsRef.current,
-            pkColsRef.current,
-            mongoIdTypesRef.current,
-            mongoRowIdentity,
-            unresolvedPendingEditsRef.current,
-            rowValueTypesRef.current,
-          );
+          const restoreState = buildCurrentRestoreState(failedPending);
           pendingRestoreRef.current =
             restoreState.entries.length > 0 ? restoreState : null;
           setReconciliation({
@@ -1212,15 +1242,7 @@ export function useTableMutationController({
           requiresExplicitRead:
             outcomeUnknown && deleteConnectionInvalidatedRef.current,
         });
-        pendingRestoreRef.current = buildPendingRestoreState(
-          pendingEditsRef.current,
-          rowsRef.current,
-          pkColsRef.current,
-          mongoIdTypesRef.current,
-          mongoRowIdentity,
-          unresolvedPendingEditsRef.current,
-          rowValueTypesRef.current,
-        );
+        pendingRestoreRef.current = buildCurrentRestoreState();
         preserveScrollPositionRef.current();
         fetchPageRef.current();
       } else {
@@ -1252,7 +1274,6 @@ export function useTableMutationController({
     getCommittedView,
     history,
     mongoIdTypesRef,
-    rowValueTypesRef,
     mongoRowIdentity,
     pkColsRef,
     persistDraft,
@@ -1263,6 +1284,7 @@ export function useTableMutationController({
     setNewRows,
     setPending,
     tableDraftKey,
+    buildCurrentRestoreState,
   ]);
 
   const cancelMutationPreview = useCallback(() => {
@@ -1299,19 +1321,13 @@ export function useTableMutationController({
     mutationPreviewRef.current = null;
     setMutationPreview(null);
     if (preview.kind === "deleteRows") {
-      const marker: PersistedTableMutation = {
-        kind: "delete",
-        unknown: true,
-        operationId: preview.operationId,
-      };
-      setPersistedMutation(marker);
-      persistDraft(marker);
+      persistUnknownMutation("delete", preview.operationId);
     }
     postMessage("confirmMutationPreview", {
       operationId: preview.operationId,
       previewToken: preview.previewToken,
     });
-  }, [persistDraft]);
+  }, [persistUnknownMutation]);
 
   useEffect(() => {
     if (!mutationPreview) {
@@ -1339,14 +1355,7 @@ export function useTableMutationController({
     if (isBusy()) return;
     if (applying || deleting) return;
     if (newRowsRef.current.length >= MAX_DRAFT_ROWS) return;
-    history.push(
-      buildUndoRedoSnapshot(
-        pendingEditsRef.current,
-        newRowsRef.current,
-        null,
-        unresolvedPendingEditsRef.current,
-      ),
-    );
+    pushHistory();
     pasteStructureEpochRef.current++;
     setNewRows((prev) => [createInsertDraft(columnsRef.current), ...prev]);
     setEditCell(null);
@@ -1355,12 +1364,12 @@ export function useTableMutationController({
     applying,
     columnsRef,
     deleting,
-    history,
     isBusy,
     metadataBlockedRef,
     setLocalMutationError,
     pasteStructureEpochRef,
     setNewRows,
+    pushHistory,
   ]);
 
   const applyChanges = useCallback(() => {
@@ -1387,13 +1396,7 @@ export function useTableMutationController({
 
     const updates = buildPendingUpdatesPayload(currentPending);
     const insertValues = currentRows.map(buildInsertValues);
-    const marker: PersistedTableMutation = {
-      kind: "apply",
-      unknown: true,
-      operationId,
-    };
-    setPersistedMutation(marker);
-    persistDraft(marker);
+    persistUnknownMutation("apply", operationId);
     postMessage("applyChanges", {
       operationId,
       updates,
@@ -1406,7 +1409,7 @@ export function useTableMutationController({
     metadataBlockedRef,
     blockUnsafeRows,
     resolveReconciliation,
-    persistDraft,
+    persistUnknownMutation,
   ]);
 
   const revertChanges = useCallback(() => {
@@ -1473,32 +1476,22 @@ export function useTableMutationController({
     (edits: PersistedCellEdit[]) => {
       const errors: PasteValidationError[] = [];
       for (const { rowIdx, column, newVal } of edits) {
-        if (column.mssqlSqlVariantPrimaryKey) {
-          errors.push({
-            rowIndex: rowIdx,
-            columnIndex: columnsRef.current.findIndex(
-              (c) => c.name === column.name,
-            ),
-            columnName: column.name,
-            value: newVal ?? "NULL",
-            message: mssqlSqlVariantKeyChangeMessage(column.name),
-          });
-          continue;
-        }
-        if (
-          committedColumnNamesRef &&
-          !committedColumnNamesRef.current.has(column.name)
-        ) {
-          errors.push({
-            rowIndex: rowIdx,
-            columnIndex: columnsRef.current.findIndex(
-              (c) => c.name === column.name,
-            ),
-            columnName: column.name,
-            value: newVal ?? "NULL",
-            message: `Column "${column.name}" has not been read for these rows. Apply or revert pending changes, then refresh before pasting.`,
-          });
-        }
+        const message = column.mssqlSqlVariantPrimaryKey
+          ? mssqlSqlVariantKeyChangeMessage(column.name)
+          : committedColumnNamesRef &&
+              !committedColumnNamesRef.current.has(column.name)
+            ? `Column "${column.name}" has not been read for these rows. Apply or revert pending changes, then refresh before pasting.`
+            : null;
+        if (message === null) continue;
+        errors.push({
+          rowIndex: rowIdx,
+          columnIndex: columnsRef.current.findIndex(
+            (c) => c.name === column.name,
+          ),
+          columnName: column.name,
+          value: newVal ?? "NULL",
+          message,
+        });
       }
       return errors;
     },
@@ -1555,66 +1548,26 @@ export function useTableMutationController({
         return;
       }
 
-      const currentPending = pendingEditsRef.current;
+      const edit = { rowIdx, column, newVal, originalVal };
+      if (isNoopPersistedEdit(pendingEditsRef.current, edit)) return;
 
-      if (persistedEditMatchesOriginal(newVal, originalVal)) {
-        if (!currentPending.get(rowIdx)?.has(column.name)) {
-          return;
-        }
-      } else {
-        if (currentPending.get(rowIdx)?.get(column.name) === newVal) {
-          return;
-        }
-      }
-
-      history.push(
-        buildUndoRedoSnapshot(
-          currentPending,
-          newRowsRef.current,
-          null,
-          unresolvedPendingEditsRef.current,
-        ),
-      );
-
-      if (persistedEditMatchesOriginal(newVal, originalVal)) {
-        setPending((previousPending) => {
-          const rowMap = previousPending.get(rowIdx);
-          if (!rowMap?.has(column.name)) {
-            return previousPending;
-          }
-
-          const nextPending = new Map(previousPending);
-          const nextRowMap = new Map(rowMap);
-          nextRowMap.delete(column.name);
-          if (nextRowMap.size === 0) {
-            nextPending.delete(rowIdx);
-          } else {
-            nextPending.set(rowIdx, nextRowMap);
-          }
-
-          return nextPending;
-        });
-        return;
-      }
+      pushHistory();
 
       setPending((previousPending) => {
+        if (isNoopPersistedEdit(previousPending, edit)) return previousPending;
         const nextPending = new Map(previousPending);
-        const existing = nextPending.get(rowIdx)?.get(column.name);
-        if (existing === newVal) return previousPending;
-        const nextRowMap = new Map(nextPending.get(rowIdx) ?? []);
-        nextRowMap.set(column.name, newVal);
-        nextPending.set(rowIdx, nextRowMap);
+        stagePersistedEdit(nextPending, edit);
         return nextPending;
       });
     },
     [
-      history,
       isBusy,
       committedColumnNamesRef,
       blockUnsafeRows,
       rejectInvalidDynamoDbNumber,
       setLocalMutationError,
       setPending,
+      pushHistory,
     ],
   );
 
@@ -1638,14 +1591,7 @@ export function useTableMutationController({
       )
         return;
 
-      history.push(
-        buildUndoRedoSnapshot(
-          pendingEditsRef.current,
-          currentRows,
-          null,
-          unresolvedPendingEditsRef.current,
-        ),
-      );
+      pushHistory();
 
       setNewRows((prev) =>
         prev.map((draft, i) =>
@@ -1663,7 +1609,7 @@ export function useTableMutationController({
         ),
       );
     },
-    [history, isBusy, rejectInvalidDynamoDbNumber, setNewRows],
+    [isBusy, rejectInvalidDynamoDbNumber, setNewRows, pushHistory],
   );
 
   const commitMixedBatchEdits = useCallback(
@@ -1708,32 +1654,15 @@ export function useTableMutationController({
         edits.push({ columnName: column.name, value: newVal });
       }
 
-      const effectivePersistedEdits: typeof persistedEdits = [];
-      for (const edit of persistedEdits) {
-        const { rowIdx, column, newVal, originalVal } = edit;
-        if (persistedEditMatchesOriginal(newVal, originalVal)) {
-          if (currentPending.get(rowIdx)?.has(column.name)) {
-            effectivePersistedEdits.push(edit);
-          }
-        } else {
-          if (currentPending.get(rowIdx)?.get(column.name) !== newVal) {
-            effectivePersistedEdits.push(edit);
-          }
-        }
-      }
+      const effectivePersistedEdits = persistedEdits.filter(
+        (edit) => !isNoopPersistedEdit(currentPending, edit),
+      );
 
       if (draftEditsByRow.size === 0 && effectivePersistedEdits.length === 0) {
         return;
       }
 
-      history.push(
-        buildUndoRedoSnapshot(
-          currentPending,
-          currentRows,
-          null,
-          unresolvedPendingEditsRef.current,
-        ),
-      );
+      pushHistory();
 
       if (draftEditsByRow.size > 0) {
         setNewRows((prev) =>
@@ -1763,31 +1692,8 @@ export function useTableMutationController({
         setPending((previousPending) => {
           const nextPending = new Map(previousPending);
 
-          for (const {
-            rowIdx,
-            column,
-            newVal,
-            originalVal,
-          } of effectivePersistedEdits) {
-            if (persistedEditMatchesOriginal(newVal, originalVal)) {
-              const rowMap = nextPending.get(rowIdx);
-              if (rowMap?.has(column.name)) {
-                const nextRowMap = new Map(rowMap);
-                nextRowMap.delete(column.name);
-                if (nextRowMap.size === 0) {
-                  nextPending.delete(rowIdx);
-                } else {
-                  nextPending.set(rowIdx, nextRowMap);
-                }
-              }
-            } else {
-              const existing = nextPending.get(rowIdx)?.get(column.name);
-              if (existing !== newVal) {
-                const nextRowMap = new Map(nextPending.get(rowIdx) ?? []);
-                nextRowMap.set(column.name, newVal);
-                nextPending.set(rowIdx, nextRowMap);
-              }
-            }
+          for (const edit of effectivePersistedEdits) {
+            stagePersistedEdit(nextPending, edit);
           }
 
           return nextPending;
@@ -1795,12 +1701,12 @@ export function useTableMutationController({
       }
     },
     [
-      history,
       getPasteBlockReason,
       validatePersistedBatch,
       blockUnsafeRows,
       setPending,
       setNewRows,
+      pushHistory,
     ],
   );
 
@@ -2096,13 +2002,7 @@ export function useTableMutationController({
     deleteConnectionInvalidatedRef.current = false;
     const operationId = `table-mutation:${operationEpochRef.current}:${++operationSequenceRef.current}`;
     activeOperationRef.current = { id: operationId, kind: "delete" };
-    const marker: PersistedTableMutation = {
-      kind: "delete",
-      unknown: true,
-      operationId,
-    };
-    setPersistedMutation(marker);
-    persistDraft(marker);
+    persistUnknownMutation("delete", operationId);
     postMessage("deleteRows", {
       operationId,
       primaryKeysList: toDelete,
@@ -2123,7 +2023,7 @@ export function useTableMutationController({
     blockUnsafeRows,
     setLocalMutationError,
     resolveReconciliation,
-    persistDraft,
+    persistUnknownMutation,
   ]);
 
   const stepHistory = useCallback(
@@ -2178,8 +2078,7 @@ export function useTableMutationController({
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if ((event.target as HTMLElement)?.closest?.(".monaco-editor")) return;
 
-      const isMac = navigator.platform.toUpperCase().includes("MAC");
-      const mod = isMac ? event.metaKey : event.ctrlKey;
+      const mod = isMac() ? event.metaKey : event.ctrlKey;
       if (!mod || event.altKey) return;
 
       const key = event.key.toLowerCase();
@@ -2280,15 +2179,7 @@ export function useTableMutationController({
       if (recovery.requiresExplicitRead && metadataBlockedRef?.current)
         return true;
       if (recovery.verified) {
-        pendingRestoreRef.current = buildPendingRestoreState(
-          pendingEditsRef.current,
-          rowsRef.current,
-          pkColsRef.current,
-          mongoIdTypesRef.current,
-          mongoRowIdentity,
-          unresolvedPendingEditsRef.current,
-          rowValueTypesRef.current,
-        );
+        pendingRestoreRef.current = buildCurrentRestoreState();
       }
       setReconciliation({
         ...recovery,

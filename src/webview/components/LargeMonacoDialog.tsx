@@ -1,4 +1,10 @@
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useId,
+  useRef,
+} from "react";
 import { createPortal } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
 import { Icon } from "./Icon";
@@ -28,6 +34,15 @@ interface LargeMonacoDialogProps {
   fillPanel?: boolean;
   unavailableMessage?: string;
 }
+
+export const dialogCloseButtonStyle: CSSProperties = {
+  background: "transparent",
+  border: "none",
+  color: "var(--vscode-foreground)",
+  cursor: "pointer",
+  padding: 0,
+  opacity: 0.8,
+};
 
 export function LargeMonacoDialog({
   title,
@@ -106,14 +121,7 @@ export function LargeMonacoDialog({
           ref={closeButtonRef}
           onClick={onCancel}
           aria-label={closeAriaLabel}
-          style={{
-            background: "transparent",
-            border: "none",
-            color: "var(--vscode-foreground)",
-            cursor: "pointer",
-            padding: 0,
-            opacity: 0.8,
-          }}
+          style={dialogCloseButtonStyle}
         >
           <Icon name="close" size={14} />
         </button>

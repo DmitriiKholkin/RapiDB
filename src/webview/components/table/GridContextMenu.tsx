@@ -1,6 +1,10 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { cssVar } from "../../utils/cssVar";
+import {
+  contextMenuItemBaseStyle,
+  contextMenuSurfaceStyle,
+  useContextMenuDismiss,
+} from "../contextMenu";
 
 interface GridContextMenuState {
   x: number;
@@ -76,35 +80,7 @@ export function GridContextMenu({
     };
   }, [containerRef, onOpen]);
 
-  useEffect(() => {
-    if (!menuState) {
-      return;
-    }
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const menu = menuRef.current;
-      if (menu?.contains(event.target as Node)) {
-        return;
-      }
-      closeMenu();
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        closeMenu();
-      }
-    };
-
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleEscape);
-    window.addEventListener("blur", closeMenu);
-
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleEscape);
-      window.removeEventListener("blur", closeMenu);
-    };
-  }, [menuState, closeMenu]);
+  useContextMenuDismiss(menuState, menuRef, closeMenu, true);
 
   const runAction = useCallback(
     (action: () => void) => {
@@ -121,30 +97,7 @@ export function GridContextMenu({
           ref={menuRef}
           role="menu"
           aria-label="Grid context menu"
-          style={{
-            position: "absolute",
-            top: menuState.y,
-            left: menuState.x,
-            minWidth: MENU_WIDTH,
-            padding: 3,
-            display: "flex",
-            flexDirection: "column",
-            gap: 0,
-            background:
-              cssVar("--vscode-menu-background") ||
-              cssVar("--vscode-editorWidget-background") ||
-              cssVar("--vscode-editor-background") ||
-              "#252526",
-            border: `1px solid ${
-              cssVar("--vscode-menu-border") ||
-              cssVar("--vscode-contrastBorder") ||
-              "rgba(255, 255, 255, 0.12)"
-            }`,
-            borderRadius: 6,
-            boxShadow:
-              "0 10px 30px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.18)",
-            zIndex: 20,
-          }}
+          style={contextMenuSurfaceStyle("absolute", menuState, MENU_WIDTH, 6)}
         >
           <button
             type="button"
@@ -179,23 +132,8 @@ function menuButtonStyle(
   disabled: boolean,
   hovered = false,
 ): React.CSSProperties {
-  const hoverBg =
-    cssVar("--vscode-menu-selectionBackground") || "rgba(255, 255, 255, 0.10)";
-
   return {
-    appearance: "none",
-    border: "none",
-    background: hovered && !disabled ? hoverBg : "transparent",
-    color: disabled
-      ? cssVar("--vscode-disabledForeground") || "rgba(255, 255, 255, 0.4)"
-      : hovered
-        ? cssVar("--vscode-menu-selectionForeground") ||
-          cssVar("--vscode-menu-foreground") ||
-          cssVar("--vscode-foreground") ||
-          "#cccccc"
-        : cssVar("--vscode-menu-foreground") ||
-          cssVar("--vscode-foreground") ||
-          "#cccccc",
+    ...contextMenuItemBaseStyle(disabled, hovered),
     padding: "4px 10px",
     fontSize: 12,
     lineHeight: "18px",

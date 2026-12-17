@@ -18,6 +18,10 @@ import { cssVar } from "../../utils/cssVar";
 import { isImeComposing } from "../../utils/ime";
 import { onMessage, postMessage } from "../../utils/messaging";
 import { formatScalarValueForDisplay } from "../../utils/valueFormatting";
+import {
+  contextMenuItemBaseStyle,
+  useContextMenuDismiss,
+} from "../contextMenu";
 import { ROW_H } from "./tableViewHelpers";
 
 function normalizeEditInitialValue(
@@ -213,27 +217,7 @@ export function EditInput({
     });
   }, [category, closeContextMenu, invalidatePaste, multiline]);
 
-  useEffect(() => {
-    if (!contextMenu) return;
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const menu = menuRef.current;
-      if (menu?.contains(event.target as Node)) return;
-      closeContextMenu();
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeContextMenu();
-    };
-
-    window.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleEscape);
-
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleEscape);
-    };
-  }, [contextMenu, closeContextMenu]);
+  useContextMenuDismiss(contextMenu, menuRef, closeContextMenu, false);
   const normalizedValue = normalizeEditInitialValue(val, category);
   const dirty =
     !readOnly &&
@@ -425,23 +409,7 @@ export function EditInput({
             role="menuitem"
             disabled={!contextMenu.hasSelection}
             onClick={handleCopy}
-            style={{
-              appearance: "none",
-              border: "none",
-              background: "transparent",
-              color: contextMenu.hasSelection
-                ? cssVar("--vscode-menu-foreground") ||
-                  cssVar("--vscode-foreground") ||
-                  "#cccccc"
-                : cssVar("--vscode-disabledForeground") ||
-                  "rgba(255, 255, 255, 0.4)",
-              padding: "4px 10px",
-              fontSize: 12,
-              textAlign: "left",
-              cursor: contextMenu.hasSelection ? "pointer" : "default",
-              borderRadius: 4,
-              width: "100%",
-            }}
+            style={menuItemStyle(!contextMenu.hasSelection)}
           >
             Copy
           </button>
@@ -450,23 +418,7 @@ export function EditInput({
             role="menuitem"
             disabled={readOnly}
             onClick={handlePaste}
-            style={{
-              appearance: "none",
-              border: "none",
-              background: "transparent",
-              color: readOnly
-                ? cssVar("--vscode-disabledForeground") ||
-                  "rgba(255, 255, 255, 0.4)"
-                : cssVar("--vscode-menu-foreground") ||
-                  cssVar("--vscode-foreground") ||
-                  "#cccccc",
-              padding: "4px 10px",
-              fontSize: 12,
-              textAlign: "left",
-              cursor: readOnly ? "default" : "pointer",
-              borderRadius: 4,
-              width: "100%",
-            }}
+            style={menuItemStyle(readOnly)}
           >
             Paste
           </button>
@@ -474,6 +426,17 @@ export function EditInput({
       )}
     </div>
   );
+}
+function menuItemStyle(disabled: boolean): React.CSSProperties {
+  return {
+    ...contextMenuItemBaseStyle(disabled),
+    padding: "4px 10px",
+    fontSize: 12,
+    textAlign: "left",
+    cursor: disabled ? "default" : "pointer",
+    borderRadius: 4,
+    width: "100%",
+  };
 }
 export function toEditValue(value: unknown): string | null {
   return value == null ? null : formatScalarValueForDisplay(value);

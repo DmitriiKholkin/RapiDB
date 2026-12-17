@@ -199,52 +199,52 @@ function isTableDataReply(
           (value): value is SqlDeleteObservation | null =>
             value === null || isSqlDeleteObservation(value),
         ))) &&
-    isRowIdentityList(
-      payload.sqliteRowIdentities,
-      payload.rows.length,
-      isSQLitePrimaryKeyValue,
-    ) &&
-    isRowIdentityList(
-      payload.postgresArrayRowIdentities,
-      payload.rows.length,
-      isPostgresArrayPrimaryKeyValue,
-    ) &&
-    isRowIdentityList(
-      payload.postgresIntervalRowIdentities,
-      payload.rows.length,
-      isPostgresIntervalPrimaryKeyValue,
-    ) &&
-    isRowIdentityList(
-      payload.mysqlTimestampRowIdentities,
-      payload.rows.length,
-      isMySQLTimestampPrimaryKeyValue,
-    ) &&
-    isRowIdentityList(
-      payload.mssqlSqlVariantRowIdentities,
-      payload.rows.length,
-      isMssqlSqlVariantPrimaryKeyValue,
-    ) &&
-    isRowIdentityList(
-      payload.oracleTemporalRowIdentities,
-      payload.rows.length,
-      isOracleTemporalPrimaryKeyValue,
-    )
+    hasValidRowIdentityLists(payload, payload.rows.length)
   );
 }
 
-function isRowIdentityList(
-  value: unknown,
-  rowCount: number,
-  isKey: (key: unknown) => boolean,
-): boolean {
-  return (
-    value === undefined ||
-    (isArrayOf(value, isRecord) &&
-      value.length === rowCount &&
-      value.every((keys) =>
-        Object.values(keys).every((key) => key === null || isKey(key)),
-      ))
+function registerKeyedRowIdentity<V>(
+  row: Row,
+  keyNames: readonly string[],
+  identity: Record<string, V | null> | undefined,
+  register: (row: Row, identity: Record<string, V | null>) => void,
+): void {
+  if (keyNames.length === 0) return;
+  register(
+    row,
+    Object.fromEntries(
+      keyNames.map((name) => [
+        name,
+        identity && Object.hasOwn(identity, name) ? identity[name] : null,
+      ]),
+    ),
   );
+}
+
+const ROW_IDENTITY_KEY_GUARDS = [
+  ["sqliteRowIdentities", isSQLitePrimaryKeyValue],
+  ["postgresArrayRowIdentities", isPostgresArrayPrimaryKeyValue],
+  ["postgresIntervalRowIdentities", isPostgresIntervalPrimaryKeyValue],
+  ["mysqlTimestampRowIdentities", isMySQLTimestampPrimaryKeyValue],
+  ["mssqlSqlVariantRowIdentities", isMssqlSqlVariantPrimaryKeyValue],
+  ["oracleTemporalRowIdentities", isOracleTemporalPrimaryKeyValue],
+] as const;
+
+function hasValidRowIdentityLists(
+  payload: Record<string, unknown>,
+  rowCount: number,
+): boolean {
+  return ROW_IDENTITY_KEY_GUARDS.every(([field, isKey]) => {
+    const value = payload[field];
+    return (
+      value === undefined ||
+      (isArrayOf(value, isRecord) &&
+        value.length === rowCount &&
+        value.every((keys) =>
+          Object.values(keys).every((key) => key === null || isKey(key)),
+        ))
+    );
+  });
 }
 
 function buildTableInitSignature(
@@ -1031,21 +1031,22 @@ export function useTableDataController({
       } = payload;
 
       const nextRowValueTypes = rowValueTypes ?? mongoValueTypes ?? [];
-      const postgresArrayKeyNames = columnsRef.current
-        .filter((column) => column.postgresArrayPrimaryKey)
-        .map((column) => column.name);
-      const postgresIntervalKeyNames = columnsRef.current
-        .filter((column) => column.postgresIntervalPrimaryKey)
-        .map((column) => column.name);
-      const mysqlTimestampKeyNames = columnsRef.current
-        .filter((column) => column.mysqlTimestampPrimaryKey)
-        .map((column) => column.name);
-      const mssqlVariantKeyNames = columnsRef.current
-        .filter((column) => column.mssqlSqlVariantPrimaryKey)
-        .map((column) => column.name);
-      const oracleTemporalKeyNames = columnsRef.current
-        .filter((column) => column.oracleTemporalPrimaryKey)
-        .map((column) => column.name);
+      const keyNames = (
+        flag:
+          | "postgresArrayPrimaryKey"
+          | "postgresIntervalPrimaryKey"
+          | "mysqlTimestampPrimaryKey"
+          | "mssqlSqlVariantPrimaryKey"
+          | "oracleTemporalPrimaryKey",
+      ) =>
+        columnsRef.current
+          .filter((column) => column[flag])
+          .map((column) => column.name);
+      const postgresArrayKeyNames = keyNames("postgresArrayPrimaryKey");
+      const postgresIntervalKeyNames = keyNames("postgresIntervalPrimaryKey");
+      const mysqlTimestampKeyNames = keyNames("mysqlTimestampPrimaryKey");
+      const mssqlVariantKeyNames = keyNames("mssqlSqlVariantPrimaryKey");
+      const oracleTemporalKeyNames = keyNames("oracleTemporalPrimaryKey");
       const nextRows = receivedRows.map((row, index) => {
         const hints = nextRowValueTypes[index];
         const missingUndefined = hints
@@ -1078,76 +1079,36 @@ export function useTableDataController({
         if (noSqlObservationId) {
           registerNoSqlDeleteObservationId(copy, noSqlObservationId);
         }
-        if (postgresArrayKeyNames.length > 0) {
-          const identity = postgresArrayRowIdentities?.[index];
-          registerPostgresArrayRowIdentity(
-            copy,
-            Object.fromEntries(
-              postgresArrayKeyNames.map((name) => [
-                name,
-                identity && Object.hasOwn(identity, name)
-                  ? identity[name]
-                  : null,
-              ]),
-            ),
-          );
-        }
-        if (postgresIntervalKeyNames.length > 0) {
-          const identity = postgresIntervalRowIdentities?.[index];
-          registerPostgresIntervalRowIdentity(
-            copy,
-            Object.fromEntries(
-              postgresIntervalKeyNames.map((name) => [
-                name,
-                identity && Object.hasOwn(identity, name)
-                  ? identity[name]
-                  : null,
-              ]),
-            ),
-          );
-        }
-        if (mysqlTimestampKeyNames.length > 0) {
-          const identity = mysqlTimestampRowIdentities?.[index];
-          registerMySQLTimestampRowIdentity(
-            copy,
-            Object.fromEntries(
-              mysqlTimestampKeyNames.map((name) => [
-                name,
-                identity && Object.hasOwn(identity, name)
-                  ? identity[name]
-                  : null,
-              ]),
-            ),
-          );
-        }
-        if (mssqlVariantKeyNames.length > 0) {
-          const identity = mssqlSqlVariantRowIdentities?.[index];
-          registerMssqlSqlVariantRowIdentity(
-            copy,
-            Object.fromEntries(
-              mssqlVariantKeyNames.map((name) => [
-                name,
-                identity && Object.hasOwn(identity, name)
-                  ? identity[name]
-                  : null,
-              ]),
-            ),
-          );
-        }
-        if (oracleTemporalKeyNames.length > 0) {
-          const identity = oracleTemporalRowIdentities?.[index];
-          registerOracleTemporalRowIdentity(
-            copy,
-            Object.fromEntries(
-              oracleTemporalKeyNames.map((name) => [
-                name,
-                identity && Object.hasOwn(identity, name)
-                  ? identity[name]
-                  : null,
-              ]),
-            ),
-          );
-        }
+        registerKeyedRowIdentity(
+          copy,
+          postgresArrayKeyNames,
+          postgresArrayRowIdentities?.[index],
+          registerPostgresArrayRowIdentity,
+        );
+        registerKeyedRowIdentity(
+          copy,
+          postgresIntervalKeyNames,
+          postgresIntervalRowIdentities?.[index],
+          registerPostgresIntervalRowIdentity,
+        );
+        registerKeyedRowIdentity(
+          copy,
+          mysqlTimestampKeyNames,
+          mysqlTimestampRowIdentities?.[index],
+          registerMySQLTimestampRowIdentity,
+        );
+        registerKeyedRowIdentity(
+          copy,
+          mssqlVariantKeyNames,
+          mssqlSqlVariantRowIdentities?.[index],
+          registerMssqlSqlVariantRowIdentity,
+        );
+        registerKeyedRowIdentity(
+          copy,
+          oracleTemporalKeyNames,
+          oracleTemporalRowIdentities?.[index],
+          registerOracleTemporalRowIdentity,
+        );
         return copy;
       });
 

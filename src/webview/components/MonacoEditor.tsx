@@ -12,6 +12,7 @@ import { format as sqlFormatterFormat } from "sql-formatter";
 import type { ClipboardTextPayload } from "../../shared/webviewContracts";
 import type { ClipboardWrittenPayload } from "../../shared/webviewContracts/table";
 import type { SchemaObject } from "../store";
+import { cssVar } from "../utils/cssVar";
 import { formatJsonPreservingTokens } from "../utils/jsonFormatting";
 import { onMessage, postMessage } from "../utils/messaging";
 import { hasPostgresStringContinuation } from "../utils/postgresStringContinuation";
@@ -19,6 +20,11 @@ import {
   buildSqlCompletionSuggestions,
   type SqlCompletionSuggestionKind,
 } from "../utils/sqlCompletionSuggestions";
+import {
+  contextMenuItemBaseStyle,
+  contextMenuSurfaceStyle,
+  useContextMenuDismiss,
+} from "./contextMenu";
 import {
   buildClipboardData,
   buildPasteEdits,
@@ -72,10 +78,6 @@ if (!monacoWindow.__monacoEnvSet) {
 }
 
 const RAPIDB_THEME = "rapidb-vscode";
-
-function cssVar(name: string): string {
-  return getComputedStyle(document.body).getPropertyValue(name).trim();
-}
 
 function themeBase(): "vs-dark" | "vs" | "hc-black" | "hc-light" {
   const k = document.body.dataset.vscodeThemeKind ?? "";
@@ -1006,36 +1008,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       };
     }, []);
 
-    useEffect(() => {
-      if (!contextMenu) {
-        return;
-      }
-
-      const handlePointerDown = (event: PointerEvent) => {
-        const menu = menuRef.current;
-        if (menu?.contains(event.target as Node)) {
-          return;
-        }
-
-        closeContextMenu();
-      };
-
-      const handleEscape = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          closeContextMenu();
-        }
-      };
-
-      window.addEventListener("pointerdown", handlePointerDown);
-      window.addEventListener("keydown", handleEscape);
-      window.addEventListener("blur", closeContextMenu);
-
-      return () => {
-        window.removeEventListener("pointerdown", handlePointerDown);
-        window.removeEventListener("keydown", handleEscape);
-        window.removeEventListener("blur", closeContextMenu);
-      };
-    }, [closeContextMenu, contextMenu]);
+    useContextMenuDismiss(contextMenu, menuRef, closeContextMenu, true);
 
     return (
       <div
@@ -1056,91 +1029,39 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             ref={menuRef}
             role="menu"
             aria-label="Editor context menu"
-            style={{
-              position: "fixed",
-              top: contextMenu.y,
-              left: contextMenu.x,
-              minWidth: 100,
-              padding: 3,
-              display: "flex",
-              flexDirection: "column",
-              gap: 0,
-              background:
-                cssVar("--vscode-menu-background") ||
-                cssVar("--vscode-editorWidget-background") ||
-                cssVar("--vscode-editor-background") ||
-                "#252526",
-              border: `1px solid ${
-                cssVar("--vscode-menu-border") ||
-                cssVar("--vscode-contrastBorder") ||
-                "rgba(255, 255, 255, 0.12)"
-              }`,
-              borderRadius: 8,
-              boxShadow:
-                "0 10px 30px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.18)",
-              zIndex: 20,
-            }}
+            style={contextMenuSurfaceStyle("fixed", contextMenu, 100, 8)}
           >
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!contextMenu.hasSelection || contextMenu.readOnly}
-              onClick={() => {
-                runContextAction(cutSelectionRef.current);
-              }}
-              onMouseEnter={() => {
-                setHoveredItem("cut");
-              }}
-              onMouseLeave={() => {
-                setHoveredItem(null);
-              }}
-              style={menuButtonStyle(
-                !contextMenu.hasSelection || contextMenu.readOnly,
-                hoveredItem === "cut",
-              )}
-            >
-              Cut
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!contextMenu.hasSelection}
-              onClick={() => {
-                runContextAction(copySelectionRef.current);
-              }}
-              onMouseEnter={() => {
-                setHoveredItem("copy");
-              }}
-              onMouseLeave={() => {
-                setHoveredItem(null);
-              }}
-              style={menuButtonStyle(
-                !contextMenu.hasSelection,
-                hoveredItem === "copy",
-              )}
-            >
-              Copy
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={contextMenu.readOnly}
-              onClick={() => {
-                runContextAction(pasteClipboardRef.current);
-              }}
-              onMouseEnter={() => {
-                setHoveredItem("paste");
-              }}
-              onMouseLeave={() => {
-                setHoveredItem(null);
-              }}
-              style={menuButtonStyle(
-                contextMenu.readOnly,
-                hoveredItem === "paste",
-              )}
-            >
-              Paste
-            </button>
+            {(
+              [
+                [
+                  "cut",
+                  "Cut",
+                  !contextMenu.hasSelection || contextMenu.readOnly,
+                  cutSelectionRef,
+                ],
+                ["copy", "Copy", !contextMenu.hasSelection, copySelectionRef],
+                ["paste", "Paste", contextMenu.readOnly, pasteClipboardRef],
+              ] as const
+            ).map(([item, label, disabled, actionRef]) => (
+              <button
+                key={item}
+                type="button"
+                role="menuitem"
+                disabled={disabled}
+                onClick={() => {
+                  runContextAction(actionRef.current);
+                }}
+                onMouseEnter={() => {
+                  setHoveredItem(item);
+                }}
+                onMouseLeave={() => {
+                  setHoveredItem(null);
+                }}
+                style={menuButtonStyle(disabled, hoveredItem === item)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         ) : null}
       </div>
@@ -1152,23 +1073,8 @@ function menuButtonStyle(
   disabled: boolean,
   hovered = false,
 ): React.CSSProperties {
-  const hoverBg =
-    cssVar("--vscode-menu-selectionBackground") || "rgba(255, 255, 255, 0.10)";
-
   return {
-    appearance: "none",
-    border: "none",
-    background: hovered && !disabled ? hoverBg : "transparent",
-    color: disabled
-      ? cssVar("--vscode-disabledForeground") || "rgba(255, 255, 255, 0.4)"
-      : hovered
-        ? cssVar("--vscode-menu-selectionForeground") ||
-          cssVar("--vscode-menu-foreground") ||
-          cssVar("--vscode-foreground") ||
-          "#ffffff"
-        : cssVar("--vscode-menu-foreground") ||
-          cssVar("--vscode-foreground") ||
-          "#cccccc",
+    ...contextMenuItemBaseStyle(disabled, hovered, "#ffffff"),
     borderRadius: 5,
     padding: "5px 10px",
     textAlign: "left",

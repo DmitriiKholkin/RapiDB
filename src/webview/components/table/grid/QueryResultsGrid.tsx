@@ -19,10 +19,7 @@ import React, {
 } from "react";
 import type { QueryResult } from "../../../store";
 import { getCellPreviewTitle } from "../../../utils/cellPreview";
-import {
-  buildCellSelectionClassName,
-  classifyCellSelection,
-} from "../../../utils/cellSelectionBorders";
+import { buildCellSelectionClassName } from "../../../utils/cellSelectionBorders";
 import {
   calcColWidths,
   type Column as SizingColumn,
@@ -300,25 +297,13 @@ export function QueryResultsGrid({
     [setSorting],
   );
 
-  const wasDraggedRef = React.useRef(false);
   const columnOrderRef = React.useRef(columnOrder);
 
-  const { onHeaderMouseDown: handleHeaderMouseDown } = useColumnDragReorder({
-    getColumnOrder: () => columnOrderRef.current,
-    setColumnOrder: (updater) => setColumnOrder(updater),
-    onDragActivated: () => {
-      wasDraggedRef.current = true;
-    },
-    onDragEnded: (activated) => {
-      if (!activated) {
-        wasDraggedRef.current = false;
-        return;
-      }
-      setTimeout(() => {
-        wasDraggedRef.current = false;
-      }, 0);
-    },
-  });
+  const { onHeaderMouseDown: handleHeaderMouseDown, consumeDragClick } =
+    useColumnDragReorder({
+      getColumnOrder: () => columnOrderRef.current,
+      setColumnOrder: (updater) => setColumnOrder(updater),
+    });
 
   const table = useReactTable({
     data: rows,
@@ -433,9 +418,7 @@ export function QueryResultsGrid({
                         handleHeaderMouseDown(header.id, event)
                       }
                       onClick={(event) => {
-                        const wasDragged = wasDraggedRef.current;
-                        wasDraggedRef.current = false;
-                        if (!wasDragged) {
+                        if (!consumeDragClick()) {
                           header.column.getToggleSortingHandler()?.(event);
                         }
                       }}
@@ -465,7 +448,7 @@ export function QueryResultsGrid({
                           onMouseDown={(event) => event.stopPropagation()}
                           onClick={(event) => {
                             event.stopPropagation();
-                            wasDraggedRef.current = false;
+                            consumeDragClick();
                             header.column.getToggleSortingHandler()?.(event);
                           }}
                         >
@@ -618,8 +601,6 @@ export const QueryTableRow = React.memo(function QueryTableRow({
   onDeactivateCell: () => void;
   selection: CellSelectionRowHandlers;
 }) {
-  const { range } = selection;
-
   return (
     <tr
       className="rdb-rrow"
@@ -644,17 +625,13 @@ export const QueryTableRow = React.memo(function QueryTableRow({
         const isMissing = missingCellKeys.has(`${row.index}:${columnIndex}`);
         const isNull = !isMissing && (raw === null || raw === undefined);
 
-        const cellSelectionState = classifyCellSelection(
-          range,
+        const cellClasses = buildCellSelectionClassName(
+          "rdb-rrow-cell",
+          "rdb-rcell",
+          selection,
           index,
           visualPos,
-          selection.isCellSelected(index, visualPos),
-          selection.isCellAnchor(index, visualPos),
         );
-        const cellClasses = buildCellSelectionClassName(cellSelectionState, {
-          baseClass: "rdb-rrow-cell",
-          classSet: "results",
-        });
 
         return (
           <td

@@ -48,17 +48,6 @@ export const FILTER_H = 30;
 export const INSERT_DEFAULT_SENTINEL = "\x00__RAPIDB_INSERT_DEFAULT__\x00";
 const LEGACY_INSERT_DEFAULT_SENTINEL = "__RAPIDB_INSERT_DEFAULT__";
 export const MAX_DRAFT_ROWS = 100;
-export const SR_ONLY_STYLE: React.CSSProperties = {
-  position: "absolute",
-  width: 1,
-  height: 1,
-  padding: 0,
-  margin: -1,
-  overflow: "hidden",
-  clip: "rect(0, 0, 0, 0)",
-  whiteSpace: "nowrap",
-  border: 0,
-};
 
 export interface TableApplyStatus {
   tone: "error" | "warning";
@@ -699,26 +688,17 @@ function storedRowKey(row: Row, name: string): unknown {
   if (sqliteIdentity) {
     return Object.hasOwn(sqliteIdentity, name) ? sqliteIdentity[name] : null;
   }
-  const postgresIdentity = postgresArrayRowIdentities.get(row);
-  if (postgresIdentity && Object.hasOwn(postgresIdentity, name)) {
-    return postgresIdentity[name];
+  for (const identities of [
+    postgresArrayRowIdentities,
+    postgresIntervalRowIdentities,
+    mysqlTimestampRowIdentities,
+    oracleTemporalRowIdentities,
+    mssqlSqlVariantRowIdentities,
+  ]) {
+    const identity = identities.get(row);
+    if (identity && Object.hasOwn(identity, name)) return identity[name];
   }
-  const intervalIdentity = postgresIntervalRowIdentities.get(row);
-  if (intervalIdentity && Object.hasOwn(intervalIdentity, name)) {
-    return intervalIdentity[name];
-  }
-  const mysqlIdentity = mysqlTimestampRowIdentities.get(row);
-  if (mysqlIdentity && Object.hasOwn(mysqlIdentity, name)) {
-    return mysqlIdentity[name];
-  }
-  const oracleIdentity = oracleTemporalRowIdentities.get(row);
-  if (oracleIdentity && Object.hasOwn(oracleIdentity, name)) {
-    return oracleIdentity[name];
-  }
-  const mssqlIdentity = mssqlSqlVariantRowIdentities.get(row);
-  return mssqlIdentity && Object.hasOwn(mssqlIdentity, name)
-    ? mssqlIdentity[name]
-    : row[name];
+  return row[name];
 }
 
 export function rowMutationPrimaryKeys(
@@ -742,6 +722,24 @@ export function rowMutationPrimaryKeys(
   );
 }
 
+const UNAVAILABLE_KEY_IDENTITIES = [
+  [
+    postgresIntervalRowIdentities,
+    "PostgreSQL interval",
+    "Refresh the table and retry.",
+  ],
+  [
+    oracleTemporalRowIdentities,
+    "Oracle temporal",
+    "Refresh the table or use the Query Editor with an explicit era.",
+  ],
+  [
+    mssqlSqlVariantRowIdentities,
+    "SQL Server sql_variant",
+    "Refresh the table or use the Query Editor with an explicitly typed key.",
+  ],
+] as const;
+
 const rowUpdateBlockReasons = new WeakMap<Row, string>();
 
 export function registerRowUpdateBlockReason(row: Row, reason: string): void {
@@ -762,29 +760,15 @@ export function rowMutationBlockReason(
     return "This row cannot be edited or deleted: a complete primary key is required.";
   }
   for (const name of primaryKeyColumns) {
-    const intervalIdentity = postgresIntervalRowIdentities.get(row);
-    if (
-      intervalIdentity &&
-      Object.hasOwn(intervalIdentity, name) &&
-      intervalIdentity[name] === null
-    ) {
-      return `This row cannot be edited or deleted: the exact identity for PostgreSQL interval primary key ${name} is unavailable. Refresh the table and retry.`;
-    }
-    const oracleIdentity = oracleTemporalRowIdentities.get(row);
-    if (
-      oracleIdentity &&
-      Object.hasOwn(oracleIdentity, name) &&
-      oracleIdentity[name] === null
-    ) {
-      return `This row cannot be edited or deleted: the exact identity for Oracle temporal primary key ${name} is unavailable. Refresh the table or use the Query Editor with an explicit era.`;
-    }
-    const variantIdentity = mssqlSqlVariantRowIdentities.get(row);
-    if (
-      variantIdentity &&
-      Object.hasOwn(variantIdentity, name) &&
-      variantIdentity[name] === null
-    ) {
-      return `This row cannot be edited or deleted: the exact identity for SQL Server sql_variant primary key ${name} is unavailable. Refresh the table or use the Query Editor with an explicitly typed key.`;
+    for (const [identities, keyKind, advice] of UNAVAILABLE_KEY_IDENTITIES) {
+      const identity = identities.get(row);
+      if (
+        identity &&
+        Object.hasOwn(identity, name) &&
+        identity[name] === null
+      ) {
+        return `This row cannot be edited or deleted: the exact identity for ${keyKind} primary key ${name} is unavailable. ${advice}`;
+      }
     }
     const key = storedRowKey(row, name);
     if (

@@ -834,6 +834,21 @@ interface CardinalityGlyphProps {
   strokeWidth: number;
 }
 
+const BAR_PATH = "M -6 -7 L -6 7";
+const OUTER_BAR_PATH = "M -14 -7 L -14 7";
+const CROWS_FOOT_PATHS = ["M -12 0 L 0 -5", "M -12 0 L 0 0", "M -12 0 L 0 5"];
+const CARDINALITY_GLYPHS: Record<
+  CardinalityEnd,
+  { circle?: true; paths: readonly string[] }
+> = {
+  one: { paths: [BAR_PATH] },
+  many: { paths: CROWS_FOOT_PATHS },
+  oneOnly: { paths: [BAR_PATH, OUTER_BAR_PATH] },
+  zeroOrOne: { circle: true, paths: [BAR_PATH] },
+  oneOrMany: { paths: [OUTER_BAR_PATH, ...CROWS_FOOT_PATHS] },
+  zeroOrMany: { circle: true, paths: CROWS_FOOT_PATHS },
+};
+
 function CardinalityGlyph({
   x,
   y,
@@ -842,60 +857,13 @@ function CardinalityGlyph({
   color,
   strokeWidth,
 }: CardinalityGlyphProps): React.JSX.Element {
+  const glyph = CARDINALITY_GLYPHS[kind];
   return (
     <g
       transform={`translate(${x} ${y}) rotate(${angle})`}
       style={{ pointerEvents: "none" }}
     >
-      {kind === "one" ? (
-        <path
-          d="M -6 -7 L -6 7"
-          stroke={color}
-          strokeWidth={strokeWidth}
-          fill="none"
-        />
-      ) : null}
-      {kind === "many" ? (
-        <>
-          <path
-            d="M -12 0 L 0 -5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 0"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-        </>
-      ) : null}
-
-      {kind === "oneOnly" ? (
-        <>
-          <path
-            d="M -6 -7 L -6 7"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -14 -7 L -14 7"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-        </>
-      ) : null}
-
-      {kind === "zeroOrOne" ? (
+      {glyph.circle ? (
         <circle
           cx={-16}
           cy={0}
@@ -905,75 +873,15 @@ function CardinalityGlyph({
           fill="var(--vscode-editor-background)"
         />
       ) : null}
-
-      {kind === "zeroOrOne" ? (
+      {glyph.paths.map((d) => (
         <path
-          d="M -6 -7 L -6 7"
+          key={d}
+          d={d}
           stroke={color}
           strokeWidth={strokeWidth}
           fill="none"
         />
-      ) : null}
-
-      {kind === "oneOrMany" ? (
-        <>
-          <path
-            d="M -14 -7 L -14 7"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 -5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 0"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-        </>
-      ) : null}
-
-      {kind === "zeroOrMany" ? (
-        <>
-          <circle
-            cx={-16}
-            cy={0}
-            r={5}
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="var(--vscode-editor-background)"
-          />
-          <path
-            d="M -12 0 L 0 -5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 0"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-          <path
-            d="M -12 0 L 0 5"
-            stroke={color}
-            strokeWidth={strokeWidth}
-            fill="none"
-          />
-        </>
-      ) : null}
+      ))}
     </g>
   );
 }
@@ -1534,16 +1442,7 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
         <button
           type="button"
           onClick={handleReload}
-          style={{
-            flexShrink: 0,
-            cursor: "pointer",
-            fontSize: 12,
-            padding: "4px 10px",
-            border: "1px solid var(--vscode-button-border, transparent)",
-            borderRadius: 4,
-            background: "var(--vscode-button-background)",
-            color: "var(--vscode-button-foreground)",
-          }}
+          style={{ flexShrink: 0, ...reloadButtonStyle }}
         >
           Retry
         </button>
@@ -1663,15 +1562,7 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
           <button
             type="button"
             onClick={handleReload}
-            style={{
-              cursor: "pointer",
-              fontSize: 12,
-              padding: "4px 10px",
-              border: "1px solid var(--vscode-button-border, transparent)",
-              borderRadius: 4,
-              background: "var(--vscode-button-background)",
-              color: "var(--vscode-button-foreground)",
-            }}
+            style={reloadButtonStyle}
           >
             Reload
           </button>
@@ -1778,6 +1669,16 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
     </main>
   );
 }
+
+const reloadButtonStyle: React.CSSProperties = {
+  cursor: "pointer",
+  fontSize: 12,
+  padding: "4px 10px",
+  border: "1px solid var(--vscode-button-border, transparent)",
+  borderRadius: 4,
+  background: "var(--vscode-button-background)",
+  color: "var(--vscode-button-foreground)",
+};
 
 const miniButtonStyle: React.CSSProperties = {
   cursor: "pointer",

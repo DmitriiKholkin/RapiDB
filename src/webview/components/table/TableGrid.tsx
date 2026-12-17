@@ -37,6 +37,11 @@ import type {
   Row,
 } from "../../types";
 import { getCellPreviewTitle } from "../../utils/cellPreview";
+import {
+  buildCellSelectionClassName,
+  buildGridRowCss,
+} from "../../utils/cellSelectionBorders";
+import { injectStyleOnce } from "../../utils/cssVar";
 import { isEditableElement } from "../../utils/editableElement";
 import { onMessage, postMessage } from "../../utils/messaging";
 import {
@@ -48,7 +53,7 @@ import {
   validatePasteData,
   validatePasteValue,
 } from "../../utils/pasteUtils";
-import { Icon } from "../Icon";
+import { Icon, visuallyHiddenStyle } from "../Icon";
 import { CellDisplay } from "./CellDisplay";
 import { ColumnFilterControl } from "./ColumnFilterControl";
 import { EditInput, toEditValue } from "./EditInput";
@@ -77,7 +82,6 @@ import {
   INSERT_DEFAULT_SENTINEL,
   keyIconColor,
   ROW_H,
-  SR_ONLY_STYLE,
   type TableSortState,
 } from "./tableViewHelpers";
 import {
@@ -88,66 +92,21 @@ import {
 } from "./useCellSelection";
 import { useColumnDragReorder } from "./useColumnDragReorder";
 
-const TABLE_ROW_STYLE_ID = "rapidb-table-row-style";
-if (
-  typeof document !== "undefined" &&
-  !document.getElementById(TABLE_ROW_STYLE_ID)
-) {
-  const styleElement = document.createElement("style");
-  styleElement.id = TABLE_ROW_STYLE_ID;
-  styleElement.textContent = [
-    ".rdb-trow { transition: background 60ms; }",
-    '.rdb-trow[data-even="true"]  { background: var(--vscode-editor-background); }',
-    '.rdb-trow[data-even="false"] { background: var(--vscode-list-inactiveSelectionBackground, rgba(128,128,128,0.04)); }',
-    '.rdb-trow:not([data-selected="true"]):hover { background: var(--vscode-list-hoverBackground); }',
-    ".rdb-tcell-selected { background: var(--vscode-editor-selectionBackground, rgba(38, 79, 120, 0.6)) !important; }",
-    ".rdb-tcell-anchor { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: -2px; }",
-    ".rdb-tcell-border-top { box-shadow: inset 0 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-bottom { box-shadow: inset 0 -2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-left { box-shadow: inset 2px 0 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-right { box-shadow: inset -2px 0 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-top.rdb-tcell-border-left { box-shadow: inset 2px 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-top.rdb-tcell-border-right { box-shadow: inset -2px 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-bottom.rdb-tcell-border-left { box-shadow: inset 2px -2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-tcell-border-bottom.rdb-tcell-border-right { box-shadow: inset -2px -2px 0 var(--vscode-focusBorder, #007fd4); }",
-  ].join("\n");
-  document.head.appendChild(styleElement);
-}
-
-const QUERY_RESULTS_ROW_STYLE_ID = "rapidb-results-row-style";
-if (
-  typeof document !== "undefined" &&
-  !document.getElementById(QUERY_RESULTS_ROW_STYLE_ID)
-) {
-  const styleElement = document.createElement("style");
-  styleElement.id = QUERY_RESULTS_ROW_STYLE_ID;
-  styleElement.textContent = [
-    ".rdb-rrow { transition: background 60ms; }",
-    '.rdb-rrow[data-even="true"]  { background: var(--vscode-editor-background); }',
-    '.rdb-rrow[data-even="false"] { background: var(--vscode-list-inactiveSelectionBackground, rgba(128,128,128,0.04)); }',
-    ".rdb-rrow:hover { background: var(--vscode-list-hoverBackground); }",
-    ".rdb-rcell-selected { background: var(--vscode-editor-selectionBackground, rgba(38, 79, 120, 0.6)) !important; }",
-    ".rdb-rcell-anchor { outline: 2px solid var(--vscode-focusBorder, #007fd4); outline-offset: -2px; }",
-    ".rdb-rcell-border-top { box-shadow: inset 0 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-bottom { box-shadow: inset 0 -2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-left { box-shadow: inset 2px 0 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-right { box-shadow: inset -2px 0 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-top.rdb-rcell-border-left { box-shadow: inset 2px 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-top.rdb-rcell-border-right { box-shadow: inset -2px 2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-bottom.rdb-rcell-border-left { box-shadow: inset 2px -2px 0 var(--vscode-focusBorder, #007fd4); }",
-    ".rdb-rcell-border-bottom.rdb-rcell-border-right { box-shadow: inset -2px -2px 0 var(--vscode-focusBorder, #007fd4); }",
-  ].join("\n");
-  document.head.appendChild(styleElement);
-}
-
-const COLUMN_DRAG_STYLE_ID = "rapidb-column-drag-style";
-if (
-  typeof document !== "undefined" &&
-  !document.getElementById(COLUMN_DRAG_STYLE_ID)
-) {
-  const styleElement = document.createElement("style");
-  styleElement.id = COLUMN_DRAG_STYLE_ID;
-  styleElement.textContent = [
+injectStyleOnce(
+  "rapidb-table-row-style",
+  buildGridRowCss(
+    ".rdb-trow",
+    '.rdb-trow:not([data-selected="true"]):hover',
+    "rdb-tcell",
+  ),
+);
+injectStyleOnce(
+  "rapidb-results-row-style",
+  buildGridRowCss(".rdb-rrow", ".rdb-rrow:hover", "rdb-rcell"),
+);
+injectStyleOnce(
+  "rapidb-column-drag-style",
+  [
     "th[data-column-id] { cursor: grab; }",
     "th[data-column-id]:active { cursor: grabbing; }",
     '[data-column-dragging="true"] {',
@@ -175,9 +134,8 @@ if (
     "  opacity: 0.95;",
     "  border-radius: 3px;",
     "}",
-  ].join("\n");
-  document.head.appendChild(styleElement);
-}
+  ].join("\n"),
+);
 
 function renderBodyCell(cell: TanStackCell<Row, unknown>): React.ReactNode {
   const renderer = cell.column.columnDef.cell;
@@ -956,26 +914,26 @@ function TableDataGrid({
             const value = row[c];
             const targetCol = startCol + c;
             const column = visiblePasteColumns[c];
-            if (!column) {
-              errors.push({
-                rowIndex: targetVirtualIndex,
-                columnIndex: targetCol + selColOffset,
-                columnName: "",
-                value,
-                message: "Paste would exceed the visible column bounds",
-              });
-              continue;
-            }
-
-            const columnName = column.name;
-            if (!canEditColumn(column)) {
+            const reject = (columnName: string, message: string) => {
               errors.push({
                 rowIndex: targetVirtualIndex,
                 columnIndex: targetCol + selColOffset,
                 columnName,
                 value,
-                message: `Cannot paste into read-only column "${columnName}"`,
+                message,
               });
+            };
+            if (!column) {
+              reject("", "Paste would exceed the visible column bounds");
+              continue;
+            }
+
+            const columnName = column.name;
+            if (!canEditColumn(column)) {
+              reject(
+                columnName,
+                `Cannot paste into read-only column "${columnName}"`,
+              );
               continue;
             }
 
@@ -986,13 +944,7 @@ function TableDataGrid({
               { mongoTypes: mongoColumnTypes },
             );
             if (!validation.valid) {
-              errors.push({
-                rowIndex: targetVirtualIndex,
-                columnIndex: targetCol + selColOffset,
-                columnName: column.name,
-                value,
-                message: validation.error ?? "Validation failed",
-              });
+              reject(column.name, validation.error ?? "Validation failed");
               continue;
             }
 
@@ -1164,35 +1116,25 @@ function TableDataGrid({
     selection.contextMenuCellRef,
   ]);
 
-  const wasDraggedRef = React.useRef(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const cancelResize = useCallback(() => {
     resizeCleanupRef.current?.();
   }, []);
   useEffect(() => cancelResize, [cancelResize]);
 
-  const { onHeaderMouseDown: handleHeaderMouseDown, cancelDrag } =
-    useColumnDragReorder({
-      getColumnOrder: () => columnOrderRef.current,
-      setColumnOrder: (updater) => {
-        pendingPasteRef.current = null;
-        layoutUpdatePendingRef.current = true;
-        setColumnOrder(updater);
-      },
-      excludedIds: [selectionColumnId],
-      onDragActivated: () => {
-        wasDraggedRef.current = true;
-      },
-      onDragEnded: (activated) => {
-        if (!activated) {
-          wasDraggedRef.current = false;
-          return;
-        }
-        setTimeout(() => {
-          wasDraggedRef.current = false;
-        }, 0);
-      },
-    });
+  const {
+    onHeaderMouseDown: handleHeaderMouseDown,
+    cancelDrag,
+    consumeDragClick,
+  } = useColumnDragReorder({
+    getColumnOrder: () => columnOrderRef.current,
+    setColumnOrder: (updater) => {
+      pendingPasteRef.current = null;
+      layoutUpdatePendingRef.current = true;
+      setColumnOrder(updater);
+    },
+    excludedIds: [selectionColumnId],
+  });
 
   const tanColumns = useMemo<TanColumnDef<Row>[]>(
     () => [
@@ -1530,9 +1472,7 @@ function TableDataGrid({
                       }}
                       onClick={() => {
                         if (!isSelectionColumn) {
-                          const wasDragged = wasDraggedRef.current;
-                          wasDraggedRef.current = false;
-                          if (!wasDragged && canSort) {
+                          if (!consumeDragClick() && canSort) {
                             onSort(columnId);
                           }
                         }
@@ -1668,7 +1608,7 @@ function TableDataGrid({
                     }}
                   >
                     {isSelectionColumn || isCollapsed ? (
-                      <span style={SR_ONLY_STYLE}>Selection column</span>
+                      <span style={visuallyHiddenStyle}>Selection column</span>
                     ) : column ? (
                       <ColumnFilterControl
                         column={column}
@@ -1861,12 +1801,6 @@ function TableRow({
   onOpenCell: (rowIndex: number, columnId: string) => void;
   selection: CellSelectionRowHandlers;
 }) {
-  const { range } = selection;
-  const minRow = range ? Math.min(range.anchorRow, range.activeRow) : -1;
-  const maxRow = range ? Math.max(range.anchorRow, range.activeRow) : -1;
-  const minCol = range ? Math.min(range.anchorCol, range.activeCol) : -1;
-  const maxCol = range ? Math.max(range.anchorCol, range.activeCol) : -1;
-
   return (
     <tr
       className="rdb-trow"
@@ -1902,29 +1836,18 @@ function TableRow({
 
         const isDataCol = !isSelectionColumn;
 
-        const isCellSelected =
-          isDataCol && selection.isCellSelected(rowIndex, cellIndex);
-        const isCellAnchor =
-          isDataCol && selection.isCellAnchor(rowIndex, cellIndex);
-        const isTopBorder = isCellSelected && rowIndex === minRow;
-        const isBottomBorder = isCellSelected && rowIndex === maxRow;
-        const isLeftBorder = isCellSelected && cellIndex === minCol;
-        const isRightBorder = isCellSelected && cellIndex === maxCol;
-
-        const cellClasses = ["rdb-trow-cell"];
-        if (isCellSelected) cellClasses.push("rdb-tcell-selected");
-        if (isCellAnchor) cellClasses.push("rdb-tcell-anchor");
-        if (isTopBorder) cellClasses.push("rdb-tcell-border-top");
-        if (isBottomBorder) cellClasses.push("rdb-tcell-border-bottom");
-        if (isLeftBorder) cellClasses.push("rdb-tcell-border-left");
-        if (isRightBorder) cellClasses.push("rdb-tcell-border-right");
-
         return (
           <td
             key={cell.id}
             data-row={isDataCol ? rowIndex : undefined}
             data-col={isDataCol ? cellIndex : undefined}
-            className={cellClasses.join(" ")}
+            className={buildCellSelectionClassName(
+              "rdb-trow-cell",
+              "rdb-tcell",
+              isDataCol ? selection : undefined,
+              rowIndex,
+              cellIndex,
+            )}
             style={{
               width: displayCellSize,
               height: ROW_H,
@@ -2051,34 +1974,18 @@ function DraftTableRow({
         const colIndex = visibleColumns.indexOf(column);
         const isDataCol = !isSelectionColumn;
         const selRow = rowIndex - draftRowCount;
-        const isCellSelected =
-          isDataCol && selection?.isCellSelected(selRow, colIndex);
-        const isCellAnchor =
-          isDataCol && selection?.isCellAnchor(selRow, colIndex);
-        const range = selection?.range;
-        const minRow = range ? Math.min(range.anchorRow, range.activeRow) : -1;
-        const maxRow = range ? Math.max(range.anchorRow, range.activeRow) : -1;
-        const minCol = range ? Math.min(range.anchorCol, range.activeCol) : -1;
-        const maxCol = range ? Math.max(range.anchorCol, range.activeCol) : -1;
-        const isTopBorder = isCellSelected && selRow === minRow;
-        const isBottomBorder = isCellSelected && selRow === maxRow;
-        const isLeftBorder = isCellSelected && colIndex === minCol;
-        const isRightBorder = isCellSelected && colIndex === maxCol;
-
-        const cellClasses = ["rdb-trow-cell"];
-        if (isCellSelected) cellClasses.push("rdb-tcell-selected");
-        if (isCellAnchor) cellClasses.push("rdb-tcell-anchor");
-        if (isTopBorder) cellClasses.push("rdb-tcell-border-top");
-        if (isBottomBorder) cellClasses.push("rdb-tcell-border-bottom");
-        if (isLeftBorder) cellClasses.push("rdb-tcell-border-left");
-        if (isRightBorder) cellClasses.push("rdb-tcell-border-right");
-
         return (
           <td
             key={columnId}
             data-row={isDataCol ? selRow : undefined}
             data-col={isDataCol ? colIndex : undefined}
-            className={cellClasses.join(" ")}
+            className={buildCellSelectionClassName(
+              "rdb-trow-cell",
+              "rdb-tcell",
+              selection,
+              selRow,
+              colIndex,
+            )}
             style={{
               width: displayColumnSize,
               height: ROW_H,

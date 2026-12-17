@@ -1,7 +1,10 @@
 import { useId, useRef } from "react";
 import type { TableMutationPreviewPayload } from "../../../shared/webviewContracts";
 import { Icon } from "../Icon";
-import { LargeMonacoDialog } from "../LargeMonacoDialog";
+import {
+  dialogCloseButtonStyle,
+  LargeMonacoDialog,
+} from "../LargeMonacoDialog";
 import { useDialogFocusTrap } from "../useDialogFocusTrap";
 import {
   getStructuredCellDraftValidationError,
@@ -91,14 +94,7 @@ function ExportChoiceDialog({
             ref={cancelButtonRef}
             onClick={onCancel}
             aria-label="Close export dialog"
-            style={{
-              background: "transparent",
-              border: "none",
-              color: "var(--vscode-foreground)",
-              cursor: "pointer",
-              padding: 0,
-              opacity: 0.8,
-            }}
+            style={dialogCloseButtonStyle}
           >
             <Icon name="close" size={14} />
           </button>

@@ -5,14 +5,13 @@ export interface UseColumnDragReorderOptions {
   setColumnOrder: (updater: (previous: string[]) => string[]) => void;
   excludedIds?: readonly string[];
   dragActivationDistance?: number;
-  onDragActivated?: () => void;
-  onDragEnded?: (activated: boolean) => void;
 }
 
 export interface UseColumnDragReorderResult {
   onHeaderMouseDown: (columnId: string, event: React.MouseEvent) => void;
   isDragging: () => boolean;
   cancelDrag: () => void;
+  consumeDragClick: () => boolean;
 }
 
 interface DragState {
@@ -39,8 +38,6 @@ export function useColumnDragReorder(
     setColumnOrder,
     excludedIds,
     dragActivationDistance = 4,
-    onDragActivated,
-    onDragEnded,
   } = options;
 
   const getColumnOrderRef = useRef(getColumnOrder);
@@ -59,15 +56,12 @@ export function useColumnDragReorder(
     excludedRef.current = new Set(excludedIds ?? []);
   }, [excludedIds]);
 
-  const onDragActivatedRef = useRef(onDragActivated);
-  useEffect(() => {
-    onDragActivatedRef.current = onDragActivated;
-  }, [onDragActivated]);
-
-  const onDragEndedRef = useRef(onDragEnded);
-  useEffect(() => {
-    onDragEndedRef.current = onDragEnded;
-  }, [onDragEnded]);
+  const wasDraggedRef = useRef(false);
+  const consumeDragClick = useCallback(() => {
+    const wasDragged = wasDraggedRef.current;
+    wasDraggedRef.current = false;
+    return wasDragged;
+  }, []);
 
   const dragStateRef = useRef<DragState | null>(null);
   const isDraggingRef = useRef(false);
@@ -125,8 +119,7 @@ export function useColumnDragReorder(
           if (absDelta <= dragActivationDistance) return;
           state.activated = true;
           isDraggingRef.current = true;
-          onDragActivatedRef.current?.();
-          if (dragStateRef.current !== state) return;
+          wasDraggedRef.current = true;
           state.draggedTh.setAttribute("data-column-dragging", "true");
           document.body.style.cursor = "grabbing";
           document.body.style.userSelect = "none";
@@ -171,7 +164,13 @@ export function useColumnDragReorder(
       const onMouseUp = () => {
         const wasActivated = dragStateRef.current?.activated ?? false;
         cleanup();
-        onDragEndedRef.current?.(wasActivated);
+        if (!wasActivated) {
+          wasDraggedRef.current = false;
+          return;
+        }
+        setTimeout(() => {
+          wasDraggedRef.current = false;
+        }, 0);
       };
 
       gestureCleanupRef.current = cleanup;
@@ -181,7 +180,7 @@ export function useColumnDragReorder(
     [dragActivationDistance, cancelDrag],
   );
 
-  return { onHeaderMouseDown, isDragging, cancelDrag };
+  return { onHeaderMouseDown, isDragging, cancelDrag, consumeDragClick };
 }
 
 function updateGhost(state: DragState, clientX: number): void {

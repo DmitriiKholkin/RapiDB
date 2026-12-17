@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactElement } from "react";
+import { injectStyleOnce } from "../utils/cssVar";
 
-const visuallyHiddenStyle: CSSProperties = {
+export const visuallyHiddenStyle: CSSProperties = {
   position: "absolute",
   width: 1,
   height: 1,
@@ -57,14 +58,7 @@ export function Icon({
   );
 }
 
-const SPIN_STYLE_ID = "rapidb-spin-keyframe";
-if (
-  typeof document !== "undefined" &&
-  !document.getElementById(SPIN_STYLE_ID)
-) {
-  const s = document.createElement("style");
-  s.id = SPIN_STYLE_ID;
-  s.textContent =
-    "@keyframes rapidb-spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }";
-  document.head.appendChild(s);
-}
+injectStyleOnce(
+  "rapidb-spin-keyframe",
+  "@keyframes rapidb-spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }",
+);
