@@ -89,7 +89,6 @@ function failedTransactionHarness(failCleanup?: "DO 0" | "ROLLBACK") {
 
 describe("MySQL arbitrary-query transaction and session isolation", () => {
   it.each([
-    undefined,
     1,
   ])("does not turn cancellation during cleanup into a recovered result (cap=%s)", async (hardCap) => {
     vi.useFakeTimers();
@@ -150,7 +149,6 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    undefined,
     1,
   ])("retains the native error and completed SELECT when cleanup rolls back an unfinished transaction (cap=%s)", async (hardCap) => {
     const h = failedTransactionHarness();
@@ -181,9 +179,7 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    [undefined, "DO 0"],
     [1, "DO 0"],
-    [undefined, "ROLLBACK"],
     [1, "ROLLBACK"],
   ] as const)("retains both diagnostics and rows when %s-capped query cleanup fails at %s", async (hardCap, failCleanup) => {
     const h = failedTransactionHarness(failCleanup);
@@ -202,21 +198,30 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
 
   it("keeps multi-result rows when read-only rollback fails", async () => {
     const { driver, connection, sql } = harness();
+    connection.connection.query.mockImplementation((command) => {
+      const text = Reflect.get(command, "sql") as string;
+      sql.push(text);
+      queueMicrotask(() => {
+        const first = text.startsWith("SELECT 1 AS first_result");
+        command.emit("fields", [
+          { name: first ? "first_result" : "second_result", columnType: 3 },
+        ]);
+        command.emit("result", [first ? 1 : 2]);
+        command.emit("end");
+      });
+      return command;
+    });
     connection.query.mockImplementation(async (input) => {
       const text = typeof input === "string" ? input : input.sql;
       sql.push(text);
       if (text === "ROLLBACK") throw new Error("rollback refused");
-      if (text.startsWith("SELECT 1 AS first_result"))
-        return [[[1]], [{ name: "first_result", columnType: 3 }]];
-      if (text.startsWith("SELECT 2 AS second_result"))
-        return [[[2]], [{ name: "second_result", columnType: 3 }]];
       return [[], []];
     });
 
     const result = await driver.query(
       "SELECT 1 AS first_result; SELECT 2 AS second_result",
       undefined,
-      { readOnly: true },
+      { readOnly: true, hardCap: 10 },
     );
 
     expect(result.resultSets?.map((set) => set.rows)).toEqual([
@@ -321,7 +326,6 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    [undefined, undefined],
     [1, undefined],
     [undefined, [1]],
     [1, [1]],
@@ -340,13 +344,13 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
   });
 
   it.each([
-    "SELECT 1",
-    "START TRANSACTION; UPDATE accounts SET balance=0; COMMIT",
-    "START TRANSACTION; UPDATE accounts SET balance=0; ROLLBACK",
-    "USE other_db; SET autocommit=0; SET sql_mode=''",
-  ])("discards session state even after success: %s", async (script) => {
+    ["SELECT 1", undefined],
+    ["START TRANSACTION; UPDATE accounts SET balance=0; COMMIT", 1],
+    ["START TRANSACTION; UPDATE accounts SET balance=0; ROLLBACK", 1],
+    ["USE other_db; SET autocommit=0; SET sql_mode=''", 1],
+  ])("discards session state even after success: %s", async (script, hardCap) => {
     const { driver, connection, sql } = harness();
-    await driver.query(script);
+    await driver.query(script, undefined, { hardCap });
     expect(sql.at(-1)).toBe("DO 0");
     expect(connection.release).not.toHaveBeenCalled();
     expect(connection.destroy).toHaveBeenCalledOnce();

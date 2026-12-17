@@ -123,7 +123,6 @@ import type {
   DriverTablePageResult,
   DriverUpdateRowOutcome,
   DriverUpdateRowsRequest,
-  FilterConditionResult,
   FilterExpression,
   FilterOperator,
   IDBDriver,
@@ -2331,65 +2330,14 @@ export class DynamoDBDriver implements IDBDriver {
 
   buildFilterCondition(
     column: ColumnTypeMeta,
-    operator: FilterOperator,
+    operator: never,
     value: string | [string, string] | undefined,
     _paramIndex: number,
-  ): FilterConditionResult | null {
-    const identifier = this.quoteIdentifier(column.name);
-    if (operator === "is_null") {
-      return {
-        sql: `(${identifier} IS NULL OR ${identifier} IS MISSING)`,
-        params: [],
-      };
-    }
-    if (operator === "is_not_null") {
-      return {
-        sql: `${identifier} IS NOT NULL`,
-        params: [],
-      };
-    }
-    if (value === undefined) {
-      return null;
-    }
-    if (operator === "between") {
-      if (!Array.isArray(value)) {
-        return null;
-      }
-      return {
-        sql: `${identifier} BETWEEN ? AND ?`,
-        params: value.map((entry) => this.coerceFilterParameter(column, entry)),
-      };
-    }
-    if (operator === "in") {
-      if (typeof value !== "string") {
-        return null;
-      }
-      const parts = this.splitFilterList(value);
-      if (parts.length === 0) {
-        return null;
-      }
-      return {
-        sql: `${identifier} IN (${parts.map(() => "?").join(", ")})`,
-        params: parts.map((entry) => this.coerceFilterParameter(column, entry)),
-      };
-    }
-    if (operator === "like" || operator === "ilike") {
-      if (typeof value !== "string") {
-        return null;
-      }
-      return {
-        sql: `contains(${identifier}, ?)`,
-        params: [decodeDynamoCellInput(value)],
-      };
-    }
-    if (typeof value !== "string") {
-      return null;
-    }
-    const param = this.coerceFilterParameter(column, value);
-    const scalarOperator = this.resolveScalarFilterOperator(operator);
-    return scalarOperator
-      ? { sql: `${identifier} ${scalarOperator} ?`, params: [param] }
-      : null;
+  ) {
+    return {
+      sql: `${column.name}:${String(operator)}`,
+      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
+    };
   }
 
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {

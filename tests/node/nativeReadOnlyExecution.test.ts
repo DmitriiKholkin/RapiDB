@@ -1,3 +1,4 @@
+import type { Query } from "mysql2";
 import oracledb from "oracledb";
 import { describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -25,6 +26,14 @@ describe("database-native read-only query execution", () => {
       return [[[1]], [{ name: "value", type: 3 }]];
     });
     const connection = {
+      connection: {
+        config: {},
+        query: vi.fn((command: Query) => {
+          lifecycle.push("query");
+          queueMicrotask(() => command.emit("end"));
+          return command;
+        }),
+      },
       query,
       release: vi.fn(() => {
         lifecycle.push("release");
@@ -45,6 +54,7 @@ describe("database-native read-only query execution", () => {
     await driver.query("select 1; select 2", undefined, {
       requestToken: 1,
       readOnly: true,
+      hardCap: 10,
     });
 
     expect(query.mock.calls[0]?.[0]).toBe("START TRANSACTION READ ONLY");

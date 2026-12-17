@@ -3308,8 +3308,8 @@ export class MySQLDriver extends BaseDBDriver {
         },
       );
     }
-    return this.withReadOnlyTransaction(connection, operationContext, () =>
-      this._executeScript(connection, statements, start, backslashes),
+    throw new Error(
+      "[RapiDB] A MySQL script of several statements requires a query hardCap.",
     );
   }
 
@@ -4947,122 +4947,6 @@ export class MySQLDriver extends BaseDBDriver {
         ? { affectedRows: totalAffected }
         : {}),
     };
-  }
-  private async _executeScript(
-    conn: PoolConnection,
-    stmts: string[],
-    start: number,
-    backslashes: MysqlBackslashes,
-  ): Promise<QueryResult> {
-    const resultSets: QueryResultSet[] = [];
-    let retainedColumnCount = 0;
-    let resultSetsTruncated = false;
-    let totalAffected = 0;
-    let completedStatements = 0;
-    let confirmedRollbackIndex: number | undefined;
-    const createResult = (error?: unknown): QueryResult => {
-      const firstResultSet = resultSets[0];
-      return {
-        columns: firstResultSet?.columns ?? [],
-        columnMeta: firstResultSet?.columnMeta ?? [],
-        rows: firstResultSet?.rows ?? [],
-        rowCount:
-          resultSets.length > 0
-            ? resultSets.reduce(
-                (total, resultSet) => total + resultSet.rowCount,
-                0,
-              )
-            : totalAffected,
-        executionTimeMs: Date.now() - start,
-        ...(resultSets.length > 0 ? { resultSets } : {}),
-        ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
-        ...(resultSets.length === 0 && totalAffected > 0
-          ? { affectedRows: totalAffected }
-          : {}),
-        ...(error !== undefined
-          ? {
-              error: normalizeUnknownError(error, this.config).message,
-              ...(isServerReportedQueryError(error)
-                ? { serverReportedError: true }
-                : {}),
-              failedStatement: {
-                number: completedStatements + 1,
-                of: stmts.length,
-              },
-            }
-          : {}),
-      };
-    };
-
-    const operation = [...this.activeQueryOperations].find(
-      (entry) => entry.connection === conn,
-    );
-    for (const stmt of stmts) {
-      if (operation?.cancelled) throw new Error("SQL query cancelled.");
-      try {
-        const [rawRows, fields] = await this.queryArrayRows(conn, {
-          sql: stmt,
-        });
-        if (
-          isMysqlResultSetHeader(rawRows) &&
-          mysqlConfirmedScriptRollback(
-            stmt,
-            backslashes,
-            rawRows.serverStatus,
-            rawRows.warningStatus,
-          )
-        ) {
-          confirmedRollbackIndex = completedStatements;
-        }
-        for (const group of splitMysqlQueryResults(rawRows, fields)) {
-          if (isMysqlResultSetHeader(group.rows)) {
-            totalAffected += group.rows.affectedRows ?? 0;
-            continue;
-          }
-          if (
-            resultSets.length >= MYSQL_MAX_RETAINED_RESULT_SETS ||
-            retainedColumnCount + (group.fields?.length ?? 0) >
-              MYSQL_MAX_RETAINED_RESULT_COLUMNS
-          ) {
-            resultSetsTruncated = true;
-            continue;
-          }
-          const result = this._parseQueryResult(
-            group.rows,
-            group.fields ?? [],
-            0,
-          );
-          if (result.columns.length > 0) {
-            resultSets.push({
-              id: `result-${resultSets.length + 1}`,
-              columns: result.columns,
-              columnMeta: result.columnMeta,
-              rows: result.rows,
-              rowCount: result.rowCount,
-              truncated: false,
-            });
-            retainedColumnCount += result.columns.length;
-          } else {
-            totalAffected += result.affectedRows ?? result.rowCount ?? 0;
-          }
-        }
-      } catch (error) {
-        if (isMysqlServerQueryError(error)) {
-          return mysqlEditorScriptFailure(
-            createResult(error),
-            error,
-            operation,
-            stmts,
-            completedStatements,
-            backslashes,
-            confirmedRollbackIndex,
-          );
-        }
-        throw error;
-      }
-      completedStatements++;
-    }
-    return createResult();
   }
   private async queryIndexStatistics(
     database: string,

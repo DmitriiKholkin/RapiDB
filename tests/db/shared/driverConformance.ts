@@ -674,6 +674,8 @@ export function registerLiveDriverConformanceTests(
       const scriptId = 950_000 + Math.floor(Math.random() * 10_000);
       const scriptResult = await harness.driver.query(
         `INSERT INTO ${transactionProbeTable} (${harness.driver.quoteIdentifier(transactionProbeIdColumn.name)}, ${harness.driver.quoteIdentifier(transactionProbeAccountNameColumn.name)}, ${harness.driver.quoteIdentifier(transactionProbeBalanceColumn.name)}, ${harness.driver.quoteIdentifier(transactionProbeUpdatedAtColumn.name)}) VALUES (${scriptId}, ${sqlString("Script Probe")}, 10.00, ${sqlTimestamp(engineId, "2026-04-21T10:00:00.000Z")});\nUPDATE ${transactionProbeTable} SET ${harness.driver.quoteIdentifier(transactionProbeBalanceColumn.name)} = ${harness.driver.quoteIdentifier(transactionProbeBalanceColumn.name)} + 5.25 WHERE ${harness.driver.quoteIdentifier(transactionProbeIdColumn.name)} = ${scriptId};\nSELECT ${harness.driver.quoteIdentifier(transactionProbeBalanceColumn.name)} AS probe_balance FROM ${transactionProbeTable} WHERE ${harness.driver.quoteIdentifier(transactionProbeIdColumn.name)} = ${scriptId}`,
+        undefined,
+        engineId === "mysql" ? { hardCap: 100 } : undefined,
       );
       expect(
         Number(

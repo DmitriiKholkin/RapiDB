@@ -405,10 +405,6 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
         expect(input.ExpressionAttributeValues).toEqual({
           ":v0": { S: expectedNeedle },
         });
-        expect(
-          driver.buildFilterCondition(createColumns()[2], "like", needle, 1)
-            ?.params,
-        ).toEqual([expectedNeedle]);
       }
     }
     expect(results).toEqual(
