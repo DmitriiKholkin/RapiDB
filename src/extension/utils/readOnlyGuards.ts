@@ -1812,7 +1812,7 @@ function hasMysqlSessionSideEffect(
   return false;
 }
 
-export function isReadOnlySqlTokens(
+function isReadOnlySqlTokens(
   tokens: string[],
   dialect?: QueryEditorSqlDialect,
 ): boolean {

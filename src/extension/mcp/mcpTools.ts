@@ -646,8 +646,6 @@ const CHECK_NETWORK_ACCESS =
   "Ask the user to check network access to the database before retrying.";
 const WRITE_NOT_SENT =
   "The statement was not sent: RapiDB could not prepare the execution session or request.";
-const WRITE_TEXT_WOULD_CHANGE =
-  "The write did not run: RapiDB would have had to change the statement text before sending it.";
 const WRITE_FAILED_NOTE =
   "The database reported this error. Some of the write may have taken effect: statements before the failing one, or work the failing statement committed on its own, as a procedure or block can.";
 const WRITE_ROLLED_BACK_NOTE = `The database reported this error. ${POSTGRES_ROLLBACK_NOTE}`;
@@ -2459,7 +2457,7 @@ export class McpToolService {
 
       const result = await call
         .wait(
-          session.driver.query(prepared.queryText, undefined, {
+          session.driver.query(query, undefined, {
             readOnly: true,
             signal: call.signal,
             deadline: call.deadline,
@@ -2474,8 +2472,7 @@ export class McpToolService {
         )
         .catch((error: unknown) => {
           const reported =
-            current.type === "sqlite" &&
-            splitSQLiteScript(prepared.queryText).length > 1
+            current.type === "sqlite" && splitSQLiteScript(query).length > 1
               ? describeDatabaseReportedError(error)
               : undefined;
           if (!reported) throw error;
@@ -2681,11 +2678,7 @@ export class McpToolService {
       }
       const missingCollections =
         current.type === "mongodb"
-          ? await this.missingMongoCollections(
-              session,
-              prepared.queryText,
-              call,
-            )
+          ? await this.missingMongoCollections(session, query, call)
           : [];
       const notes = [
         ...(formatted.warnings ?? []).map((warning) => boundErrorText(warning)),
@@ -3570,9 +3563,7 @@ export class McpToolService {
       this.limits.defaultRows,
       { refuseSqliteFilePath: true },
     );
-    if (!preflight.ok) return preflight.error;
-    if (preflight.queryText !== statement) return WRITE_TEXT_WOULD_CHANGE;
-    return undefined;
+    return preflight.ok ? undefined : preflight.error;
   }
 
   private async writeSessionKey(

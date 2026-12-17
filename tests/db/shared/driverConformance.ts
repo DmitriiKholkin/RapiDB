@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ColumnTypeMeta } from "../../../src/extension/dbDrivers/types";
-import { applyHardCapToSqlQuery } from "../../../src/extension/utils/sqlHardCap";
 import type { DbEngineId } from "../../contracts/testingContracts";
 import {
   createLiveDriverHarness,
@@ -444,220 +443,17 @@ export function registerLiveDriverConformanceTests(
       });
     }
 
-    it("executes query editor hard-cap SQL for standard and recursive CTEs", async () => {
-      const fromDual = engineId === "oracle" ? " FROM dual" : "";
-      const recursive = ["postgres", "mysql", "sqlite"].includes(engineId)
-        ? "RECURSIVE "
-        : "";
-      for (const source of [
-        `WITH src(n) AS (SELECT 1${fromDual} UNION ALL SELECT 2${fromDual} UNION ALL SELECT 3${fromDual}), final_src AS (SELECT n FROM src) SELECT n FROM final_src ORDER BY n`,
-        `WITH ${recursive}seq(n) AS (SELECT 1${fromDual} UNION ALL SELECT n + 1 FROM seq WHERE n < 50) SELECT n FROM seq ORDER BY n`,
-      ]) {
-        const rewrite = applyHardCapToSqlQuery(
-          source,
-          harness.connection.type,
-          2,
-        );
-        expect(rewrite.error).toBeUndefined();
-        expect(rewrite.decision.applied).toBe(true);
-        const result = await harness.driver.query(rewrite.queryText);
-        expect(result.rows).toHaveLength(2);
-        expect(result.rows.map((row) => Number(row.__col_0))).toEqual([1, 2]);
-      }
-    });
-
-    it("executes query editor hard-cap SQL for parentheses and quoted comment markers", async () => {
-      const fromDual = engineId === "oracle" ? " FROM dual" : "";
-      const source = `((SELECT ';--/* literal */' AS label${fromDual})); -- real comment`;
-      const rewrite = applyHardCapToSqlQuery(
-        source,
-        harness.connection.type,
-        2,
-      );
-      expect(rewrite.error).toBeUndefined();
-      const result = await harness.driver.query(rewrite.queryText);
-      expect(result.rows).toHaveLength(1);
-      expect(result.rows[0].__col_0).toBe(";--/* literal */");
-    });
-
-    if (engineId !== "mssql") {
-      it("executes preflighted ordinary scripts with bounded result statements", async () => {
-        const fromDual = engineId === "oracle" ? " FROM dual" : "";
-        const source = `SELECT 'first; result' AS label${fromDual}; WITH c(n) AS (SELECT 1${fromDual} UNION ALL SELECT 2${fromDual} UNION ALL SELECT 3${fromDual}) SELECT n FROM c ORDER BY n;`;
-        const rewrite = applyHardCapToSqlQuery(
-          source,
-          harness.connection.type,
-          2,
-        );
-        expect(rewrite.error).toBeUndefined();
-        const result = await harness.driver.query(rewrite.queryText);
-        expect(result.rows).toEqual([{ __col_0: "first; result" }]);
-        expect(result.resultSets).toHaveLength(2);
-        expect(
-          result.resultSets?.[1].rows.map((row) => Number(row.__col_0)),
-        ).toEqual([1, 2]);
-      });
-    }
-
-    if (engineId === "sqlite" || engineId === "mysql") {
-      it("preserves duplicate result names, set ordering and LIMIT offsets", async () => {
-        const prefix =
-          "WITH src(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) ";
-        for (const suffix of ["", " LIMIT 100 OFFSET 1", " LIMIT 1, 100"]) {
-          const source = `${prefix}SELECT n AS same, n + 10 AS same FROM src ORDER BY n${suffix}`;
-          const rewrite = applyHardCapToSqlQuery(
-            source,
-            harness.connection.type,
-            2,
-          );
-          expect(rewrite.error).toBeUndefined();
-          const result = await harness.driver.query(rewrite.queryText);
-          expect(result.columns).toEqual(["same", "same"]);
-          expect(result.rows.map((row) => Number(row.__col_0))).toEqual(
-            suffix ? [2, 3] : [1, 2],
-          );
-          expect(Number(result.rows[0].__col_1)).toBe(suffix ? 12 : 11);
-        }
-        const commented = applyHardCapToSqlQuery(
-          `${prefix}SELECT n FROM src -- comment\r ORDER BY n`,
-          harness.connection.type,
-          2,
-        );
-        expect(
-          (await harness.driver.query(commented.queryText)).rows,
-        ).toHaveLength(2);
-      });
-    }
-
     if (engineId === "sqlite") {
-      it("executes bounded metadata PRAGMAs and preserves empty-result columns", async () => {
-        for (const source of [
-          "PRAGMA main.table_info('sqlite_schema')",
-          "PRAGMA table_info = sqlite_schema",
-          "PRAGMA compile_options",
-        ]) {
-          const original = await harness.driver.query(source);
-          const rewrite = applyHardCapToSqlQuery(source, "sqlite", 2);
-          expect(rewrite.error).toBeUndefined();
-          const bounded = await harness.driver.query(rewrite.queryText);
-          expect(bounded.columns).toEqual(original.columns);
-          expect(bounded.rows).toEqual(original.rows.slice(0, 2));
-        }
-        const empty = applyHardCapToSqlQuery(
-          "SELECT 1 AS same, 2 AS same WHERE 0",
-          "sqlite",
-          2,
-        );
-        const result = await harness.driver.query(empty.queryText);
-        expect(result.columns).toEqual(["same", "same"]);
-        expect(result.rows).toEqual([]);
+      it("keeps a lone CR inside a line comment and returns no rows for a PRAGMA assignment", async () => {
         const native = await harness.driver.query(
           "SELECT ? AS n -- comment\r UNION ALL SELECT 2",
           [1],
         );
-        const capped = applyHardCapToSqlQuery(
-          "SELECT 1 AS n -- comment\r UNION ALL SELECT 2",
-          "sqlite",
-          2,
-        );
         expect(native.rows).toHaveLength(1);
-        expect((await harness.driver.query(capped.queryText)).rows).toEqual(
-          native.rows,
-        );
         await expect(
           harness.driver.query("PRAGMA user_version = 41"),
         ).resolves.toMatchObject({ columns: [], rows: [] });
         await harness.driver.query("PRAGMA user_version = 0");
-      });
-
-      it("executes VALUES CTEs, compound VALUES, unlimited LIMIT and bounded scripts", async () => {
-        for (const source of [
-          "WITH c(n) AS (VALUES (1), (2), (3)) SELECT n FROM c ORDER BY n",
-          "SELECT 1 AS n UNION ALL VALUES (2), (3)",
-          "WITH c(n) AS (VALUES (1), (2), (3)) SELECT n FROM c LIMIT -1",
-          "SELECT 99; WITH c(n) AS (VALUES (1), (2), (3)) SELECT n FROM c ORDER BY n;",
-        ]) {
-          const rewrite = applyHardCapToSqlQuery(source, "sqlite", 2);
-          expect(rewrite.error).toBeUndefined();
-          const result = await harness.driver.query(rewrite.queryText);
-          const sets = result.resultSets;
-          if (source.startsWith("SELECT 99")) {
-            expect(result.rows).toEqual([{ __col_0: 99 }]);
-            expect(sets).toHaveLength(2);
-            expect(sets?.[1].rows.map((row) => Number(row.__col_0))).toEqual([
-              1, 2,
-            ]);
-          } else {
-            expect(result.rows.map((row) => Number(row.__col_0))).toEqual([
-              1, 2,
-            ]);
-          }
-        }
-      });
-    }
-
-    if (engineId === "mssql") {
-      it("executes TOP, scalar subqueries and OFFSET/FETCH caps", async () => {
-        const prefix =
-          "WITH src(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) ";
-        for (const [query, expected] of [
-          ["SELECT TOP/* count */(100)n FROM src ORDER BY n", [1, 2]],
-          [
-            "SELECT n, (SELECT MAX(n) FROM src) AS maximum FROM src ORDER BY n",
-            [1, 2],
-          ],
-          ["SELECT n FROM src ORDER BY n OFFSET 1 ROWS", [2, 3]],
-          [
-            "SELECT n FROM src ORDER BY n OFFSET 1 ROWS FETCH NEXT 100 ROWS ONLY",
-            [2, 3],
-          ],
-        ] as const) {
-          const rewrite = applyHardCapToSqlQuery(prefix + query, "mssql", 2);
-          expect(rewrite.error).toBeUndefined();
-          const result = await harness.driver.query(rewrite.queryText);
-          expect(result.rows.map((row) => Number(row.__col_0))).toEqual(
-            expected,
-          );
-        }
-      });
-    }
-
-    if (engineId === "postgres") {
-      it("caps RETURNING while completing every mutation", async () => {
-        const table = harness.driver.qualifiedTableName(
-          harness.databaseName,
-          harness.schemaName,
-          `rapidb_cap_probe_${Date.now()}`,
-        );
-        await harness.driver.query(`CREATE TABLE ${table} (id integer)`);
-        try {
-          for (const [source, expectedCount] of [
-            [`INSERT INTO ${table} VALUES (1), (2), (3), (4) RETURNING id`, 4],
-            [
-              `WITH changed AS (UPDATE ${table} SET id = id + 10 RETURNING id) SELECT * FROM changed`,
-              4,
-            ],
-            [`DELETE FROM ${table} RETURNING id`, 0],
-          ] as const) {
-            const rewrite = applyHardCapToSqlQuery(source, "pg", 2);
-            expect(rewrite.error).toBeUndefined();
-            expect(
-              (await harness.driver.query(rewrite.queryText)).rows,
-            ).toHaveLength(2);
-            const count = await harness.driver.query(
-              `SELECT count(*) FROM ${table}`,
-            );
-            expect(Number(count.rows[0].__col_0)).toBe(expectedCount);
-            if (source.startsWith("WITH")) {
-              const updated = await harness.driver.query(
-                `SELECT count(*) FROM ${table} WHERE id >= 11`,
-              );
-              expect(Number(updated.rows[0].__col_0)).toBe(4);
-            }
-          }
-        } finally {
-          await harness.driver.query(`DROP TABLE ${table}`);
-        }
       });
     }
 

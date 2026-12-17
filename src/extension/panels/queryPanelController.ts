@@ -767,21 +767,11 @@ export class QueryPanelController {
       this.connectionManager.getQueryRowLimit(),
       QUERY_LIMIT_POLICY.hardCap,
     );
-    const bounded = boundQueryToRowLimit(
+    const { hardCapProbeLimit, driverBounded } = boundQueryToRowLimit(
       this.connectionManager,
       connectionId,
-      queryText,
       effectiveRowLimit,
     );
-    if ("error" in bounded) {
-      this.postQueryError(bounded.error, requestToken, resultIdentity);
-      return;
-    }
-    const {
-      queryText: cappedQueryText,
-      hardCapProbeLimit,
-      driverBounded,
-    } = bounded;
 
     const pendingExecution: ActiveQueryExecution = {
       requestToken,
@@ -910,7 +900,7 @@ export class QueryPanelController {
     const changesDiscoverableSchema = mayQueryChangeSchema(
       this.connectionManager,
       connectionId,
-      cappedQueryText,
+      queryText,
     );
     let queryStarted = false;
     const sqliteMemoryLost = () =>
@@ -922,7 +912,7 @@ export class QueryPanelController {
     try {
       queryStarted = true;
       if (tracked) tracked.status = "running";
-      const result = await driver.query(cappedQueryText, undefined, {
+      const result = await driver.query(queryText, undefined, {
         requestToken,
         retainScriptFailure: true,
         ...(execution.signal ? { signal: execution.signal } : {}),

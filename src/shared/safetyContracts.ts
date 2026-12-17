@@ -40,15 +40,6 @@ export const ELASTICSEARCH_READ_BUDGET: ElasticsearchReadBudget = Object.freeze(
   },
 );
 
-export interface SqlHardCapRewriteDecision {
-  applied: boolean;
-  reason?:
-    | "unsupported_connection"
-    | "non_limitable_statement"
-    | "unsupported_sql"
-    | "unsafe_with_clause";
-}
-
 export interface RedisReadBudget {
   maxScanKeys: number;
   maxScanIterations: number;

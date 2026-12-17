@@ -12,7 +12,6 @@ import {
   findUncheckedSqlTextCall,
   mayChangeDatabaseSchema,
 } from "./readOnlyGuards";
-import { applyHardCapToSqlQuery } from "./sqlHardCap";
 import { hasExecutableMysqlComment } from "./sqlStatementScan";
 
 export const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
@@ -81,7 +80,6 @@ function uncheckedSqlTextMessage(call: string): string {
 }
 
 export interface BoundedQuery {
-  queryText: string;
   hardCapProbeLimit: number;
   driverBounded: boolean;
 }
@@ -144,24 +142,14 @@ export function getQueryExecutionBlockReason(
 export function boundQueryToRowLimit(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,
-  queryText: string,
   rowLimit: number,
-): BoundedQuery | { error: string } {
-  const hardCapProbeLimit = rowLimit + 1;
-  const driverBounded =
-    connectionManager.getDriverCapabilities?.(connectionId)
-      ?.boundedQueryResults === true;
-  const rewrite = driverBounded
-    ? { queryText }
-    : applyHardCapToSqlQuery(
-        queryText,
-        connectionManager.getConnection?.(connectionId)?.type,
-        hardCapProbeLimit,
-      );
-  if ("error" in rewrite && rewrite.error) {
-    return { error: rewrite.error };
-  }
-  return { queryText: rewrite.queryText, hardCapProbeLimit, driverBounded };
+): BoundedQuery {
+  return {
+    hardCapProbeLimit: rowLimit + 1,
+    driverBounded:
+      connectionManager.getDriverCapabilities?.(connectionId)
+        ?.boundedQueryResults === true,
+  };
 }
 
 export type QueryPreflightResult =
@@ -184,14 +172,8 @@ export function preflightQuery(
   if (blockReason) {
     return { ok: false, error: blockReason };
   }
-  const bounded = boundQueryToRowLimit(
-    connectionManager,
-    connectionId,
-    queryText,
-    rowLimit,
-  );
-  if ("error" in bounded) {
-    return { ok: false, error: bounded.error };
-  }
-  return { ok: true, ...bounded };
+  return {
+    ok: true,
+    ...boundQueryToRowLimit(connectionManager, connectionId, rowLimit),
+  };
 }

@@ -1630,7 +1630,7 @@ describe("QueryPanelController", () => {
     expect(exportQueryResultsAsJson).not.toHaveBeenCalled();
   });
 
-  it("applies SQL hard cap before driver.query when configured row limit exceeds safety policy", async () => {
+  it("clamps the configured row limit to the safety policy before driver.query", async () => {
     const query = vi.fn(async () => ({
       columns: ["id"],
       rows: [{ id: 1 }],
@@ -1649,6 +1649,7 @@ describe("QueryPanelController", () => {
       addToHistory: vi.fn(async () => undefined),
       addBookmark: vi.fn(async () => undefined),
       getDriver: vi.fn(() => ({ query })),
+      getDriverCapabilities: vi.fn(() => ({ boundedQueryResults: true })),
       getQueryRowLimit: vi.fn(() => 50_000),
       getSchemaAsync: vi.fn(async () => []),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
@@ -1677,71 +1678,14 @@ describe("QueryPanelController", () => {
       payload: { queryText: "select * from users" },
     });
 
-    expect(query).toHaveBeenCalledWith(
-      "SELECT * FROM (select * from users) AS rapidb_query_cap LIMIT 10001",
-      undefined,
-      { requestToken: 1, retainScriptFailure: true },
-    );
+    expect(query).toHaveBeenCalledWith("select * from users", undefined, {
+      requestToken: 1,
+      retainScriptFailure: true,
+      hardCap: 10001,
+    });
     expect(formatQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ id: 1 }] }),
       10000,
-    );
-  });
-
-  it("rewrites MSSQL queries with TOP without wrapping in a derived table", async () => {
-    const query = vi.fn(async () => ({
-      columns: ["sequence_name"],
-      rows: [{ sequence_name: "s1" }],
-      columnMeta: [],
-      rowCount: 1,
-      executionTimeMs: 2,
-    }));
-    const connectionManager = {
-      getConnection: vi.fn(() => ({
-        id: "active",
-        name: "Primary",
-        type: "mssql",
-      })),
-      isConnected: vi.fn(() => true),
-      connectTo: vi.fn(async () => undefined),
-      addToHistory: vi.fn(async () => undefined),
-      addBookmark: vi.fn(async () => undefined),
-      getDriver: vi.fn(() => ({ query })),
-      getQueryRowLimit: vi.fn(() => 50_000),
-      getSchemaAsync: vi.fn(async () => []),
-      getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
-
-    const view = {
-      getActiveConnectionId: vi.fn(() => "active"),
-      getInitialConnectionId: vi.fn(() => "initial"),
-      getLastQueryResult: vi.fn(() => null),
-      postMessage: vi.fn(),
-      setActiveConnectionId: vi.fn(),
-      setLastQueryResult: vi.fn(),
-      syncTitle: vi.fn(),
-    };
-
-    const { QueryPanelController } = await import(
-      "../../src/extension/panels/queryPanelController"
-    );
-    const controller = new QueryPanelController(
-      connectionManager as never,
-      view,
-    );
-
-    await controller.handleMessage({
-      type: "executeQuery",
-      payload: {
-        queryText:
-          "SELECT s.name AS sequence_name FROM sys.sequences s ORDER BY s.name",
-      },
-    });
-
-    expect(query).toHaveBeenCalledWith(
-      "SELECT TOP (10001) s.name AS sequence_name FROM sys.sequences s ORDER BY s.name",
-      undefined,
-      { requestToken: 1, retainScriptFailure: true },
     );
   });
 
@@ -1850,209 +1794,6 @@ describe("QueryPanelController", () => {
       retainScriptFailure: true,
     });
     expect(view.setLastQueryResult).toHaveBeenCalled();
-  });
-
-  it.each([
-    "pg",
-    "mssql",
-  ])("executes a bounded standard CTE on %s, preserving original history", async (dialect) => {
-    const prefix = "WITH src AS (SELECT id FROM items) ";
-    const original = `${prefix}SELECT id FROM src ORDER BY id; -- comment`;
-    const { query, connectionManager, view } = await executeSqlCapCase(
-      dialect,
-      original,
-    );
-    const expected =
-      prefix +
-      (dialect === "mssql"
-        ? "SELECT TOP (11) id FROM src ORDER BY id"
-        : dialect === "oracle"
-          ? "SELECT * FROM (SELECT id FROM src ORDER BY id) rapidb_query_cap FETCH FIRST 11 ROWS ONLY"
-          : dialect === "pg"
-            ? "SELECT * FROM (SELECT id FROM src ORDER BY id) AS rapidb_query_cap LIMIT 11"
-            : "SELECT id FROM src ORDER BY id LIMIT 11");
-    expect(query).toHaveBeenCalledWith(
-      expected,
-      undefined,
-      expect.objectContaining({ requestToken: 1 }),
-    );
-    expect(connectionManager.addToHistory).toHaveBeenCalledWith(
-      "active",
-      original,
-      undefined,
-      undefined,
-    );
-    expect(view.setLastQueryResult).toHaveBeenCalled();
-    expect(view.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "queryResult",
-        payload: expect.objectContaining({ operationId: "cap-case" }),
-      }),
-    );
-  });
-
-  it.each([
-    [
-      "pg",
-      "((SELECT * FROM items))",
-      "SELECT * FROM (SELECT * FROM items) AS rapidb_query_cap LIMIT 11",
-    ],
-    ["pg", "INSERT INTO items VALUES (1)", "INSERT INTO items VALUES (1)"],
-    [
-      "pg",
-      "DELETE FROM items RETURNING *",
-      "WITH rapidb_returning_cap AS (DELETE FROM items RETURNING *) SELECT * FROM rapidb_returning_cap LIMIT 11",
-    ],
-  ])("executes the supported %s path: %s", async (dialect, original, expected) => {
-    const { query } = await executeSqlCapCase(dialect, original);
-    expect(query).toHaveBeenCalledWith(
-      expected,
-      undefined,
-      expect.objectContaining({ requestToken: 1 }),
-    );
-  });
-
-  it.each([
-    ["pg", "INSERT INTO items VALUES (1); EXPLAIN SELECT * FROM items"],
-    ["sqlite", "UPDATE items SET id = 2 RETURNING *"],
-    ["mssql", "INSERT INTO items VALUES (1) SELECT * FROM items"],
-  ])("rejects %s unbounded SQL before driver, history, or connection side effects: %s", async (dialect, original) => {
-    const { query, connectionManager, view } = await executeSqlCapCase(
-      dialect,
-      original,
-    );
-    expect(query).not.toHaveBeenCalled();
-    expect(connectionManager.connectTo).not.toHaveBeenCalled();
-    expect(connectionManager.addToHistory).not.toHaveBeenCalled();
-    expect(view.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "queryResult",
-        payload: expect.objectContaining({
-          error: expect.stringContaining("cannot be safely bounded"),
-          operationId: "cap-case",
-        }),
-      }),
-    );
-  });
-
-  it("rejects WITH queries that cannot be safely hard-capped", async () => {
-    const query = vi.fn(async () => ({
-      columns: ["id"],
-      rows: [{ id: 1 }],
-      columnMeta: [],
-      rowCount: 1,
-      executionTimeMs: 2,
-    }));
-    const connectionManager = {
-      getConnection: vi.fn(() => ({
-        id: "active",
-        name: "Primary",
-        type: "pg",
-      })),
-      isConnected: vi.fn(() => true),
-      connectTo: vi.fn(async () => undefined),
-      addToHistory: vi.fn(async () => undefined),
-      addBookmark: vi.fn(async () => undefined),
-      getDriver: vi.fn(() => ({ query })),
-      getQueryRowLimit: vi.fn(() => 50_000),
-      getSchemaAsync: vi.fn(async () => []),
-      getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
-
-    const view = {
-      getActiveConnectionId: vi.fn(() => "active"),
-      getInitialConnectionId: vi.fn(() => "initial"),
-      getLastQueryResult: vi.fn(() => null),
-      postMessage: vi.fn(),
-      setActiveConnectionId: vi.fn(),
-      setLastQueryResult: vi.fn(),
-      syncTitle: vi.fn(),
-    };
-
-    const { QueryPanelController } = await import(
-      "../../src/extension/panels/queryPanelController"
-    );
-    const controller = new QueryPanelController(
-      connectionManager as never,
-      view,
-    );
-
-    await controller.handleMessage({
-      type: "executeQuery",
-      payload: {
-        queryText: "with src as (select 1) insert into users select * from src",
-      },
-    });
-
-    expect(query).not.toHaveBeenCalled();
-    expect(view.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        type: "queryResult",
-        payload: expect.objectContaining({
-          error: expect.stringContaining("cannot be safely bounded"),
-        }),
-      }),
-    );
-  });
-
-  it("applies SQL hard cap when a SELECT query is prefixed with SQL comments", async () => {
-    const query = vi.fn(async () => ({
-      columns: ["id"],
-      rows: [{ id: 1 }],
-      columnMeta: [],
-      rowCount: 1,
-      executionTimeMs: 2,
-    }));
-    const connectionManager = {
-      getConnection: vi.fn(() => ({
-        id: "active",
-        name: "Primary",
-        type: "pg",
-      })),
-      isConnected: vi.fn(() => true),
-      connectTo: vi.fn(async () => undefined),
-      addToHistory: vi.fn(async () => undefined),
-      addBookmark: vi.fn(async () => undefined),
-      getDriver: vi.fn(() => ({ query })),
-      getQueryRowLimit: vi.fn(() => 50_000),
-      getSchemaAsync: vi.fn(async () => []),
-      getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
-    };
-
-    const view = {
-      getActiveConnectionId: vi.fn(() => "active"),
-      getInitialConnectionId: vi.fn(() => "initial"),
-      getLastQueryResult: vi.fn(() => null),
-      postMessage: vi.fn(),
-      setActiveConnectionId: vi.fn(),
-      setLastQueryResult: vi.fn(),
-      syncTitle: vi.fn(),
-    };
-
-    const { QueryPanelController } = await import(
-      "../../src/extension/panels/queryPanelController"
-    );
-    const controller = new QueryPanelController(
-      connectionManager as never,
-      view,
-    );
-
-    await controller.handleMessage({
-      type: "executeQuery",
-      payload: {
-        queryText: "/* leading block */ -- line comment\n select * from users",
-      },
-    });
-
-    expect(query).toHaveBeenCalledWith(
-      "SELECT * FROM (/* leading block */ -- line comment\n select * from users) AS rapidb_query_cap LIMIT 10001",
-      undefined,
-      { requestToken: 1, retainScriptFailure: true },
-    );
-    expect(formatQueryResult).toHaveBeenCalledWith(
-      expect.objectContaining({ rows: [{ id: 1 }] }),
-      10000,
-    );
   });
 
   it.each([
@@ -2835,11 +2576,10 @@ describe("QueryPanelController", () => {
     await Promise.all([first, second]);
 
     expect(query).toHaveBeenCalledTimes(1);
-    expect(query).toHaveBeenCalledWith(
-      "SELECT * FROM (select fresh) AS rapidb_query_cap LIMIT 101",
-      undefined,
-      { requestToken: 2, retainScriptFailure: true },
-    );
+    expect(query).toHaveBeenCalledWith("select fresh", undefined, {
+      requestToken: 2,
+      retainScriptFailure: true,
+    });
     expect(addToHistory).toHaveBeenCalledTimes(1);
     expect(addToHistory).toHaveBeenCalledWith(
       "active",

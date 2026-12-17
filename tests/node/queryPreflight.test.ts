@@ -274,62 +274,20 @@ describe("query pre-flight", () => {
   });
 
   describe("boundQueryToRowLimit", () => {
-    it("rewrites SQL for a driver that does not bound results itself", () => {
-      const bounded = boundQueryToRowLimit(
-        manager({ type: "pg" }, {}),
-        "c",
-        "SELECT id FROM users",
-        100,
-      );
-      if ("error" in bounded) throw new Error(bounded.error);
-      expect(bounded.driverBounded).toBe(false);
-      expect(bounded.hardCapProbeLimit).toBe(101);
-      expect(bounded.queryText).not.toBe("SELECT id FROM users");
-      expect(bounded.queryText).toContain("101");
-    });
-
-    it("leaves the text alone for a driver that bounds results itself", () => {
+    it("asks a driver that bounds results itself for one probe row", () => {
       expect(
         boundQueryToRowLimit(
           manager({ type: "pg" }, { boundedQueryResults: true }),
           "c",
-          "SELECT id FROM users",
           25,
         ),
-      ).toEqual({
-        queryText: "SELECT id FROM users",
-        hardCapProbeLimit: 26,
-        driverBounded: true,
-      });
+      ).toEqual({ hardCapProbeLimit: 26, driverBounded: true });
     });
 
-    it("leaves non-SQL query languages alone", () => {
+    it("reports a driver that does not bound results itself", () => {
       expect(
-        boundQueryToRowLimit(
-          manager({ type: "mongodb" }, {}),
-          "c",
-          "db.users.find({})",
-          10,
-        ),
-      ).toEqual({
-        queryText: "db.users.find({})",
-        hardCapProbeLimit: 11,
-        driverBounded: false,
-      });
-    });
-
-    it("reports SQL that cannot be bounded safely", () => {
-      const bounded = boundQueryToRowLimit(
-        manager({ type: "pg" }, {}),
-        "c",
-        "SELECT 'unterminated",
-        10,
-      );
-      expect(bounded).toEqual({
-        error: expect.stringContaining(
-          "cannot be safely bounded by the configured row limit",
-        ),
-      });
+        boundQueryToRowLimit(manager({ type: "mongodb" }, {}), "c", 10),
+      ).toEqual({ hardCapProbeLimit: 11, driverBounded: false });
     });
   });
 
@@ -343,10 +301,9 @@ describe("query pre-flight", () => {
         },
       );
 
-    it("returns the bounded query and how it has to run", () => {
+    it("returns how the query has to run", () => {
       const bounded = {
         ok: true,
-        queryText: "SELECT 1",
         hardCapProbeLimit: 101,
         driverBounded: true,
       };
@@ -367,7 +324,7 @@ describe("query pre-flight", () => {
       ).toEqual({ ok: false, error: expect.stringContaining("read-only") });
       expect(
         preflightQuery(pg(false), "c", "DELETE FROM t", 100),
-      ).toMatchObject({ ok: true, queryText: "DELETE FROM t" });
+      ).toMatchObject({ ok: true });
     });
   });
 });
