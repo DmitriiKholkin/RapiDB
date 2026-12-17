@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
 import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
-import { TableDataService } from "../../../src/extension/tableDataService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery, shortLiveTimeouts } from "../../support/liveDbHarness";
 import {
@@ -17,7 +18,8 @@ it("targets the exact PostgreSQL interval key across different session styles", 
   const schema = `interval_identity_${process.pid}`;
   const qualified = `${schema}.items`;
   const manager = { getDriver: () => driver, getConnection: () => config };
-  const service = new TableDataService(manager as never);
+  const service = new TableReadService(manager as never);
+  const mutations = new TableMutationService(manager as never, service);
   await driver.connect();
   try {
     await driver.query(`CREATE SCHEMA ${schema}`);
@@ -83,7 +85,7 @@ it("targets the exact PostgreSQL interval key across different session styles", 
         page.columns,
       ),
     ).toMatchObject({ success: true, rowOutcomes: [{ status: "applied" }] });
-    await insertTableRow(service, config.id, database, schema, "items", {
+    await insertTableRow(mutations, config.id, database, schema, "items", {
       duration: "P3D",
       amount: 3,
     });
@@ -110,7 +112,7 @@ it("targets the exact PostgreSQL interval key across different session styles", 
     );
     expect(current.rows[1]?.duration).toBe("@ 2 days");
     await driver.query("SET IntervalStyle = postgres");
-    await deleteTableRows(service, config.id, database, schema, "items", [
+    await deleteTableRows(mutations, config.id, database, schema, "items", [
       { ...current.postgresIntervalRowIdentities?.[1] },
     ]);
     expect(
@@ -144,10 +146,12 @@ it.each([
   const database = config.database ?? "";
   const schema = `interval_index_${process.pid}`;
   const qualified = `${schema}.items`;
-  const service = new TableDataService({
+  const manager = {
     getDriver: () => driver,
     getConnection: () => config,
-  } as never);
+  } as never;
+  const service = new TableReadService(manager);
+  const mutations = new TableMutationService(manager, service);
   await driver.connect();
   try {
     await driver.query(`CREATE SCHEMA ${schema}`);
@@ -186,7 +190,7 @@ it.each([
         expect(plan.rows.map((row) => row.__col_0).join("\n")).toMatch(
           /Index Cond/,
         );
-        const prepared = await service.prepareDeleteRowsPlan(
+        const prepared = await mutations.prepareDeleteRowsPlan(
           config.id,
           database,
           schema,
@@ -230,7 +234,7 @@ it.each([
   const schema = `qa_interval_baseline_${process.pid}`;
   const qualified = `${schema}.items`;
   const manager = { getDriver: () => driver, getConnection: () => config };
-  const service = new TableDataService(manager as never);
+  const service = new TableReadService(manager as never);
   await driver.connect();
   try {
     await driver.query(`CREATE SCHEMA ${schema}`);

@@ -3,7 +3,8 @@ import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
 import { isQueryBatchRolledBack } from "../../../src/extension/dbDrivers/queryErrorOutcome";
 import { isRequestRefusal } from "../../../src/extension/dbDrivers/requestRefusal";
 import type { FilterExpression } from "../../../src/extension/dbDrivers/types";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery } from "../../support/liveDbHarness";
@@ -15,7 +16,8 @@ import {
 describe("PostgreSQL exact filters and enum domains (live)", () => {
   let config: ConnectionConfig;
   let driver: PostgresDriver;
-  let service: TableDataService;
+  let service: TableReadService;
+  let mutations: TableMutationService;
   const schema = `exact_edges_${process.pid}_${Date.now().toString(36)}`;
   const q = (name: string) => `"${schema}"."${name}"`;
   const manager = { getDriver: () => driver, getConnection: () => config };
@@ -45,7 +47,8 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     await driver.connect();
     const nameLimit = await driver.query("SHOW max_identifier_length");
     longName = "a".repeat(Number(nameLimit.rows[0].__col_0));
-    service = new TableDataService(manager as never);
+    service = new TableReadService(manager as never);
+    mutations = new TableMutationService(manager as never, service);
     await driver.query(`CREATE SCHEMA "${schema}"`);
     await driver.query(
       `CREATE TYPE ${q("mood")} AS ENUM ('happy', ' happy ', '', E'two\\nlines')`,
@@ -107,7 +110,7 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
       );
       created = true;
       await latin1.connect();
-      const service = new TableDataService({
+      const service = new TableReadService({
         getDriver: () => latin1,
         getConnection: () => ({ ...config, database: target }),
       } as never);
@@ -162,7 +165,7 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     await driver.query(
       `CREATE TABLE ${q(table)} (k ${q("mood_d")} PRIMARY KEY, note text)`,
     );
-    await insertTableRow(service, ...scope, { k: "happy", note: "before" });
+    await insertTableRow(mutations, ...scope, { k: "happy", note: "before" });
     const columns = await service.getColumns(...scope);
     expect(
       await applyChangesTransactional(
@@ -184,13 +187,13 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     expect(page.rows).toEqual([{ k: "two\nlines", note: "after" }]);
     const observation = page.sqlDeleteObservations?.[0];
     expect(observation).toBeTruthy();
-    const deletion = await service.prepareDeleteRowsPlan(
+    const deletion = await mutations.prepareDeleteRowsPlan(
       ...scope,
       [{ k: page.rows[0].k }],
       [observation ?? null],
     );
     if (!deletion) throw new Error("Missing guarded delete plan");
-    await service.executePreparedDeletePlan(deletion);
+    await mutations.executePreparedDeletePlan(deletion);
     expect((await service.getPage(...scope, 1, 20, [])).rows).toEqual([]);
   });
 

@@ -7,7 +7,8 @@ import {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
 } from "../../../src/extension/table/tableMutationExecution";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { insertTableRow } from "../../support/tableMutations";
 
@@ -21,7 +22,8 @@ async function withTable(
   test: (fixture: {
     driver: MySQLDriver;
     manager: ConnectionManager;
-    service: TableDataService;
+    service: TableReadService;
+    mutations: TableMutationService;
     scope: [string, string, string, string];
     table: string;
   }) => Promise<void>,
@@ -44,10 +46,12 @@ async function withTable(
       getConnection: () => config,
       getDriver: () => driver,
     } as unknown as ConnectionManager;
+    const service = new TableReadService(manager);
     await test({
       driver,
       manager,
-      service: new TableDataService(manager),
+      service,
+      mutations: new TableMutationService(manager, service),
       scope: [config.id, config.database ?? "", "", table],
       table,
     });
@@ -64,7 +68,7 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
   it("reads distinct stored instants; prepares exact updates and deletes; rejects stale wall-clock keys", async () => {
     await withTable(
       "id TIMESTAMP(6) PRIMARY KEY, amount INT",
-      async ({ driver, manager, service, scope, table }) => {
+      async ({ driver, manager, service, mutations, scope, table }) => {
         await driver.query(
           `INSERT INTO ${table} VALUES
             ('2024-11-03 05:30:00.123456+00:00', 1),
@@ -100,7 +104,7 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
           ),
         ).toThrow(/Refresh the table.*exact stored identity/);
         await expect(
-          service.prepareDeleteRowsPlan(...scope, [{ id: wallClock }]),
+          mutations.prepareDeleteRowsPlan(...scope, [{ id: wallClock }]),
         ).rejects.toThrow(/Refresh the table.*exact stored identity/);
 
         const apply = async (
@@ -151,11 +155,11 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
           ["1730615400.123457", 1],
         ]);
 
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
           keys[2],
         ]);
         if (!deletion) throw new Error("No prepared DELETE");
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         expect(await stored()).toEqual([
           [early, 1],
           ["1730611800.123457", 4],
@@ -177,18 +181,18 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
   it("verifies an insert against the instant written even when the other side of the overlap exists", async () => {
     await withTable(
       "id TIMESTAMP(6) PRIMARY KEY, amount INT",
-      async ({ driver, service, scope, table }) => {
+      async ({ driver, mutations, scope, table }) => {
         await driver.query(
           `INSERT INTO ${table} VALUES ('2024-11-03 06:30:00.123456+00:00', 2)`,
         );
-        await insertTableRow(service, ...scope, { id: wallClock, amount: 1 });
+        await insertTableRow(mutations, ...scope, { id: wallClock, amount: 1 });
         await expect(
-          insertTableRow(service, ...scope, { id: wallClock, amount: 9 }),
+          insertTableRow(mutations, ...scope, { id: wallClock, amount: 9 }),
         ).rejects.toThrow(
           /Duplicate primary key: a row with that key already exists/,
         );
         await expect(
-          insertTableRow(service, ...scope, {
+          insertTableRow(mutations, ...scope, {
             id: "2024-11-03 06:45:00.123456+00:00",
             amount: 3,
           }),
@@ -210,8 +214,8 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
   it("captures an exact TIMESTAMP component alongside a generated auto-increment key", async () => {
     await withTable(
       "n INT AUTO_INCREMENT, id TIMESTAMP(6) DEFAULT '2024-11-03 06:30:00.123456+00:00', amount INT, PRIMARY KEY (n, id)",
-      async ({ service, scope }) => {
-        await insertTableRow(service, ...scope, { amount: 5 });
+      async ({ service, mutations, scope }) => {
+        await insertTableRow(mutations, ...scope, { amount: 5 });
         const page = await service.getPage(...scope, 1, 10, []);
         expect(page.rows).toEqual([{ n: 1, id: wallClock, amount: 5 }]);
         expect(page.mysqlTimestampRowIdentities).toEqual([
@@ -224,8 +228,8 @@ describe("MySQL TIMESTAMP primary-key identity (live)", () => {
   it("verifies ordinary lower-precision local writes using the column's rounding", async () => {
     await withTable(
       "id TIMESTAMP(3) PRIMARY KEY, amount INT",
-      async ({ service, scope }) => {
-        await insertTableRow(service, ...scope, {
+      async ({ service, mutations, scope }) => {
+        await insertTableRow(mutations, ...scope, {
           id: "2024-11-03 01:59:59.999999",
           amount: 5,
         });

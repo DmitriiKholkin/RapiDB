@@ -6,7 +6,8 @@ import {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
 } from "../../../src/extension/table/tableMutationExecution";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { insertTableRow } from "../../support/tableMutations";
 
@@ -15,7 +16,8 @@ async function withTable(
   test: (fixture: {
     driver: MSSQLDriver;
     manager: ConnectionManager;
-    service: TableDataService;
+    service: TableReadService;
+    mutations: TableMutationService;
     scope: [string, string, string, string];
     table: string;
   }) => Promise<void>,
@@ -39,10 +41,12 @@ async function withTable(
       getConnection: () => config,
       getDriver: () => driver,
     } as unknown as ConnectionManager;
+    const service = new TableReadService(manager);
     await test({
       driver,
       manager,
-      service: new TableDataService(manager),
+      service,
+      mutations: new TableMutationService(manager, service),
       scope: [...scope],
       table,
     });
@@ -64,7 +68,7 @@ describe("SQL Server sql_variant primary key (live)", () => {
   it("updates and deletes the decimal row, never the identically displayed text row", async () => {
     await withTable(
       "id sql_variant PRIMARY KEY, amount decimal(12,2), payload sql_variant",
-      async ({ driver, manager, service, scope, table }) => {
+      async ({ driver, manager, service, mutations, scope, table }) => {
         await driver.query(
           `INSERT INTO ${table} VALUES
            (CONVERT(sql_variant, CONVERT(decimal(26,2), '${value}')), 1.25, CONVERT(sql_variant, CONVERT(decimal(7,2), '8.25'))),
@@ -110,7 +114,7 @@ describe("SQL Server sql_variant primary key (live)", () => {
           /Refresh the table.*exact stored identity/,
         );
         await expect(
-          service.prepareDeleteRowsPlan(...scope, [{ id: value }]),
+          mutations.prepareDeleteRowsPlan(...scope, [{ id: value }]),
         ).rejects.toThrow(/Refresh the table.*exact stored identity/);
         expect(() => plan(exactKey, { id: `${value}0` })).toThrow(
           /cannot safely change SQL Server sql_variant primary key.*Query Editor/,
@@ -135,11 +139,11 @@ describe("SQL Server sql_variant primary key (live)", () => {
           { __col_0: "decimal", __col_1: "2.25", __col_2: "9.25" },
         ]);
 
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
           exactKey,
         ]);
         if (!deletion) throw new Error("No prepared DELETE");
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         expect(await stored()).toEqual([
           { __col_0: "nvarchar", __col_1: "1.25", __col_2: "8.25" },
         ]);
@@ -150,7 +154,7 @@ describe("SQL Server sql_variant primary key (live)", () => {
   it("uses the same exact identity for composite keys, collation, temporal precision and binary data", async () => {
     await withTable(
       "tenant int, id sql_variant, label varchar(20), amount decimal(12,2), PRIMARY KEY (tenant, id)",
-      async ({ driver, manager, service, scope, table }) => {
+      async ({ driver, manager, service, mutations, scope, table }) => {
         await driver.query(
           `INSERT INTO ${table} VALUES
            (1, CONVERT(sql_variant, CAST(N'same' COLLATE Latin1_General_100_BIN2 AS nvarchar(20))), 'bin2', 1.25),
@@ -195,12 +199,12 @@ describe("SQL Server sql_variant primary key (live)", () => {
         ).toMatchObject({
           success: true,
         });
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
           key("bin2"),
           key("binary"),
         ]);
         if (!deletion) throw new Error("No prepared DELETE");
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         expect(
           (
             await driver.query(
@@ -223,9 +227,12 @@ describe("SQL Server sql_variant primary key (live)", () => {
   ])("verifies explicit and default keys against their own rows (alias=%s)", async (useVariantAlias) => {
     await withTable(
       `id sql_variant NOT NULL DEFAULT (CAST('${value}' AS decimal(26,2))) PRIMARY KEY, amount decimal(12,2)`,
-      async ({ driver, service, scope, table }) => {
-        await insertTableRow(service, ...scope, { id: value, amount: "1.25" });
-        await insertTableRow(service, ...scope, { amount: "2.50" });
+      async ({ driver, service, mutations, scope, table }) => {
+        await insertTableRow(mutations, ...scope, {
+          id: value,
+          amount: "1.25",
+        });
+        await insertTableRow(mutations, ...scope, { amount: "2.50" });
         expect(
           (
             await driver.query(
@@ -240,11 +247,11 @@ describe("SQL Server sql_variant primary key (live)", () => {
         expect(page.columns[0].mssqlSqlVariantPrimaryKey).toBe(true);
         const keys = page.mssqlSqlVariantRowIdentities;
         if (!keys) throw new Error("Missing exact variant keys");
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
           keys[1],
         ]);
         if (!deletion) throw new Error("No prepared DELETE");
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         expect((await service.getPage(...scope, 1, 25, [])).rows).toEqual([
           { id: value, amount: "1.25" },
         ]);

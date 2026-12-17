@@ -16,14 +16,16 @@ import {
   isPostgresStatementRejection,
 } from "../dbDrivers/postgresStatementRejection";
 import { TransactionVerificationError } from "../dbDrivers/transactionVerification";
+import type {
+  PreparedApplyPlan,
+  PreparedDeletePlan,
+  PreparedInsertPlan,
+} from "../table/tableDataContracts";
 import {
   executeAtomicSqlApplyPlan,
   executePreparedApplyPlan,
-  type PreparedApplyPlan,
-  type PreparedDeletePlan,
-  type PreparedInsertPlan,
-  type TableDataService,
-} from "../tableDataService";
+} from "../table/tableMutationExecution";
+import type { TableMutationService } from "../table/tableMutationService";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { formatMutationPreviewSql } from "../utils/mutationPreview";
 
@@ -88,7 +90,7 @@ interface TableMutationPreviewControllerOptions {
   tableName: string;
   connectionManager: ConnectionManager;
   tableDataService: Pick<
-    TableDataService,
+    TableMutationService,
     "executePreparedInsertPlan" | "executePreparedDeletePlan"
   >;
   notifyWarning: (message: string) => void;
@@ -105,7 +107,7 @@ export class TableMutationPreviewController {
   private readonly tableName: string;
   private readonly connectionManager: ConnectionManager;
   private readonly tableDataService: Pick<
-    TableDataService,
+    TableMutationService,
     "executePreparedInsertPlan" | "executePreparedDeletePlan"
   >;
   private readonly notifyWarning: (message: string) => void;

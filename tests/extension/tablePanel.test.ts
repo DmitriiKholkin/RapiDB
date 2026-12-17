@@ -6,7 +6,7 @@ import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspac
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
 import { QueryPanelController } from "../../src/extension/panels/queryPanelController";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
-import { TableReadService } from "../../src/extension/table/tableReadService";
+import type { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ChunkedExportData } from "../../src/extension/utils/exportService";
 import { serializeJsonExportRecord } from "../../src/extension/utils/exportValueFormat";
 import {
@@ -69,7 +69,7 @@ const realPreviewControllerMode = vi.hoisted(() => ({ enabled: false }));
 const executePreparedDeletePlanMock = vi.hoisted(() =>
   vi.fn<
     (
-      plan: import("../../src/extension/tableDataService").PreparedDeletePlan,
+      plan: import("../../src/extension/table/tableDataContracts").PreparedDeletePlan,
     ) => Promise<void>
   >(),
 );
@@ -209,19 +209,35 @@ vi.mock("../../src/extension/panels/webviewShell", () => ({
   createWebviewShell: createWebviewShellMock,
 }));
 
-vi.mock("../../src/extension/tableDataService", () => ({
-  TableDataService: class {
+vi.mock("../../src/extension/table/tableReadService", () => ({
+  TableReadService: class {
     getColumns = getColumnsMock;
     getPage = getPageMock;
     getPageChunks = getPageChunksMock;
     exportAll = exportAllMock;
+    clearForConnection = clearForConnectionMock;
+  },
+}));
+
+vi.mock("../../src/extension/table/tableMutationService", () => ({
+  TableMutationService: class {
     prepareInsertRow = prepareInsertRowMock;
     prepareDeleteRowsPlan = prepareDeleteRowsPlanMock;
     executePreparedDeletePlan = executePreparedDeletePlanMock;
-    clearForConnection = clearForConnectionMock;
   },
-  prepareApplyChangesPlan: prepareApplyChangesPlanMock,
 }));
+
+vi.mock(
+  "../../src/extension/table/tableMutationExecution",
+  async (importOriginal) => ({
+    getAtomicApplyRefusal: (
+      await importOriginal<
+        typeof import("../../src/extension/table/tableMutationExecution")
+      >()
+    ).getAtomicApplyRefusal,
+    prepareApplyChangesPlan: prepareApplyChangesPlanMock,
+  }),
+);
 
 vi.mock(
   "../../src/extension/panels/tableMutationPreviewController",
@@ -327,7 +343,7 @@ function lastMutationPreview(
   return message.payload;
 }
 
-function deletePreviewPlan(): import("../../src/extension/tableDataService").PreparedDeletePlan {
+function deletePreviewPlan(): import("../../src/extension/table/tableDataContracts").PreparedDeletePlan {
   return {
     connectionId: "conn-1",
     database: "db1",
@@ -732,6 +748,9 @@ describe("TablePanel", () => {
         return { dispose: vi.fn(() => disconnectListeners.delete(listener)) };
       }),
     };
+    const { TableReadService } = await vi.importActual<
+      typeof import("../../src/extension/table/tableReadService")
+    >("../../src/extension/table/tableReadService");
     const reads = new TableReadService(connectionManager as never);
     clearForConnectionMock.mockImplementation((id) =>
       reads.clearForConnection(id),
@@ -918,11 +937,14 @@ describe("TablePanel", () => {
     ).mockImplementation(() => driverFactory() as unknown as IDBDriver);
     await manager.connectTo("conn-1", "explicit");
     const driver = driverFactory.mock.results[0].value;
+    const { TableReadService } = await vi.importActual<
+      typeof import("../../src/extension/table/tableReadService")
+    >("../../src/extension/table/tableReadService");
     const reads = new TableReadService(manager);
     if (realPreviews) {
-      const { TableMutationService } = await import(
-        "../../src/extension/table/tableMutationService"
-      );
+      const { TableMutationService } = await vi.importActual<
+        typeof import("../../src/extension/table/tableMutationService")
+      >("../../src/extension/table/tableMutationService");
       const mutations = new TableMutationService(manager, reads);
       executePreparedDeletePlanMock.mockImplementation((plan) =>
         mutations.executePreparedDeletePlan(plan),

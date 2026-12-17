@@ -42,13 +42,13 @@ import {
   PersistedEditValidationError,
   validatePersistedEditRecord,
 } from "../table/persistedEditValidation";
-import type { TablePage } from "../table/tableDataContracts";
-import { getAtomicApplyRefusal } from "../table/tableMutationExecution";
+import type { SortConfig, TablePage } from "../table/tableDataContracts";
 import {
+  getAtomicApplyRefusal,
   prepareApplyChangesPlan,
-  type SortConfig,
-  TableDataService,
-} from "../tableDataService";
+} from "../table/tableMutationExecution";
+import { TableMutationService } from "../table/tableMutationService";
+import { TableReadService } from "../table/tableReadService";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
@@ -264,7 +264,8 @@ export class TablePanel {
   private readonly panel: vscode.WebviewPanel;
   private readonly key: string;
   private readonly context: vscode.ExtensionContext;
-  private readonly svc: TableDataService;
+  private readonly svc: TableReadService;
+  private readonly mutations: TableMutationService;
   private readonly connectionManager: ConnectionManager;
   private readonly connectionId: string;
   private readonly database: string;
@@ -341,7 +342,8 @@ export class TablePanel {
     this.panel = panel;
     this.key = TablePanel.panelKey(connectionId, database, schema, table);
     this.context = context;
-    this.svc = new TableDataService(connectionManager);
+    this.svc = new TableReadService(connectionManager);
+    this.mutations = new TableMutationService(connectionManager, this.svc);
     this.connectionManager = connectionManager;
     this.connectionId = connectionId;
     this.database = database;
@@ -363,7 +365,7 @@ export class TablePanel {
       connectionId,
       tableName: this.getDisplayTableName(),
       connectionManager,
-      tableDataService: this.svc,
+      tableDataService: this.mutations,
       notifyWarning: (message) => {
         void vscode.window.showWarningMessage(
           `[RapiDB] ${redactDiagnosticText(message, this.diagnosticContext())}`,
@@ -1975,7 +1977,7 @@ export class TablePanel {
         insertValues !== undefined && insertValues.length > 0
           ? await Promise.all(
               insertValues.map((values) =>
-                this.svc.prepareInsertRow(
+                this.mutations.prepareInsertRow(
                   this.connectionId,
                   this.database,
                   this.schema,
@@ -2078,7 +2080,7 @@ export class TablePanel {
         return;
       }
       const attachmentScope = this.getSQLiteAttachmentScope();
-      const plan = await this.svc.prepareInsertRow(
+      const plan = await this.mutations.prepareInsertRow(
         this.connectionId,
         this.database,
         this.schema,
@@ -2169,7 +2171,7 @@ export class TablePanel {
         : this.requiresSqlDeleteObservation()
           ? [payload.sqlDeleteObservations ?? []]
           : [];
-      const plan = await this.svc.prepareDeleteRowsPlan(
+      const plan = await this.mutations.prepareDeleteRowsPlan(
         this.connectionId,
         this.database,
         this.schema,

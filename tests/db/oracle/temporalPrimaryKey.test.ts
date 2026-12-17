@@ -7,7 +7,8 @@ import {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
 } from "../../../src/extension/table/tableMutationExecution";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { insertTableRow } from "../../support/tableMutations";
 
@@ -19,7 +20,8 @@ async function withTable(
   definition: string,
   test: (fixture: {
     driver: OracleDriver;
-    service: TableDataService;
+    service: TableReadService;
+    mutations: TableMutationService;
     scope: [string, string, string, string];
     table: string;
     apply: (
@@ -51,9 +53,11 @@ async function withTable(
       getConnection: () => config,
       getDriver: () => driver,
     } as unknown as ConnectionManager;
+    const service = new TableReadService(manager);
     await test({
       driver,
-      service: new TableDataService(manager),
+      service,
+      mutations: new TableMutationService(manager, service),
       scope,
       table,
       apply: (page, primaryKeys, changes, originalValues) => {
@@ -80,7 +84,7 @@ describe("Oracle exact temporal primary keys (live)", () => {
   it("keeps DATE display unchanged and targets, verifies and pages by era", async () => {
     await withTable(
       'ID DATE PRIMARY KEY, AMOUNT NUMBER(10), "__rapidb_oracle_temporal_key_0" NUMBER(10) DEFAULT 4',
-      async ({ driver, service, scope, table, apply }) => {
+      async ({ driver, service, mutations, scope, table, apply }) => {
         for (const era of ["BC", "AD"] as const) {
           await driver.query(
             `INSERT INTO ${table}(ID, AMOUNT) VALUES (${dateValue(era)}, 1)`,
@@ -110,7 +114,7 @@ describe("Oracle exact temporal primary keys (live)", () => {
           apply(page, { ID: sameDisplay }, { AMOUNT: 7 }, { AMOUNT: 1 }),
         ).toThrow(/Refresh the table.*exact stored identity/);
         await expect(
-          service.prepareDeleteRowsPlan(...scope, [{ ID: sameDisplay }]),
+          mutations.prepareDeleteRowsPlan(...scope, [{ ID: sameDisplay }]),
         ).rejects.toThrow(/Refresh the table.*exact stored identity/);
         expect(await stored()).toEqual([
           [`${sameDisplay} BC`, 1],
@@ -156,12 +160,12 @@ describe("Oracle exact temporal primary keys (live)", () => {
             true,
           );
         }
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
           keys[0],
         ]);
         if (!deletion) throw new Error("No prepared DELETE");
         expect(deletion.previewStatements[0]).toContain(`'-${sameDisplay}'`);
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         expect(await stored()).toEqual([[`${sameDisplay} AD`, 1]]);
       },
     );
@@ -214,11 +218,11 @@ describe("Oracle exact temporal primary keys (live)", () => {
   it("uses the generated BC DATE via RETURNING even when an AD twin exists", async () => {
     await withTable(
       `ID DATE DEFAULT ${dateValue("BC")} PRIMARY KEY, AMOUNT NUMBER(10)`,
-      async ({ driver, service, scope, table }) => {
+      async ({ driver, service, mutations, scope, table }) => {
         await driver.query(
           `INSERT INTO ${table} VALUES (${dateValue("AD")}, 1)`,
         );
-        await insertTableRow(service, ...scope, { AMOUNT: 9 });
+        await insertTableRow(mutations, ...scope, { AMOUNT: 9 });
         expect((await service.getPage(...scope, 1, 10, [])).rows).toEqual([
           { ID: sameDisplay, AMOUNT: 9 },
           { ID: sameDisplay, AMOUNT: 1 },
@@ -233,7 +237,7 @@ describe("Oracle exact temporal primary keys (live)", () => {
   ])("keeps the era and nanoseconds for %s composite keys", async (type) => {
     await withTable(
       `BUCKET NUMBER(10), ID ${type}, AMOUNT NUMBER(10), PRIMARY KEY (BUCKET, ID)`,
-      async ({ driver, service, scope, table, apply }) => {
+      async ({ driver, service, mutations, scope, table, apply }) => {
         const local = type.includes("LOCAL");
         const ts = `${sameDisplay}.123456789`;
         for (const era of ["BC", "AD"]) {
@@ -261,9 +265,11 @@ describe("Oracle exact temporal primary keys (live)", () => {
           exported.push(...chunk.rows);
         }
         expect(exported.map((row) => row.AMOUNT)).toEqual([8, 1]);
-        const deletion = await service.prepareDeleteRowsPlan(...scope, [adKey]);
+        const deletion = await mutations.prepareDeleteRowsPlan(...scope, [
+          adKey,
+        ]);
         if (!deletion) throw new Error("No prepared DELETE");
-        await service.executePreparedDeletePlan(deletion);
+        await mutations.executePreparedDeletePlan(deletion);
         const remaining = await service.getPage(...scope, 1, 10, []);
         expect(remaining.rows).toHaveLength(1);
         const newKey = "0001-02-04 04:05:06.123456788";

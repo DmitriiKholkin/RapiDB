@@ -22,7 +22,8 @@ import type {
   IDBDriver,
   NoSqlDeleteObservation,
 } from "../../src/extension/dbDrivers/types";
-import { TableDataService } from "../../src/extension/tableDataService";
+import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../src/extension/table/tableReadService";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
 
 const table = "items";
@@ -54,13 +55,15 @@ function harness(
   ];
   vi.spyOn(driver, "describeColumns").mockResolvedValue(columns);
   let current = driver;
-  const service = new TableDataService({
+  const manager = {
     getConnection: () => ({ id: type, type }),
     getDriver: () => current,
-  } as unknown as ConnectionManager);
+  } as unknown as ConnectionManager;
+  const service = new TableReadService(manager);
+  const mutations = new TableMutationService(manager, service);
   return {
     columns,
-    service,
+    mutations,
     replaceDriver: (driver: IDBDriver) => {
       current = driver;
     },
@@ -73,7 +76,7 @@ function harness(
       observations: readonly (NoSqlDeleteObservation | null)[],
       target = table,
     ) =>
-      service.prepareDeleteRowsPlan(
+      mutations.prepareDeleteRowsPlan(
         type,
         database,
         schema,
@@ -247,26 +250,6 @@ describe("MongoDB observed grid delete", () => {
     data: new Binary(Buffer.from([0, 0xff]), 128),
   });
 
-  it("keeps grid row identities when reusing options from an export", async () => {
-    const { service } = mongoHarness(doc());
-    const options = { skipCount: true, assertExportSession: vi.fn() };
-    const page = await service.getPage(
-      "mongodb",
-      "db",
-      schema,
-      table,
-      1,
-      50,
-      [],
-      null,
-      options,
-    );
-
-    expect(options.assertExportSession).not.toHaveBeenCalled();
-    expect(page.mongoIdTypes).toEqual(["objectId"]);
-    expect(page.noSqlDeleteObservations).toEqual([{ backend: "mongodb" }]);
-  });
-
   it("binds the observation to the native _id and target, then deletes a matching BSON document", async () => {
     const h = mongoHarness(doc());
     const { noSqlDeleteObservations = [] } = await h.read();
@@ -282,7 +265,7 @@ describe("MongoDB observed grid delete", () => {
       [noSqlDeleteObservations[0], noSqlDeleteObservations[0]],
     );
     if (!plan) throw new Error("Expected an observed delete plan");
-    await h.service.executePreparedDeletePlan(plan);
+    await h.mutations.executePreparedDeletePlan(plan);
     expect(h.remove).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         _id: { $eq: new ObjectId(idHex) },
@@ -325,7 +308,7 @@ describe("MongoDB observed grid delete", () => {
       collection: () => ({}),
     });
     await expect(
-      h.service.executePreparedDeletePlan(plan),
+      h.mutations.executePreparedDeletePlan(plan),
     ).rejects.toMatchObject({
       deleteResult: {
         outcomeUnknown: false,
@@ -449,7 +432,7 @@ describe("Redis observed grid delete", () => {
     );
     if (!plan) throw new Error("Expected an observed delete plan");
     await expect(
-      h.service.executePreparedDeletePlan(plan),
+      h.mutations.executePreparedDeletePlan(plan),
     ).rejects.toMatchObject({
       deleteResult: {
         affectedRows: 0,

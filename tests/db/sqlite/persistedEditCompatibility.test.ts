@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import {
   applyChangesTransactional,
   insertTableRow,
@@ -25,9 +26,10 @@ async function setup(strict = false) {
     `CREATE TABLE edits (id INTEGER PRIMARY KEY, amount INTEGER, bytes BLOB)${strict ? " STRICT" : ""}; INSERT INTO edits VALUES(1,0,NULL)`,
   );
   const manager = { getDriver: () => driver, getConnection: () => config };
-  const service = new TableDataService(manager as never);
+  const service = new TableReadService(manager as never);
+  const mutations = new TableMutationService(manager as never, service);
   const columns = await service.getColumns(config.id, "", "main", "edits");
-  return { config, driver, manager, service, columns };
+  return { config, driver, manager, service, mutations, columns };
 }
 
 describe("stage 4 review real SQLite affinity and binary persisted edits", () => {
@@ -55,7 +57,7 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
       rowOutcomes: [{ success: true, status: "applied" }],
     });
     expect(result.warning).toBeUndefined();
-    await insertTableRow(s.service, s.config.id, "", "main", "edits", {
+    await insertTableRow(s.mutations, s.config.id, "", "main", "edits", {
       id: 2,
       [name]: value,
     });
@@ -91,7 +93,7 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
       error: expect.stringMatching(/REAL value.*INTEGER column/),
     });
     await expect(
-      insertTableRow(s.service, s.config.id, "", "main", "edits", {
+      insertTableRow(s.mutations, s.config.id, "", "main", "edits", {
         id: 2,
         amount: "1.25",
       }),
@@ -154,7 +156,7 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     if (!meta) throw new Error("Missing actual metadata");
     expect(s.driver.coerceInputValue(input, meta)).toBe(input);
     await expect(
-      insertTableRow(s.service, s.config.id, "", "main", "edits", {
+      insertTableRow(s.mutations, s.config.id, "", "main", "edits", {
         id: 2,
         bytes: input,
       }),

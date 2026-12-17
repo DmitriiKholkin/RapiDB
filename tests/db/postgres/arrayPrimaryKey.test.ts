@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresDriver } from "../../../src/extension/dbDrivers/postgres";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import { buildUpdateRowSql } from "../../../src/extension/table/updateSql";
-import { TableDataService } from "../../../src/extension/tableDataService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import { rowsFromQuery } from "../../support/liveDbHarness";
@@ -14,7 +15,8 @@ import {
 describe("PostgreSQL native array primary-key identity (live)", () => {
   let config: ConnectionConfig;
   let driver: PostgresDriver;
-  let service: TableDataService;
+  let service: TableReadService;
+  let mutations: TableMutationService;
   let database: string;
   const schema = `array_identity_${process.pid}_${Date.now().toString(36)}`;
   const manager = { getDriver: () => driver, getConnection: () => config };
@@ -24,7 +26,8 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
     database = config.database ?? "";
     driver = new PostgresDriver(config);
     await driver.connect();
-    service = new TableDataService(manager as never);
+    service = new TableReadService(manager as never);
+    mutations = new TableMutationService(manager as never, service);
     await driver.query(`CREATE SCHEMA ${schema}`);
   });
 
@@ -45,14 +48,14 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
         id integer[] PRIMARY KEY DEFAULT '[0:1]={4,5}', amount integer
       )`,
     );
-    await insertTableRow(service, config.id, database, schema, table, {
+    await insertTableRow(mutations, config.id, database, schema, table, {
       id: "[4,5]",
       amount: "1",
     });
-    await insertTableRow(service, config.id, database, schema, table, {
+    await insertTableRow(mutations, config.id, database, schema, table, {
       amount: "2",
     });
-    await insertTableRow(service, config.id, database, schema, table, {
+    await insertTableRow(mutations, config.id, database, schema, table, {
       id: "[-1:0][2:3]={{8,9},{10,11}}",
       amount: "3",
     });
@@ -163,7 +166,7 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
     }
     expect(exported).toEqual(page.rows);
     await deleteTableRows(
-      service,
+      mutations,
       config.id,
       database,
       schema,
@@ -209,7 +212,7 @@ describe("PostgreSQL native array primary-key identity (live)", () => {
       { amount: 99 },
       page.columns,
     );
-    const deletion = await service.prepareDeleteRowsPlan(
+    const deletion = await mutations.prepareDeleteRowsPlan(
       config.id,
       database,
       schema,

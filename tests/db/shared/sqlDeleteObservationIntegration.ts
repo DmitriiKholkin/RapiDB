@@ -3,7 +3,8 @@ import { setTimeout as pause } from "node:timers/promises";
 import oracledb from "oracledb";
 import { expect, it } from "vitest";
 import type { IDBDriver } from "../../../src/extension/dbDrivers/types";
-import { TableDataService } from "../../../src/extension/tableDataService";
+import { TableMutationService } from "../../../src/extension/table/tableMutationService";
+import { TableReadService } from "../../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import type { ComposeBackedDbEngineId } from "../../contracts/testingContracts";
 import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
@@ -34,12 +35,12 @@ export function registerSqlDeleteObservationIntegration(
   async function withTable(
     definition: string,
     test: (fixture: {
-      read: () => ReturnType<TableDataService["getPage"]>;
+      read: () => ReturnType<TableReadService["getPage"]>;
       prepare: (
-        page: Awaited<ReturnType<TableDataService["getPage"]>>,
+        page: Awaited<ReturnType<TableReadService["getPage"]>>,
         indexes: number[],
-      ) => ReturnType<TableDataService["prepareDeleteRowsPlan"]>;
-      execute: TableDataService["executePreparedDeletePlan"];
+      ) => ReturnType<TableMutationService["prepareDeleteRowsPlan"]>;
+      execute: TableMutationService["executePreparedDeletePlan"];
       sql: (text: string) => ReturnType<IDBDriver["query"]>;
       config: ConnectionConfig;
       qualified: string;
@@ -62,10 +63,12 @@ export function registerSqlDeleteObservationIntegration(
     const scope = [config.id, database, schema, table] as const;
     const driver = createDriver(engine, config);
     const external = createDriver(engine, config);
-    const service = new TableDataService({
+    const manager = {
       getConnection: () => config,
       getDriver: () => driver,
-    } as never);
+    } as never;
+    const service = new TableReadService(manager);
+    const mutations = new TableMutationService(manager, service);
     const qualified = driver.qualifiedTableName(database, schema, table);
     const sql = async (text: string) => {
       const result = await external.query(
@@ -91,7 +94,7 @@ export function registerSqlDeleteObservationIntegration(
             observeSqlDelete: true,
           }),
         prepare: (page, indexes) =>
-          service.prepareDeleteRowsPlan(
+          mutations.prepareDeleteRowsPlan(
             ...scope,
             indexes.map((index) => ({
               [tenant]: page.rows[index][tenant],
@@ -99,7 +102,7 @@ export function registerSqlDeleteObservationIntegration(
             })),
             indexes.map((index) => page.sqlDeleteObservations?.[index] ?? null),
           ),
-        execute: (plan) => service.executePreparedDeletePlan(plan),
+        execute: (plan) => mutations.executePreparedDeletePlan(plan),
         sql,
         config,
         qualified,
