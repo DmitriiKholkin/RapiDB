@@ -54,45 +54,15 @@ export interface McpDatabaseError {
   code: string;
 }
 
-const POSTGRES_REQUEST_CLASSES = new Set([
-  "0A",
-  "20",
-  "21",
-  "22",
-  "23",
-  "24",
-  "25",
-  "26",
-  "2B",
-  "2D",
-  "2F",
-  "34",
-  "38",
-  "39",
-  "3B",
-  "3F",
-  "40",
-  "42",
-  "44",
-  "54",
-  "55",
-  "P0",
-]);
+const sqlStateClasses = (list: string) => new Set(list.split(" "));
+const POSTGRES_REQUEST_CLASSES = sqlStateClasses(
+  "0A 20 21 22 23 24 25 26 2B 2D 2F 34 38 39 3B 3F 40 42 44 54 55 P0",
+);
 const POSTGRES_SESSION_SEVERITIES = new Set(["FATAL", "PANIC"]);
 
-const MYSQL_REQUEST_CLASSES = new Set([
-  "0A",
-  "21",
-  "22",
-  "23",
-  "25",
-  "3D",
-  "40",
-  "42",
-  "44",
-  "45",
-  "HY",
-]);
+const MYSQL_REQUEST_CLASSES = sqlStateClasses(
+  "0A 21 22 23 25 3D 40 42 44 45 HY",
+);
 const MYSQL_SESSION_ERRNOS = new Set([
   1040, 1042, 1043, 1045, 1105, 1129, 1130, 1203, 1218, 1226, 1429, 1430, 1431,
   1432, 1433, 1477, 1698, 1820, 1862, 3032, 3118, 3159, 3169, 4031,

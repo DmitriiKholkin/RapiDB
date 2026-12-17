@@ -4,6 +4,10 @@ const POSTGRES_IDENTIFIER_CONTINUATION = /[A-Za-z0-9_$\u0080-\u{10FFFF}]/u;
 const POSTGRES_DOLLAR_QUOTE_TAG =
   /^(\$\$|\$[A-Za-z_\u0080-\u{10FFFF}][A-Za-z0-9_\u0080-\u{10FFFF}]*\$)/u;
 
+export function words(list: string): ReadonlySet<string> {
+  return new Set(list.trim().split(/\s+/));
+}
+
 export function toPostgresWireText(sql: string): string {
   return Buffer.from(sql, "utf8").toString("utf8");
 }

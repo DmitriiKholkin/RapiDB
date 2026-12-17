@@ -15,6 +15,7 @@ import {
   oracleAlternativeQuoteEnd,
   readPostgresDollarQuoteTag,
   toPostgresWireText,
+  words,
 } from "./sqlStatementScan";
 
 const ALLOWED_READ_ONLY_QUERY: ReadOnlyQueryDecision = { allowed: true };
@@ -26,70 +27,30 @@ const EXECUTABLE_MYSQL_COMMENT_SENTINEL =
   "\u0000__rapidb-executable-comment__\u0000";
 const AMBIGUOUS_SQL_SYNTAX_SENTINEL = "\u0000__rapidb-ambiguous-syntax__\u0000";
 
-const SQLITE_READ_ONLY_PRAGMAS = new Set([
-  "application_id",
-  "auto_vacuum",
-  "busy_timeout",
-  "cache_size",
-  "cache_spill",
-  "collation_list",
-  "compile_options",
-  "count_changes",
-  "data_version",
-  "database_list",
-  "encoding",
-  "foreign_key_check",
-  "foreign_key_list",
-  "foreign_keys",
-  "freelist_count",
-  "function_list",
-  "hard_heap_limit",
-  "ignore_check_constraints",
-  "index_info",
-  "index_list",
-  "index_xinfo",
-  "integrity_check",
-  "journal_mode",
-  "journal_size_limit",
-  "legacy_alter_table",
-  "locking_mode",
-  "max_page_count",
-  "module_list",
-  "page_count",
-  "page_size",
-  "pragma_list",
-  "query_only",
-  "quick_check",
-  "read_uncommitted",
-  "recursive_triggers",
-  "reverse_unordered_selects",
-  "schema_version",
-  "secure_delete",
-  "short_column_names",
-  "shrink_memory",
-  "soft_heap_limit",
-  "synchronous",
-  "table_info",
-  "table_list",
-  "table_xinfo",
-  "threads",
-  "trusted_schema",
-  "user_version",
-  "wal_autocheckpoint",
-]);
+function isUnclassifiable(sanitized: string): boolean {
+  return (
+    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
+    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
+  );
+}
 
-const SQLITE_PRAGMA_ARGUMENT_SAFE_ALLOWLIST = new Set([
-  "foreign_key_check",
-  "foreign_key_list",
-  "index_info",
-  "index_list",
-  "index_xinfo",
-  "integrity_check",
-  "quick_check",
-  "table_info",
-  "table_list",
-  "table_xinfo",
-]);
+const SQLITE_READ_ONLY_PRAGMAS = words(`
+  application_id auto_vacuum busy_timeout cache_size cache_spill collation_list
+  compile_options count_changes data_version database_list encoding
+  foreign_key_check foreign_key_list foreign_keys freelist_count function_list
+  hard_heap_limit ignore_check_constraints index_info index_list index_xinfo
+  integrity_check journal_mode journal_size_limit legacy_alter_table
+  locking_mode max_page_count module_list page_count page_size pragma_list
+  query_only quick_check read_uncommitted recursive_triggers
+  reverse_unordered_selects schema_version secure_delete short_column_names
+  shrink_memory soft_heap_limit synchronous table_info table_list table_xinfo
+  threads trusted_schema user_version wal_autocheckpoint
+`);
+
+const SQLITE_PRAGMA_ARGUMENT_SAFE_ALLOWLIST = words(`
+  foreign_key_check foreign_key_list index_info index_list index_xinfo
+  integrity_check quick_check table_info table_list table_xinfo
+`);
 
 const DIALECT_ALLOWLISTS: Readonly<
   Partial<Record<QueryEditorSqlDialect, ReadonlySet<string>>>
@@ -100,177 +61,50 @@ const DIALECT_ALLOWLISTS: Readonly<
   sql: new Set(["values", "explain"]),
 };
 
-const SQL_MUTATION_KEYWORDS = new Set([
-  "alter",
-  "analyze",
-  "attach",
-  "backup",
-  "begin",
-  "call",
-  "checkpoint",
-  "cluster",
-  "comment",
-  "commit",
-  "copy",
-  "create",
-  "delete",
-  "detach",
-  "drop",
-  "exec",
-  "execute",
-  "grant",
-  "insert",
-  "kill",
-  "lock",
-  "merge",
-  "pragma",
-  "refresh",
-  "reindex",
-  "release",
-  "replace",
-  "reset",
-  "restore",
-  "revoke",
-  "rollback",
-  "savepoint",
-  "set",
-  "start",
-  "truncate",
-  "update",
-  "upsert",
-  "use",
-  "vacuum",
-]);
+const SQL_MUTATION_KEYWORDS = words(`
+  alter analyze attach backup begin call checkpoint cluster comment commit copy
+  create delete detach drop exec execute grant insert kill lock merge pragma
+  refresh reindex release replace reset restore revoke rollback savepoint set
+  start truncate update upsert use vacuum
+`);
 
-const SQL_EXPRESSION_CONTEXT_PREVIOUS_TOKENS = new Set([
-  "where",
-  "and",
-  "or",
-  "by",
-  "having",
-  "=",
-  "<",
-  ">",
-  "+",
-  "-",
-  "/",
-  "%",
-]);
+const SQL_EXPRESSION_CONTEXT_PREVIOUS_TOKENS = words(`
+  where and or by having = < > + - / %
+`);
 
 const SEMICOLON_SEPARATED_STATEMENT_DIALECTS: ReadonlySet<QueryEditorSqlDialect> =
   new Set(["postgresql", "mysql", "sqlite"]);
 
-const SQL_EXPRESSION_OPERATOR_WORDS = new Set([
-  "and",
-  "or",
-  "is",
-  "isnull",
-  "notnull",
-  "in",
-  "not",
-  "between",
-  "like",
-  "ilike",
-  "similar",
-  "collate",
-  "at",
-  "escape",
-  "glob",
-  "regexp",
-  "rlike",
-  "div",
-  "mod",
-  "xor",
-]);
+const SQL_EXPRESSION_OPERATOR_WORDS = words(`
+  and or is isnull notnull in not between like ilike similar collate at escape
+  glob regexp rlike div mod xor
+`);
 
 const TRANSACTION_CONTROL_KEYWORDS: Readonly<
   Partial<Record<QueryEditorSqlDialect, ReadonlySet<string>>>
 > = {
-  postgresql: new Set([
-    "abort",
-    "begin",
-    "commit",
-    "end",
-    "execute",
-    "prepare",
-    "release",
-    "rollback",
-    "savepoint",
-    "set",
-    "start",
-  ]),
-  mysql: new Set([
-    "begin",
-    "commit",
-    "release",
-    "rollback",
-    "savepoint",
-    "set",
-    "start",
-  ]),
+  postgresql: words(`
+    abort begin commit end execute prepare release rollback savepoint set start
+  `),
+  mysql: words(`
+    begin commit release rollback savepoint set start
+  `),
 };
 
-const TRANSACTION_CONTROL_IDENTIFIER_PREVIOUS_TOKENS = new Set([
-  "from",
-  "join",
-  "as",
-  "on",
-  "then",
-  "else",
-  "when",
-  "character",
-  "char",
-  "describe",
-  "desc",
-  "table",
-]);
+const TRANSACTION_CONTROL_IDENTIFIER_PREVIOUS_TOKENS = words(`
+  from join as on then else when character char describe desc table
+`);
 
-const TRANSACTION_CONTROL_IDENTIFIER_NEXT_TOKENS = new Set([
-  "asc",
-  "desc",
-  "nulls",
-  "from",
-  "as",
-  "on",
-  "where",
-  "using",
-  "then",
-  "else",
-  "when",
-  "end",
-  "group",
-  "order",
-  "limit",
-  "offset",
-  "union",
-  "except",
-  "intersect",
-  "join",
-  "inner",
-  "left",
-  "right",
-  "full",
-  "cross",
-  "natural",
-  "having",
-  "window",
-  "over",
-  "filter",
-]);
+const TRANSACTION_CONTROL_IDENTIFIER_NEXT_TOKENS = words(`
+  asc desc nulls from as on where using then else when end group order limit
+  offset union except intersect join inner left right full cross natural having
+  window over filter
+`);
 
-const POSTGRES_EXPLAIN_OPTIONS = new Set([
-  "buffers",
-  "costs",
-  "format",
-  "generic_plan",
-  "memory",
-  "serialize",
-  "settings",
-  "summary",
-  "timing",
-  "verbose",
-  "wal",
-]);
+const POSTGRES_EXPLAIN_OPTIONS = words(`
+  buffers costs format generic_plan memory serialize settings summary timing
+  verbose wal
+`);
 
 const MYSQL_DELIMITER_DIRECTIVE = /(?:^|[\r\n])\s*DELIMITER\b/i;
 
@@ -291,121 +125,44 @@ const SELECT_INTO_STATEMENT_KEYWORDS = new Set([
   "delete",
 ]);
 
-const SQL_MUTATING_FUNCTIONS = new Set([
-  "nextval",
-  "setval",
-  "pg_terminate_backend",
-  "pg_cancel_backend",
-  "pg_reload_conf",
-  "pg_notify",
-  "pg_create_logical_replication_slot",
-  "pg_create_physical_replication_slot",
-  "pg_create_restore_point",
-  "pg_drop_replication_slot",
-  "pg_replication_slot_advance",
-  "pg_logical_slot_get_changes",
-  "pg_logical_slot_get_binary_changes",
-  "pg_logical_emit_message",
-  "pg_switch_wal",
-  "pg_switch_xlog",
-  "pg_stat_statements_reset",
-  "pg_copy_logical_replication_slot",
-  "pg_copy_physical_replication_slot",
-  "pg_rotate_logfile",
-  "pg_promote",
-  "pg_wal_replay_pause",
-  "pg_wal_replay_resume",
-  "pg_xlog_replay_pause",
-  "pg_xlog_replay_resume",
-  "pg_backup_start",
-  "pg_backup_stop",
-  "pg_start_backup",
-  "pg_stop_backup",
-  "pg_log_backend_memory_contexts",
-  "pg_advisory_lock",
-  "pg_advisory_xact_lock",
-  "pg_try_advisory_lock",
-  "pg_try_advisory_xact_lock",
-  "pg_try_advisory_lock_shared",
-  "pg_try_advisory_xact_lock_shared",
-  "pg_advisory_unlock",
-  "pg_advisory_unlock_all",
-  "dblink",
-  "dblink_exec",
-  "dblink_connect",
-  "dblink_disconnect",
-  "dblink_send_query",
-  "dblink_get_result",
-  "set_config",
-  "lo_create",
-  "lo_creat",
-  "lo_import",
-  "lo_unlink",
-  "lo_export",
-  "lo_open",
-  "lo_from_bytea",
-  "lo_put",
-  "lo_write",
-  "lowrite",
-  "lo_truncate",
-  "lo_lseek",
-  "pg_file_write",
-  "pg_file_sync",
-  "pg_file_rename",
-  "pg_file_unlink",
-  "pg_logfile_rotate",
-  "pg_background_launch",
-  "run_command_on_workers",
-  "run_command_on_shards",
-  "run_command_on_placements",
-  "run_command_on_colocated_placements",
-  "run_command_on_all_nodes",
-  "run_command_on_coordinator",
-  "master_run_on_worker",
-  "query_export_to_s3",
-  "openrowset",
-  "openquery",
-  "opendatasource",
-]);
+const SQL_MUTATING_FUNCTIONS = words(`
+  nextval setval pg_terminate_backend pg_cancel_backend pg_reload_conf pg_notify
+  pg_create_logical_replication_slot pg_create_physical_replication_slot
+  pg_create_restore_point pg_drop_replication_slot pg_replication_slot_advance
+  pg_logical_slot_get_changes pg_logical_slot_get_binary_changes
+  pg_logical_emit_message pg_switch_wal pg_switch_xlog pg_stat_statements_reset
+  pg_copy_logical_replication_slot pg_copy_physical_replication_slot
+  pg_rotate_logfile pg_promote pg_wal_replay_pause pg_wal_replay_resume
+  pg_xlog_replay_pause pg_xlog_replay_resume pg_backup_start pg_backup_stop
+  pg_start_backup pg_stop_backup pg_log_backend_memory_contexts pg_advisory_lock
+  pg_advisory_xact_lock pg_try_advisory_lock pg_try_advisory_xact_lock
+  pg_try_advisory_lock_shared pg_try_advisory_xact_lock_shared
+  pg_advisory_unlock pg_advisory_unlock_all dblink dblink_exec dblink_connect
+  dblink_disconnect dblink_send_query dblink_get_result set_config lo_create
+  lo_creat lo_import lo_unlink lo_export lo_open lo_from_bytea lo_put lo_write
+  lowrite lo_truncate lo_lseek pg_file_write pg_file_sync pg_file_rename
+  pg_file_unlink pg_logfile_rotate pg_background_launch run_command_on_workers
+  run_command_on_shards run_command_on_placements
+  run_command_on_colocated_placements run_command_on_all_nodes
+  run_command_on_coordinator master_run_on_worker query_export_to_s3 openrowset
+  openquery opendatasource
+`);
 
-const SQL_TEXT_SESSION_FUNCTIONS = new Set([
-  "query_to_xml",
-  "query_to_xmlschema",
-  "query_to_xml_and_xmlschema",
-  "cursor_to_xml",
-  "cursor_to_xmlschema",
-  "ts_stat",
-  "xpath_table",
-  "crosstab",
-  "crosstab2",
-  "crosstab3",
-  "crosstab4",
-  "connectby",
-]);
+const SQL_TEXT_SESSION_FUNCTIONS = words(`
+  query_to_xml query_to_xmlschema query_to_xml_and_xmlschema cursor_to_xml
+  cursor_to_xmlschema ts_stat xpath_table crosstab crosstab2 crosstab3 crosstab4
+  connectby
+`);
 
 const SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS: Readonly<Record<string, number>> =
   { ts_rewrite: 3 };
 
-const SQL_SERVER_FILE_FUNCTIONS = new Set([
-  "pg_read_file",
-  "pg_read_binary_file",
-  "pg_stat_file",
-  "pg_current_logfile",
-  "pg_file_read",
-  "pg_file_length",
-  "pg_file_write",
-  "pg_file_rename",
-  "pg_file_unlink",
-  "pg_file_sync",
-  "pg_logdir_ls",
-  "lo_import",
-  "lo_export",
-  "load_file",
-  "readfile",
-  "writefile",
-  "fsdir",
-  "load_extension",
-]);
+const SQL_SERVER_FILE_FUNCTIONS = words(`
+  pg_read_file pg_read_binary_file pg_stat_file pg_current_logfile pg_file_read
+  pg_file_length pg_file_write pg_file_rename pg_file_unlink pg_file_sync
+  pg_logdir_ls lo_import lo_export load_file readfile writefile fsdir
+  load_extension
+`);
 const SQL_SERVER_FILE_FUNCTION_PREFIXES = ["pg_ls_"];
 const SQLITE_FILE_PATH_PRAGMA = "database_list";
 const SQLITE_FILE_PATH_TABLE = "pragma_database_list";
@@ -674,10 +431,7 @@ function readOnlyClassifiedStatements(
   dialect: QueryEditorSqlDialect,
 ): string[] | undefined {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
-  if (
-    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitized)) {
     return undefined;
   }
   const statements = sanitized
@@ -691,79 +445,15 @@ function readOnlyClassifiedStatements(
     : undefined;
 }
 
-const SQL_STATEMENT_START_WORDS = new Set([
-  "abort",
-  "alter",
-  "analyse",
-  "analyze",
-  "attach",
-  "backup",
-  "begin",
-  "call",
-  "checkpoint",
-  "close",
-  "cluster",
-  "comment",
-  "commit",
-  "copy",
-  "create",
-  "deallocate",
-  "declare",
-  "delete",
-  "desc",
-  "describe",
-  "detach",
-  "discard",
-  "do",
-  "drop",
-  "end",
-  "exec",
-  "execute",
-  "explain",
-  "fetch",
-  "flush",
-  "grant",
-  "handler",
-  "import",
-  "insert",
-  "kill",
-  "listen",
-  "load",
-  "lock",
-  "merge",
-  "move",
-  "notify",
-  "optimize",
-  "pragma",
-  "prepare",
-  "print",
-  "purge",
-  "reindex",
-  "release",
-  "rename",
-  "repair",
-  "replace",
-  "reset",
-  "revoke",
-  "rollback",
-  "savepoint",
-  "security",
-  "select",
-  "set",
-  "show",
-  "start",
-  "table",
-  "truncate",
-  "unlisten",
-  "unlock",
-  "update",
-  "upsert",
-  "use",
-  "vacuum",
-  "values",
-  "with",
-  "xa",
-]);
+const SQL_STATEMENT_START_WORDS = words(`
+  abort alter analyse analyze attach backup begin call checkpoint close cluster
+  comment commit copy create deallocate declare delete desc describe detach
+  discard do drop end exec execute explain fetch flush grant handler import
+  insert kill listen load lock merge move notify optimize pragma prepare print
+  purge reindex release rename repair replace reset revoke rollback savepoint
+  security select set show start table truncate unlisten unlock update upsert
+  use vacuum values with xa
+`);
 
 export function describeUnclassifiableSql(
   queryText: string,
@@ -797,10 +487,7 @@ export function findServerFileAccess(
   only: "sqliteFilePath" | undefined = undefined,
 ): string | undefined {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
-  if (
-    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitized)) {
     return only === "sqliteFilePath" &&
       !queryText.toLowerCase().includes(SQLITE_FILE_PATH_PRAGMA)
       ? undefined
@@ -837,10 +524,7 @@ export function findUncheckedSqlTextCall(
   dialect: QueryEditorSqlDialect,
 ): string | undefined {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
-  if (
-    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitized)) {
     return "text that cannot be classified";
   }
   const tokens = tokenizeSql(sanitized, dialect, true);
@@ -850,260 +534,45 @@ export function findUncheckedSqlTextCall(
   return index < 0 ? undefined : `${tokens[index].toLowerCase()}()`;
 }
 
-const SQL_NON_ROUTINE_CALL_WORDS = new Set([
-  "all",
-  "and",
-  "any",
-  "array",
-  "as",
-  "between",
-  "by",
-  "case",
-  "cast",
-  "convert",
-  "cube",
-  "distinct",
-  "else",
-  "except",
-  "exists",
-  "extract",
-  "filter",
-  "from",
-  "grouping",
-  "having",
-  "if",
-  "in",
-  "intersect",
-  "interval",
-  "is",
-  "join",
-  "lateral",
-  "like",
-  "not",
-  "on",
-  "or",
-  "over",
-  "overlay",
-  "partition",
-  "position",
-  "rollup",
-  "row",
-  "select",
-  "sets",
-  "some",
-  "substring",
-  "table",
-  "then",
-  "top",
-  "trim",
-  "try_cast",
-  "union",
-  "unnest",
-  "using",
-  "values",
-  "when",
-  "where",
-  "with",
-  "within",
-  "array_agg",
-  "avg",
-  "count",
-  "count_big",
-  "dense_rank",
-  "first_value",
-  "group_concat",
-  "json_agg",
-  "jsonb_agg",
-  "lag",
-  "last_value",
-  "lead",
-  "listagg",
-  "max",
-  "min",
-  "ntile",
-  "rank",
-  "row_number",
-  "stddev",
-  "string_agg",
-  "sum",
-  "variance",
-  "abs",
-  "ceil",
-  "ceiling",
-  "char_length",
-  "character_length",
-  "coalesce",
-  "concat",
-  "concat_ws",
-  "date",
-  "date_part",
-  "date_trunc",
-  "datediff",
-  "datetime",
-  "decode",
-  "floor",
-  "format",
-  "greatest",
-  "hex",
-  "ifnull",
-  "iif",
-  "instr",
-  "isnull",
-  "json_array",
-  "json_extract",
-  "json_object",
-  "julianday",
-  "least",
-  "left",
-  "len",
-  "length",
-  "lower",
-  "lpad",
-  "ltrim",
-  "md5",
-  "mod",
-  "nullif",
-  "nvl",
-  "nvl2",
-  "power",
-  "printf",
-  "quote",
-  "replace",
-  "reverse",
-  "right",
-  "round",
-  "rpad",
-  "rtrim",
-  "sign",
-  "sqrt",
-  "strftime",
-  "substr",
-  "to_char",
-  "to_date",
-  "to_number",
-  "to_timestamp",
-  "trunc",
-  "typeof",
-  "unhex",
-  "upper",
-  "add_months",
-  "app_name",
-  "ascii",
-  "charindex",
-  "choose",
-  "clock_timestamp",
-  "connection_id",
-  "curdate",
-  "current_database",
-  "current_date",
-  "current_schema",
-  "current_time",
-  "current_timestamp",
-  "current_user",
-  "curtime",
-  "database",
-  "date_add",
-  "date_format",
-  "date_sub",
-  "dateadd",
-  "datefromparts",
-  "datename",
-  "datepart",
-  "datetime2fromparts",
-  "day",
-  "db_id",
-  "db_name",
-  "eomonth",
-  "from_tz",
-  "from_unixtime",
-  "gen_random_uuid",
-  "getdate",
-  "getutcdate",
-  "host_name",
-  "initcap",
-  "isjson",
-  "json_query",
-  "json_value",
-  "last_day",
-  "localtimestamp",
-  "make_date",
-  "make_timestamp",
-  "month",
-  "months_between",
-  "newid",
-  "next_day",
-  "now",
-  "numtodsinterval",
-  "numtoyminterval",
-  "object_id",
-  "object_name",
-  "patindex",
-  "rand",
-  "random",
-  "regexp_instr",
-  "regexp_like",
-  "regexp_replace",
-  "regexp_substr",
-  "replicate",
-  "schema_name",
-  "space",
-  "split_part",
-  "statement_timestamp",
-  "str_to_date",
-  "strpos",
-  "stuff",
-  "suser_name",
-  "suser_sname",
-  "sys_context",
-  "sys_extract_utc",
-  "sys_guid",
-  "sysdate",
-  "sysdatetime",
-  "sysdatetimeoffset",
-  "systimestamp",
-  "sysutcdatetime",
-  "timestampdiff",
-  "to_json",
-  "to_jsonb",
-  "to_timestamp_tz",
-  "transaction_timestamp",
-  "translate",
-  "try_convert",
-  "unix_timestamp",
-  "user_name",
-  "utc_timestamp",
-  "uuid",
-  "version",
-  "year",
-  "binary",
-  "char",
-  "datetime2",
-  "datetimeoffset",
-  "dec",
-  "decimal",
-  "float",
-  "nchar",
-  "number",
-  "numeric",
-  "nvarchar",
-  "nvarchar2",
-  "raw",
-  "time",
-  "timestamp",
-  "varbinary",
-  "varchar",
-  "varchar2",
-]);
+const SQL_NON_ROUTINE_CALL_WORDS = words(`
+  all and any array as between by case cast convert cube distinct else except
+  exists extract filter from grouping having if in intersect interval is join
+  lateral like not on or over overlay partition position rollup row select sets
+  some substring table then top trim try_cast union unnest using values when
+  where with within
+  array_agg avg count count_big dense_rank first_value group_concat json_agg
+  jsonb_agg lag last_value lead listagg max min ntile rank row_number stddev
+  string_agg sum variance
+  abs ceil ceiling char_length character_length coalesce concat concat_ws date
+  date_part date_trunc datediff datetime decode floor format greatest hex ifnull
+  iif instr isnull json_array json_extract json_object julianday least left len
+  length lower lpad ltrim md5 mod nullif nvl nvl2 power printf quote replace
+  reverse right round rpad rtrim sign sqrt strftime substr to_char to_date
+  to_number to_timestamp trunc typeof unhex upper
+  add_months app_name ascii charindex choose clock_timestamp connection_id
+  curdate current_database current_date current_schema current_time
+  current_timestamp current_user curtime database date_add date_format date_sub
+  dateadd datefromparts datename datepart datetime2fromparts day db_id db_name
+  eomonth from_tz from_unixtime gen_random_uuid getdate getutcdate host_name
+  initcap isjson json_query json_value last_day localtimestamp make_date
+  make_timestamp month months_between newid next_day now numtodsinterval
+  numtoyminterval object_id object_name patindex rand random regexp_instr
+  regexp_like regexp_replace regexp_substr replicate schema_name space
+  split_part statement_timestamp str_to_date strpos stuff suser_name suser_sname
+  sys_context sys_extract_utc sys_guid sysdate sysdatetime sysdatetimeoffset
+  systimestamp sysutcdatetime timestampdiff to_json to_jsonb to_timestamp_tz
+  transaction_timestamp translate try_convert unix_timestamp user_name
+  utc_timestamp uuid version year
+  binary char datetime2 datetimeoffset dec decimal float nchar number numeric
+  nvarchar nvarchar2 raw time timestamp varbinary varchar varchar2
+`);
 
 export function callsSqlRoutine(
   queryText: string,
   dialect: QueryEditorSqlDialect,
 ): boolean {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
-  if (
-    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitized)) {
     return true;
   }
   const tokens = tokenizeSql(sanitized, dialect);
@@ -1512,10 +981,7 @@ export function mayChangeDatabaseSchema(
     queryText,
     dialect,
   );
-  if (
-    sanitizedQuery.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitizedQuery.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitizedQuery)) {
     return true;
   }
   if (
@@ -1588,10 +1054,7 @@ export function mayControlTransactions(
   dialect: QueryEditorSqlDialect,
 ): boolean {
   const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
-  if (
-    sanitized.includes(EXECUTABLE_MYSQL_COMMENT_SENTINEL) ||
-    sanitized.includes(AMBIGUOUS_SQL_SYNTAX_SENTINEL)
-  ) {
+  if (isUnclassifiable(sanitized)) {
     return true;
   }
   if (dialect === "sqlite") {

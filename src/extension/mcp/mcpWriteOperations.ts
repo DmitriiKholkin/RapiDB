@@ -105,24 +105,25 @@ export function loneSurrogateRefusal(code: number, escaped: boolean): string {
 
 const LONE_SURROGATE = /\p{Cs}/u;
 
+function assertNoLoneSurrogate(text: string | undefined): void {
+  const found = text === undefined ? null : LONE_SURROGATE.exec(text);
+  if (found) {
+    throw new Error(loneSurrogateRefusal(found[0].codePointAt(0) ?? 0, true));
+  }
+}
+
 function assertNoEscapedLoneSurrogate(value: unknown): void {
-  const check = (text: string | undefined): void => {
-    const found = text === undefined ? null : LONE_SURROGATE.exec(text);
-    if (found) {
-      throw new Error(loneSurrogateRefusal(found[0].codePointAt(0) ?? 0, true));
-    }
-  };
   const pending = [value];
   while (pending.length > 0) {
     const entry = pending.pop();
-    if (typeof entry === "string") check(entry);
+    if (typeof entry === "string") assertNoLoneSurrogate(entry);
     else if (
       entry !== null &&
       typeof entry === "object" &&
       !ArrayBuffer.isView(entry)
     ) {
       for (const [key, field] of Object.entries(entry)) {
-        check(key);
+        assertNoLoneSurrogate(key);
         pending.push(field);
       }
     }
@@ -223,11 +224,7 @@ function assertMongoTextAsReviewed(operation: MongoshOperation): void {
     if (seen.has(value)) continue;
     if (value !== null && typeof value === "object") seen.add(value);
     const { texts, values } = mongoTextAndValues(value);
-    for (const text of texts) {
-      const found = text === undefined ? null : LONE_SURROGATE.exec(text);
-      if (!found) continue;
-      throw new Error(loneSurrogateRefusal(found[0].codePointAt(0) ?? 0, true));
-    }
+    texts.forEach(assertNoLoneSurrogate);
     pending.push(...values);
   }
 }

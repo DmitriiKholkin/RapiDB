@@ -636,6 +636,10 @@ const WRITE_AMBIGUOUS_CHARACTER = (code: number) =>
       ? `"statement" contains U+0000 (NUL). Databases and drivers read it differently, so RapiDB could not show the statement as it would run. Nothing ran: remove it. Many text types cannot hold NUL at all (PostgreSQL text, for one); store such data in a binary type such as bytea or BLOB, written as a hex or escape literal.`
       : `"statement" contains U+${code.toString(16).toUpperCase().padStart(4, "0")}, a line break other than LF or CRLF. Databases read it differently, so RapiDB could not show the statement as it would run. Nothing ran: use LF or CRLF line breaks, and an escape or a function such as CHR() for that character inside a value.`;
 const WRITE_DECLINED = "The user did not confirm the write. Nothing ran.";
+const CLIENT_CANCELLED = {
+  message: "The request was cancelled by the client.",
+  logMessage: "cancelled by the client",
+};
 const WRITE_CLIENT_CANCELLED = "the MCP client cancelled the request";
 const WRITE_AUTHORITY_CHANGED =
   "the MCP server stopped, its access token changed, or the workspace is no longer trusted";
@@ -667,16 +671,6 @@ const RUN_QUERY_PREFLIGHT = {
   refuseUncheckedSqlText: true,
   refuseRedisKeys: true,
 } as const;
-
-const PURE_READ_SQL_DIALECTS: Partial<
-  Record<ConnectionConfig["type"], QueryEditorSqlDialect>
-> = {
-  pg: "postgresql",
-  mysql: "mysql",
-  sqlite: "sqlite",
-  mssql: "transactsql",
-  oracle: "plsql",
-};
 
 function requestsNamed(entries: readonly Record<string, unknown>[]): string {
   const numbers = entries.map((entry) => Number(entry.request));
@@ -1008,12 +1002,17 @@ const SYNTHETIC_SCHEMA_ENGINES: ReadonlySet<ConnectionConfig["type"]> = new Set(
 );
 
 const SQL_DIALECTS: Partial<
-  Record<ConnectionConfig["type"], Parameters<typeof mayControlTransactions>[1]>
+  Record<ConnectionConfig["type"], QueryEditorSqlDialect>
 > = {
   mysql: "mysql",
   mssql: "transactsql",
   oracle: "plsql",
   sqlite: "sqlite",
+};
+
+const PURE_READ_SQL_DIALECTS: typeof SQL_DIALECTS = {
+  pg: "postgresql",
+  ...SQL_DIALECTS,
 };
 
 function longValueAdvice(
@@ -1334,29 +1333,20 @@ function foldName(name: string): string {
     .replaceAll("i\u0307", "i");
 }
 
-function parseListPaging(
-  input: McpListInput,
-  limits: Pick<McpLimits, "nameFilterChars">,
-): McpListPaging {
-  const { nameContains, offset } = input;
-  if (
-    nameContains !== undefined &&
-    (typeof nameContains !== "string" ||
-      nameContains.length === 0 ||
-      nameContains.length > limits.nameFilterChars)
-  ) {
-    throw new McpToolError(
-      `"nameContains" has to be a text of 1 to ${limits.nameFilterChars} UTF-16 code units (an emoji is two).`,
-    );
-  }
-  if (offset !== undefined && !(Number.isSafeInteger(offset) && offset >= 0)) {
-    throw new McpToolError(
-      `"offset" has to be a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`,
-    );
-  }
+function parseListPaging({
+  nameContains,
+  offset,
+}: McpListInput): McpListPaging {
   return {
     offset: offset ?? 0,
     ...(nameContains !== undefined ? { needle: foldName(nameContains) } : {}),
+  };
+}
+
+function truncationOf(reasons: string[]) {
+  return {
+    truncated: reasons.length > 0,
+    ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
   };
 }
 
@@ -1566,7 +1556,9 @@ export class McpToolService {
         return {
           payload: {
             connections: fitted.items,
-            ...this.listTruncation(fitted.dropped, "connections"),
+            ...truncationOf(
+              this.listTruncationReasons(fitted.dropped, "connections"),
+            ),
           },
           rows: fitted.items.length,
         };
@@ -1584,7 +1576,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input, this.limits);
+        const paging = parseListPaging(input);
         const session = await this.acquire(input.connectionId, call);
         const catalog = await this.loadKnownDatabases(session, call);
         const names = [...catalog.names];
@@ -1616,7 +1608,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input, this.limits);
+        const paging = parseListPaging(input);
         const session = await this.acquire(input.connectionId, call);
         await this.assertKnownDatabase(session, input.database, call);
         const names = await this.schemaNames(session, input.database, call);
@@ -1639,7 +1631,7 @@ export class McpToolService {
       input.connectionId,
       signal,
       async (call) => {
-        const paging = parseListPaging(input, this.limits);
+        const paging = parseListPaging(input);
         const session = await this.acquire(input.connectionId, call);
         await this.assertKnownDatabase(session, input.database, call);
         await this.assertTableSchema(session, input, call);
@@ -1748,8 +1740,7 @@ export class McpToolService {
         offset,
         hasMore,
         ...(hasMore ? { nextOffset } : {}),
-        truncated: reasons.length > 0,
-        ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
+        ...truncationOf(reasons),
       },
       rows: fitted.items.length,
     };
@@ -1948,8 +1939,7 @@ export class McpToolService {
             ...(shapedTriggers?.length ? { triggers: shapedTriggers } : {}),
             ...(shapedDdl !== undefined ? { ddl: shapedDdl } : {}),
             ...(shapedErrors?.length ? { errors: shapedErrors } : {}),
-            truncated: reasons.length > 0,
-            ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
+            ...truncationOf(reasons),
             ...(notes.length > 0 ? { notes } : {}),
           },
           rows: shapedColumns?.length ?? 0,
@@ -1984,18 +1974,6 @@ export class McpToolService {
           `"page" has to be a whole number from 1 to ${maxOffset / BigInt(pageSize) + 1n} with pageSize ${pageSize}: the row offset a page starts at, (page - 1) × pageSize, can be at most ${maxOffset}. Pass a smaller page, or offset.`,
         );
       }
-      if (
-        input.offset !== undefined &&
-        !(
-          Number.isSafeInteger(input.offset) &&
-          input.offset >= 0 &&
-          input.offset <= maxReadOffset(this.limits)
-        )
-      ) {
-        throw new McpToolError(
-          `"offset" has to be a whole number from 0 to ${maxReadOffset(this.limits)}.`,
-        );
-      }
       const offset = input.offset ?? (page - 1) * pageSize;
       const { valueOffset } = input;
       if (
@@ -2007,19 +1985,12 @@ export class McpToolService {
         );
       }
       const selected = input.columns;
-      if (selected !== undefined) {
-        if (selected.length === 0) {
-          throw new McpToolError(
-            '"columns" is empty: name at least one column, or leave it out to read all of them.',
-          );
+      const seen = new Set<string>();
+      for (const name of selected ?? []) {
+        if (seen.has(name)) {
+          throw new McpToolError(`"columns" names "${name}" more than once.`);
         }
-        const seen = new Set<string>();
-        for (const name of selected) {
-          if (seen.has(name)) {
-            throw new McpToolError(`"columns" names "${name}" more than once.`);
-          }
-          seen.add(name);
-        }
+        seen.add(name);
       }
       const filters = (input.filters ?? []).map(toFilterExpression);
       const session = await this.acquire(connectionId, call);
@@ -2390,8 +2361,7 @@ export class McpToolService {
           ...(countKnown ? { totalCount: result.totalCount } : {}),
           hasMore,
           ...(hasMore ? { nextOffset } : {}),
-          truncated: reasons.length > 0,
-          ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
+          ...truncationOf(reasons),
           ...(notes.length > 0 ? { notes } : {}),
         },
         rows: returned,
@@ -2863,7 +2833,7 @@ export class McpToolService {
       }
       const onlyReads = this.pureReadRefusal(connection, statement);
       if (onlyReads) return notRun(onlyReads, "only reads");
-      this.assertCanOpenForWrite(connection);
+      this.assertCanOpen(connection);
       if (this.writeConfirmationOpen) {
         return notRun(WRITE_DIALOG_BUSY, "another write is waiting", {
           code: WRITE_CONFIRMATION_BUSY,
@@ -2871,10 +2841,7 @@ export class McpToolService {
         });
       }
       if (signal.aborted) {
-        return notRun(
-          "The request was cancelled by the client.",
-          "cancelled by the client",
-        );
+        return notRun(CLIENT_CANCELLED.message, CLIENT_CANCELLED.logMessage);
       }
       this.writeConfirmationOpen = true;
       holdsDialog = true;
@@ -2889,10 +2856,7 @@ export class McpToolService {
         return notRun(SESSION_CHANGED_MESSAGE, "SQLite file not found");
       }
       if (signal.aborted) {
-        return notRun(
-          "The request was cancelled by the client.",
-          "cancelled by the client",
-        );
+        return notRun(CLIENT_CANCELLED.message, CLIENT_CANCELLED.logMessage);
       }
       if (database !== undefined) {
         const checked = await this.run(
@@ -2913,9 +2877,7 @@ export class McpToolService {
         (mayQueryChangeSchema(manager, connectionId, statement) ||
           mayRunSchemaChangingCode(
             statement,
-            connection.type === "pg"
-              ? "postgresql"
-              : (SQL_DIALECTS[connection.type] ?? "sql"),
+            PURE_READ_SQL_DIALECTS[connection.type] ?? "sql",
           ));
       const confirmation = {
         connectionName: connection.name,
@@ -2983,7 +2945,7 @@ export class McpToolService {
       if (outcome === "aborted") {
         progress.reason = WRITE_CLIENT_CANCELLED;
         return notRun(
-          "The request was cancelled by the client.",
+          CLIENT_CANCELLED.message,
           "cancelled by the client while the confirmation was open",
         );
       }
@@ -3592,7 +3554,7 @@ export class McpToolService {
     return key;
   }
 
-  private assertCanOpenForWrite(connection: ConnectionConfig): void {
+  private assertCanOpen(connection: ConnectionConfig): void {
     const manager = this.connectionManager;
     const reconnectBlock = manager.getAutomaticReconnectBlockReason(
       connection.id,
@@ -3633,7 +3595,7 @@ export class McpToolService {
   ): Promise<McpCallResult> {
     const { connectionId } = write.input;
     write.assertValid();
-    this.assertCanOpenForWrite(write.connection);
+    this.assertCanOpen(write.connection);
     const previous = this.writesInProgress.get(connectionId);
     let endTurn = () => {};
     const ownTurn = new Promise<void>((resolve) => {
@@ -3650,7 +3612,7 @@ export class McpToolService {
       if (previous) await raceAbort(previous, call.signal);
       await call.acquireSlot();
       write.assertValid();
-      this.assertCanOpenForWrite(write.connection);
+      this.assertCanOpen(write.connection);
       return await this.runWriteInTurn(write, call);
     } finally {
       endTurn();
@@ -3832,8 +3794,7 @@ export class McpToolService {
           columns: source.columns,
           rows,
           rowCount: shaped.rows.length,
-          truncated: reasons.length > 0,
-          ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
+          ...truncationOf(reasons),
         };
       };
       const count = source.rows.length;
@@ -4088,13 +4049,7 @@ export class McpToolService {
   ): Promise<McpSession> {
     const connectionId = connection.id;
     const manager = this.connectionManager;
-    const reconnectBlock =
-      manager.getAutomaticReconnectBlockReason(connectionId);
-    if (reconnectBlock) throw new McpToolError(reconnectBlock);
-    if (!manager.isConnected(connectionId)) {
-      const reason = this.connectNeedsUser(connection);
-      if (reason) throw needsUserToOpen(connection, reason);
-    }
+    this.assertCanOpen(connection);
     let driver: IDBDriver | undefined;
     let sessionKey = manager.getQueryTargetSessionKey(connectionId);
     try {
@@ -4398,17 +4353,6 @@ export class McpToolService {
       : [];
   }
 
-  private listTruncation(
-    dropped: number,
-    label: string,
-  ): Record<string, unknown> {
-    const reasons = this.listTruncationReasons(dropped, label);
-    return {
-      truncated: reasons.length > 0,
-      ...(reasons.length > 0 ? { truncationReasons: reasons } : {}),
-    };
-  }
-
   private async run(
     tool: string,
     connectionId: string | undefined,
@@ -4570,12 +4514,7 @@ export class McpToolService {
         ? { message: timeoutMessage, logMessage: "time limit" }
         : this.describeLostConnection(error, connectionId, lost);
     }
-    if (cancelled) {
-      return {
-        message: "The request was cancelled by the client.",
-        logMessage: "cancelled by the client",
-      };
-    }
+    if (cancelled) return CLIENT_CANCELLED;
     const lost = await this.lostConnectionSummary(error, connectionId, {
       since: startedAt,
       cancelled,

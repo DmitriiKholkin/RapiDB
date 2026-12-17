@@ -162,18 +162,6 @@ export function normalizeJsonExportValue(
     return Number.isNaN(value.getTime()) ? null : formatExportCellValue(value);
   }
 
-  if (typeof value === "boolean") {
-    return value;
-  }
-
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : null;
-  }
-
-  if (typeof value === "bigint") {
-    return rawJsonLiteral(value.toString());
-  }
-
   if (typeof value === "string") {
     const parsed = tryParseStructuredExportValue(value, category);
     if (parsed !== undefined) {

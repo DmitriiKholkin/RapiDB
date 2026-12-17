@@ -33,8 +33,18 @@ const CSV_NULL_MARKER = "(NULL)";
 
 type ExportFormat = typeof CSV_EXTENSION | typeof JSON_EXTENSION;
 
+type CsvMarkerState = Map<string, { marker: boolean; literal: boolean }>;
+
+function missingCellKeys(
+  cells: readonly QueryMissingCell[] | undefined,
+): Set<string> {
+  return new Set(
+    cells?.map(({ rowIndex, columnIndex }) => `${rowIndex}:${columnIndex}`),
+  );
+}
+
 function trackCsvMarker(
-  state: Map<string, { marker: boolean; literal: boolean }>,
+  state: CsvMarkerState,
   column: string,
   marker: string,
   isMarker: boolean,
@@ -54,7 +64,7 @@ function trackCsvMarker(
 function formatCsvExportCell(
   value: unknown,
   category: ColumnTypeMeta["category"] | QueryColumnMeta["category"] | null,
-  markerState: Map<string, { marker: boolean; literal: boolean }>,
+  markerState: CsvMarkerState,
   column: string,
   nativeType?: string,
 ): string {
@@ -456,15 +466,8 @@ async function writeQueryResultsCsv(
         signal,
       );
 
-      const missingCells = new Set(
-        result.missingCells?.map(
-          ({ rowIndex, columnIndex }) => `${rowIndex}:${columnIndex}`,
-        ),
-      );
-      const markerState = new Map<
-        string,
-        { marker: boolean; literal: boolean }
-      >();
+      const missingCells = missingCellKeys(result.missingCells);
+      const markerState: CsvMarkerState = new Map();
       for (const [rowIndex, row] of result.rows.entries()) {
         throwIfAborted(signal);
         const exportRow = result.serializeJsonExportRow
@@ -519,11 +522,7 @@ async function writeQueryResultsJson(
     async (writeStream) => {
       throwIfAborted(signal);
       await writeStreamChunk(writeStream, "[\n", signal);
-      const missingCells = new Set(
-        result.missingCells?.map(
-          ({ rowIndex, columnIndex }) => `${rowIndex}:${columnIndex}`,
-        ),
-      );
+      const missingCells = missingCellKeys(result.missingCells);
 
       for (let index = 0; index < result.rows.length; index++) {
         throwIfAborted(signal);
@@ -573,22 +572,12 @@ async function writeChunkedCsv(
     async (writeStream) => {
       let headerColumns: ChunkedExportData["columns"] | undefined;
       let headerByName: ReturnType<typeof indexExportColumns> | undefined;
-      const markerState = new Map<
-        string,
-        { marker: boolean; literal: boolean }
-      >();
+      const markerState: CsvMarkerState = new Map();
 
       for await (const chunk of chunks) {
         throwIfAborted(signal);
         const currentByName = indexExportColumns(chunk.columns);
-        const currentColumnIndexByName = new Map(
-          chunk.columns.map((column, index) => [column.name, index]),
-        );
-        const missingCells = new Set(
-          chunk.missingCells?.map(
-            ({ rowIndex, columnIndex }) => `${rowIndex}:${columnIndex}`,
-          ),
-        );
+        const isMissing = missingChunkCells(chunk);
         if (!headerColumns) {
           headerColumns = chunk.columns.map((column) => ({ ...column }));
           headerByName = indexExportColumns(headerColumns);
@@ -624,12 +613,7 @@ async function writeChunkedCsv(
             writeStream,
             headerColumns
               .map((column) => {
-                const columnIndex = currentColumnIndexByName.get(column.name);
-                const missing =
-                  !Object.hasOwn(row, column.name) ||
-                  (columnIndex !== undefined &&
-                    missingCells.has(`${rowIndex}:${columnIndex}`));
-                if (missing) {
+                if (isMissing(row, rowIndex, column.name)) {
                   trackCsvMarker(markerState, column.name, "MISSING", true);
                   return csvCell("MISSING");
                 }
@@ -650,6 +634,21 @@ async function writeChunkedCsv(
     signal,
     state,
   );
+}
+
+function missingChunkCells(chunk: ChunkedExportData) {
+  const indexByName = new Map(
+    chunk.columns.map((column, index) => [column.name, index]),
+  );
+  const missingCells = missingCellKeys(chunk.missingCells);
+  return (row: Record<string, unknown>, rowIndex: number, name: string) => {
+    const columnIndex = indexByName.get(name);
+    return (
+      !Object.hasOwn(row, name) ||
+      (columnIndex !== undefined &&
+        missingCells.has(`${rowIndex}:${columnIndex}`))
+    );
+  };
 }
 
 function indexExportColumns(columns: ChunkedExportData["columns"]) {
@@ -692,14 +691,7 @@ async function writeChunkedJson(
       for await (const chunk of chunks) {
         throwIfAborted(signal);
         const columnsByName = indexExportColumns(chunk.columns);
-        const currentColumnIndexByName = new Map(
-          chunk.columns.map((column, index) => [column.name, index]),
-        );
-        const missingCells = new Set(
-          chunk.missingCells?.map(
-            ({ rowIndex, columnIndex }) => `${rowIndex}:${columnIndex}`,
-          ),
-        );
+        const isMissing = missingChunkCells(chunk);
         for (const [rowIndex, row] of chunk.rows.entries()) {
           throwIfAborted(signal);
           assertExportRowColumns(row, columnsByName);
@@ -712,17 +704,7 @@ async function writeChunkedJson(
                 category: column.exportCategory ?? column.category ?? null,
                 nativeType: column.nativeType,
                 value: row[column.name],
-                omit:
-                  !Object.hasOwn(row, column.name) ||
-                  (() => {
-                    const columnIndex = currentColumnIndexByName.get(
-                      column.name,
-                    );
-                    return (
-                      columnIndex !== undefined &&
-                      missingCells.has(`${rowIndex}:${columnIndex}`)
-                    );
-                  })(),
+                omit: isMissing(row, rowIndex, column.name),
               })),
             )}`,
             signal,

@@ -4,7 +4,7 @@ import {
   oracleReadBlock,
   type SqlRange,
 } from "./oracleReadBinding";
-import { type SqlCapToken, scanSqlForCap } from "./sqlStatementScan";
+import { type SqlCapToken, scanSqlForCap, words } from "./sqlStatementScan";
 
 type Dialect = "mssql" | "oracle";
 
@@ -19,40 +19,34 @@ const COMMON_BUILT_INS = `
   replace round row_number rtrim sign sin sqrt sum tan translate trim upper`;
 
 const BUILT_INS: Record<Dialect, ReadonlySet<string>> = {
-  mssql: new Set(
+  mssql: words(
     `${COMMON_BUILT_INS} ceiling char charindex concat_ws count_big dateadd datediff
      datediff_big datefromparts datename datepart db_id db_name eomonth format getdate
      getutcdate isnull left len log newid patindex replicate reverse right schema_name
      space stdev string_agg stuff substring sysdatetime sysdatetimeoffset sysutcdatetime
-     user_name var`
-      .trim()
-      .split(/\s+/),
+     user_name var`,
   ),
-  oracle: new Set(
+  oracle: words(
     `${COMMON_BUILT_INS} add_months ceil chr decode initcap instr length lengthb listagg
      ln log lpad mod months_between next_day nvl nvl2 regexp_count regexp_instr
      regexp_like regexp_replace regexp_substr rpad stddev substr sys_context sys_guid
-     to_char to_date to_number to_timestamp trunc variance`
-      .trim()
-      .split(/\s+/),
+     to_char to_date to_number to_timestamp trunc variance`,
   ),
 };
 
 const CAST_TYPES: Record<Dialect, ReadonlySet<string>> = {
-  mssql: new Set(
+  mssql: words(
     `bigint binary bit char date datetime datetime2 datetimeoffset dec decimal float
      int integer money nchar numeric nvarchar real smalldatetime smallint time timestamp
-     tinyint uniqueidentifier varbinary varchar`.split(/\s+/),
+     tinyint uniqueidentifier varbinary varchar`,
   ),
-  oracle: new Set(
+  oracle: words(
     `binary_float binary_double char date dec decimal float int integer nchar number
-     numeric nvarchar2 raw real smallint timestamp varchar varchar2`.split(
-      /\s+/,
-    ),
+     numeric nvarchar2 raw real smallint timestamp varchar varchar2`,
   ),
 };
 
-const RESERVED = new Set(
+const RESERVED = words(
   `all alter and any apply as asc backup begin between break browse bulk by call case
    checkpoint close commit connect continue create cross dbcc deallocate declare delete
    deny desc disable distinct drop dump else enable end escape except exec execute
@@ -64,10 +58,10 @@ const RESERVED = new Set(
    release rename restore return returning revert revoke right rollback row rows save
    savepoint select send set shutdown some start table then throw ties top truncate
    unbounded union unique update updatetext use using values waitfor when where while
-   window with within writetext`.split(/\s+/),
+   window with within writetext`,
 );
 
-const MSSQL_RESERVED = new Set(
+const MSSQL_RESERVED = words(
   `add authorization cascade check clustered coalesce collate column compute constraint
    contains containstable convert current current_date current_time current_timestamp current_user
    cursor database default disk distributed double errlvl exit external file fillfactor foreign
@@ -76,7 +70,7 @@ const MSSQL_RESERVED = new Set(
    proc public read references replication restrict rowcount rowguidcol rule schema securityaudit
    semantickeyphrasetable semanticsimilaritydetailstable semanticsimilaritytable session_user
    setuser statistics system_user tablesample textsize to tran transaction trigger try_convert
-   tsequal unpivot user varying view`.split(/\s+/),
+   tsequal unpivot user varying view`,
 );
 
 const ORACLE_BARE_VALUES = new Set([

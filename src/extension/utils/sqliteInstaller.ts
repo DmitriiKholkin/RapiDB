@@ -1152,6 +1152,8 @@ export function downloadToFile(
   const maxBytes = options.maxBytes ?? SQLITE_ARCHIVE_LIMITS.compressedBytes;
   const idleTimeoutMs = options.idleTimeoutMs ?? timeoutMs;
   const allowLoopbackHttp = url.startsWith("http://") && !options.allowedHosts;
+  const sizeLimitError = () =>
+    new Error(`SQLite download exceeds size limit (${maxBytes} bytes).`);
 
   return new Promise<void>((resolvePromise, rejectPromise) => {
     let settled = false;
@@ -1290,11 +1292,7 @@ export function downloadToFile(
           }
           const declaredLength = Number(response.headers["content-length"]);
           if (declaredLength > maxBytes) {
-            rejectOnce(
-              new Error(
-                `SQLite download exceeds size limit (${maxBytes} bytes).`,
-              ),
-            );
+            rejectOnce(sizeLimitError());
             return;
           }
           const file = createWriteStream(destPath, {
@@ -1307,11 +1305,7 @@ export function downloadToFile(
           response.on("data", (chunk: Buffer) => {
             receivedBytes += chunk.length;
             if (receivedBytes > maxBytes) {
-              rejectOnce(
-                new Error(
-                  `SQLite download exceeds size limit (${maxBytes} bytes).`,
-                ),
-              );
+              rejectOnce(sizeLimitError());
               return;
             }
             try {
