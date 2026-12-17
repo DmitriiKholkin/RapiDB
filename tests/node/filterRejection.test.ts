@@ -341,7 +341,7 @@ describe.each([
         25,
         filters,
         null,
-        true,
+        { skipCount: true },
       ),
     ).rejects.toThrow(expected);
     expect(query).not.toHaveBeenCalled();

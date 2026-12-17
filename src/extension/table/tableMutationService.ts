@@ -36,6 +36,7 @@ import { assertConnectionWritable } from "../utils/readOnlyGuards";
 import { buildInsertRowOperation } from "./insertSql";
 import { prepareInsertVerification } from "./insertVerification";
 import {
+  assertDriverStillWritable,
   lockedTableMutationOptions,
   runLockedTableTransaction,
 } from "./lockedTableMutation";
@@ -61,6 +62,14 @@ import {
 
 const DELETE_VERIFICATION_CONCURRENCY_LIMIT = 8;
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function notExecuted(error: unknown): MutationNotExecutedError {
+  return new MutationNotExecutedError(errorMessage(error), error);
+}
+
 function coerceTableEditRecord(
   driver: IDBDriver,
   record: Record<string, unknown>,
@@ -78,7 +87,7 @@ function coerceTableEditRecord(
       } catch (error) {
         throw new PersistedEditValidationError({
           columns: [name],
-          message: error instanceof Error ? error.message : String(error),
+          message: errorMessage(error),
         });
       }
     }),
@@ -178,10 +187,7 @@ async function singleInsertRejection(
   } catch {
     return error;
   }
-  return new MutationNotExecutedError(
-    error instanceof Error ? error.message : String(error),
-    error,
-  );
+  return notExecuted(error);
 }
 
 export class TableMutationService {
@@ -197,11 +203,8 @@ export class TableMutationService {
     primaryKeyValues: Record<string, unknown>,
     changes: Record<string, unknown>,
   ): Promise<void> {
-    assertConnectionWritable(
-      this.connectionManager,
-      connectionId,
-      "update data",
-    );
+    const manager = this.connectionManager;
+    assertConnectionWritable(manager, connectionId, "update data");
     const { driver } = this.getConnectionDriver(connectionId);
     const columns = await this.columnsProvider.getColumns(
       connectionId,
@@ -235,21 +238,9 @@ export class TableMutationService {
         columnMetaByName,
       );
       try {
-        assertConnectionWritable(
-          this.connectionManager,
-          connectionId,
-          "update data",
-        );
-        if (this.connectionManager.getDriver(connectionId) !== driver) {
-          throw new Error(
-            "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-          );
-        }
+        assertDriverStillWritable(manager, driver, connectionId, "update data");
       } catch (error) {
-        throw new MutationNotExecutedError(
-          error instanceof Error ? error.message : String(error),
-          error,
-        );
+        throw notExecuted(error);
       }
       const result = await driver.updateRows({
         database,
@@ -314,30 +305,14 @@ export class TableMutationService {
           `UPDATE verification requires rollback support. ${risk}`,
         );
       }
-      assertConnectionWritable(
-        this.connectionManager,
-        connectionId,
-        "update data",
-      );
-      if (this.connectionManager.getDriver(connectionId) !== driver) {
-        throw new Error(
-          "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-        );
-      }
+      assertDriverStillWritable(manager, driver, connectionId, "update data");
     } catch (error) {
-      throw new MutationNotExecutedError(
-        error instanceof Error ? error.message : String(error),
-        error,
-      );
+      throw notExecuted(error);
     }
     await runLockedTableTransaction(
-      lockedTableMutationOptions(
-        this.connectionManager,
-        driver,
-        connectionId,
-        "update data",
-        [{ database, schema, table, event: "UPDATE" }],
-      ),
+      lockedTableMutationOptions(manager, driver, connectionId, "update data", [
+        { database, schema, table, event: "UPDATE" },
+      ]),
       (locked) =>
         driver.runTransaction(
           [{ ...operation, checkAffectedRows: true, expectedAffectedRows: 1 }],
@@ -520,19 +495,13 @@ export class TableMutationService {
     };
   }
   async executePreparedInsertPlan(plan: PreparedInsertPlan): Promise<void> {
+    const manager = this.connectionManager;
     let driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
     try {
-      assertConnectionWritable(
-        this.connectionManager,
-        plan.connectionId,
-        "insert data",
-      );
+      assertConnectionWritable(manager, plan.connectionId, "insert data");
       driver = this.getConnectionDriver(plan.connectionId).driver;
     } catch (error) {
-      throw new MutationNotExecutedError(
-        error instanceof Error ? error.message : String(error),
-        error,
-      );
+      throw notExecuted(error);
     }
     if (plan.mode === "driver") {
       if (!driver.insertRow) {
@@ -564,7 +533,7 @@ export class TableMutationService {
         );
       } catch (error) {
         throw new MutationNotExecutedError(
-          `Could not verify INSERT rollback support before execution. ${error instanceof Error ? error.message : String(error)}`,
+          `Could not verify INSERT rollback support before execution. ${errorMessage(error)}`,
           error,
         );
       }
@@ -573,26 +542,19 @@ export class TableMutationService {
           `INSERT verification requires rollback support. ${risk}`,
         );
       try {
-        assertConnectionWritable(
-          this.connectionManager,
+        assertDriverStillWritable(
+          manager,
+          driver,
           plan.connectionId,
           "insert data",
         );
-        if (this.connectionManager.getDriver(plan.connectionId) !== driver) {
-          throw new Error(
-            "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-          );
-        }
       } catch (error) {
-        throw new MutationNotExecutedError(
-          error instanceof Error ? error.message : String(error),
-          error,
-        );
+        throw notExecuted(error);
       }
       const verification = plan.verification;
       await runLockedTableTransaction(
         lockedTableMutationOptions(
-          this.connectionManager,
+          manager,
           driver,
           plan.connectionId,
           "insert data",
@@ -926,38 +888,24 @@ export class TableMutationService {
     };
   }
   async executePreparedDeletePlan(plan: PreparedDeletePlan): Promise<void> {
+    const manager = this.connectionManager;
     const identities = plan.rowIdentities ?? plan.verificationCriteriaList;
+    const unattempted = (message: string) =>
+      new DeleteExecutionError(unattemptedDeleteResult(identities, message));
     let driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
     try {
-      assertConnectionWritable(
-        this.connectionManager,
-        plan.connectionId,
-        "delete data",
-      );
+      assertConnectionWritable(manager, plan.connectionId, "delete data");
       driver = this.getConnectionDriver(plan.connectionId).driver;
     } catch (error) {
-      throw new DeleteExecutionError(
-        unattemptedDeleteResult(
-          identities,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
+      throw unattempted(errorMessage(error));
     }
     if (plan.mode === "driver") {
       if (!driver.deleteRows) {
-        throw new DeleteExecutionError(
-          unattemptedDeleteResult(
-            identities,
-            "Delete is not supported by this driver.",
-          ),
-        );
+        throw unattempted("Delete is not supported by this driver.");
       }
       if (plan.observedDelete && plan.observedDelete.driver !== driver) {
-        throw new DeleteExecutionError(
-          unattemptedDeleteResult(
-            identities,
-            "Connection changed after the delete preview. Refresh the table and try again.",
-          ),
+        throw unattempted(
+          "Connection changed after the delete preview. Refresh the table and try again.",
         );
       }
       const primaryKeyValuesList = plan.primaryKeyValuesList ?? [];
@@ -982,12 +930,7 @@ export class TableMutationService {
       } catch (error) {
         if (error instanceof DeleteExecutionError) throw error;
         if (isMutationNotExecutedError(error)) {
-          throw new DeleteExecutionError(
-            unattemptedDeleteResult(
-              identities,
-              error instanceof Error ? error.message : String(error),
-            ),
-          );
+          throw unattempted(errorMessage(error));
         }
         const evidence = getDeleteEvidence(error);
         throw new DeleteExecutionError(
@@ -996,7 +939,7 @@ export class TableMutationService {
             evidence
               ? expandUniqueDeleteEvidence(evidence, uniquePositions)
               : { affectedRows: 0 },
-            error instanceof Error ? error.message : String(error),
+            errorMessage(error),
           ),
         );
       }
@@ -1014,30 +957,21 @@ export class TableMutationService {
           `DELETE verification requires rollback support. ${risk}`,
         );
       }
-      assertConnectionWritable(
-        this.connectionManager,
+      assertDriverStillWritable(
+        manager,
+        driver,
         plan.connectionId,
         "delete data",
       );
-      if (this.connectionManager.getDriver(plan.connectionId) !== driver) {
-        throw new Error(
-          "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-        );
-      }
     } catch (error) {
-      throw new DeleteExecutionError(
-        unattemptedDeleteResult(
-          identities,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
+      throw unattempted(errorMessage(error));
     }
 
     let committed = false;
     try {
       await runLockedTableTransaction(
         lockedTableMutationOptions(
-          this.connectionManager,
+          manager,
           driver,
           plan.connectionId,
           "delete data",
@@ -1078,12 +1012,7 @@ export class TableMutationService {
       );
     } catch (error) {
       if (!committed && isMutationNotExecutedError(error)) {
-        throw new DeleteExecutionError(
-          unattemptedDeleteResult(
-            identities,
-            error instanceof Error ? error.message : String(error),
-          ),
-        );
+        throw unattempted(errorMessage(error));
       }
       throw new DeleteExecutionError(
         buildDeleteResult(
@@ -1091,7 +1020,7 @@ export class TableMutationService {
           {
             affectedRows: committed ? plan.verificationCriteriaList.length : 0,
           },
-          error instanceof Error ? error.message : String(error),
+          errorMessage(error),
           committed ? { committed: true } : undefined,
         ),
       );

@@ -39,6 +39,7 @@ import { GridContextMenu } from "../GridContextMenu";
 import {
   BottomSpacerRow,
   ColumnResizeHandle,
+  GridErrorAlert,
   getBaseTableStyle,
   getDisplaySize,
   HeaderContent,
@@ -46,7 +47,11 @@ import {
   TopSpacerRow,
 } from "../gridSubComponents";
 import { HEADER_H, ROW_H } from "../tableViewHelpers";
-import { useCellSelection } from "../useCellSelection";
+import {
+  type CellSelectionRowHandlers,
+  getCellFromPoint,
+  useCellSelection,
+} from "../useCellSelection";
 import { useColumnDragReorder } from "../useColumnDragReorder";
 import { exactNumericSortingFn } from "./queryResultSorting";
 
@@ -161,17 +166,6 @@ export function QueryResultsGrid({
     },
     [missingCellKeys],
   );
-
-  const getCellFromPoint = useCallback((x: number, y: number) => {
-    const element = document.elementFromPoint(x, y) as HTMLElement | null;
-    if (!element) return null;
-    const td = element.closest("td[data-row][data-col]");
-    if (!td) return null;
-    const row = Number.parseInt(td.getAttribute("data-row") ?? "", 10);
-    const col = Number.parseInt(td.getAttribute("data-col") ?? "", 10);
-    if (Number.isNaN(row) || Number.isNaN(col)) return null;
-    return { row, col };
-  }, []);
 
   const handleCopyText = useCallback((text: string) => {
     setCopyBlocked(false);
@@ -563,52 +557,14 @@ export function QueryResultsGrid({
         </table>
       </div>
       {copyBlocked && (
-        <div
-          role="alert"
-          style={{
-            position: "absolute",
-            bottom: 0,
-            left: 0,
-            right: 0,
-            padding: "8px 12px",
-            background:
-              "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
-            borderTop:
-              "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
-            color: "var(--vscode-errorForeground)",
-            fontSize: 12,
-            zIndex: 10,
-            display: "flex",
-            alignItems: "flex-start",
-            gap: 8,
-          }}
+        <GridErrorAlert
+          zIndex={10}
+          dismissAriaLabel="Dismiss copy error"
+          onDismiss={() => setCopyBlocked(false)}
         >
-          <Icon
-            name="error"
-            size={14}
-            style={{ flexShrink: 0, marginTop: 2 }}
-          />
-          <div style={{ flex: 1 }}>
-            Copy blocked: the selection contains MISSING cells, which plain-text
-            copy would turn into NULL. Select a range without them.
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss copy error"
-            onClick={() => setCopyBlocked(false)}
-            style={{
-              background: "transparent",
-              border: "none",
-              color: "var(--vscode-errorForeground)",
-              cursor: "pointer",
-              padding: "2px 6px",
-              fontSize: 14,
-              opacity: 0.7,
-            }}
-          >
-            ×
-          </button>
-        </div>
+          Copy blocked: the selection contains MISSING cells, which plain-text
+          copy would turn into NULL. Select a range without them.
+        </GridErrorAlert>
       )}
       <GridContextMenu containerRef={containerRef} onCopy={handleCopy} />
       {cellPreview?.sourceResult === result && (
@@ -660,26 +616,7 @@ export const QueryTableRow = React.memo(function QueryTableRow({
   missingCellKeys: ReadonlySet<string>;
   onOpenCell: (rowIndex: number, columnId: string) => void;
   onDeactivateCell: () => void;
-  selection: {
-    handleCellMouseDown: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    handleCellMouseEnter: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    isCellSelected: (rowIndex: number, colIndex: number) => boolean;
-    isCellAnchor: (rowIndex: number, colIndex: number) => boolean;
-    range: {
-      anchorRow: number;
-      anchorCol: number;
-      activeRow: number;
-      activeCol: number;
-    } | null;
-  };
+  selection: CellSelectionRowHandlers;
 }) {
   const { range } = selection;
 

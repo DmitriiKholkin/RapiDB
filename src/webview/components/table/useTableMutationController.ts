@@ -285,6 +285,15 @@ function unknownDeleteWarning(affectedRows: number, error?: string): string {
   return warning.join(" ");
 }
 
+interface DraftCellEdit {
+  rowIdx: number;
+  column: ColumnMeta;
+  newVal: string | null;
+}
+interface PersistedCellEdit extends DraftCellEdit {
+  originalVal: unknown;
+}
+
 function persistedEditMatchesOriginal(
   newVal: string | null,
   originalVal: unknown,
@@ -1461,13 +1470,7 @@ export function useTableMutationController({
   }, [history, loadingRef]);
 
   const validatePersistedBatch = useCallback(
-    (
-      edits: Array<{
-        rowIdx: number;
-        column: ColumnMeta;
-        newVal: string | null;
-      }>,
-    ) => {
+    (edits: PersistedCellEdit[]) => {
       const errors: PasteValidationError[] = [];
       for (const { rowIdx, column, newVal } of edits) {
         if (column.mssqlSqlVariantPrimaryKey) {
@@ -1500,102 +1503,6 @@ export function useTableMutationController({
       return errors;
     },
     [committedColumnNamesRef, columnsRef],
-  );
-
-  const commitBatchCellEdits = useCallback(
-    (
-      edits: Array<{
-        rowIdx: number;
-        column: ColumnMeta;
-        newVal: string | null;
-        originalVal: unknown;
-      }>,
-    ): PasteError[] | undefined => {
-      if (!canEditRowsRef.current) return;
-      const reason = getPasteBlockReason();
-      if (reason)
-        return edits.length > 0
-          ? [{ kind: "blocked", message: reason }]
-          : undefined;
-      const errors = validatePersistedBatch(edits);
-      if (errors.length > 0) return errors;
-      if (
-        blockUnsafeRows(
-          edits.map((edit) => edit.rowIdx),
-          "update",
-        )
-      )
-        return;
-      setEditCell(null);
-
-      const currentPending = pendingEditsRef.current;
-
-      const effectiveEdits: Array<{
-        rowIdx: number;
-        column: ColumnMeta;
-        newVal: string | null;
-        originalVal: unknown;
-      }> = [];
-
-      for (const edit of edits) {
-        const { rowIdx, column, newVal, originalVal } = edit;
-        if (persistedEditMatchesOriginal(newVal, originalVal)) {
-          if (currentPending.get(rowIdx)?.has(column.name)) {
-            effectiveEdits.push(edit);
-          }
-        } else {
-          if (currentPending.get(rowIdx)?.get(column.name) !== newVal) {
-            effectiveEdits.push(edit);
-          }
-        }
-      }
-
-      if (effectiveEdits.length === 0) return;
-
-      history.push(
-        buildUndoRedoSnapshot(
-          currentPending,
-          newRowsRef.current,
-          null,
-          unresolvedPendingEditsRef.current,
-        ),
-      );
-
-      setPending((previousPending) => {
-        const nextPending = new Map(previousPending);
-
-        for (const { rowIdx, column, newVal, originalVal } of effectiveEdits) {
-          if (persistedEditMatchesOriginal(newVal, originalVal)) {
-            const rowMap = nextPending.get(rowIdx);
-            if (rowMap?.has(column.name)) {
-              const nextRowMap = new Map(rowMap);
-              nextRowMap.delete(column.name);
-              if (nextRowMap.size === 0) {
-                nextPending.delete(rowIdx);
-              } else {
-                nextPending.set(rowIdx, nextRowMap);
-              }
-            }
-          } else {
-            const existing = nextPending.get(rowIdx)?.get(column.name);
-            if (existing !== newVal) {
-              const nextRowMap = new Map(nextPending.get(rowIdx) ?? []);
-              nextRowMap.set(column.name, newVal);
-              nextPending.set(rowIdx, nextRowMap);
-            }
-          }
-        }
-
-        return nextPending;
-      });
-    },
-    [
-      history,
-      getPasteBlockReason,
-      validatePersistedBatch,
-      blockUnsafeRows,
-      setPending,
-    ],
   );
 
   const rejectInvalidDynamoDbNumber = useCallback(
@@ -1759,80 +1666,10 @@ export function useTableMutationController({
     [history, isBusy, rejectInvalidDynamoDbNumber, setNewRows],
   );
 
-  const commitBatchDraftCellEdits = useCallback(
-    (
-      rowIdx: number,
-      edits: Array<{ column: ColumnMeta; newVal: string | null }>,
-    ): PasteError[] | undefined => {
-      const reason = getPasteBlockReason();
-      if (reason)
-        return edits.length > 0
-          ? [{ kind: "blocked", message: reason }]
-          : undefined;
-      setEditCell(null);
-
-      const currentRows = newRowsRef.current;
-      if (rowIdx < 0 || rowIdx >= currentRows.length) return;
-      const currentRow = currentRows[rowIdx];
-
-      const normEdits: Array<{ columnName: string; value: string | null }> = [];
-
-      for (const { column, newVal } of edits) {
-        const prev = Object.hasOwn(currentRow, column.name)
-          ? currentRow[column.name]?.value
-          : undefined;
-        if (prev === newVal) continue;
-        normEdits.push({ columnName: column.name, value: newVal });
-      }
-
-      if (normEdits.length === 0) return;
-
-      history.push(
-        buildUndoRedoSnapshot(
-          pendingEditsRef.current,
-          currentRows,
-          null,
-          unresolvedPendingEditsRef.current,
-        ),
-      );
-
-      setNewRows((prev) =>
-        prev.map((draft, i) => {
-          if (i !== rowIdx) return draft;
-          const next = { ...draft };
-          for (const e of normEdits) {
-            Object.defineProperty(next, e.columnName, {
-              value: {
-                ...(Object.hasOwn(next, e.columnName)
-                  ? next[e.columnName]
-                  : undefined),
-                value: e.value,
-              },
-              enumerable: true,
-              configurable: true,
-              writable: true,
-            });
-          }
-          return next;
-        }),
-      );
-    },
-    [history, getPasteBlockReason, setNewRows],
-  );
-
   const commitMixedBatchEdits = useCallback(
     (
-      draftEdits: Array<{
-        rowIdx: number;
-        column: ColumnMeta;
-        newVal: string | null;
-      }>,
-      persistedEdits: Array<{
-        rowIdx: number;
-        column: ColumnMeta;
-        newVal: string | null;
-        originalVal: unknown;
-      }>,
+      draftEdits: DraftCellEdit[],
+      persistedEdits: PersistedCellEdit[],
     ): PasteError[] | undefined => {
       const reason = getPasteBlockReason();
       if (reason)
@@ -1965,6 +1802,26 @@ export function useTableMutationController({
       setPending,
       setNewRows,
     ],
+  );
+
+  const commitBatchCellEdits = useCallback(
+    (edits: PersistedCellEdit[]) => {
+      if (!canEditRowsRef.current) return;
+      return commitMixedBatchEdits([], edits);
+    },
+    [commitMixedBatchEdits],
+  );
+
+  const commitBatchDraftCellEdits = useCallback(
+    (
+      rowIdx: number,
+      edits: Array<{ column: ColumnMeta; newVal: string | null }>,
+    ) =>
+      commitMixedBatchEdits(
+        edits.map(({ column, newVal }) => ({ rowIdx, column, newVal })),
+        [],
+      ),
+    [commitMixedBatchEdits],
   );
 
   const handleStartEdit = useCallback(
@@ -2281,69 +2138,43 @@ export function useTableMutationController({
     persistDraft,
   ]);
 
-  const undoAction = useCallback(() => {
-    if (isBusy()) return;
-    if (unresolvedPendingEditsRef.current.length > 0) return;
-    if (applying || deleting) return;
+  const stepHistory = useCallback(
+    (direction: "undo" | "redo") => {
+      if (isBusy()) return;
+      if (unresolvedPendingEditsRef.current.length > 0) return;
+      if (applying || deleting) return;
 
-    const currentSnapshot = buildUndoRedoSnapshot(
-      pendingEditsRef.current,
-      newRowsRef.current,
-      editCellRef.current,
-      unresolvedPendingEditsRef.current,
-    );
-    const previousSnapshot = history.undo(currentSnapshot);
-    if (!previousSnapshot) return;
+      const currentSnapshot = buildUndoRedoSnapshot(
+        pendingEditsRef.current,
+        newRowsRef.current,
+        editCellRef.current,
+        unresolvedPendingEditsRef.current,
+      );
+      const snapshot = history[direction](currentSnapshot);
+      if (!snapshot) return;
 
-    const restored = applyUndoRedoSnapshot(previousSnapshot);
-    setPending(restored.pendingEdits);
-    unresolvedPendingEditsRef.current = restored.unresolvedPendingEdits;
-    setUnresolvedPendingEdits(restored.unresolvedPendingEdits);
-    pasteStructureEpochRef.current++;
-    setNewRows(restored.newRows);
-    setEditCell(restored.editCell);
-    setStructuredCellDialog(null);
-  }, [
-    applying,
-    deleting,
-    history,
-    isBusy,
-    pasteStructureEpochRef,
-    setPending,
-    setNewRows,
-  ]);
+      const restored = applyUndoRedoSnapshot(snapshot);
+      setPending(restored.pendingEdits);
+      unresolvedPendingEditsRef.current = restored.unresolvedPendingEdits;
+      setUnresolvedPendingEdits(restored.unresolvedPendingEdits);
+      pasteStructureEpochRef.current++;
+      setNewRows(restored.newRows);
+      setEditCell(restored.editCell);
+      setStructuredCellDialog(null);
+    },
+    [
+      applying,
+      deleting,
+      history,
+      isBusy,
+      pasteStructureEpochRef,
+      setPending,
+      setNewRows,
+    ],
+  );
 
-  const redoAction = useCallback(() => {
-    if (isBusy()) return;
-    if (unresolvedPendingEditsRef.current.length > 0) return;
-    if (applying || deleting) return;
-
-    const currentSnapshot = buildUndoRedoSnapshot(
-      pendingEditsRef.current,
-      newRowsRef.current,
-      editCellRef.current,
-      unresolvedPendingEditsRef.current,
-    );
-    const nextSnapshot = history.redo(currentSnapshot);
-    if (!nextSnapshot) return;
-
-    const restored = applyUndoRedoSnapshot(nextSnapshot);
-    setPending(restored.pendingEdits);
-    unresolvedPendingEditsRef.current = restored.unresolvedPendingEdits;
-    setUnresolvedPendingEdits(restored.unresolvedPendingEdits);
-    pasteStructureEpochRef.current++;
-    setNewRows(restored.newRows);
-    setEditCell(restored.editCell);
-    setStructuredCellDialog(null);
-  }, [
-    applying,
-    deleting,
-    history,
-    isBusy,
-    pasteStructureEpochRef,
-    setPending,
-    setNewRows,
-  ]);
+  const undoAction = useCallback(() => stepHistory("undo"), [stepHistory]);
+  const redoAction = useCallback(() => stepHistory("redo"), [stepHistory]);
 
   useEffect(() => {
     if (!canEditRows && !canInsertRows) return;

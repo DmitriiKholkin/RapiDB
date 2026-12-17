@@ -65,7 +65,9 @@ function harness(
       current = driver;
     },
     read: () =>
-      service.getPage(type, database, schema, table, 1, 50, [], null, true),
+      service.getPage(type, database, schema, table, 1, 50, [], null, {
+        skipCount: true,
+      }),
     preview: (
       keys: Record<string, unknown>[],
       observations: readonly (NoSqlDeleteObservation | null)[],
@@ -243,6 +245,26 @@ describe("MongoDB observed grid delete", () => {
       ],
     },
     data: new Binary(Buffer.from([0, 0xff]), 128),
+  });
+
+  it("keeps grid row identities when reusing options from an export", async () => {
+    const { service } = mongoHarness(doc());
+    const options = { skipCount: true, assertExportSession: vi.fn() };
+    const page = await service.getPage(
+      "mongodb",
+      "db",
+      schema,
+      table,
+      1,
+      50,
+      [],
+      null,
+      options,
+    );
+
+    expect(options.assertExportSession).not.toHaveBeenCalled();
+    expect(page.mongoIdTypes).toEqual(["objectId"]);
+    expect(page.noSqlDeleteObservations).toEqual([{ backend: "mongodb" }]);
   });
 
   it("binds the observation to the native _id and target, then deletes a matching BSON document", async () => {

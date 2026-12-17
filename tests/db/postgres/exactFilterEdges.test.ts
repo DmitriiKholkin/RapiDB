@@ -177,16 +177,9 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
         columns,
       ),
     ).toMatchObject({ success: true });
-    const page = await service.getPage(
-      ...scope,
-      1,
-      20,
-      [],
-      null,
-      false,
-      undefined,
-      true,
-    );
+    const page = await service.getPage(...scope, 1, 20, [], null, {
+      observeSqlDelete: true,
+    });
     expect(page.rows).toEqual([{ k: "two\nlines", note: "after" }]);
     const observation = page.sqlDeleteObservations?.[0];
     expect(observation).toBeTruthy();

@@ -23,6 +23,15 @@ export interface SortConfig {
   direction: "asc" | "desc";
 }
 
+export interface TablePageReadOptions {
+  skipCount?: boolean;
+  signal?: AbortSignal;
+  assertExportSession?: () => void;
+  observeSqlDelete?: boolean;
+  conflictRefresh?: boolean;
+  browsingSnapshot?: AbortSignal;
+}
+
 export interface TablePage {
   columns: ColumnTypeMeta[];
   rows: Record<string, unknown>[];

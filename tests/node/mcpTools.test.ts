@@ -1358,7 +1358,7 @@ describe("McpToolService", () => {
 
       expect(outcome.isError).toBe(false);
       const args = harness.reader.getPage.mock.calls[0];
-      expect(args.slice(0, 9)).toEqual([
+      expect(args.slice(0, 8)).toEqual([
         "mssql-1",
         "app",
         "dbo",
@@ -1370,9 +1370,12 @@ describe("McpToolService", () => {
           { column: "name", operator: "is_not_null" },
         ],
         null,
-        true,
       ]);
-      expect(args[9]).toBeInstanceOf(AbortSignal);
+      expect(args[8]).toEqual({
+        skipCount: true,
+        signal: expect.any(AbortSignal),
+        assertExportSession: expect.any(Function),
+      });
       expect(data.columns).toEqual([
         { name: "id", type: "int" },
         { name: "name", type: "nvarchar(50)" },
@@ -3375,7 +3378,7 @@ describe("McpToolService", () => {
           pageSize: number,
           _filters: unknown,
           _sort: unknown,
-          skipCount: boolean,
+          { skipCount }: { skipCount: boolean },
         ) => {
           const start = (page - 1) * pageSize;
           return {

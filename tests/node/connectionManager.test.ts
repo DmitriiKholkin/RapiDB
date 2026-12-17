@@ -4358,6 +4358,40 @@ describe("ConnectionManager", () => {
     ]);
   });
 
+  it.each([
+    "history",
+    "bookmarks",
+  ] as const)("runs the next queued write to %s after a storage failure", async (list) => {
+    const { ConnectionManager } = await import(
+      "../../src/extension/connectionManager"
+    );
+    const store = new FakeConnectionManagerStore();
+    const manager = new ConnectionManager(
+      createExtensionContextStub() as never,
+      store,
+    );
+    const history = list === "history";
+    const changed = vi.fn();
+    if (history) manager.onDidChangeHistory(changed);
+    else manager.onDidChangeBookmarks(changed);
+    vi.spyOn(
+      store,
+      history ? "writeHistory" : "writeBookmarks",
+    ).mockRejectedValueOnce(new Error("Storage failed"));
+    const add = (sql: string) =>
+      history
+        ? manager.addToHistory("conn-1", sql)
+        : manager.addBookmark("conn-1", sql);
+
+    const first = add("select 1");
+    const next = add("select 2");
+    await expect(first).rejects.toThrow("Storage failed");
+    await next;
+    const entries = history ? manager.getHistory() : manager.getBookmarks();
+    expect(entries.map((entry) => entry.sql)).toEqual(["select 2"]);
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
   it("reuses loaded table detail metadata after schema collapse and re-expand", async () => {
     const { ConnectionManager } = await import(
       "../../src/extension/connectionManager"

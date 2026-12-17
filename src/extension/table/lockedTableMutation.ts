@@ -44,6 +44,20 @@ export async function runLockedTableTransaction<TResult>(
   }
 }
 
+export function assertDriverStillWritable(
+  manager: ConnectionManager,
+  driver: IDBDriver,
+  connectionId: string,
+  action: string,
+): void {
+  assertConnectionWritable(manager, connectionId, action);
+  if (manager.getDriver(connectionId) !== driver) {
+    throw new Error(
+      "Connection changed during mutation preflight. Prepare the changes again before retrying.",
+    );
+  }
+}
+
 export function lockedTableMutationOptions(
   manager: ConnectionManager,
   driver: IDBDriver,
@@ -55,14 +69,8 @@ export function lockedTableMutationOptions(
   return {
     lockedTableMutation: {
       targets,
-      assertWritable: () => {
-        assertConnectionWritable(manager, connectionId, action);
-        if (manager.getDriver(connectionId) !== driver) {
-          throw new Error(
-            "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-          );
-        }
-      },
+      assertWritable: () =>
+        assertDriverStillWritable(manager, driver, connectionId, action),
     },
   };
 }

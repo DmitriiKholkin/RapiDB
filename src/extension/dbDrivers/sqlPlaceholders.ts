@@ -30,15 +30,20 @@ function backslashEscapesInQuote(
   }
 }
 
-export function questionMarkPlaceholderOffsets(
+// Calls visitCode for each character outside comments, quotes and bracket
+// identifiers; visitCode returns the index of the last character it consumed.
+// pgIndexed nests block comments and reads "[" as code, as indexed PostgreSQL
+// placeholders need.
+function scanSqlCode(
   sql: string,
-  options: QuestionMarkPlaceholderOptions = {},
-): number[] {
-  const offsets: number[] = [];
+  options: QuestionMarkPlaceholderOptions,
+  pgIndexed: boolean,
+  visitCode: (index: number) => number,
+): void {
   let quote: "'" | '"' | "`" | null = null;
   let bracketIdentifier = false;
   let lineComment = false;
-  let blockComment = false;
+  let blockCommentDepth = 0;
   let backslashEscapes = false;
 
   for (let index = 0; index < sql.length; index += 1) {
@@ -49,9 +54,12 @@ export function questionMarkPlaceholderOffsets(
       if (char === "\n" || char === "\r") lineComment = false;
       continue;
     }
-    if (blockComment) {
+    if (blockCommentDepth > 0) {
       if (char === "*" && next === "/") {
-        blockComment = false;
+        blockCommentDepth -= 1;
+        index += 1;
+      } else if (pgIndexed && char === "/" && next === "*") {
+        blockCommentDepth += 1;
         index += 1;
       }
       continue;
@@ -89,20 +97,30 @@ export function questionMarkPlaceholderOffsets(
       lineComment = true;
       index += 1;
     } else if (char === "/" && next === "*") {
-      blockComment = true;
+      blockCommentDepth = 1;
       index += 1;
     } else if (options.hashLineComments && char === "#") {
       lineComment = true;
-    } else if (char === "[") {
+    } else if (char === "[" && !pgIndexed) {
       bracketIdentifier = true;
     } else if (char === "'" || char === '"' || char === "`") {
       quote = char;
       backslashEscapes = backslashEscapesInQuote(sql, index, char, options);
-    } else if (char === "?") {
-      offsets.push(index);
+    } else {
+      index = visitCode(index);
     }
   }
+}
 
+export function questionMarkPlaceholderOffsets(
+  sql: string,
+  options: QuestionMarkPlaceholderOptions = {},
+): number[] {
+  const offsets: number[] = [];
+  scanSqlCode(sql, options, false, (index) => {
+    if (sql[index] === "?") offsets.push(index);
+    return index;
+  });
   return offsets;
 }
 
@@ -152,73 +170,10 @@ export function indexedPlaceholderOffsets(
   options: IndexedPlaceholderOptions = {},
 ): IndexedPlaceholderOffset[] {
   const offsets: IndexedPlaceholderOffset[] = [];
-  let quote: "'" | '"' | "`" | null = null;
-  let bracketIdentifier = false;
-  let lineComment = false;
-  let blockCommentDepth = 0;
-  let backslashEscapes = false;
-
-  for (let index = 0; index < sql.length; index += 1) {
+  scanSqlCode(sql, options, options.dialect === "pg", (index) => {
     const char = sql[index];
-    const next = sql[index + 1];
-
-    if (lineComment) {
-      if (char === "\n" || char === "\r") lineComment = false;
-      continue;
-    }
-    if (blockCommentDepth > 0) {
-      if (char === "*" && next === "/") {
-        blockCommentDepth -= 1;
-        index += 1;
-      } else if (options.dialect === "pg" && char === "/" && next === "*") {
-        blockCommentDepth += 1;
-        index += 1;
-      }
-      continue;
-    }
-    if (bracketIdentifier) {
-      if (char === "]" && next === "]") index += 1;
-      else if (char === "]") bracketIdentifier = false;
-      continue;
-    }
-    if (quote) {
-      if (backslashEscapes && char === "\\") index += 1;
-      else if (char === quote && next === quote) index += 1;
-      else if (char === quote) {
-        const continuation = quoteContinuation(sql, index, quote, options);
-        if (continuation >= 0) index = continuation;
-        else quote = null;
-      }
-      continue;
-    }
-
-    if (options.dialect === "oracle") {
-      const end = oracleAlternativeQuoteEnd(sql, index);
-      if (end !== undefined) {
-        index = end - 1;
-        continue;
-      }
-    }
-
-    if (
-      char === "-" &&
-      next === "-" &&
-      (!options.dashCommentRequiresWhitespace ||
-        /\s/.test(sql[index + 2] ?? ""))
-    ) {
-      lineComment = true;
-      index += 1;
-    } else if (char === "/" && next === "*") {
-      blockCommentDepth = 1;
-      index += 1;
-    } else if (options.hashLineComments && char === "#") {
-      lineComment = true;
-    } else if (char === "[" && options.dialect !== "pg") {
-      bracketIdentifier = true;
-    } else if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      backslashEscapes = backslashEscapesInQuote(sql, index, char, options);
-    } else if (char === "$") {
+    let match: RegExpExecArray | null = null;
+    if (char === "$") {
       const dollarQuote =
         (options.dialect === undefined || options.dialect === "pg") &&
         !/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[index - 1] ?? "")
@@ -228,42 +183,27 @@ export function indexedPlaceholderOffsets(
           : undefined;
       if (dollarQuote) {
         const closing = sql.indexOf(dollarQuote, index + dollarQuote.length);
-        index = closing >= 0 ? closing + dollarQuote.length - 1 : sql.length;
-        continue;
+        return closing >= 0 ? closing + dollarQuote.length - 1 : sql.length;
       }
-      const match =
-        marker === "$"
-          ? /^\$(\d+)(?![A-Za-z0-9_$\u0080-\uffff])/.exec(sql.slice(index))
-          : null;
-      if (/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[index - 1] ?? "")) continue;
-      if (match) {
-        const text = match[0];
-        offsets.push({
-          start: index,
-          end: index + text.length,
-          index: Number.parseInt(match[1], 10) - 1,
-          text,
-        });
-        index += text.length - 1;
+      if (/[A-Za-z0-9_$\u0080-\uffff]/.test(sql[index - 1] ?? "")) return index;
+      if (marker === "$") {
+        match = /^\$(\d+)(?![A-Za-z0-9_$\u0080-\uffff])/.exec(sql.slice(index));
       }
     } else if (marker === ":" && char === ":") {
-      if (/[A-Za-z0-9_$#:\u0080-\uffff]/.test(sql[index - 1] ?? "")) continue;
-      const match = /^:(\d+)(?![A-Za-z0-9_$#\u0080-\uffff])/.exec(
-        sql.slice(index),
-      );
-      if (match) {
-        const text = match[0];
-        offsets.push({
-          start: index,
-          end: index + text.length,
-          index: Number.parseInt(match[1], 10) - 1,
-          text,
-        });
-        index += text.length - 1;
-      }
+      if (/[A-Za-z0-9_$#:\u0080-\uffff]/.test(sql[index - 1] ?? ""))
+        return index;
+      match = /^:(\d+)(?![A-Za-z0-9_$#\u0080-\uffff])/.exec(sql.slice(index));
     }
-  }
-
+    if (!match) return index;
+    const text = match[0];
+    offsets.push({
+      start: index,
+      end: index + text.length,
+      index: Number.parseInt(match[1], 10) - 1,
+      text,
+    });
+    return index + text.length - 1;
+  });
   return offsets;
 }
 

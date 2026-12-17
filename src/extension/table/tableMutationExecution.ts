@@ -24,6 +24,7 @@ import {
   oracleInsertIdentity,
 } from "./insertIdentitySql";
 import {
+  assertDriverStillWritable,
   lockedTableMutationOptions,
   runLockedTableTransaction,
 } from "./lockedTableMutation";
@@ -206,12 +207,12 @@ export async function executeAtomicSqlApplyPlan(
       })),
     ];
     await assertMutationRollbackSupport(driver, targets, operations.length);
-    assertConnectionWritable(connectionManager, connectionId, "apply changes");
-    if (connectionManager.getDriver(connectionId) !== driver) {
-      throw new Error(
-        "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-      );
-    }
+    assertDriverStillWritable(
+      connectionManager,
+      driver,
+      connectionId,
+      "apply changes",
+    );
     executionStarted = true;
     await runLockedTableTransaction(
       lockedTableMutationOptions(
@@ -250,32 +251,13 @@ export async function executeAtomicSqlApplyPlan(
         rowOutcomes: [],
       };
     }
-    const postgresRejectedAndRolledBack =
-      executionStarted &&
-      isConfirmedPostgresStatementRejection(
-        connectionManager,
-        connectionId,
-        error,
-      );
-    const notExecuted =
-      isMutationNotExecutedError(error) || postgresRejectedAndRolledBack;
-    const detail = error instanceof Error ? error.message : String(error);
-    const message = !executionStarted
-      ? detail
-      : postgresRejectedAndRolledBack
-        ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
-        : notExecuted
-          ? `Transaction was not executed; no changes were made. ${detail}`
-          : `Transaction failed; its outcome may be unknown. Refresh and verify the data before retrying. ${detail}`;
-    return {
-      success: false,
-      error: message,
-      changesPossible: executionStarted && !notExecuted,
-      outcomeUnknown: executionStarted && !notExecuted,
-      rowOutcomes: (apply?.updates ?? []).map((_, rowIndex) =>
-        buildSkippedOutcome(rowIndex, message, false),
-      ),
-    };
+    return transactionFailedResult(
+      connectionManager,
+      connectionId,
+      error,
+      executionStarted,
+      apply?.updates ?? [],
+    );
   }
 }
 export function prepareApplyChangesPlan(
@@ -739,16 +721,12 @@ export async function executePreparedApplyPlan(
       [target],
       plan.operations.length,
     );
-    assertConnectionWritable(
+    assertDriverStillWritable(
       connectionManager,
+      driver,
       plan.connectionId,
       "apply changes",
     );
-    if (connectionManager.getDriver(plan.connectionId) !== driver) {
-      throw new Error(
-        "Connection changed during mutation preflight. Prepare the changes again before retrying.",
-      );
-    }
     executionStarted = true;
     await runLockedTableTransaction(
       lockedTableMutationOptions(
@@ -769,46 +747,51 @@ export async function executePreparedApplyPlan(
     if (error instanceof TransactionVerificationError) {
       return verificationFailedResult(plan, error);
     }
-    const postgresRejectedAndRolledBack =
-      executionStarted &&
-      isConfirmedPostgresStatementRejection(
-        connectionManager,
-        plan.connectionId,
-        error,
-      );
-    const notExecuted =
-      isMutationNotExecutedError(error) || postgresRejectedAndRolledBack;
-    const detail = error instanceof Error ? error.message : String(error);
-    const message = !executionStarted
-      ? detail
-      : postgresRejectedAndRolledBack
-        ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
-        : notExecuted
-          ? `Transaction was not executed; no changes were made. ${detail}`
-          : `Transaction failed; its outcome may be unknown. Refresh and verify the data before retrying. ${detail}`;
-    return {
-      success: false,
-      error: message,
-      changesPossible: executionStarted && !notExecuted,
-      outcomeUnknown: executionStarted && !notExecuted,
-      rowOutcomes: plan.updates.map((_, rowIndex) =>
-        skippedRows.has(rowIndex)
-          ? buildSkippedOutcome(rowIndex, "No changes to apply.")
-          : buildSkippedOutcome(rowIndex, message, false),
-      ),
-    };
+    return transactionFailedResult(
+      connectionManager,
+      plan.connectionId,
+      error,
+      executionStarted,
+      plan.updates,
+      skippedRows,
+    );
   }
 }
 
-function isConfirmedPostgresStatementRejection(
+function transactionFailedResult(
   connectionManager: ConnectionManager,
   connectionId: string,
   error: unknown,
-): boolean {
-  return (
+  executionStarted: boolean,
+  updates: readonly unknown[],
+  skippedRows?: ReadonlySet<number>,
+): ApplyResultPayload {
+  const postgresRejectedAndRolledBack =
+    executionStarted &&
     connectionManager.getConnection(connectionId)?.type === "pg" &&
-    isPostgresStatementRejectedAndRolledBack(error)
-  );
+    isPostgresStatementRejectedAndRolledBack(error);
+  const notExecuted =
+    isMutationNotExecutedError(error) || postgresRejectedAndRolledBack;
+  const outcomeUnknown = executionStarted && !notExecuted;
+  const detail = error instanceof Error ? error.message : String(error);
+  const message = !executionStarted
+    ? detail
+    : postgresRejectedAndRolledBack
+      ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
+      : notExecuted
+        ? `Transaction was not executed; no changes were made. ${detail}`
+        : `Transaction failed; its outcome may be unknown. Refresh and verify the data before retrying. ${detail}`;
+  return {
+    success: false,
+    error: message,
+    changesPossible: outcomeUnknown,
+    outcomeUnknown,
+    rowOutcomes: updates.map((_, rowIndex) =>
+      skippedRows?.has(rowIndex)
+        ? buildSkippedOutcome(rowIndex, "No changes to apply.")
+        : buildSkippedOutcome(rowIndex, message, false),
+    ),
+  };
 }
 
 function buildDriverApplyResult(

@@ -1,6 +1,5 @@
 import { type IncomingHttpHeaders, request } from "node:http";
 import { createConnection, createServer, Server } from "node:net";
-import { networkInterfaces } from "node:os";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   isAllowedMcpOrigin,
@@ -38,14 +37,13 @@ function send(
     path?: string;
     headers?: Record<string, string>;
     body?: string;
-    address?: string;
   } = {},
 ): Promise<RawResponse> {
   const body = options.body ?? INITIALIZE;
   return new Promise((resolve, reject) => {
     const outgoing = request(
       {
-        host: options.address ?? "127.0.0.1",
+        host: "127.0.0.1",
         port,
         method: "POST",
         path: options.path ?? "/mcp",
@@ -420,19 +418,23 @@ describe("McpHttpServer", () => {
     expect(withNew.status).toBe(200);
   });
 
-  it("is not reachable through another network interface", async () => {
-    const external = Object.values(networkInterfaces())
-      .flat()
-      .find((entry) => entry && entry.family === "IPv4" && !entry.internal);
-    if (!external) return;
+  it("binds only to IPv4 loopback", async () => {
+    const listen = vi.spyOn(Server.prototype, "listen");
+    onTestFinished(() => listen.mockRestore());
+
     const server = await start();
 
-    await expect(
-      send(server.port, {
-        address: external.address,
-        headers: { authorization: `Bearer ${TOKEN}` },
-      }),
-    ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+    expect(listen.mock.results).toHaveLength(1);
+    const [result] = listen.mock.results;
+    if (result.type !== "return") throw new Error("listen did not return");
+    const bound = result.value;
+    expect(bound).toBeInstanceOf(Server);
+    expect(bound.listening).toBe(true);
+    expect(bound.address()).toEqual({
+      address: "127.0.0.1",
+      family: "IPv4",
+      port: server.port,
+    });
   });
 
   it("refuses to start on another port when the configured one is taken", async () => {

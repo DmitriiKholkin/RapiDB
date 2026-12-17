@@ -45,6 +45,7 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
+import { createTimeoutRecycler } from "./driverCleanup";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -1353,7 +1354,7 @@ export class PostgresDriver extends BaseDBDriver {
   private transport?: PostgresTransportOptions;
   private _connected = false;
   private connectedDatabaseName = "";
-  private timeoutRecoveryInFlight: Promise<void> | null = null;
+  private readonly recycleAfterTimeout = createTimeoutRecycler(this);
   private readonly activeTransactionClients = new Set<PoolClient>();
   private readonly intervalKeyPreviews = new WeakMap<
     Buffer,
@@ -1786,24 +1787,7 @@ export class PostgresDriver extends BaseDBDriver {
     timeoutKind?: "connection" | "dbOperation";
     operationName?: string;
   }): Promise<void> {
-    if (this.timeoutRecoveryInFlight) {
-      await this.timeoutRecoveryInFlight;
-      return;
-    }
-
-    const recover = async () => {
-      const wasConnected = this.isConnected();
-      await this.disconnect().catch(() => undefined);
-      if (wasConnected) {
-        await this.connect().catch(() => undefined);
-      }
-    };
-
-    this.timeoutRecoveryInFlight = recover().finally(() => {
-      this.timeoutRecoveryInFlight = null;
-    });
-
-    await this.timeoutRecoveryInFlight;
+    await this.recycleAfterTimeout();
   }
 
   isConnected(): boolean {
@@ -4448,21 +4432,13 @@ export class PostgresDriver extends BaseDBDriver {
       )
     );
   }
-  override buildFilterCondition(
+  protected override buildPreparedFilterCondition(
     column: ColumnTypeMeta,
     operator: FilterOperator,
-    value: string | [string, string] | undefined,
+    col: string,
+    val: string | [string, string],
     paramIndex: number,
   ): FilterConditionResult | null {
-    const preamble = this.createFilterConditionPreamble(
-      column,
-      operator,
-      value,
-    );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
     if (
       (typeof val === "string" ? [val] : val).some((part) =>
         part.includes("\u0000"),

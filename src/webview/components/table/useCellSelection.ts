@@ -58,6 +58,29 @@ export interface UseCellSelectionReturn {
   } | null>;
 }
 
+export type CellSelectionRowHandlers = Pick<
+  UseCellSelectionReturn,
+  | "handleCellMouseDown"
+  | "handleCellMouseEnter"
+  | "isCellSelected"
+  | "isCellAnchor"
+  | "range"
+>;
+
+export function getCellFromPoint(
+  x: number,
+  y: number,
+): { row: number; col: number } | null {
+  const element = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!element) return null;
+  const td = element.closest("td[data-row][data-col]");
+  if (!td) return null;
+  const row = Number.parseInt(td.getAttribute("data-row") ?? "", 10);
+  const col = Number.parseInt(td.getAttribute("data-col") ?? "", 10);
+  if (Number.isNaN(row) || Number.isNaN(col)) return null;
+  return { row, col };
+}
+
 function normalizeRange(range: CellRange): {
   minRow: number;
   maxRow: number;

@@ -127,7 +127,7 @@ describe("binary result formatting", () => {
       25,
       [],
       null,
-      true,
+      { skipCount: true },
     );
     expect(page.rows).toEqual([{ payload: value }, { payload: "0xabcd" }]);
   });

@@ -9,7 +9,10 @@ import type {
   ErdExternalReference,
   ErdOmittedTable,
 } from "../../shared/webviewContracts/erd";
-import type { ConnectionManager } from "../connectionManager";
+import type {
+  ConnectionManager,
+  ExplorerSchemaScope,
+} from "../connectionManager";
 import type { ForeignKeyMeta, IDBDriver } from "../dbDrivers/types";
 import { pMapWithLimit } from "../utils/concurrency";
 
@@ -74,21 +77,16 @@ function compareGraphSourceObjects(
   return left.table.localeCompare(right.table);
 }
 
+type WarmupScope = Exclude<ExplorerSchemaScope, { kind: "connectionRoot" }>;
+
 interface ScopeCacheWarmupApi {
-  warmSchemaScope(
-    connectionId: string,
-    scope:
-      | { kind: "database"; database: string }
-      | { kind: "schema"; database: string; schema: string },
-  ): void;
+  warmSchemaScope(connectionId: string, scope: WarmupScope): void;
   getSchemaSnapshot(
     connectionId: string,
   ): Awaited<ReturnType<ConnectionManager["getSchemaSnapshotAsync"]>>;
   getSchemaSnapshotState(
     connectionId: string,
-    scope:
-      | { kind: "database"; database: string }
-      | { kind: "schema"; database: string; schema: string },
+    scope: WarmupScope,
   ): {
     status: "idle" | "loading" | "loaded" | "error";
     error?: string;
@@ -621,9 +619,9 @@ export class ErdGraphService {
     const connectionManager = this.connectionManager;
     const database = request.database;
 
-    const databaseScopeFailed = await this.ensureDatabaseScopeLoaded(
+    const databaseScopeFailed = await this.ensureScopeLoaded(
       request.connectionId,
-      database,
+      { kind: "database", database },
       signal,
     ).then(
       () => false,
@@ -653,10 +651,9 @@ export class ErdGraphService {
       schemaNames,
       4,
       async (schemaName) => {
-        const loaded = await this.ensureSchemaScopeLoaded(
+        const loaded = await this.ensureScopeLoaded(
           request.connectionId,
-          database,
-          schemaName,
+          { kind: "schema", database, schema: schemaName },
           signal,
         ).then(
           () => true,
@@ -684,9 +681,9 @@ export class ErdGraphService {
     };
   }
 
-  private async ensureDatabaseScopeLoaded(
+  private async ensureScopeLoaded(
     connectionId: string,
-    database: string,
+    scope: WarmupScope,
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
@@ -694,10 +691,10 @@ export class ErdGraphService {
       return;
     }
 
-    const scope = {
-      kind: "database" as const,
-      database,
-    };
+    const label =
+      scope.kind === "database"
+        ? `${scope.database} database scope`
+        : `${scope.database}.${scope.schema} schema`;
     const currentState = this.connectionManager.getSchemaSnapshotState(
       connectionId,
       scope,
@@ -706,9 +703,7 @@ export class ErdGraphService {
       return;
     }
     if (currentState.status === "error") {
-      throw new Error(
-        currentState.error ?? `Failed to load ${database} database scope`,
-      );
+      throw new Error(currentState.error ?? `Failed to load ${label}`);
     }
 
     this.connectionManager.warmSchemaScope(connectionId, scope);
@@ -721,9 +716,7 @@ export class ErdGraphService {
       return;
     }
     if (loadingState.status === "error") {
-      throw new Error(
-        loadingState.error ?? `Failed to load ${database} database scope`,
-      );
+      throw new Error(loadingState.error ?? `Failed to load ${label}`);
     }
     if (loadingState.status === "idle") {
       return;
@@ -747,7 +740,7 @@ export class ErdGraphService {
 
         settled = true;
         cleanup();
-        reject(new Error(`Timed out loading ${database} database scope`));
+        reject(new Error(`Timed out loading ${label}`));
       }, ERD_SCOPE_WARMUP_TIMEOUT_MS);
 
       const cleanup = (): void => {
@@ -784,11 +777,7 @@ export class ErdGraphService {
         if (nextState.status === "error") {
           settled = true;
           cleanup();
-          reject(
-            new Error(
-              nextState.error ?? `Failed to load ${database} database scope`,
-            ),
-          );
+          reject(new Error(nextState.error ?? `Failed to load ${label}`));
           return;
         }
         if (nextState.status === "idle") {
@@ -868,148 +857,6 @@ export class ErdGraphService {
       return [database];
     }
     return [...new Set(schemas.map((schema) => schema.name).filter(Boolean))];
-  }
-
-  private async ensureSchemaScopeLoaded(
-    connectionId: string,
-    database: string,
-    schema: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    signal?.throwIfAborted();
-    if (!supportsScopeCacheWarmup(this.connectionManager)) {
-      return;
-    }
-
-    const scope = {
-      kind: "schema" as const,
-      database,
-      schema,
-    };
-    const currentState = this.connectionManager.getSchemaSnapshotState(
-      connectionId,
-      scope,
-    );
-    if (currentState.status === "loaded") {
-      return;
-    }
-    if (currentState.status === "error") {
-      throw new Error(
-        currentState.error ?? `Failed to load ${database}.${schema} schema`,
-      );
-    }
-
-    this.connectionManager.warmSchemaScope(connectionId, scope);
-
-    const loadingState = this.connectionManager.getSchemaSnapshotState(
-      connectionId,
-      scope,
-    );
-    if (loadingState.status === "loaded") {
-      return;
-    }
-    if (loadingState.status === "error") {
-      throw new Error(
-        loadingState.error ?? `Failed to load ${database}.${schema} schema`,
-      );
-    }
-    if (loadingState.status === "idle") {
-      return;
-    }
-
-    const abortSignal = signal
-      ? AbortSignal.any([signal, this.lifecycleAbortController.signal])
-      : this.lifecycleAbortController.signal;
-    if (abortSignal.aborted) {
-      return;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      let subscription: Disposable | undefined;
-      let abortListener: (() => void) | undefined;
-      const timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        cleanup();
-        reject(new Error(`Timed out loading ${database}.${schema} schema`));
-      }, ERD_SCOPE_WARMUP_TIMEOUT_MS);
-
-      const cleanup = (): void => {
-        clearTimeout(timer);
-        subscription?.dispose();
-        if (abortListener) {
-          abortSignal.removeEventListener("abort", abortListener);
-        }
-      };
-
-      const settle = (): void => {
-        if (settled || abortSignal.aborted) {
-          return;
-        }
-
-        const activeDriver = this.connectionManager.getDriver(connectionId);
-        if (!activeDriver?.isConnected()) {
-          settled = true;
-          cleanup();
-          resolve();
-          return;
-        }
-
-        const nextState = this.connectionManager.getSchemaSnapshotState(
-          connectionId,
-          scope,
-        );
-        if (nextState.status === "loaded") {
-          settled = true;
-          cleanup();
-          resolve();
-          return;
-        }
-        if (nextState.status === "error") {
-          settled = true;
-          cleanup();
-          reject(
-            new Error(
-              nextState.error ?? `Failed to load ${database}.${schema} schema`,
-            ),
-          );
-          return;
-        }
-        if (nextState.status === "idle") {
-          settled = true;
-          cleanup();
-          resolve();
-        }
-      };
-
-      abortListener = (): void => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        cleanup();
-        resolve();
-      };
-
-      abortSignal.addEventListener("abort", abortListener, { once: true });
-
-      subscription = this.connectionManager.onDidChangeSchemaState(
-        (changedConnectionId) => {
-          if (changedConnectionId !== connectionId) {
-            return;
-          }
-
-          settle();
-        },
-      );
-
-      settle();
-    });
   }
 
   private collectEdges(

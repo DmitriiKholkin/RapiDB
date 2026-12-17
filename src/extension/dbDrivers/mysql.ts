@@ -29,7 +29,7 @@ import {
 } from "../utils/sqlStatementScan";
 import { BaseDBDriver, formatDatetimeForDisplay } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
-import { closeDriverResource } from "./driverCleanup";
+import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
   interruptedAfterCommitFields,
@@ -2364,7 +2364,7 @@ export class MySQLDriver extends BaseDBDriver {
     Set<NativeMysqlConnection>
   >();
   private readonly config: ConnectionConfig;
-  private timeoutRecoveryInFlight: Promise<void> | null = null;
+  private readonly recycleAfterTimeout = createTimeoutRecycler(this);
   private readonly activeTransactionConnections = new Set<PoolConnection>();
   private readonly activeQueryConnections = new Set<PoolConnection>();
   private readonly activeQueryOperations = new Set<MysqlQueryOperation>();
@@ -2816,24 +2816,7 @@ export class MySQLDriver extends BaseDBDriver {
     timeoutKind?: "connection" | "dbOperation";
     operationName?: string;
   }): Promise<void> {
-    if (this.timeoutRecoveryInFlight) {
-      await this.timeoutRecoveryInFlight;
-      return;
-    }
-
-    const recover = async () => {
-      const wasConnected = this.isConnected();
-      await this.disconnect().catch(() => undefined);
-      if (wasConnected) {
-        await this.connect().catch(() => undefined);
-      }
-    };
-
-    this.timeoutRecoveryInFlight = recover().finally(() => {
-      this.timeoutRecoveryInFlight = null;
-    });
-
-    await this.timeoutRecoveryInFlight;
+    await this.recycleAfterTimeout();
   }
 
   isConnected(): boolean {
@@ -6592,7 +6575,7 @@ export class MySQLDriver extends BaseDBDriver {
     column: ColumnTypeMeta,
     operator: FilterOperator,
     value: string | [string, string] | undefined,
-    _paramIndex: number,
+    paramIndex: number,
   ): FilterConditionResult | null {
     if (
       column.filterable &&
@@ -6607,15 +6590,15 @@ export class MySQLDriver extends BaseDBDriver {
         ),
       );
     }
-    const preamble = this.createFilterConditionPreamble(
-      column,
-      operator,
-      value,
-    );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
+    return super.buildFilterCondition(column, operator, value, paramIndex);
+  }
+  protected override buildPreparedFilterCondition(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    col: string,
+    val: string | [string, string],
+    _paramIndex: number,
+  ): FilterConditionResult | null {
     if (column.category === "array") {
       if (operator !== "like" && operator !== "ilike") {
         return null;

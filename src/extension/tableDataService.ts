@@ -1,18 +1,16 @@
-import type { SqlDeleteObservation } from "../shared/sqlDeleteObservation";
 import type { ConnectionManager } from "./connectionManager";
 import type { SQLiteAttachmentTarget } from "./dbDrivers/sqliteAttachmentTarget";
 import type {
   ColumnTypeMeta,
   DriverTableExportChunk,
-  DriverTableExportFormat,
   FilterExpression,
-  NoSqlDeleteObservation,
 } from "./dbDrivers/types";
 import type {
   PreparedDeletePlan,
   PreparedInsertPlan,
   SortConfig,
   TablePage,
+  TablePageReadOptions,
 } from "./table/tableDataContracts";
 import { TableMutationService } from "./table/tableMutationService";
 import { TableReadService } from "./table/tableReadService";
@@ -29,6 +27,13 @@ export {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
 } from "./table/tableMutationExecution";
+
+type ReadArgs<K extends keyof TableReadService> = Parameters<
+  TableReadService[K]
+>;
+type MutationArgs<K extends keyof TableMutationService> = Parameters<
+  TableMutationService[K]
+>;
 
 export class TableDataService {
   private readonly readService: TableReadService;
@@ -63,11 +68,7 @@ export class TableDataService {
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null = null,
-    skipCount = false,
-    signal?: AbortSignal,
-    observeSqlDelete = false,
-    conflictRefresh = false,
-    browsingSnapshot?: AbortSignal,
+    options: Omit<TablePageReadOptions, "assertExportSession"> = {},
   ): Promise<TablePage> {
     return this.readService.getPage(
       connectionId,
@@ -78,149 +79,42 @@ export class TableDataService {
       pageSize,
       filters,
       sort,
-      skipCount,
-      signal,
-      undefined,
-      observeSqlDelete,
-      conflictRefresh,
-      browsingSnapshot,
+      { ...options, assertExportSession: undefined },
     );
   }
   getPageChunks(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    page: number,
-    pageSize: number,
-    filters: FilterExpression[],
-    sort: SortConfig | null = null,
-    signal?: AbortSignal,
-    assertExportSession?: () => void,
+    ...args: ReadArgs<"getPageChunks">
   ): AsyncGenerator<DriverTableExportChunk> {
-    return this.readService.getPageChunks(
-      connectionId,
-      database,
-      schema,
-      table,
-      page,
-      pageSize,
-      filters,
-      sort,
-      signal,
-      assertExportSession,
-    );
+    return this.readService.getPageChunks(...args);
   }
-  updateRow(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    primaryKeyValues: Record<string, unknown>,
-    changes: Record<string, unknown>,
-  ): Promise<void> {
-    return this.mutationService.updateRow(
-      connectionId,
-      database,
-      schema,
-      table,
-      primaryKeyValues,
-      changes,
-    );
+  updateRow(...args: MutationArgs<"updateRow">): Promise<void> {
+    return this.mutationService.updateRow(...args);
   }
-  insertRow(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    values: Record<string, unknown>,
-  ): Promise<void> {
-    return this.mutationService.insertRow(
-      connectionId,
-      database,
-      schema,
-      table,
-      values,
-    );
+  insertRow(...args: MutationArgs<"insertRow">): Promise<void> {
+    return this.mutationService.insertRow(...args);
   }
   prepareInsertRow(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    values: Record<string, unknown>,
+    ...args: MutationArgs<"prepareInsertRow">
   ): Promise<PreparedInsertPlan> {
-    return this.mutationService.prepareInsertRow(
-      connectionId,
-      database,
-      schema,
-      table,
-      values,
-    );
+    return this.mutationService.prepareInsertRow(...args);
   }
   executePreparedInsertPlan(plan: PreparedInsertPlan): Promise<void> {
     return this.mutationService.executePreparedInsertPlan(plan);
   }
   prepareDeleteRowsPlan(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    primaryKeyValuesList: Record<string, unknown>[],
-    observations?: readonly (SqlDeleteObservation | null)[],
-    noSqlObservations?: readonly (NoSqlDeleteObservation | null)[],
+    ...args: MutationArgs<"prepareDeleteRowsPlan">
   ): Promise<PreparedDeletePlan | null> {
-    return this.mutationService.prepareDeleteRowsPlan(
-      connectionId,
-      database,
-      schema,
-      table,
-      primaryKeyValuesList,
-      observations,
-      noSqlObservations,
-    );
+    return this.mutationService.prepareDeleteRowsPlan(...args);
   }
   executePreparedDeletePlan(plan: PreparedDeletePlan): Promise<void> {
     return this.mutationService.executePreparedDeletePlan(plan);
   }
-  deleteRows(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    primaryKeyValuesList: Record<string, unknown>[],
-  ): Promise<void> {
-    return this.mutationService.deleteRows(
-      connectionId,
-      database,
-      schema,
-      table,
-      primaryKeyValuesList,
-    );
+  deleteRows(...args: MutationArgs<"deleteRows">): Promise<void> {
+    return this.mutationService.deleteRows(...args);
   }
   exportAll(
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    chunkSize = 500,
-    sort: SortConfig | null = null,
-    filters: FilterExpression[] = [],
-    signal?: AbortSignal,
-    selectedColumns?: readonly string[],
-    format?: DriverTableExportFormat,
+    ...args: ReadArgs<"exportAll">
   ): AsyncGenerator<DriverTableExportChunk> {
-    return this.readService.exportAll(
-      connectionId,
-      database,
-      schema,
-      table,
-      chunkSize,
-      sort,
-      filters,
-      signal,
-      selectedColumns,
-      format,
-    );
+    return this.readService.exportAll(...args);
   }
 }

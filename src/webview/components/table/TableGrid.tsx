@@ -55,6 +55,16 @@ import { EditInput, toEditValue } from "./EditInput";
 import { GridContextMenu } from "./GridContextMenu";
 import { QueryModeTableGrid } from "./grid/QueryModeTableGrid";
 import {
+  BottomSpacerRow,
+  ColumnResizeHandle,
+  GridErrorAlert,
+  getBaseTableStyle,
+  getDisplaySize,
+  HeaderContent,
+  isCollapsedWidth,
+  TopSpacerRow,
+} from "./gridSubComponents";
+import {
   getStructuredCellDialogValue,
   type StructuredCellDialogValue,
 } from "./structuredCellDialog";
@@ -70,7 +80,12 @@ import {
   SR_ONLY_STYLE,
   type TableSortState,
 } from "./tableViewHelpers";
-import { type CellRange, useCellSelection } from "./useCellSelection";
+import {
+  type CellRange,
+  type CellSelectionRowHandlers,
+  getCellFromPoint,
+  useCellSelection,
+} from "./useCellSelection";
 import { useColumnDragReorder } from "./useColumnDragReorder";
 
 const TABLE_ROW_STYLE_ID = "rapidb-table-row-style";
@@ -98,9 +113,6 @@ if (
   ].join("\n");
   document.head.appendChild(styleElement);
 }
-
-const RESIZE_HANDLE_WIDTH = 12;
-const RESIZE_HANDLE_OVERHANG = 6;
 
 const QUERY_RESULTS_ROW_STYLE_ID = "rapidb-results-row-style";
 if (
@@ -165,144 +177,6 @@ if (
     "}",
   ].join("\n");
   document.head.appendChild(styleElement);
-}
-
-function isCollapsedWidth(width: number): boolean {
-  return width <= 1;
-}
-
-function getDisplaySize(width: number): number {
-  return isCollapsedWidth(width) ? 0 : width;
-}
-
-function getBaseTableStyle(width: number): React.CSSProperties {
-  return {
-    width,
-    borderCollapse: "collapse",
-    tableLayout: "fixed",
-    fontSize: 12,
-    fontFamily: "var(--vscode-editor-font-family, monospace)",
-  };
-}
-
-function HeaderContent({
-  isCollapsed,
-  justifyContent,
-  children,
-}: {
-  isCollapsed: boolean;
-  justifyContent: "flex-start" | "center";
-  children: React.ReactNode;
-}) {
-  return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent,
-        gap: 4,
-        width: "100%",
-        overflow: "hidden",
-        opacity: isCollapsed ? 0 : 1,
-        pointerEvents: isCollapsed ? "none" : "auto",
-      }}
-    >
-      {children}
-    </div>
-  );
-}
-
-function ColumnResizeHandle({
-  ariaLabel,
-  onMouseDown,
-  onTouchStart,
-  onClick,
-  isResizing,
-  tabIndex,
-}: {
-  ariaLabel: string;
-  onMouseDown: React.MouseEventHandler<HTMLButtonElement>;
-  onTouchStart?: React.TouchEventHandler<HTMLButtonElement>;
-  onClick?: React.MouseEventHandler<HTMLButtonElement>;
-  isResizing: boolean;
-  tabIndex?: number;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={ariaLabel}
-      tabIndex={tabIndex}
-      onMouseDown={onMouseDown}
-      onTouchStart={onTouchStart}
-      onClick={onClick}
-      style={{
-        position: "absolute",
-        right: -RESIZE_HANDLE_OVERHANG,
-        top: 0,
-        height: "100%",
-        width: RESIZE_HANDLE_WIDTH,
-        padding: 0,
-        border: "none",
-        cursor: "col-resize",
-        userSelect: "none",
-        touchAction: "none",
-        zIndex: 3,
-        background: isResizing ? "var(--vscode-focusBorder)" : "transparent",
-      }}
-    />
-  );
-}
-
-function SpacerRow({ height, colSpan }: { height: number; colSpan: number }) {
-  if (height <= 0) {
-    return null;
-  }
-
-  return (
-    <tr>
-      <td
-        colSpan={colSpan}
-        style={{
-          height,
-          padding: 0,
-          border: "none",
-        }}
-      />
-    </tr>
-  );
-}
-
-function BottomSpacerRow({
-  virtualItems,
-  totalVirtualHeight,
-  colSpan,
-}: {
-  virtualItems: readonly { end: number }[];
-  totalVirtualHeight: number;
-  colSpan: number;
-}) {
-  if (virtualItems.length === 0) {
-    return null;
-  }
-
-  const lastVirtualRow = virtualItems[virtualItems.length - 1];
-  const remainingHeight = totalVirtualHeight - lastVirtualRow.end;
-  if (remainingHeight <= 0) {
-    return null;
-  }
-
-  return (
-    <tr>
-      <td
-        colSpan={colSpan}
-        style={{
-          height: remainingHeight,
-          padding: 0,
-          border: "none",
-        }}
-      />
-    </tr>
-  );
 }
 
 function renderBodyCell(cell: TanStackCell<Row, unknown>): React.ReactNode {
@@ -627,17 +501,6 @@ function TableDataGrid({
     },
     [rows, pendingEdits, selectionColumnId],
   );
-
-  const getCellFromPoint = useCallback((x: number, y: number) => {
-    const element = document.elementFromPoint(x, y) as HTMLElement | null;
-    if (!element) return null;
-    const td = element.closest("td[data-row][data-col]");
-    if (!td) return null;
-    const row = Number.parseInt(td.getAttribute("data-row") ?? "", 10);
-    const col = Number.parseInt(td.getAttribute("data-col") ?? "", 10);
-    if (Number.isNaN(row) || Number.isNaN(col)) return null;
-    return { row, col };
-  }, []);
 
   const handleCopyText = useCallback((text: string) => {
     setCopyBlocked(false);
@@ -1825,7 +1688,7 @@ function TableDataGrid({
             </tr>
           </thead>
           <tbody>
-            <SpacerRow
+            <TopSpacerRow
               colSpan={tanColumns.length}
               height={virtualItems[0]?.start ?? 0}
             />
@@ -1834,7 +1697,7 @@ function TableDataGrid({
                 itemIndex > 0 ? virtualItems[itemIndex - 1].end : null;
               const gapRow =
                 previousEnd !== null && virtualRow.start > previousEnd ? (
-                  <SpacerRow
+                  <TopSpacerRow
                     key={`gap-${virtualRow.key}`}
                     colSpan={tanColumns.length}
                     height={virtualRow.start - previousEnd}
@@ -1917,128 +1780,52 @@ function TableDataGrid({
       )}
 
       {copyBlocked && (
-        <div
-          role="alert"
-          style={{
-            position: "absolute",
-            bottom: 0,
-            left: 0,
-            right: 0,
-            padding: "8px 12px",
-            background:
-              "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
-            borderTop:
-              "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
-            color: "var(--vscode-errorForeground)",
-            fontSize: 12,
-            zIndex: 11,
-            display: "flex",
-            alignItems: "flex-start",
-            gap: 8,
-          }}
+        <GridErrorAlert
+          zIndex={11}
+          dismissAriaLabel="Dismiss copy error"
+          onDismiss={() => setCopyBlocked(false)}
         >
-          <Icon
-            name="error"
-            size={14}
-            style={{ flexShrink: 0, marginTop: 2 }}
-          />
-          <div style={{ flex: 1 }}>
-            Copy blocked: the selection contains DEFAULT or MISSING cells, which
-            plain-text copy would turn into NULL. Select a range without them.
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss copy error"
-            onClick={() => setCopyBlocked(false)}
-            style={{
-              background: "transparent",
-              border: "none",
-              color: "var(--vscode-errorForeground)",
-              cursor: "pointer",
-              padding: "2px 6px",
-              fontSize: 14,
-              opacity: 0.7,
-            }}
-          >
-            ×
-          </button>
-        </div>
+          Copy blocked: the selection contains DEFAULT or MISSING cells, which
+          plain-text copy would turn into NULL. Select a range without them.
+        </GridErrorAlert>
       )}
 
       {pasteErrors.length > 0 && (
-        <div
-          role="alert"
-          style={{
-            position: "absolute",
-            bottom: 0,
-            left: 0,
-            right: 0,
-            padding: "8px 12px",
-            background:
-              "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
-            borderTop:
-              "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
-            color: "var(--vscode-errorForeground)",
-            fontSize: 12,
-            zIndex: 10,
-            display: "flex",
-            alignItems: "flex-start",
-            gap: 8,
-          }}
+        <GridErrorAlert
+          zIndex={10}
+          dismissTitle="Dismiss"
+          onDismiss={() => setPasteErrors([])}
         >
-          <Icon
-            name="error"
-            size={14}
-            style={{ flexShrink: 0, marginTop: 2 }}
-          />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>
-              Paste failed: {pasteErrors.length} error
-              {pasteErrors.length > 1 ? "s" : ""}
-            </div>
-            <div style={{ opacity: 0.9, maxHeight: 60, overflow: "auto" }}>
-              {pasteErrors.slice(0, 3).map((error) =>
-                "kind" in error ? (
-                  <div key="blocked" style={{ marginBottom: 2 }}>
-                    {error.message}
-                  </div>
-                ) : (
-                  <div
-                    key={`${error.rowIndex}-${error.columnIndex}-${error.columnName}`}
-                    style={{ marginBottom: 2 }}
-                  >
-                    {error.columnName
-                      ? `Row ${error.rowIndex + 1}, ${error.columnName}: `
-                      : `Row ${error.rowIndex + 1}: `}
-                    {error.message}
-                  </div>
-                ),
-              )}
-              {pasteErrors.length > 3 && (
-                <div style={{ opacity: 0.7, fontStyle: "italic" }}>
-                  ...and {pasteErrors.length - 3} more error
-                  {pasteErrors.length - 3 > 1 ? "s" : ""}
-                </div>
-              )}
-            </div>
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+            Paste failed: {pasteErrors.length} error
+            {pasteErrors.length > 1 ? "s" : ""}
           </div>
-          <button
-            type="button"
-            onClick={() => setPasteErrors([])}
-            style={{
-              background: "transparent",
-              border: "none",
-              color: "var(--vscode-errorForeground)",
-              cursor: "pointer",
-              padding: "2px 6px",
-              fontSize: 14,
-              opacity: 0.7,
-            }}
-            title="Dismiss"
-          >
-            ×
-          </button>
-        </div>
+          <div style={{ opacity: 0.9, maxHeight: 60, overflow: "auto" }}>
+            {pasteErrors.slice(0, 3).map((error) =>
+              "kind" in error ? (
+                <div key="blocked" style={{ marginBottom: 2 }}>
+                  {error.message}
+                </div>
+              ) : (
+                <div
+                  key={`${error.rowIndex}-${error.columnIndex}-${error.columnName}`}
+                  style={{ marginBottom: 2 }}
+                >
+                  {error.columnName
+                    ? `Row ${error.rowIndex + 1}, ${error.columnName}: `
+                    : `Row ${error.rowIndex + 1}: `}
+                  {error.message}
+                </div>
+              ),
+            )}
+            {pasteErrors.length > 3 && (
+              <div style={{ opacity: 0.7, fontStyle: "italic" }}>
+                ...and {pasteErrors.length - 3} more error
+                {pasteErrors.length - 3 > 1 ? "s" : ""}
+              </div>
+            )}
+          </div>
+        </GridErrorAlert>
       )}
 
       <GridContextMenu
@@ -2072,26 +1859,7 @@ function TableRow({
   columnsMap: Map<string, ColumnMeta>;
   editingCol: string | null;
   onOpenCell: (rowIndex: number, columnId: string) => void;
-  selection: {
-    handleCellMouseDown: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    handleCellMouseEnter: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    isCellSelected: (rowIndex: number, colIndex: number) => boolean;
-    isCellAnchor: (rowIndex: number, colIndex: number) => boolean;
-    range: {
-      anchorRow: number;
-      anchorCol: number;
-      activeRow: number;
-      activeCol: number;
-    } | null;
-  };
+  selection: CellSelectionRowHandlers;
 }) {
   const { range } = selection;
   const minRow = range ? Math.min(range.anchorRow, range.activeRow) : -1;
@@ -2239,26 +2007,7 @@ function DraftTableRow({
   onCommit: (rowIdx: number, column: ColumnMeta, value: string | null) => void;
   onCancelEdit: () => void;
   onEditorDirtyChange?: (dirty: boolean) => void;
-  selection?: {
-    handleCellMouseDown: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    handleCellMouseEnter: (
-      rowIndex: number,
-      colIndex: number,
-      event: React.MouseEvent,
-    ) => void;
-    isCellSelected: (rowIndex: number, colIndex: number) => boolean;
-    isCellAnchor: (rowIndex: number, colIndex: number) => boolean;
-    range: {
-      anchorRow: number;
-      anchorCol: number;
-      activeRow: number;
-      activeCol: number;
-    } | null;
-  };
+  selection?: CellSelectionRowHandlers;
 }) {
   const columnsMap = useMemo(
     () => new Map(columns.map((column) => [column.name, column])),

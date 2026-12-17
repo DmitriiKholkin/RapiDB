@@ -3056,21 +3056,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
     return normalized;
   }
-  override buildFilterCondition(
+  protected override buildPreparedFilterCondition(
     column: ColumnTypeMeta,
     operator: FilterOperator,
-    value: string | [string, string] | undefined,
+    col: string,
+    val: string | [string, string],
     _paramIndex: number,
   ): FilterConditionResult | null {
-    const preamble = this.createFilterConditionPreamble(
-      column,
-      operator,
-      value,
-    );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
     if (column.category === "array") {
       if (operator !== "like" && operator !== "ilike") {
         return null;

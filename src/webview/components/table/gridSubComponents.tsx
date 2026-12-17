@@ -1,4 +1,5 @@
 import type React from "react";
+import { Icon } from "../Icon";
 
 export const RESIZE_HANDLE_WIDTH = 12;
 export const RESIZE_HANDLE_OVERHANG = 6;
@@ -111,6 +112,63 @@ export function TopSpacerRow({
         }}
       />
     </tr>
+  );
+}
+
+export function GridErrorAlert({
+  zIndex,
+  dismissAriaLabel,
+  dismissTitle,
+  onDismiss,
+  children,
+}: {
+  zIndex: number;
+  dismissAriaLabel?: string;
+  dismissTitle?: string;
+  onDismiss: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      role="alert"
+      style={{
+        position: "absolute",
+        bottom: 0,
+        left: 0,
+        right: 0,
+        padding: "8px 12px",
+        background:
+          "var(--vscode-inputValidation-errorBackground, rgba(200,50,50,0.15))",
+        borderTop:
+          "1px solid var(--vscode-inputValidation-errorBorder, rgba(200,50,50,0.5))",
+        color: "var(--vscode-errorForeground)",
+        fontSize: 12,
+        zIndex,
+        display: "flex",
+        alignItems: "flex-start",
+        gap: 8,
+      }}
+    >
+      <Icon name="error" size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+      <div style={{ flex: 1 }}>{children}</div>
+      <button
+        type="button"
+        aria-label={dismissAriaLabel}
+        onClick={onDismiss}
+        style={{
+          background: "transparent",
+          border: "none",
+          color: "var(--vscode-errorForeground)",
+          cursor: "pointer",
+          padding: "2px 6px",
+          fontSize: 14,
+          opacity: 0.7,
+        }}
+        title={dismissTitle}
+      >
+        ×
+      </button>
+    </div>
   );
 }
 

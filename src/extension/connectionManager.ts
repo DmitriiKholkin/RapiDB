@@ -13,12 +13,10 @@ import {
   resolveConnectionTlsMode,
 } from "../shared/connectionConfig";
 import { resolveMongoRemoteTarget } from "../shared/mongoConnection";
-import { resolveMongoDatabaseName } from "../shared/mongoDatabase";
 import {
   type QueryDatabaseScope,
   queryDatabaseFields,
 } from "../shared/queryDatabaseTarget";
-import { getConfiguredRedisDatabaseName } from "../shared/redisDatabase";
 import { resolveUrlRemoteTarget } from "../shared/urlRemoteTarget";
 import {
   type ConnectionSavePrecondition,
@@ -129,8 +127,11 @@ import {
 } from "./dbDrivers/types";
 import type { DriverConnectionConfig } from "./driverRuntimeConfig";
 import {
+  getConfiguredDefaultDatabaseName,
+  resolveDriverEntityManifest,
+} from "./schema/schemaHelpers";
+import {
   type DatabaseLoadMode,
-  type DatabaseScopeLoadResult,
   loadConnectionRootCatalog,
   loadDatabaseScope,
   loadSchemaScope,
@@ -286,14 +287,23 @@ function parseExplorerSchemaScopeKey(
   return undefined;
 }
 
-function isConnectionRootScope(scope?: ExplorerSchemaScope): boolean {
-  return !scope || scope.kind === "connectionRoot";
+interface SavedQueryList<T> {
+  tail: Promise<void>;
+  read(): T[];
+  write(entries: T[]): Promise<void>;
+  changed: vscode.EventEmitter<void>;
 }
 
-function resolveDriverEntityManifest(
-  driver: IDBDriver | undefined,
-): DriverEntityManifest {
-  return driver?.getEntityManifest?.() ?? DEFAULT_DRIVER_ENTITY_MANIFEST;
+function withoutEntries<T>(
+  entries: T[],
+  drop: (entry: T) => boolean,
+): T[] | undefined {
+  const kept = entries.filter((entry) => !drop(entry));
+  return kept.length === entries.length ? undefined : kept;
+}
+
+function isConnectionRootScope(scope?: ExplorerSchemaScope): boolean {
+  return !scope || scope.kind === "connectionRoot";
 }
 
 function resolveDriverCapabilities(
@@ -570,32 +580,6 @@ function cloneSchemaSnapshotState(
     state.status,
     state.isPartial,
     state.error,
-  );
-}
-
-function getConfiguredDefaultDatabaseName(config: ConnectionConfig): string {
-  if (config.type === "mongodb") {
-    return resolveMongoDatabaseName(config);
-  }
-
-  if (config.type === "elasticsearch") {
-    return "default";
-  }
-
-  if (config.type === "dynamodb") {
-    return config.awsRegion || "default";
-  }
-
-  if (config.type === "oracle") {
-    return config.serviceName || config.database || "";
-  }
-
-  if (config.type === "redis") {
-    return getConfiguredRedisDatabaseName(config);
-  }
-
-  return (
-    config.database || config.serviceName || (config.filePath ? "main" : "")
   );
 }
 
@@ -945,8 +929,18 @@ export class ConnectionManager
     Set<SchemaScopeKey>
   >();
   private readonly _connectionEpochMap = new Map<string, number>();
-  private _historyMutationTail: Promise<void> = Promise.resolve();
-  private _bookmarkMutationTail: Promise<void> = Promise.resolve();
+  private readonly _history: SavedQueryList<HistoryEntry> = {
+    tail: Promise.resolve(),
+    read: () => this.store.readHistory(),
+    write: (entries) => this.store.writeHistory(entries),
+    changed: this._onDidChangeHistory,
+  };
+  private readonly _bookmarks: SavedQueryList<BookmarkEntry> = {
+    tail: Promise.resolve(),
+    read: () => this.store.readBookmarks(),
+    write: (entries) => this.store.writeBookmarks(entries),
+    changed: this._onDidChangeBookmarks,
+  };
   private _pendingSecretMigration: Promise<void> | null = null;
   private _disposed = false;
   private lastKnownConnections: ConnectionConfig[] = [];
@@ -1287,39 +1281,30 @@ export class ConnectionManager
     return this.store.getSkipTableMutationPreview();
   }
   private async _trimHistoryToLimit(): Promise<void> {
-    await this._enqueueHistoryMutation(async () => {
+    await this._updateEntries(this._history, (all) => {
       const limit = this.getHistoryLimit();
-      const all = this.store.readHistory();
-      if (limit === 0) {
-        if (all.length > 0) {
-          await this.store.writeHistory([]);
-          this._onDidChangeHistory.fire();
-        }
-        return;
-      }
-      if (all.length > limit) {
-        await this.store.writeHistory(all.slice(0, limit));
-        this._onDidChangeHistory.fire();
-      }
+      return all.length > limit ? all.slice(0, limit) : undefined;
     });
   }
 
-  private async _enqueueHistoryMutation<T>(
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const run = this._historyMutationTail.then(operation, operation);
-    this._historyMutationTail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return await run;
-  }
-
-  private async _enqueueBookmarkMutation<T>(
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const run = this._bookmarkMutationTail.then(operation, operation);
-    this._bookmarkMutationTail = run.then(
+  /**
+   * Runs `update` after earlier updates of the same list, even failed ones.
+   * Writes and fires the change event only when `update` returns entries.
+   * A plain array replaces the list without reading it.
+   */
+  private async _updateEntries<T>(
+    list: SavedQueryList<T>,
+    update: T[] | ((all: T[]) => T[] | undefined),
+  ): Promise<boolean> {
+    const operation = async () => {
+      const next = typeof update === "function" ? update(list.read()) : update;
+      if (!next) return false;
+      await list.write(next);
+      list.changed.fire();
+      return true;
+    };
+    const run = list.tail.then(operation, operation);
+    list.tail = run.then(
       () => undefined,
       () => undefined,
     );
@@ -2069,8 +2054,14 @@ export class ConnectionManager
     this.automaticReconnectBlocks.delete(id);
     this.connectionLosses.delete(id);
     this.invalidateDriverStaticMetadata(id);
-    await this._purgeHistoryForConnection(id);
-    await this._purgeBookmarksForConnection(id);
+    const ofConnection = (entry: { connectionId: string }) =>
+      entry.connectionId === id;
+    await this._updateEntries(this._history, (all) =>
+      withoutEntries(all, ofConnection),
+    );
+    await this._updateEntries(this._bookmarks, (all) =>
+      withoutEntries(all, ofConnection),
+    );
     this._onDidChangeConnections.fire();
     return true;
   }
@@ -2229,35 +2220,6 @@ export class ConnectionManager
             }
           : config.tls,
     };
-  }
-  private async _purgeEntriesForConnection<
-    T extends {
-      connectionId: string;
-    },
-  >(
-    connectionId: string,
-    read: () => T[],
-    write: (entries: T[]) => Promise<void>,
-    fire: () => void,
-  ): Promise<void> {
-    const all = read();
-    const filtered = all.filter((e) => e.connectionId !== connectionId);
-    if (filtered.length !== all.length) {
-      await write(filtered);
-      fire();
-    }
-  }
-  private async _purgeHistoryForConnection(
-    connectionId: string,
-  ): Promise<void> {
-    await this._enqueueHistoryMutation(() =>
-      this._purgeEntriesForConnection(
-        connectionId,
-        () => this.store.readHistory(),
-        (entries) => this.store.writeHistory(entries),
-        () => this._onDidChangeHistory.fire(),
-      ),
-    );
   }
   getDriverTimeoutSettings() {
     return this.store.getTimeoutSettings();
@@ -4370,7 +4332,7 @@ export class ConnectionManager
     rootLoadPromise = (async () => {
       try {
         const { catalogSnapshot, defaultDatabaseName } =
-          await this._loadConnectionRootCatalog(driver, config);
+          await loadConnectionRootCatalog(driver, config);
         if (!this._isLiveScopeEntry(connectionId, entry, rootEntry)) {
           return;
         }
@@ -4469,22 +4431,38 @@ export class ConnectionManager
     entry.loading = rootLoadPromise;
   }
 
-  private _prepareScopeLoadContext(
+  /**
+   * Shared lifecycle of a database or schema scope load: skips a scope that is
+   * loading, failed (unless `allowRetry`) or loaded (unless `reloadPartial` and
+   * not fully loaded); otherwise marks it loading, runs `load`, and hands a live
+   * result to `commit`, then commits the aggregate state with the load event, or
+   * a live error to `_markScopeLoadError`. The scope's `loading` promise is
+   * cleared only while it is still the live one.
+   */
+  private _startScopeLoad<T>(
     connectionId: string,
-    scope: ExplorerSchemaScope,
-    allowRetry: boolean,
-    retainOnCollapse: boolean,
-  ):
-    | {
-        driver: IDBDriver;
-        entry: ConnectionSchemaCacheEntry;
-        scopeEntry: InternalScopedSchemaCacheEntry;
-      }
-    | undefined {
+    scope: Exclude<ExplorerSchemaScope, { kind: "connectionRoot" }>,
+    {
+      allowRetry,
+      retainOnCollapse,
+      reloadPartial = false,
+    }: {
+      allowRetry: boolean;
+      retainOnCollapse: boolean;
+      reloadPartial?: boolean;
+    },
+    load: (driver: IDBDriver) => Promise<T>,
+    commit: (
+      entry: ConnectionSchemaCacheEntry,
+      scopeEntry: InternalScopedSchemaCacheEntry,
+      result: T,
+      loadPromise: Promise<void> | null,
+    ) => void,
+  ): void {
     const driver = this.getDriver(connectionId);
     const config = this.getConnection(connectionId);
     if (!driver || !config) {
-      return undefined;
+      return;
     }
 
     const entry = this._getOrCreateSchemaCacheEntry(connectionId, config);
@@ -4494,19 +4472,43 @@ export class ConnectionManager
       retainOnCollapse,
     );
 
-    if (retainOnCollapse) {
-      scopeEntry.retainOnCollapse = true;
+    if (
+      scopeEntry.loading ||
+      (scopeEntry.status === "error" && !allowRetry) ||
+      (scopeEntry.status === "loaded" &&
+        (!reloadPartial || scopeEntry.fullyLoaded))
+    ) {
+      return;
     }
 
-    if (scopeEntry.loading) {
-      return undefined;
-    }
+    this._enterScopeLoadingState(connectionId, entry, scopeEntry);
 
-    if (scopeEntry.status === "error" && !allowRetry) {
-      return undefined;
-    }
+    let loadPromise: Promise<void> | null = null;
+    loadPromise = (async () => {
+      try {
+        const result = await load(driver);
+        if (!this._isLiveScopeEntry(connectionId, entry, scopeEntry)) {
+          return;
+        }
+        commit(entry, scopeEntry, result, loadPromise);
+        this._commitAggregateSchemaState(connectionId, entry, true);
+      } catch (err: unknown) {
+        if (!this._isLiveScopeEntry(connectionId, entry, scopeEntry)) {
+          return;
+        }
+        this._markScopeLoadError(connectionId, entry, scopeEntry, err);
+      } finally {
+        if (
+          loadPromise &&
+          this._isLiveScopeEntry(connectionId, entry, scopeEntry) &&
+          scopeEntry.loading === loadPromise
+        ) {
+          scopeEntry.loading = null;
+        }
+      }
+    })();
 
-    return { driver, entry, scopeEntry };
+    scopeEntry.loading = loadPromise;
   }
 
   private _startDatabaseScopeLoad(
@@ -4516,41 +4518,16 @@ export class ConnectionManager
     retainOnCollapse: boolean,
     loadMode: DatabaseLoadMode,
   ): void {
-    const databaseScope: ExplorerSchemaScope = {
-      kind: "database",
-      database: databaseName,
-    };
-    const scopeContext = this._prepareScopeLoadContext(
+    this._startScopeLoad(
       connectionId,
-      databaseScope,
-      allowRetry,
-      retainOnCollapse,
-    );
-    if (!scopeContext) {
-      return;
-    }
-    const { driver, entry, scopeEntry: databaseEntry } = scopeContext;
-
-    if (databaseEntry.status === "loaded") {
-      if (loadMode === "expanded" || databaseEntry.fullyLoaded) {
-        return;
-      }
-    }
-
-    this._enterScopeLoadingState(connectionId, entry, databaseEntry);
-
-    let databaseLoadPromise: Promise<void> | null = null;
-    databaseLoadPromise = (async () => {
-      try {
-        const result = await this._loadDatabaseScopeInternal(
-          driver,
-          databaseName,
-          loadMode,
-        );
-        if (!this._isLiveScopeEntry(connectionId, entry, databaseEntry)) {
-          return;
-        }
-
+      { kind: "database", database: databaseName },
+      {
+        allowRetry,
+        retainOnCollapse,
+        reloadPartial: loadMode === "baseline",
+      },
+      (driver) => loadDatabaseScope(driver, databaseName, loadMode),
+      (entry, databaseEntry, result) => {
         databaseEntry.snapshot = createScopeSnapshotForDatabase(
           result.database,
         );
@@ -4621,25 +4598,8 @@ export class ConnectionManager
             false,
           );
         }
-
-        this._commitAggregateSchemaState(connectionId, entry, true);
-      } catch (err: unknown) {
-        if (!this._isLiveScopeEntry(connectionId, entry, databaseEntry)) {
-          return;
-        }
-        this._markScopeLoadError(connectionId, entry, databaseEntry, err);
-      } finally {
-        if (
-          databaseLoadPromise &&
-          this._isLiveScopeEntry(connectionId, entry, databaseEntry) &&
-          databaseEntry.loading === databaseLoadPromise
-        ) {
-          databaseEntry.loading = null;
-        }
-      }
-    })();
-
-    databaseEntry.loading = databaseLoadPromise;
+      },
+    );
   }
 
   private _startSchemaScopeLoad(
@@ -4649,71 +4609,23 @@ export class ConnectionManager
     allowRetry: boolean,
     retainOnCollapse: boolean,
   ): void {
-    const schemaScope: ExplorerSchemaScope = {
-      kind: "schema",
-      database: databaseName,
-      schema: schemaName,
-    };
-    const scopeContext = this._prepareScopeLoadContext(
+    this._startScopeLoad(
       connectionId,
-      schemaScope,
-      allowRetry,
-      retainOnCollapse,
-    );
-    if (!scopeContext) {
-      return;
-    }
-    const { driver, entry, scopeEntry: schemaEntry } = scopeContext;
-
-    if (schemaEntry.status === "loaded") {
-      return;
-    }
-
-    this._enterScopeLoadingState(connectionId, entry, schemaEntry);
-
-    let schemaLoadPromise: Promise<void> | null = null;
-    schemaLoadPromise = (async () => {
-      try {
-        const schema = await this._loadSchemaScopeInternal(
-          driver,
-          databaseName,
-          schemaName,
-        );
-        if (!this._isLiveScopeEntry(connectionId, entry, schemaEntry)) {
-          return;
-        }
-
+      { kind: "schema", database: databaseName, schema: schemaName },
+      { allowRetry, retainOnCollapse },
+      (driver) => loadSchemaScope(driver, databaseName, schemaName),
+      (_entry, schemaEntry, schema, loadPromise) => {
         schemaEntry.snapshot = createScopeSnapshotForSchema(
           databaseName,
           schema,
         );
         schemaEntry.status = "loaded";
         schemaEntry.isPartial = false;
-        this._replaceSchemaScopeFragment(
-          schemaEntry,
-          schema,
-          schemaLoadPromise,
-        );
+        this._replaceSchemaScopeFragment(schemaEntry, schema, loadPromise);
         schemaEntry.fullyLoaded = true;
         delete schemaEntry.error;
-        this._commitAggregateSchemaState(connectionId, entry, true);
-      } catch (err: unknown) {
-        if (!this._isLiveScopeEntry(connectionId, entry, schemaEntry)) {
-          return;
-        }
-        this._markScopeLoadError(connectionId, entry, schemaEntry, err);
-      } finally {
-        if (
-          schemaLoadPromise &&
-          this._isLiveScopeEntry(connectionId, entry, schemaEntry) &&
-          schemaEntry.loading === schemaLoadPromise
-        ) {
-          schemaEntry.loading = null;
-        }
-      }
-    })();
-
-    schemaEntry.loading = schemaLoadPromise;
+      },
+    );
   }
 
   private _upsertLoadedSchemaScope(
@@ -4756,32 +4668,6 @@ export class ConnectionManager
     schemaEntry.fragment = {
       schema: cloneSchemaSnapshotSchemaEntry(schema),
     };
-  }
-
-  private async _loadConnectionRootCatalog(
-    driver: IDBDriver,
-    config: ConnectionConfig,
-  ): Promise<{
-    catalogSnapshot: SchemaSnapshot;
-    defaultDatabaseName: string;
-  }> {
-    return loadConnectionRootCatalog(driver, config);
-  }
-
-  private async _loadDatabaseScopeInternal(
-    driver: IDBDriver,
-    databaseName: string,
-    loadMode: DatabaseLoadMode,
-  ): Promise<DatabaseScopeLoadResult> {
-    return loadDatabaseScope(driver, databaseName, loadMode);
-  }
-
-  private async _loadSchemaScopeInternal(
-    driver: IDBDriver,
-    databaseName: string,
-    schemaName: string,
-  ): Promise<SchemaSnapshotSchemaEntry> {
-    return loadSchemaScope(driver, databaseName, schemaName);
   }
 
   async testConnection(
@@ -5025,8 +4911,7 @@ export class ConnectionManager
       return;
     }
     const databaseFields = queryDatabaseFields(databaseScope);
-    await this._enqueueHistoryMutation(async () => {
-      const all = this.store.readHistory();
+    await this._updateEntries(this._history, (all) => {
       const latest = all[0];
       if (
         latest?.sql === trimmed &&
@@ -5035,7 +4920,7 @@ export class ConnectionManager
         latest.mssqlDatabase === databaseFields.mssqlDatabase &&
         latest.targetSessionKey === targetSessionKey
       )
-        return;
+        return undefined;
       const entry: HistoryEntry = {
         id: randomUUID(),
         sql: trimmed,
@@ -5044,16 +4929,11 @@ export class ConnectionManager
         ...(targetSessionKey ? { targetSessionKey } : {}),
         executedAt: new Date().toISOString(),
       };
-      const updated = [entry, ...all].slice(0, this.getHistoryLimit());
-      await this.store.writeHistory(updated);
-      this._onDidChangeHistory.fire();
+      return [entry, ...all].slice(0, this.getHistoryLimit());
     });
   }
   async clearHistory(): Promise<void> {
-    await this._enqueueHistoryMutation(async () => {
-      await this.store.writeHistory([]);
-      this._onDidChangeHistory.fire();
-    });
+    await this._updateEntries(this._history, []);
   }
   getBookmarks(connectionId?: string): BookmarkEntry[] {
     const all = this.store.readBookmarks();
@@ -5080,40 +4960,15 @@ export class ConnectionManager
       ...(targetSessionKey ? { targetSessionKey } : {}),
       savedAt: new Date().toISOString(),
     };
-    return await this._enqueueBookmarkMutation(async () => {
-      const all = this.store.readBookmarks();
-      await this.store.writeBookmarks([entry, ...all]);
-      this._onDidChangeBookmarks.fire();
-      return entry;
-    });
+    await this._updateEntries(this._bookmarks, (all) => [entry, ...all]);
+    return entry;
   }
   async removeBookmark(id: string): Promise<boolean> {
-    return await this._enqueueBookmarkMutation(async () => {
-      const all = this.store.readBookmarks();
-      if (!all.some((bookmark) => bookmark.id === id)) return false;
-      await this.store.writeBookmarks(
-        all.filter((bookmark) => bookmark.id !== id),
-      );
-      this._onDidChangeBookmarks.fire();
-      return true;
-    });
-  }
-  private async _purgeBookmarksForConnection(
-    connectionId: string,
-  ): Promise<void> {
-    await this._enqueueBookmarkMutation(() =>
-      this._purgeEntriesForConnection(
-        connectionId,
-        () => this.store.readBookmarks(),
-        (entries) => this.store.writeBookmarks(entries),
-        () => this._onDidChangeBookmarks.fire(),
-      ),
+    return await this._updateEntries(this._bookmarks, (all) =>
+      withoutEntries(all, (bookmark) => bookmark.id === id),
     );
   }
   async clearBookmarks(): Promise<void> {
-    await this._enqueueBookmarkMutation(async () => {
-      await this.store.writeBookmarks([]);
-      this._onDidChangeBookmarks.fire();
-    });
+    await this._updateEntries(this._bookmarks, []);
   }
 }

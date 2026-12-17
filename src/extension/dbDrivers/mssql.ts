@@ -31,7 +31,7 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
-import { closeDriverResource } from "./driverCleanup";
+import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
   interruptedAfterCommitFields,
@@ -2112,7 +2112,7 @@ export class MSSQLDriver extends BaseDBDriver {
     number | undefined
   >();
   private readonly querySessions = new Set<MssqlQuerySession>();
-  private timeoutRecoveryInFlight: Promise<void> | null = null;
+  private readonly recycleAfterTimeout = createTimeoutRecycler(this);
   private connectionEpoch = 0;
   constructor(
     config: ConnectionConfig,
@@ -2451,24 +2451,7 @@ export class MSSQLDriver extends BaseDBDriver {
   }
 
   async recycleConnectionAfterTimeout(): Promise<void> {
-    if (this.timeoutRecoveryInFlight) {
-      await this.timeoutRecoveryInFlight;
-      return;
-    }
-
-    const recover = async () => {
-      const wasConnected = this.isConnected();
-      await this.disconnect().catch(() => undefined);
-      if (wasConnected) {
-        await this.connect().catch(() => undefined);
-      }
-    };
-
-    this.timeoutRecoveryInFlight = recover().finally(() => {
-      this.timeoutRecoveryInFlight = null;
-    });
-
-    await this.timeoutRecoveryInFlight;
+    await this.recycleAfterTimeout();
   }
 
   private async executeTrackedRequest<T>(
@@ -5828,13 +5811,12 @@ export class MSSQLDriver extends BaseDBDriver {
     column: ColumnTypeMeta,
     operator: FilterOperator,
     value: string | [string, string] | undefined,
-    _paramIndex: number,
+    paramIndex: number,
   ): FilterConditionResult | null {
-    const isNumeric = this.isNumericCategory(column.category);
     if (
       operator === "between" &&
       column.filterable &&
-      isNumeric &&
+      this.isNumericCategory(column.category) &&
       (!Array.isArray(value) ||
         value.length !== 2 ||
         typeof value[0] !== "string" ||
@@ -5848,15 +5830,16 @@ export class MSSQLDriver extends BaseDBDriver {
         ),
       );
     }
-    const preamble = this.createFilterConditionPreamble(
-      column,
-      operator,
-      value,
-    );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
+    return super.buildFilterCondition(column, operator, value, paramIndex);
+  }
+  protected override buildPreparedFilterCondition(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    col: string,
+    val: string | [string, string],
+    _paramIndex: number,
+  ): FilterConditionResult | null {
+    const isNumeric = this.isNumericCategory(column.category);
     if (column.category === "array") {
       if (operator !== "like" && operator !== "ilike") {
         return null;

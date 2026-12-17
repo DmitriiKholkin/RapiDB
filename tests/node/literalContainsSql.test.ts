@@ -30,6 +30,14 @@ const drivers = [
   ["MSSQL", () => new MSSQLDriver({ ...config, type: "mssql" })],
 ] as const;
 
+/** BaseDBDriver's own filter builder with real MySQL identifier quoting. */
+function baseDriverWithMysqlQuoting(): BaseDBDriver {
+  const mysqlDriver = new MySQLDriver({ ...config, type: "mysql" });
+  const driver: BaseDBDriver = Object.create(BaseDBDriver.prototype);
+  driver.quoteIdentifier = mysqlDriver.quoteIdentifier.bind(mysqlDriver);
+  return driver;
+}
+
 function column(
   category: ColumnTypeMeta["category"] = "text",
   nativeType = "text",
@@ -190,38 +198,24 @@ describe("H1 shared builders and dialect edge cases", () => {
   it.each([
     "text",
   ] as const)("keeps BaseDBDriver %s Contains literal", (category) => {
-    const driver = new MySQLDriver({ ...config, type: "mysql" });
+    const driver = baseDriverWithMysqlQuoting();
     const meta = column(category);
     const value = "!%_\\";
     const expected = {
       sql: "CAST(`value` AS CHAR) LIKE ? ESCAPE '!'",
       params: [literalContainsPattern(value)],
     };
-    expect(
-      BaseDBDriver.prototype.buildFilterCondition.call(
-        driver,
-        meta,
-        "like",
-        value,
-        1,
-      ),
-    ).toEqual(expected);
+    expect(driver.buildFilterCondition(meta, "like", value, 1)).toEqual(
+      expected,
+    );
   });
 
   it.each([
     "eq",
   ] as const)("treats percent, underscore, and the escape character literally for BaseDBDriver %s filters", (operator) => {
-    const driver = new MySQLDriver({ ...config, type: "mysql" });
+    const driver = baseDriverWithMysqlQuoting();
     const value = "!%_";
-    expect(
-      BaseDBDriver.prototype.buildFilterCondition.call(
-        driver,
-        column(),
-        operator,
-        value,
-        1,
-      ),
-    ).toEqual({
+    expect(driver.buildFilterCondition(column(), operator, value, 1)).toEqual({
       sql: `${driver.quoteIdentifier("value")} ${operator === "eq" ? "=" : "<>"} ?`,
       params: [value],
     });

@@ -2163,7 +2163,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
             10,
             [],
             null,
-            true,
+            { skipCount: true },
           );
           expect(page.rows).toHaveLength(1);
           expect(await probeRows()).toContain("80:written by a read");

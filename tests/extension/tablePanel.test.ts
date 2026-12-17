@@ -25,9 +25,22 @@ const getColumnsMock = vi.hoisted(() =>
   vi.fn(async (): Promise<MockColumn[]> => []),
 );
 const getPageMock = vi.hoisted(() =>
-  vi.fn(async () => ({ rows: [], totalCount: 0, columns: [] })),
+  vi.fn<TableReadService["getPage"]>(async () => ({
+    rows: [],
+    totalCount: 0,
+    columns: [],
+  })),
 );
-const getPageChunksCallMock = vi.hoisted(() => vi.fn());
+const getPageChunksMock = vi.hoisted(() =>
+  vi.fn<TableReadService["getPageChunks"]>(async function* (...args) {
+    const { signal, assertExportSession } = args[8] ?? {};
+    const pageArgs: Parameters<TableReadService["getPage"]> = [...args];
+    pageArgs[8] = { skipCount: true, signal };
+    const { columns, rows } = await getPageMock(...pageArgs);
+    assertExportSession?.();
+    yield { columns, rows };
+  }),
+);
 const clearForConnectionMock = vi.hoisted(() => vi.fn<(id: string) => void>());
 const prepareDeleteRowsPlanMock = vi.hoisted(() =>
   vi.fn<
@@ -200,16 +213,7 @@ vi.mock("../../src/extension/tableDataService", () => ({
   TableDataService: class {
     getColumns = getColumnsMock;
     getPage = getPageMock;
-    async *getPageChunks(...args: unknown[]) {
-      getPageChunksCallMock(...args);
-      const result = await (
-        getPageMock as unknown as (
-          ...pageArgs: unknown[]
-        ) => ReturnType<typeof getPageMock>
-      )(...args.slice(0, 8), true, args[8]);
-      (args[9] as (() => void) | undefined)?.();
-      yield { columns: result.columns, rows: result.rows };
-    }
+    getPageChunks = getPageChunksMock;
     exportAll = exportAllMock;
     prepareInsertRow = prepareInsertRowMock;
     prepareDeleteRowsPlan = prepareDeleteRowsPlanMock;
@@ -1414,13 +1418,11 @@ describe("TablePanel", () => {
       type: "tableData",
       payload: expect.objectContaining({ fetchId: 21, extraColumns: [late] }),
     });
-    const signal = (
-      getPageMock.mock.calls.at(-1) as unknown[]
-    )[9] as AbortSignal;
+    const signal = getPageMock.mock.lastCall?.[8]?.signal;
     expect(signal).toBeInstanceOf(AbortSignal);
-    expect(signal.aborted).toBe(false);
+    expect(signal?.aborted).toBe(false);
     panel.dispose();
-    expect(signal.aborted).toBe(true);
+    expect(signal?.aborted).toBe(true);
   });
 
   it.each([
@@ -1542,8 +1544,7 @@ describe("TablePanel", () => {
           25,
           [],
           null,
-          true,
-          controller.signal,
+          { skipCount: true, signal: controller.signal },
         ),
       );
       controller.abort();
@@ -1814,10 +1815,8 @@ describe("TablePanel", () => {
       const next = loadChunks(new AbortController().signal)
         [Symbol.asyncIterator]()
         .next();
-      await vi.waitFor(() =>
-        expect(getPageChunksCallMock).toHaveBeenCalledOnce(),
-      );
-      const guard = getPageChunksCallMock.mock.calls[0][9] as () => void;
+      await vi.waitFor(() => expect(getPageChunksMock).toHaveBeenCalledOnce());
+      const guard = getPageChunksMock.mock.calls[0][8]?.assertExportSession;
       expect(guard).toEqual(expect.any(Function));
       fixture.invalidate();
       expect(guard).toThrow(/export connection changed/i);
@@ -2237,8 +2236,7 @@ describe("TablePanel", () => {
       10000,
       [],
       null,
-      false,
-      expect.any(AbortSignal),
+      { signal: expect.any(AbortSignal), observeSqlDelete: false },
     );
 
     await panel.webview.dispatchMessage({
@@ -2262,8 +2260,7 @@ describe("TablePanel", () => {
       2,
       [],
       null,
-      false,
-      expect.any(AbortSignal),
+      { signal: expect.any(AbortSignal), observeSqlDelete: false },
     );
   });
 
@@ -2554,8 +2551,7 @@ describe("TablePanel", () => {
         type: "tableData",
         payload: expect.objectContaining({ fetchId }),
       });
-      const args: unknown[] = getPageMock.mock.lastCall ?? [];
-      const scope = args.at(-1);
+      const scope = getPageMock.mock.lastCall?.[8]?.browsingSnapshot;
       if (!(scope instanceof AbortSignal))
         throw new Error("Expected an Elasticsearch browsing scope");
       expect(scope.aborted).toBe(false);

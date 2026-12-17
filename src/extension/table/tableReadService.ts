@@ -29,7 +29,11 @@ import {
   buildWhere,
   validateFilterExpressions,
 } from "./filterSql";
-import type { SortConfig, TablePage } from "./tableDataContracts";
+import type {
+  SortConfig,
+  TablePage,
+  TablePageReadOptions,
+} from "./tableDataContracts";
 import { tableDataReference } from "./tableDataReference";
 
 type ExportOrderColumn = {
@@ -245,12 +249,14 @@ export class TableReadService {
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null = null,
-    skipCount = false,
-    signal?: AbortSignal,
-    assertExportSession?: () => void,
-    observeSqlDelete = false,
-    conflictRefresh = false,
-    browsingSnapshot?: AbortSignal,
+    {
+      skipCount = false,
+      signal,
+      assertExportSession,
+      observeSqlDelete = false,
+      conflictRefresh = false,
+      browsingSnapshot,
+    }: TablePageReadOptions = {},
   ): Promise<TablePage> {
     assertExportSession?.();
     signal?.throwIfAborted();
@@ -329,8 +335,10 @@ export class TableReadService {
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null = null,
-    signal?: AbortSignal,
-    assertExportSession?: () => void,
+    {
+      signal,
+      assertExportSession,
+    }: Pick<TablePageReadOptions, "signal" | "assertExportSession"> = {},
   ): AsyncGenerator<DriverTableExportChunk> {
     assertExportSession?.();
     const { driver } = this.getConnectionDriver(connectionId);
@@ -344,9 +352,7 @@ export class TableReadService {
         pageSize,
         filters,
         sort,
-        true,
-        signal,
-        assertExportSession,
+        { skipCount: true, signal, assertExportSession },
       );
       yield { columns: result.columns, rows: result.rows };
       return;
@@ -859,8 +865,7 @@ export class TableReadService {
               chunkSize,
               filters,
               sort,
-              signal,
-              assertSession,
+              { signal, assertExportSession: assertSession },
             );
       for await (const chunk of chunks) {
         assertSession?.();

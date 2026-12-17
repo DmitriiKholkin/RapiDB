@@ -3,19 +3,8 @@ import {
   normalizeNumericToken,
 } from "../../shared/numericNormalization";
 import type { TypeCategory } from "../../shared/tableTypes";
+import { isValidDateOnly } from "../utils/dateUtils";
 import { markRequestRefusal } from "./requestRefusal";
-
-function isValidDateOnly(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  return (
-    parsed.getUTCFullYear() === year &&
-    parsed.getUTCMonth() + 1 === month &&
-    parsed.getUTCDate() === day
-  );
-}
 
 export function invalidTypedFilterValueError(
   columnName: string,

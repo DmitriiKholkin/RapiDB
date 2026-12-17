@@ -66,7 +66,7 @@ async function exportedDocument(
     10,
     [],
     null,
-    true,
+    { skipCount: true },
   );
   const chunks = [];
   for await (const chunk of service.exportAll(

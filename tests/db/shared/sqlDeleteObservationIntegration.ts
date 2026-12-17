@@ -87,7 +87,9 @@ export function registerSqlDeleteObservationIntegration(
       const id = engine === "oracle" ? "ID" : "id";
       await test({
         read: () =>
-          service.getPage(...scope, 1, 25, [], null, false, undefined, true),
+          service.getPage(...scope, 1, 25, [], null, {
+            observeSqlDelete: true,
+          }),
         prepare: (page, indexes) =>
           service.prepareDeleteRowsPlan(
             ...scope,

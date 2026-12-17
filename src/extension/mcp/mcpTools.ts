@@ -312,6 +312,17 @@ interface McpWriteProgress {
   reason?: string;
 }
 
+interface McpConfirmedWrite {
+  input: McpExecuteWriteInput;
+  connection: ConnectionConfig;
+  sessionKey: string;
+  file?: string;
+  changesSchema: boolean;
+  progress: McpWriteProgress;
+  assertValid(): void;
+  sessionChangedError(): McpToolError;
+}
+
 interface McpCallResult {
   payload: Record<string, unknown>;
   text?: string;
@@ -2118,9 +2129,11 @@ export class McpToolService {
                     direction: input.sort.direction ?? "asc",
                   }
                 : null,
-              skipCount,
-              call.signal,
-              assertSession,
+              {
+                skipCount,
+                signal: call.signal,
+                assertExportSession: assertSession,
+              },
             ),
           ),
         );
@@ -2997,17 +3010,31 @@ export class McpToolService {
         progress.reason = stale;
         return notRun(writeNotRun(stale), `stale confirmation: ${stale}`);
       }
+      const staleError = (reason: string) => {
+        progress.reason = reason;
+        return new McpToolError(
+          writeNotRun(reason),
+          `stale confirmation: ${reason}`,
+        );
+      };
+      const write: McpConfirmedWrite = {
+        input,
+        connection,
+        sessionKey,
+        file,
+        changesSchema,
+        progress,
+        assertValid() {
+          const reason = staleReason();
+          if (reason !== undefined) throw staleError(reason);
+        },
+        sessionChangedError: () => staleError(WRITE_SESSION_CHANGED),
+      };
       return await this.run(
         "execute_write",
         connectionId,
         signal,
-        (call) =>
-          this.runConfirmedWrite(
-            input,
-            connection,
-            { sessionKey, file, changesSchema, staleReason, progress },
-            call,
-          ),
+        (call) => this.runConfirmedWrite(write, call),
         {
           label,
           usesDatabase: false,
@@ -3038,14 +3065,14 @@ export class McpToolService {
   }
 
   private async sendWrite(
-    input: McpExecuteWriteInput,
-    connection: ConnectionConfig,
-    sessionKey: string,
-    changesSchema: boolean,
+    write: McpConfirmedWrite,
     driver: IDBDriver,
     call: McpCall,
   ): Promise<McpCallResult> {
-    const { connectionId, statement, database } = input;
+    write.progress.sent = true;
+    call.writeSent = true;
+    const { connection, sessionKey, changesSchema } = write;
+    const { connectionId, statement, database } = write.input;
     const manager = this.connectionManager;
     const rowLimit = this.limits.defaultRows;
     void manager
@@ -3114,12 +3141,21 @@ export class McpToolService {
     const schema = changesSchema
       ? { schemaRefreshed, ...(schemaNote ? { schemaNote } : {}) }
       : {};
+    const failed = (
+      payload: Record<string, unknown>,
+      logNote: string,
+    ): McpCallResult =>
+      this.encodeWriteResult({
+        payload: { ...payload, ...schema },
+        isError: true,
+        logNote,
+      });
     const unknown = async (
       cause: string,
       error?: unknown,
     ): Promise<McpCallResult> =>
-      this.encodeWriteResult({
-        payload: {
+      failed(
+        {
           error: writeOutcomeUnknown(
             error,
             driver,
@@ -3130,38 +3166,38 @@ export class McpToolService {
             }),
           ),
           outcome: "unknown",
-          ...schema,
         },
-        isError: true,
-        logNote: `outcome unknown (${cause})`,
-      });
+        `outcome unknown (${cause})`,
+      );
     if ("error" in execution) {
       const { error } = execution;
       if (notSent) {
         const lost = connectionLossSummary(error);
-        return this.encodeWriteResult({
-          payload: {
+        return failed(
+          {
             error: isRequestRefusal(error)
               ? `The statement was not sent: ${requestRefusalMessage(error)}`
               : lost
                 ? `The statement was not sent: ${lost} ${CHECK_NETWORK_ACCESS}`
                 : WRITE_NOT_SENT,
             outcome: "failed",
-            ...schema,
           },
-          isError: true,
-          logNote: `not sent (${errorKind(error)})`,
-        });
+          `not sent (${errorKind(error)})`,
+        );
       }
       const leftOpen = openTransactionRollbackOf(error);
       if (leftOpen) {
-        const answer = describeOpenTransactionRollback(leftOpen);
-        return this.encodeWriteResult({
-          payload: { ...answer, ...schema },
-          isError: true,
-          logNote: `transaction left open, rolled back (earlier work: ${leftOpen.earlierWork})`,
-        });
+        return failed(
+          describeOpenTransactionRollback(leftOpen),
+          `transaction left open, rolled back (earlier work: ${leftOpen.earlierWork})`,
+        );
       }
+      const failedNote = (noEffect: string | undefined) =>
+        isQueryBatchRolledBack(error)
+          ? WRITE_ROLLED_BACK_NOTE
+          : noEffect !== undefined
+            ? writeNothingTookEffect(noEffect)
+            : WRITE_FAILED_NOTE;
       const reported = describeDatabaseReportedError(error);
       if (reported && driver.isConnected() !== false) {
         const noEffect =
@@ -3169,38 +3205,25 @@ export class McpToolService {
           (connection.type === "sqlite" && isMutationNotExecutedError(error)
             ? SQLITE_ROLLED_BACK
             : undefined);
-        return this.encodeWriteResult({
-          payload: {
+        return failed(
+          {
             error: reported.message,
             outcome: "failed",
-            note: isQueryBatchRolledBack(error)
-              ? WRITE_ROLLED_BACK_NOTE
-              : noEffect !== undefined
-                ? writeNothingTookEffect(noEffect)
-                : WRITE_FAILED_NOTE,
-            ...schema,
+            note: failedNote(noEffect),
           },
-          isError: true,
-          logNote: `database error (${reported.code})${noEffect !== undefined ? ", nothing took effect" : ""}`,
-        });
+          `database error (${reported.code})${noEffect !== undefined ? ", nothing took effect" : ""}`,
+        );
       }
       const hidden = describeHiddenDatabaseError(error);
       if (hidden && driver.isConnected() !== false) {
-        const noEffect = queryNoEffectReason(error);
-        return this.encodeWriteResult({
-          payload: {
+        return failed(
+          {
             error: `The database reported an error (code ${hidden.code}). Its text is not shown here: errors of this kind can describe the server or the session rather than the statement.`,
             outcome: "failed",
-            note: isQueryBatchRolledBack(error)
-              ? WRITE_ROLLED_BACK_NOTE
-              : noEffect !== undefined
-                ? writeNothingTookEffect(noEffect)
-                : WRITE_FAILED_NOTE,
-            ...schema,
+            note: failedNote(queryNoEffectReason(error)),
           },
-          isError: true,
-          logNote: `database error, text withheld (${hidden.code})`,
-        });
+          `database error, text withheld (${hidden.code})`,
+        );
       }
       return unknown(errorKind(error), error);
     }
@@ -3614,32 +3637,12 @@ export class McpToolService {
   }
 
   private async runConfirmedWrite(
-    input: McpExecuteWriteInput,
-    connection: ConnectionConfig,
-    write: {
-      sessionKey: string;
-      file?: string;
-      changesSchema: boolean;
-      staleReason: () => string | undefined;
-      progress: McpWriteProgress;
-    },
+    write: McpConfirmedWrite,
     call: McpCall,
   ): Promise<McpCallResult> {
-    const { connectionId } = input;
-    const { progress } = write;
-    const stale = (reason: string) => {
-      progress.reason = reason;
-      return new McpToolError(
-        writeNotRun(reason),
-        `stale confirmation: ${reason}`,
-      );
-    };
-    const assertValid = () => {
-      const reason = write.staleReason();
-      if (reason !== undefined) throw stale(reason);
-    };
-    assertValid();
-    this.assertCanOpenForWrite(connection);
+    const { connectionId } = write.input;
+    write.assertValid();
+    this.assertCanOpenForWrite(write.connection);
     const previous = this.writesInProgress.get(connectionId);
     let endTurn = () => {};
     const ownTurn = new Promise<void>((resolve) => {
@@ -3655,37 +3658,24 @@ export class McpToolService {
     try {
       if (previous) await raceAbort(previous, call.signal);
       await call.acquireSlot();
-      assertValid();
-      this.assertCanOpenForWrite(connection);
-      return await this.runWriteInTurn(input, connection, write, call, stale);
+      write.assertValid();
+      this.assertCanOpenForWrite(write.connection);
+      return await this.runWriteInTurn(write, call);
     } finally {
       endTurn();
     }
   }
 
   private async runWriteInTurn(
-    input: McpExecuteWriteInput,
-    connection: ConnectionConfig,
-    write: {
-      sessionKey: string;
-      file?: string;
-      changesSchema: boolean;
-      staleReason: () => string | undefined;
-      progress: McpWriteProgress;
-    },
+    write: McpConfirmedWrite,
     call: McpCall,
-    stale: (reason: string) => McpToolError,
   ): Promise<McpCallResult> {
-    const { connectionId, statement, database } = input;
-    const { sessionKey, progress } = write;
+    const { connection } = write;
+    const { connectionId, statement, database } = write.input;
     const manager = this.connectionManager;
-    const assertValid = () => {
-      const reason = write.staleReason();
-      if (reason !== undefined) throw stale(reason);
-    };
     if (connection.type === "sqlite") {
       if (this.sqliteSessions.isFileHeld(connectionId, write.file)) {
-        throw stale(WRITE_SESSION_CHANGED);
+        throw write.sessionChangedError();
       }
       const config = {
         ...connection,
@@ -3719,30 +3709,22 @@ export class McpToolService {
           );
         } catch (error) {
           if (error instanceof McpSqliteSessionEndedError)
-            throw stale(WRITE_SESSION_CHANGED);
+            throw write.sessionChangedError();
           throw error;
         }
-        call.signal.throwIfAborted();
-        assertValid();
-        if (own.revoked) throw stale(WRITE_SESSION_CHANGED);
+        const assertSqliteSession = () => {
+          call.signal.throwIfAborted();
+          write.assertValid();
+          if (own.revoked) throw write.sessionChangedError();
+        };
+        assertSqliteSession();
         await call.wait(driver.connect());
-        call.signal.throwIfAborted();
-        assertValid();
-        if (own.revoked) throw stale(WRITE_SESSION_CHANGED);
+        assertSqliteSession();
         const blocked = this.writePreflight(connectionId, statement);
         if (blocked) {
           throw new McpToolError(blocked, "refused by the pre-flight");
         }
-        progress.sent = true;
-        call.writeSent = true;
-        return await this.sendWrite(
-          input,
-          connection,
-          sessionKey,
-          write.changesSchema,
-          driver,
-          call,
-        );
+        return await this.sendWrite(write, driver, call);
       } finally {
         try {
           await driver.disconnect();
@@ -3755,13 +3737,13 @@ export class McpToolService {
     let driver: IDBDriver | undefined;
     try {
       driver = await call.wait(
-        manager.getDriverForQuery(connectionId, sessionKey),
+        manager.getDriverForQuery(connectionId, write.sessionKey),
       );
     } catch (error) {
       if (call.signal.aborted) throw error;
       throw this.connectFailure(connection, error);
     }
-    if (!driver) throw stale(WRITE_SESSION_CHANGED);
+    if (!driver) throw write.sessionChangedError();
     const acquired = driver;
     const session: McpSession = {
       connection,
@@ -3778,18 +3760,9 @@ export class McpToolService {
       throw new McpToolError(blocked, "refused by the pre-flight");
     }
     call.signal.throwIfAborted();
-    assertValid();
-    if (!session.isCurrent()) throw stale(WRITE_SESSION_CHANGED);
-    progress.sent = true;
-    call.writeSent = true;
-    return await this.sendWrite(
-      input,
-      connection,
-      sessionKey,
-      write.changesSchema,
-      acquired,
-      call,
-    );
+    write.assertValid();
+    if (!session.isCurrent()) throw write.sessionChangedError();
+    return await this.sendWrite(write, acquired, call);
   }
 
   private shapeResultSets(

@@ -8,6 +8,7 @@ import type { OperationCancellationContext } from "../../shared/safetyContracts"
 import type { QueryResultSet } from "../../shared/webviewContracts";
 import type { ConnectionConfig } from "../connectionManager";
 import { getSshTcpForwardTransport } from "../driverRuntimeConfig";
+import { isValidDateOnly } from "../utils/dateUtils";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import {
   canonicalizeJsonNumericValues,
@@ -1174,17 +1175,6 @@ function formatOracleWallClockDate(value: unknown): string | null {
   return (
     `${value.getFullYear()}-${pad2(value.getMonth() + 1)}-${pad2(value.getDate())} ` +
     `${pad2(value.getHours())}:${pad2(value.getMinutes())}:${pad2(value.getSeconds())}${frac}`
-  );
-}
-function isValidDateOnly(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  return (
-    parsed.getUTCFullYear() === year &&
-    parsed.getUTCMonth() + 1 === month &&
-    parsed.getUTCDate() === day
   );
 }
 function isValidTimeValue(value: string): boolean {
@@ -5656,21 +5646,13 @@ END;`,
     }
     return null;
   }
-  override buildFilterCondition(
+  protected override buildPreparedFilterCondition(
     column: ColumnTypeMeta,
     operator: FilterOperator,
-    value: string | [string, string] | undefined,
+    col: string,
+    val: string | [string, string],
     paramIndex: number,
   ): FilterConditionResult | null {
-    const preamble = this.createFilterConditionPreamble(
-      column,
-      operator,
-      value,
-    );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
     const buildInSql = (expression: string, count: number): string => {
       const groups: string[] = [];
       const groupSize = 1000;

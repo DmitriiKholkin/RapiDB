@@ -16,11 +16,11 @@ export function isoToLocalDateStr(iso: string): string | null {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
-function hasExplicitTimezone(value: string): boolean {
+export function hasExplicitTimezone(value: string): boolean {
   return /[zZ]|[+-]\d{2}(?::?\d{2})?$/.test(value);
 }
 
-function normalizeSqlDatetimeOffsetSpacing(value: string): string {
+export function normalizeSqlDatetimeOffsetSpacing(value: string): string {
   const compact = value.replace(/ ([+-]\d{2}(?::?\d{2})?)$/, "$1");
   if (/[+-]\d{2}:\d{2}$/.test(compact)) {
     return compact;
@@ -38,7 +38,7 @@ const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/;
 
-function isValidDateOnly(value: string): boolean {
+export function isValidDateOnly(value: string): boolean {
   if (!DATE_ONLY_RE.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime())) return false;
@@ -50,7 +50,7 @@ function isValidDateOnly(value: string): boolean {
   );
 }
 
-function hasValidDateTimeParts(value: string): boolean {
+export function hasValidDateTimeParts(value: string): boolean {
   const match =
     /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?: ?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i.exec(
       value,

@@ -1702,18 +1702,6 @@ export class TablePanel {
         ? undefined
         : this.inFlightPageRequests.get(requestKey);
       if (!inFlightRequest) {
-        const observeSqlDelete = this.canObserveSqlDelete();
-        const readOptions: [
-          observeSqlDelete?: boolean,
-          conflictRefresh?: boolean,
-          browsingSnapshot?: AbortSignal,
-        ] = browsingSnapshot
-          ? [observeSqlDelete, raw.conflictRefresh, browsingSnapshot]
-          : raw.conflictRefresh
-            ? [observeSqlDelete, true]
-            : observeSqlDelete
-              ? [true]
-              : [];
         const pageRequest = this.svc
           .getPage(
             this.connectionId,
@@ -1724,9 +1712,12 @@ export class TablePanel {
             pageSize,
             normalizedFilters,
             normalizedSort,
-            false,
-            this.pageReadAbortController.signal,
-            ...readOptions,
+            {
+              signal: this.pageReadAbortController.signal,
+              observeSqlDelete: this.canObserveSqlDelete(),
+              conflictRefresh: raw.conflictRefresh,
+              browsingSnapshot,
+            },
           )
           .finally(() => {
             if (this.inFlightPageRequests.get(requestKey) === pageRequest) {
@@ -2474,8 +2465,7 @@ export class TablePanel {
       pageSize,
       filters,
       sort,
-      signal,
-      assertSession,
+      { signal, assertExportSession: assertSession },
     )) {
       assertSession?.();
       signal.throwIfAborted();

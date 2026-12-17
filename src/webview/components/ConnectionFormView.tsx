@@ -5,7 +5,6 @@ import {
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
-  useCallback,
   useEffect,
   useId,
   useRef,
@@ -942,7 +941,7 @@ export function ConnectionFormView({
     setTlsTouched(draft.tlsTouched);
   };
 
-  const buildPayload = useCallback((): ConnectionFormSubmission => {
+  function buildPayload(): ConnectionFormSubmission {
     const parsedSshPort = sshPort.trim() === "" ? 22 : Number(sshPort);
     const usesDatabasePort = isConnectionPortRelevant({
       type,
@@ -1165,95 +1164,7 @@ export function ConnectionFormView({
                 : {}),
             }),
     });
-  }, [
-    existing,
-    connectionId,
-    name,
-    type,
-    connectionReadOnly,
-    effectiveMcpAccess,
-    folder,
-    color,
-    useSecretStorage,
-    hasStoredSecret,
-    hasStoredApiKey,
-    effectiveSshEnabled,
-    hasStoredSshPassword,
-    hasStoredSshPrivateKey,
-    hasStoredSshPassphrase,
-    hasStoredTlsKeyPassphrase,
-    isSQLite,
-    filePath,
-    host,
-    port,
-    portTouched,
-    database,
-    awsProfile,
-    awsRegion,
-    awsAccessKeyId,
-    awsSecretAccessKey,
-    awsSessionToken,
-    dynamoEndpoint,
-    awsStsEndpoint,
-    sshHost,
-    sshPort,
-    sshUsername,
-    sshAuthMethod,
-    sshHostVerificationMode,
-    sshPassword,
-    sshPrivateKey,
-    sshPassphrase,
-    pinnedSshFingerprint,
-    username,
-    password,
-    supportsTls,
-    tlsMode,
-    tlsEnabled,
-    tlsUsesClientAuth,
-    tlsUsesCaFile,
-    tlsSupport,
-    tlsCaFilePath,
-    tlsCertFilePath,
-    tlsKeyFilePath,
-    tlsKeyPassphrase,
-    tlsServerNameOverride,
-    isOracle,
-    oracleServiceName,
-    mongoConnectionUri,
-    mongoUriDatabase,
-    mongoUriMode,
-    mongoConnectionMode,
-    isRedis,
-    redisUriMode,
-    redisConnectionUri,
-    mongoScheme,
-    mongoAuthMethod,
-    mongoAuthSource,
-    mongoAuthMechanism,
-    mongoReplicaSet,
-    mongoDirectConnection,
-    mongoTlsInherit,
-    keepMongoUriCredentials,
-    keepConnectionUriCredentials,
-    clearPassword,
-    clearApiKey,
-    awsProfileSelected,
-    awsCredentialMode,
-    elasticAddressMode,
-    elasticAuthMode,
-    initialElasticAuthMode,
-    pgTlsInherit,
-    clearSshPassphrase,
-    clearTlsKeyPassphrase,
-    clearAmbiguousStoredUri,
-    tlsTouched,
-    elasticsearchEndpoint,
-    elasticsearchApiKey,
-    elasticsearchCloudId,
-    isMongo,
-    isElasticsearch,
-    isDynamo,
-  ]);
+  }
 
   const draftConfig = buildPayload();
   const targetKey = JSON.stringify([
@@ -1340,7 +1251,6 @@ export function ConnectionFormView({
   }, [payloadKey]);
 
   const validateSubmission = () => {
-    const config = buildPayload();
     const formRequirements: Array<[boolean, string]> = [
       [
         (isOracle ||
@@ -1391,7 +1301,7 @@ export function ConnectionFormView({
       setTestError(formError);
       return false;
     }
-    const validation = validateConnectionConfig(config, {
+    const validation = validateConnectionConfig(draftConfig, {
       hasStoredAwsKeyPair:
         existing?.hasStoredAwsKeyPair === true && !clearAwsCredentials,
       hasStoredSshPassword:
@@ -1428,7 +1338,7 @@ export function ConnectionFormView({
     testRequestIdRef.current = requestId;
     setTestState("testing");
     setTestError("");
-    postMessage("testConnection", { ...buildPayload(), requestId });
+    postMessage("testConnection", { ...draftConfig, requestId });
   };
 
   const handleSave = () => {
@@ -1442,7 +1352,7 @@ export function ConnectionFormView({
     }
     savingRef.current = true;
     setSaving(true);
-    postMessage("saveConnection", buildPayload());
+    postMessage("saveConnection", draftConfig);
   };
 
   return (
@@ -2048,7 +1958,7 @@ export function ConnectionFormView({
                           aria-label="MongoDB URI preview"
                           readOnly
                           value={buildMongoFieldsUri({
-                            ...buildPayload(),
+                            ...draftConfig,
                             password: "********",
                           })}
                         />

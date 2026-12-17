@@ -2042,8 +2042,7 @@ describe("exportService", () => {
                   25,
                   filters,
                   sort,
-                  true,
-                  signal,
+                  { skipCount: true, signal },
                 );
                 signal.throwIfAborted();
                 yield { columns: page.columns, rows: page.rows };

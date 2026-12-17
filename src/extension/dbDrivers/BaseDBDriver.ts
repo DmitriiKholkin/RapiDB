@@ -8,7 +8,13 @@ import type {
   QueryEditorPresentation,
   QueryEditorSqlDialect,
 } from "../../shared/webviewContracts";
-import { isoToLocalDateStr as isoToSharedLocalDateStr } from "../utils/dateUtils";
+import {
+  hasExplicitTimezone,
+  hasValidDateTimeParts,
+  isoToLocalDateStr,
+  isValidDateOnly,
+  normalizeSqlDatetimeOffsetSpacing,
+} from "../utils/dateUtils";
 import {
   canonicalizeJsonNumericValues,
   canonicalizeJsonPreservingRawNumbers,
@@ -28,12 +34,14 @@ import {
   TIME_FILTER_FORMAT,
 } from "./filterOperands";
 import { literalContainsPattern } from "./literalContains";
-import { markRequestRefusal } from "./requestRefusal";
 import {
-  createSqlFilterPreamble,
-  type SqlFilterPreambleResult,
-  splitSqlFilterList,
-} from "./sqlFilterPrelude";
+  canonicalizeExactNumericForPrecision,
+  type ExactNumericPrecisionValue,
+  numberToDecimalString,
+  parseDecimalString,
+} from "./numericUtils";
+import { markRequestRefusal } from "./requestRefusal";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 import type { QuestionMarkPlaceholderOptions } from "./sqlPlaceholders";
 import {
   indexedPlaceholderOffsets,
@@ -120,9 +128,11 @@ export function formatDatetimeForDisplay(val: unknown): string | null {
   }
   return null;
 }
-export function isoToLocalDateStr(iso: string): string | null {
-  return isoToSharedLocalDateStr(iso);
-}
+export {
+  hasExplicitTimezone,
+  isoToLocalDateStr,
+  normalizeSqlDatetimeOffsetSpacing,
+};
 export function hexFromBuffer(val: Buffer): string {
   return `0x${val.toString("hex")}`;
 }
@@ -284,45 +294,6 @@ export {
 export function looksLikeDateInput(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}(?:[ T].*)?$/.test(value.trim());
 }
-export function hasExplicitTimezone(value: string): boolean {
-  return /[zZ]|[+-]\d{2}(?::?\d{2})?$/.test(value);
-}
-export function normalizeSqlDatetimeOffsetSpacing(value: string): string {
-  const compact = value.replace(/ ([+-]\d{2}(?::?\d{2})?)$/, "$1");
-  if (/[+-]\d{2}:\d{2}$/.test(compact)) {
-    return compact;
-  }
-  if (/[+-]\d{4}$/.test(compact)) {
-    return compact.replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
-  }
-  if (/[+-]\d{2}$/.test(compact)) {
-    return `${compact}:00`;
-  }
-  return compact;
-}
-function isValidDateOnly(value: string): boolean {
-  if (!DATE_ONLY_RE.test(value)) return false;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  return (
-    parsed.getUTCFullYear() === year &&
-    parsed.getUTCMonth() + 1 === month &&
-    parsed.getUTCDate() === day
-  );
-}
-function hasValidDateTimeParts(value: string): boolean {
-  const match =
-    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?: ?(?:Z|[+-]\d{2}(?::?\d{2})?))?$/i.exec(
-      value,
-    );
-  if (!match) return false;
-  const [, date, rawHours, rawMinutes, rawSeconds] = match;
-  const hours = Number(rawHours);
-  const minutes = Number(rawMinutes);
-  const seconds = Number(rawSeconds);
-  return isValidDateOnly(date) && hours < 24 && minutes < 60 && seconds < 60;
-}
 function invalidFilterInputError(columnName: string, expected: string): Error {
   return markRequestRefusal(
     new Error(`[RapiDB Filter] Column ${columnName} expects ${expected}.`),
@@ -343,13 +314,6 @@ interface CanonicalPersistedEditValue {
 type PersistedEditCanonicalizer = (
   value: unknown,
 ) => CanonicalPersistedEditValue | null;
-interface CanonicalExactNumericValue {
-  canonical: string;
-  integerDigits: number;
-  leadingFractionZeros: number;
-  fractionDigits: number;
-  scaleOverflow: boolean;
-}
 function parseTypePrecisionScale(nativeType: string): ExactNumericConstraint {
   const match = /\((\d+)(?:\s*,\s*(-?\d+))?\)/.exec(nativeType);
   if (!match) {
@@ -360,129 +324,8 @@ function parseTypePrecisionScale(nativeType: string): ExactNumericConstraint {
     scale: match[2] === undefined ? null : Number.parseInt(match[2], 10),
   };
 }
-const MAX_EXACT_NUMERIC_EXPONENT = 16383;
-function numberToDecimalString(value: number): string {
-  const raw = value.toString();
-  if (!/[eE]/.test(raw)) {
-    return raw;
-  }
-  const [mantissa, exponentText] = raw.toLowerCase().split("e");
-  const exponent = Number.parseInt(exponentText, 10);
-  const sign = mantissa.startsWith("-") ? "-" : "";
-  const unsignedMantissa = mantissa.replace(/^[+-]/, "");
-  const [integerPart, fractionPart = ""] = unsignedMantissa.split(".");
-  return shiftDecimalPoint(sign, integerPart, fractionPart, exponent);
-}
-function expandDecimalExponent(raw: string): string | null {
-  const match = /^([+-])?(\d*)(?:\.(\d*))?[eE]([+-]?\d+)$/.exec(raw);
-  if (!match || `${match[2]}${match[3] ?? ""}` === "") {
-    return null;
-  }
-  const exponent = Number.parseInt(match[4], 10);
-  if (Math.abs(exponent) > MAX_EXACT_NUMERIC_EXPONENT) {
-    return null;
-  }
-  return shiftDecimalPoint(
-    match[1] === "-" ? "-" : "",
-    match[2],
-    match[3] ?? "",
-    exponent,
-  );
-}
-function shiftDecimalPoint(
-  sign: string,
-  integerPart: string,
-  fractionPart: string,
-  exponent: number,
-): string {
-  const digits = `${integerPart}${fractionPart}`;
-  const decimalIndex = integerPart.length + exponent;
-  if (decimalIndex <= 0) {
-    return `${sign}0.${"0".repeat(Math.abs(decimalIndex))}${digits}`;
-  }
-  if (decimalIndex >= digits.length) {
-    return `${sign}${digits}${"0".repeat(decimalIndex - digits.length)}`;
-  }
-  return `${sign}${digits.slice(0, decimalIndex)}.${digits.slice(decimalIndex)}`;
-}
-function parseDecimalString(value: unknown): string | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === "bigint") {
-    return value.toString();
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? numberToDecimalString(value) : null;
-  }
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed === "" ? null : trimmed;
-}
-function canonicalizeExactNumeric(
-  value: unknown,
-  scale: number | null,
-): CanonicalExactNumericValue | null {
-  const parsed = parseDecimalString(value);
-  if (parsed === null) {
-    return null;
-  }
-  const raw = /[eE]/.test(parsed) ? expandDecimalExponent(parsed) : parsed;
-  if (raw === null) {
-    return null;
-  }
-  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))$/.exec(raw);
-  if (!match) {
-    return null;
-  }
-  const sign = match[1] === "-" ? "-" : "";
-  const integerPart = match[2] ?? "0";
-  const fractionPart = match[3] ?? match[4] ?? "";
-  const normalizedInteger = integerPart.replace(/^0+(?=\d)/, "");
-  if (scale !== null) {
-    if (scale < 0) {
-      return null;
-    }
-    const overflowDigits = fractionPart.slice(scale);
-    const scaleOverflow = /[1-9]/.test(overflowDigits);
-    const normalizedFraction = fractionPart.slice(0, scale).padEnd(scale, "0");
-    const isZero =
-      normalizedInteger.replace(/^0+/, "") === "" &&
-      /^0*$/.test(normalizedFraction);
-    const integerDigits =
-      normalizedInteger.replace(/^0+/, "") === ""
-        ? 0
-        : normalizedInteger.replace(/^0+/, "").length;
-    return {
-      canonical:
-        scale === 0
-          ? isZero
-            ? "0"
-            : `${sign}${normalizedInteger.replace(/^0+/, "") || "0"}`
-          : `${isZero ? "" : sign}${normalizedInteger.replace(/^0+/, "") || "0"}.${normalizedFraction}`,
-      integerDigits,
-      leadingFractionZeros: normalizedFraction.match(/^0*/)?.[0].length ?? 0,
-      fractionDigits: normalizedFraction.length,
-      scaleOverflow,
-    };
-  }
-  const trimmedFraction = fractionPart.replace(/0+$/, "");
-  const normalizedInt = normalizedInteger.replace(/^0+/, "") || "0";
-  const isZero = normalizedInt === "0" && trimmedFraction === "";
-  return {
-    canonical:
-      `${isZero ? "" : sign}${normalizedInt}${trimmedFraction ? `.${trimmedFraction}` : ""}` ||
-      "0",
-    integerDigits: normalizedInt === "0" ? 0 : normalizedInt.length,
-    leadingFractionZeros: trimmedFraction.match(/^0*/)?.[0].length ?? 0,
-    fractionDigits: trimmedFraction.length,
-    scaleOverflow: false,
-  };
-}
 export function canonicalizeExactNumericText(value: unknown): string | null {
-  return canonicalizeExactNumeric(value, null)?.canonical ?? null;
+  return canonicalizeExactNumericForPrecision(value, null)?.canonical ?? null;
 }
 function formatDiagnosticValue(value: unknown): string {
   if (value === null) return "NULL";
@@ -504,7 +347,7 @@ function formatDiagnosticValue(value: unknown): string {
 function buildValidationMessage(
   columnName: string,
   constraint: ExactNumericConstraint,
-  canonical: CanonicalExactNumericValue,
+  canonical: ExactNumericPrecisionValue,
 ): string | null {
   if (canonical.scaleOverflow && constraint.scale !== null) {
     return `Column "${columnName}" accepts at most ${constraint.scale} fractional digit${constraint.scale === 1 ? "" : "s"}.`;
@@ -777,7 +620,7 @@ function findApproximateNumericPrecisionLoss(
   if (raw === null) {
     return null;
   }
-  const requested = canonicalizeExactNumeric(raw, null);
+  const requested = canonicalizeExactNumericForPrecision(raw, null);
   if (!requested) {
     return null;
   }
@@ -789,7 +632,7 @@ function findApproximateNumericPrecisionLoss(
     significantDigits <= SINGLE_PRECISION_SIGNIFICANT_DIGITS
       ? roundToShortestSinglePrecision(parsed)
       : Number.parseFloat(parsed.toPrecision(significantDigits));
-  const rounded = canonicalizeExactNumeric(
+  const rounded = canonicalizeExactNumericForPrecision(
     numberToDecimalString(roundedNumber),
     null,
   );
@@ -1440,7 +1283,10 @@ export abstract class BaseDBDriver implements IDBDriver {
         shouldVerify: true,
       };
     }
-    const expected = canonicalizeExactNumeric(expectedValue, constraint.scale);
+    const expected = canonicalizeExactNumericForPrecision(
+      expectedValue,
+      constraint.scale,
+    );
     if (!expected) {
       return null;
     }
@@ -1458,7 +1304,7 @@ export abstract class BaseDBDriver implements IDBDriver {
         shouldVerify: true,
       };
     }
-    const actual = canonicalizeExactNumeric(
+    const actual = canonicalizeExactNumericForPrecision(
       options.persistedValue,
       constraint.scale,
     );
@@ -1818,15 +1664,44 @@ export abstract class BaseDBDriver implements IDBDriver {
     value: string | [string, string] | undefined,
     paramIndex: number,
   ): FilterConditionResult | null {
-    const preamble = this.createFilterConditionPreamble(
+    const col = this.quoteIdentifier(column.name);
+    if (operator === "is_null") return { sql: `${col} IS NULL`, params: [] };
+    if (operator === "is_not_null") {
+      return { sql: `${col} IS NOT NULL`, params: [] };
+    }
+    if (!column.filterable || value === undefined) return null;
+    if (
+      operator === "in" &&
+      typeof value === "string" &&
+      splitSqlFilterList(value).length === 0
+    ) {
+      throw markRequestRefusal(
+        new Error(
+          `[RapiDB Filter] Column ${column.name} expects a filter value.`,
+        ),
+      );
+    }
+    const val =
+      typeof value === "string" &&
+      !keepsFilterValueAsEntered(column.category, operator)
+        ? value.trim()
+        : value;
+    return this.buildPreparedFilterCondition(
       column,
       operator,
-      value,
+      col,
+      val,
+      paramIndex,
     );
-    if (!preamble) return null;
-    if (preamble.kind === "resolved") return preamble.condition;
-    const col = preamble.columnSql;
-    const val = preamble.value;
+  }
+  /** Builds a filter once `buildFilterCondition` has handled null checks, quoting and trimming. */
+  protected buildPreparedFilterCondition(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    col: string,
+    val: string | [string, string],
+    paramIndex: number,
+  ): FilterConditionResult | null {
     if (column.category === "array") {
       if (operator !== "like" && operator !== "ilike") {
         return null;
@@ -1947,18 +1822,6 @@ export abstract class BaseDBDriver implements IDBDriver {
       sql: `CAST(${col} AS CHAR) LIKE ? ESCAPE '!'`,
       params: [literalContainsPattern(val)],
     };
-  }
-  protected createFilterConditionPreamble(
-    column: ColumnTypeMeta,
-    operator: FilterOperator,
-    value: string | [string, string] | undefined,
-  ): SqlFilterPreambleResult {
-    return createSqlFilterPreamble({
-      column,
-      operator,
-      value,
-      quoteIdentifier: (identifier) => this.quoteIdentifier(identifier),
-    });
   }
   protected sqlOperator(op: FilterOperator): string {
     switch (op) {
