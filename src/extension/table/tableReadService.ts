@@ -4,7 +4,6 @@ import { observedNoSqlDeleteBackend } from "../../shared/noSqlDeleteObservation"
 import { isOracleTemporalPrimaryKeyValue } from "../../shared/oracleTemporalRowIdentity";
 import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresIntervalRowIdentity";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
-import type { QueryMissingCell } from "../../shared/tableTypes";
 import type { ConnectionManager } from "../connectionManager";
 import {
   buildSqlDeleteSnapshot,
@@ -20,6 +19,7 @@ import type {
   DriverTableExportChunk,
   DriverTableExportFormat,
   FilterExpression,
+  IDBDriver,
   QueryResult,
 } from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
@@ -709,11 +709,7 @@ export class TableReadService {
     signal?: AbortSignal,
     selectedColumns?: readonly string[],
     format?: DriverTableExportFormat,
-  ): AsyncGenerator<{
-    columns: ColumnTypeMeta[];
-    rows: Record<string, unknown>[];
-    missingCells?: QueryMissingCell[];
-  }> {
+  ): AsyncGenerator<DriverTableExportChunk> {
     const { driver } = this.getConnectionDriver(connectionId);
     let invalidated = false;
     const subscription =
@@ -768,11 +764,7 @@ export class TableReadService {
     selectedColumns?: readonly string[],
     assertSession?: () => void,
     format?: DriverTableExportFormat,
-  ): AsyncGenerator<{
-    columns: ColumnTypeMeta[];
-    rows: Record<string, unknown>[];
-    missingCells?: QueryMissingCell[];
-  }> {
+  ): AsyncGenerator<DriverTableExportChunk> {
     const { driver } = this.getConnectionDriver(connectionId);
     assertFilterExpressionShapes(filters);
     if (driver.exportTableChunks) {
@@ -891,7 +883,7 @@ export class TableReadService {
   }
 
   private resolveFallbackOrderBy(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     columns: ColumnTypeMeta[],
     sort: SortConfig | null,
     tableReference?: string,
@@ -934,7 +926,7 @@ export class TableReadService {
 
   private async readFallbackTotalCount(
     connectionId: string,
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     database: string,
     from: string,
     whereClause: string,
@@ -995,7 +987,7 @@ export class TableReadService {
   }
 
   private async readFallbackDataResult(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     database: string,
     dataSql: string,
     params: unknown[],
@@ -1078,7 +1070,7 @@ export class TableReadService {
   }
 
   private formatQueryRows(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     columns: ColumnTypeMeta[],
     result: QueryResult,
   ): Record<string, unknown>[] {
@@ -1297,7 +1289,7 @@ export class TableReadService {
   }
 
   private buildOrderByClause(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     order: readonly ExportOrderColumn[],
     tableReference?: string,
   ): string {
@@ -1318,7 +1310,7 @@ export class TableReadService {
   }
 
   private buildCursorCondition(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     order: readonly ExportOrderColumn[],
     cursor: ExportCursor,
     paramIndex: number,
@@ -1362,7 +1354,7 @@ export class TableReadService {
   }
 
   private buildExactCursorComparison(
-    driver: ReturnType<TableReadService["getConnectionDriver"]>["driver"],
+    driver: IDBDriver,
     column: ColumnTypeMeta,
     operator: "eq" | "gt" | "lt",
     value: unknown,
@@ -1429,7 +1421,7 @@ export class TableReadService {
   }
 
   private getConnectionDriver(connectionId: string): {
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
+    driver: IDBDriver;
     type: ConnectionType;
   } {
     const reconnectBlock =

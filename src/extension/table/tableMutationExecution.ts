@@ -278,19 +278,16 @@ export function prepareApplyChangesPlan(
   );
 
   if (driver.updateRows) {
-    const columnMetaByName = new Map(
-      columns.map((column) => [column.name, column]),
-    );
     const skippedRows = new Set<number>();
     const coercedUpdates = updates.map((update, rowIndex) => {
-      const rowColumnMetaByName = applyRowTypeHints(
+      const rowColumnMap = applyRowTypeHints(
         driver,
-        columnMetaByName,
+        columnMap,
         update.originalTypes,
       );
       const writableChanges = filterWritableRecord(
         update.changes,
-        rowColumnMetaByName,
+        rowColumnMap,
       );
       if (Object.keys(writableChanges).length === 0) {
         skippedRows.add(rowIndex);
@@ -298,10 +295,10 @@ export function prepareApplyChangesPlan(
       return {
         primaryKeys:
           primaryKeysByRow[rowIndex] ??
-          coerceRecord(driver, update.primaryKeys, columnMetaByName),
+          coerceRecord(driver, update.primaryKeys, columnMap),
         changes: Object.fromEntries(
           Object.entries(writableChanges).map(([name, value]) => {
-            const column = rowColumnMetaByName.get(name);
+            const column = rowColumnMap.get(name);
             const rowTypeHint = update.originalTypes?.[name];
             const hasRowTypeHint =
               rowTypeHint !== undefined &&
@@ -324,7 +321,7 @@ export function prepareApplyChangesPlan(
           ? {
               originalValues: Object.fromEntries(
                 Object.entries(update.originalValues).map(([name, value]) => {
-                  const column = rowColumnMetaByName.get(name);
+                  const column = rowColumnMap.get(name);
                   return [
                     name,
                     column
@@ -346,15 +343,7 @@ export function prepareApplyChangesPlan(
       (_update, rowIndex) => !skippedRows.has(rowIndex),
     );
     if (executableUpdates.length === 0) {
-      return {
-        executable: false,
-        result: {
-          success: true,
-          rowOutcomes: updates.map((_, rowIndex) =>
-            buildSkippedOutcome(rowIndex, "No changes to apply."),
-          ),
-        },
-      };
+      return noChangesToApply(updates);
     }
     return {
       executable: true,
@@ -394,9 +383,6 @@ export function prepareApplyChangesPlan(
     };
   }
 
-  const columnMetaByName = new Map(
-    columns.map((column) => [column.name, column]),
-  );
   const previewDriver = driver as typeof driver & {
     materializePreviewColumnSql?: (
       sql: string,
@@ -429,9 +415,9 @@ export function prepareApplyChangesPlan(
     const verificationPrimaryKeys = { ...primaryKeys };
     const sqliteNullKeyColumns: string[] = [];
     for (const [columnName, nextValue] of Object.entries(
-      filterWritableRecord(changes, columnMetaByName),
+      filterWritableRecord(changes, columnMap),
     )) {
-      const column = columnMetaByName.get(columnName);
+      const column = columnMap.get(columnName);
       if (!column) {
         continue;
       }
@@ -520,7 +506,7 @@ export function prepareApplyChangesPlan(
         ? buildMySQLUpdatedKeyGuard(
             driver,
             driver.qualifiedTableName(database, schema, table),
-            columnMetaByName,
+            columnMap,
             primaryKeysByRow[rowIndex] ?? primaryKeys,
             verificationPrimaryKeys,
             writtenKeyComparisons,
@@ -574,15 +560,7 @@ export function prepareApplyChangesPlan(
     });
   }
   if (operations.length === 0) {
-    return {
-      executable: false,
-      result: {
-        success: true,
-        rowOutcomes: updates.map((_, rowIndex) =>
-          buildSkippedOutcome(rowIndex, "No changes to apply."),
-        ),
-      },
-    };
+    return noChangesToApply(updates);
   }
   return {
     executable: true,
@@ -971,6 +949,19 @@ function verificationFailedResult(
     ),
   };
 }
+function noChangesToApply(
+  updates: readonly unknown[],
+): PreparedApplyPlanResult {
+  return {
+    executable: false,
+    result: {
+      success: true,
+      rowOutcomes: updates.map((_, rowIndex) =>
+        buildSkippedOutcome(rowIndex, "No changes to apply."),
+      ),
+    },
+  };
+}
 function buildSkippedOutcome(
   rowIndex: number,
   message: string,
@@ -984,7 +975,7 @@ function buildSkippedOutcome(
   };
 }
 function buildTransactionOptions(
-  driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+  driver: IDBDriver,
   plan: PreparedApplyPlan,
 ): TransactionOptions {
   const {
@@ -1138,7 +1129,7 @@ function buildMySQLUpdatedKeyGuard(
 }
 
 async function assertMutationRollbackSupport(
-  driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+  driver: IDBDriver,
   targets: Array<{
     database: string;
     schema: string;
@@ -1147,15 +1138,7 @@ async function assertMutationRollbackSupport(
   }>,
   operationCount: number,
 ): Promise<void> {
-  const uniqueTargets = new Map<
-    string,
-    {
-      database: string;
-      schema: string;
-      table: string;
-      verification?: "INSERT" | "UPDATE";
-    }
-  >();
+  const uniqueTargets = new Map<string, (typeof targets)[number]>();
   for (const target of targets) {
     const key = `${target.database}\u0000${target.schema}\u0000${target.table}`;
     const previous = uniqueTargets.get(key);

@@ -158,13 +158,17 @@ function notExecutedMutationResult(
 
 type TablePanelObjectKind = "table" | "view" | "materializedView";
 
-interface TablePanelSerializedState {
+interface TablePanelTarget {
   connectionId: string;
   database: string;
   schema: string;
   table: string;
-  isView?: boolean;
+  isView: boolean;
   objectKind?: TablePanelObjectKind;
+}
+
+interface TablePanelSerializedState extends Omit<TablePanelTarget, "isView"> {
+  isView?: boolean;
   connectionSessionKey?: string;
 }
 
@@ -251,6 +255,15 @@ interface TableSchemaSnapshot {
   readonly signature: string;
 }
 
+function pickTruthy<T extends object>(
+  source: T,
+  keys: readonly (keyof T & string)[],
+) {
+  return Object.fromEntries(
+    keys.flatMap((key) => (source[key] ? [[key, source[key]]] : [])),
+  );
+}
+
 function droppedDraftWarning(subject: string, reason: string): string {
   return `[RapiDB] ${subject} was reopened without its unsaved changes because ${reason}. The changes were discarded so they cannot be applied to a different database.`;
 }
@@ -273,6 +286,7 @@ export class TablePanel {
   private readonly table: string;
   private readonly isView: boolean;
   private readonly objectKind: TablePanelObjectKind | undefined;
+  private readonly target: TablePanelTarget;
   private sessionKey: string | null | undefined;
   private readonly initiallyBoundDynamoTarget: boolean;
   private sessionGeneration: number;
@@ -331,14 +345,10 @@ export class TablePanel {
     panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     connectionManager: ConnectionManager,
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    isView = false,
-    objectKind?: TablePanelObjectKind,
+    target: TablePanelTarget,
     restoredDraft = false,
   ) {
+    const { connectionId, database, schema, table } = target;
     this.panel = panel;
     this.key = TablePanel.panelKey(connectionId, database, schema, table);
     this.context = context;
@@ -349,8 +359,9 @@ export class TablePanel {
     this.database = database;
     this.schema = schema;
     this.table = table;
-    this.isView = isView;
-    this.objectKind = objectKind;
+    this.isView = target.isView;
+    this.objectKind = target.objectKind;
+    this.target = target;
     this.connectionName();
     this.hasUnsavedChanges = restoredDraft;
     this.sessionKey = currentConnectionSessionKey(
@@ -515,6 +526,7 @@ export class TablePanel {
           panel.dispose();
           return;
         }
+        const target = { ...saved, isView: saved.isView ?? false };
         const initializing =
           connectionManager.initializeConnectionCredentialRevision?.(
             saved.connectionId,
@@ -553,7 +565,7 @@ export class TablePanel {
             panel,
             context,
             connectionManager,
-            { ...saved, isView: saved.isView ?? false },
+            target,
             hasDraft
               ? droppedDraftWarning(
                   restoredAttachmentDraft
@@ -569,25 +581,12 @@ export class TablePanel {
           );
           return;
         }
-        const title = TablePanel.buildPanelTitle(
-          connectionManager,
-          saved.connectionId,
-          saved.schema,
-          saved.table,
-          saved.isView ?? false,
-          saved.objectKind,
-        );
-        panel.title = title;
+        panel.title = TablePanel.buildPanelTitle(connectionManager, target);
         TablePanel.trackPanel(
           panel,
           context,
           connectionManager,
-          saved.connectionId,
-          saved.database,
-          saved.schema,
-          saved.table,
-          saved.isView ?? false,
-          saved.objectKind,
+          target,
           hasDraft,
         );
       },
@@ -596,11 +595,7 @@ export class TablePanel {
 
   private static buildPanelTitle(
     connectionManager: ConnectionManager,
-    connectionId: string,
-    schema: string,
-    table: string,
-    isView: boolean,
-    objectKind?: TablePanelObjectKind,
+    { connectionId, schema, table, isView, objectKind }: TablePanelTarget,
   ): string {
     const connection = connectionManager.getConnection(connectionId);
     const connName = connection?.name ?? connectionId;
@@ -617,24 +612,14 @@ export class TablePanel {
     panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     connectionManager: ConnectionManager,
-    connectionId: string,
-    database: string,
-    schema: string,
-    table: string,
-    isView: boolean,
-    objectKind?: TablePanelObjectKind,
+    target: TablePanelTarget,
     restoredDraft = false,
   ): TablePanel {
     const instance = new TablePanel(
       panel,
       context,
       connectionManager,
-      connectionId,
-      database,
-      schema,
-      table,
-      isView,
-      objectKind,
+      target,
       restoredDraft,
     );
     TablePanel.instances.add(instance);
@@ -644,18 +629,11 @@ export class TablePanel {
     attachConnectionScopedPanelLifecycle(
       panel,
       connectionManager,
-      connectionId,
+      target.connectionId,
       () => {
         instance.connectionName();
         if (instance.holdIfTargetChanged()) return;
-        panel.title = TablePanel.buildPanelTitle(
-          connectionManager,
-          connectionId,
-          schema,
-          table,
-          isView,
-          objectKind,
-        );
+        panel.title = TablePanel.buildPanelTitle(connectionManager, target);
       },
       { closeOnDisconnect: false },
     );
@@ -809,14 +787,7 @@ export class TablePanel {
       this.panel,
       this.context,
       this.connectionManager,
-      {
-        connectionId: this.connectionId,
-        database: this.database,
-        schema: this.schema,
-        table: this.table,
-        isView: this.isView,
-        objectKind: this.objectKind,
-      },
+      this.target,
       warning,
     );
   }
@@ -825,14 +796,7 @@ export class TablePanel {
     panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     connectionManager: ConnectionManager,
-    target: {
-      connectionId: string;
-      database: string;
-      schema: string;
-      table: string;
-      isView: boolean;
-      objectKind?: TablePanelObjectKind;
-    },
+    target: TablePanelTarget,
     warning?: string,
   ): void {
     const viewColumn = panel.viewColumn;
@@ -1265,33 +1229,24 @@ export class TablePanel {
       return;
     }
 
-    const panel = vscode.window.createWebviewPanel(
-      TablePanel.viewType,
-      TablePanel.buildPanelTitle(
-        connectionManager,
-        connectionId,
-        schema,
-        table,
-        isView,
-        objectKind,
-      ),
-      viewColumn,
-      createPanelWebviewOptions(TABLE_PANEL_RETENTION_MODE, {
-        extensionUri: context.extensionUri,
-      }),
-    );
-
-    TablePanel.trackPanel(
-      panel,
-      context,
-      connectionManager,
+    const target = {
       connectionId,
       database,
       schema,
       table,
       isView,
       objectKind,
+    };
+    const panel = vscode.window.createWebviewPanel(
+      TablePanel.viewType,
+      TablePanel.buildPanelTitle(connectionManager, target),
+      viewColumn,
+      createPanelWebviewOptions(TABLE_PANEL_RETENTION_MODE, {
+        extensionUri: context.extensionUri,
+      }),
     );
+
+    TablePanel.trackPanel(panel, context, connectionManager, target);
   }
 
   private async handleMessage(msg: unknown): Promise<void> {
@@ -1794,41 +1749,20 @@ export class TablePanel {
         ...(extraColumns.length > 0 ? { extraColumns } : {}),
         ...(pageScopedExtraColumns ? { pageScopedExtraColumns } : {}),
         rows: result.rows,
-        ...(result.rowUpdateBlockReasons
-          ? { rowUpdateBlockReasons: result.rowUpdateBlockReasons }
-          : {}),
+        ...pickTruthy(result, ["rowUpdateBlockReasons"]),
         mongoIdTypes: result.mongoIdTypes,
-        ...(result.mongoRowMutationBlockReason
-          ? { mongoRowMutationBlockReason: result.mongoRowMutationBlockReason }
-          : {}),
+        ...pickTruthy(result, ["mongoRowMutationBlockReason"]),
         mongoValueTypes: result.mongoValueTypes,
         rowValueTypes: result.rowValueTypes ?? result.mongoValueTypes,
-        ...(result.sqliteRowIdentities
-          ? { sqliteRowIdentities: result.sqliteRowIdentities }
-          : {}),
-        ...(result.postgresArrayRowIdentities
-          ? { postgresArrayRowIdentities: result.postgresArrayRowIdentities }
-          : {}),
-        ...(result.postgresIntervalRowIdentities
-          ? {
-              postgresIntervalRowIdentities:
-                result.postgresIntervalRowIdentities,
-            }
-          : {}),
-        ...(result.mysqlTimestampRowIdentities
-          ? { mysqlTimestampRowIdentities: result.mysqlTimestampRowIdentities }
-          : {}),
-        ...(result.mssqlSqlVariantRowIdentities
-          ? {
-              mssqlSqlVariantRowIdentities: result.mssqlSqlVariantRowIdentities,
-            }
-          : {}),
-        ...(result.oracleTemporalRowIdentities
-          ? { oracleTemporalRowIdentities: result.oracleTemporalRowIdentities }
-          : {}),
-        ...(result.sqlDeleteObservations
-          ? { sqlDeleteObservations: result.sqlDeleteObservations }
-          : {}),
+        ...pickTruthy(result, [
+          "sqliteRowIdentities",
+          "postgresArrayRowIdentities",
+          "postgresIntervalRowIdentities",
+          "mysqlTimestampRowIdentities",
+          "mssqlSqlVariantRowIdentities",
+          "oracleTemporalRowIdentities",
+          "sqlDeleteObservations",
+        ]),
         ...(noSqlDeleteObservationIds ? { noSqlDeleteObservationIds } : {}),
         totalCount: result.totalCount,
         ...(result.totalCountIsLowerBound

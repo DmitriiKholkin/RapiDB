@@ -65,13 +65,16 @@ export interface RowUpdate {
 
 export type ApplyResult = ApplyResultPayload;
 
-export interface PreparedInsertPlan {
+interface PreparedMutationPlan {
   connectionId: string;
   database: string;
   schema: string;
   table: string;
   sqliteAttachmentTarget?: SQLiteAttachmentTarget;
   mode?: "sql" | "driver";
+}
+
+export interface PreparedInsertPlan extends PreparedMutationPlan {
   values?: Record<string, unknown>;
   operation: TransactionOperation;
   previewStatements: string[];
@@ -79,13 +82,7 @@ export interface PreparedInsertPlan {
   verification?: TransactionVerification;
 }
 
-export interface PreparedDeletePlan {
-  connectionId: string;
-  database: string;
-  schema: string;
-  table: string;
-  sqliteAttachmentTarget?: SQLiteAttachmentTarget;
-  mode?: "sql" | "driver";
+export interface PreparedDeletePlan extends PreparedMutationPlan {
   executionMode: "sequential" | "transaction";
   primaryKeyValuesList?: Record<string, unknown>[];
   observedDelete?: { driver: IDBDriver; plan: PreparedObservedDelete };
@@ -114,13 +111,7 @@ export interface VerificationTarget {
   }>;
 }
 
-export interface PreparedApplyPlan {
-  connectionId: string;
-  database: string;
-  schema: string;
-  table: string;
-  sqliteAttachmentTarget?: SQLiteAttachmentTarget;
-  mode?: "sql" | "driver";
+export interface PreparedApplyPlan extends PreparedMutationPlan {
   cols: ColumnTypeMeta[];
   updates: RowUpdate[];
   operations: TransactionOperation[];

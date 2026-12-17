@@ -55,7 +55,7 @@ import {
   appendPrimaryKeyComparison,
   coercePrimaryKeyValues,
   coerceRecord,
-  writableEntries,
+  filterWritableRecord,
 } from "./updateSql";
 
 const DELETE_VERIFICATION_CONCURRENCY_LIMIT = 8;
@@ -200,12 +200,7 @@ export class TableMutationService {
     table: string,
     values: Record<string, unknown>,
   ): Promise<PreparedInsertPlan> {
-    assertConnectionWritable(
-      this.connectionManager,
-      connectionId,
-      "insert data",
-    );
-    const { driver } = this.getConnectionDriver(connectionId);
+    const driver = this.writableDriver(connectionId, "insert data");
     const columns = await this.columnsProvider.getColumns(
       connectionId,
       database,
@@ -230,10 +225,8 @@ export class TableMutationService {
       "Insert",
     );
     if (failure) throw new PersistedEditValidationError(failure);
+    const writableValues = filterWritableRecord(values, columnMetaByName);
     if (driver.insertRow) {
-      const writableValues = Object.fromEntries(
-        writableEntries(values, columnMetaByName),
-      );
       const coercedValues = coerceTableEditRecord(
         driver,
         writableValues,
@@ -274,9 +267,6 @@ export class TableMutationService {
       };
     }
 
-    const writableValues = Object.fromEntries(
-      writableEntries(values, columnMetaByName),
-    );
     const coercedWritableValues = coerceRecord(
       driver,
       writableValues,
@@ -349,10 +339,9 @@ export class TableMutationService {
   }
   async executePreparedInsertPlan(plan: PreparedInsertPlan): Promise<void> {
     const manager = this.connectionManager;
-    let driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
+    let driver: IDBDriver;
     try {
-      assertConnectionWritable(manager, plan.connectionId, "insert data");
-      driver = this.getConnectionDriver(plan.connectionId).driver;
+      driver = this.writableDriver(plan.connectionId, "insert data");
     } catch (error) {
       throw notExecuted(error);
     }
@@ -469,12 +458,7 @@ export class TableMutationService {
     if (primaryKeyValuesList.length === 0) {
       return null;
     }
-    assertConnectionWritable(
-      this.connectionManager,
-      connectionId,
-      "delete data",
-    );
-    const { driver } = this.getConnectionDriver(connectionId);
+    const driver = this.writableDriver(connectionId, "delete data");
     const backend = this.connectionManager.getConnection(connectionId)?.type;
     const observedBackend = observedNoSqlDeleteBackend(backend);
     const missingNoSqlObservation = () =>
@@ -726,10 +710,9 @@ export class TableMutationService {
     const identities = plan.rowIdentities ?? plan.verificationCriteriaList;
     const unattempted = (message: string) =>
       new DeleteExecutionError(unattemptedDeleteResult(identities, message));
-    let driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
+    let driver: IDBDriver;
     try {
-      assertConnectionWritable(manager, plan.connectionId, "delete data");
-      driver = this.getConnectionDriver(plan.connectionId).driver;
+      driver = this.writableDriver(plan.connectionId, "delete data");
     } catch (error) {
       throw unattempted(errorMessage(error));
     }
@@ -850,7 +833,7 @@ export class TableMutationService {
       }
       throw new DeleteExecutionError(
         buildDeleteResult(
-          plan.rowIdentities ?? plan.verificationCriteriaList,
+          identities,
           {
             affectedRows: committed ? plan.verificationCriteriaList.length : 0,
           },
@@ -861,7 +844,7 @@ export class TableMutationService {
     }
   }
   private async verifyRowsDeleted(
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+    driver: IDBDriver,
     database: string,
     schema: string,
     table: string,
@@ -894,7 +877,7 @@ export class TableMutationService {
     }
   }
   private async rowExistsByCriteria(
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+    driver: IDBDriver,
     database: string,
     from: string,
     columns: ColumnTypeMeta[],
@@ -929,7 +912,7 @@ export class TableMutationService {
     return result.rows.length > 0;
   }
   private buildDeleteUniqueKeyBatchOperations(
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+    driver: IDBDriver,
     qualifiedTableName: string,
     columnMetaByName: Map<string, ColumnTypeMeta>,
     primaryKeyColumn: string,
@@ -958,7 +941,7 @@ export class TableMutationService {
     return operations;
   }
   private buildDeletePrimaryKeyOperations(
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>,
+    driver: IDBDriver,
     qualifiedTableName: string,
     columnMetaByName: Map<string, ColumnTypeMeta>,
     rows: Record<string, unknown>[],
@@ -993,9 +976,8 @@ export class TableMutationService {
       };
     });
   }
-  private getConnectionDriver(connectionId: string): {
-    driver: NonNullable<ReturnType<ConnectionManager["getDriver"]>>;
-  } {
+  private writableDriver(connectionId: string, action: string): IDBDriver {
+    assertConnectionWritable(this.connectionManager, connectionId, action);
     const reconnectBlock =
       this.connectionManager.getAutomaticReconnectBlockReason?.(connectionId);
     if (reconnectBlock) throw new Error(reconnectBlock);
@@ -1004,6 +986,6 @@ export class TableMutationService {
     if (!connection || !driver) {
       throw new Error(`[RapiDB] Not connected: ${connectionId}`);
     }
-    return { driver };
+    return driver;
   }
 }

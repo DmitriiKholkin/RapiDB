@@ -24,6 +24,9 @@ export interface ResolvedConnectionTlsSettings {
 export const MAX_TLS_FILE_SIZE_BYTES = 1024 * 1024;
 
 const TLS_FILE_READ_CHUNK_SIZE = 64 * 1024;
+const NOT_A_REGULAR_FILE =
+  "must refer to a regular file (directories, devices, and FIFOs are not supported).";
+const EXCEEDS_SIZE_LIMIT = `exceeds the ${MAX_TLS_FILE_SIZE_BYTES / 1024 / 1024} MiB size limit.`;
 
 type TlsFileRole = "CA certificate" | "client certificate" | "client key";
 
@@ -140,23 +143,12 @@ async function readOptionalTlsFile(
   const onAbort = () => {
     void closeHandle();
   };
+  const fail = (reason: string) => failTlsFileRead(role, normalized, reason);
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const pathStats = await awaitWithAbort(stat(normalized), signal);
-    if (!pathStats.isFile()) {
-      failTlsFileRead(
-        role,
-        normalized,
-        "must refer to a regular file (directories, devices, and FIFOs are not supported).",
-      );
-    }
-    if (pathStats.size > MAX_TLS_FILE_SIZE_BYTES) {
-      failTlsFileRead(
-        role,
-        normalized,
-        `exceeds the ${MAX_TLS_FILE_SIZE_BYTES / 1024 / 1024} MiB size limit.`,
-      );
-    }
+    if (!pathStats.isFile()) fail(NOT_A_REGULAR_FILE);
+    if (pathStats.size > MAX_TLS_FILE_SIZE_BYTES) fail(EXCEEDS_SIZE_LIMIT);
 
     fileHandle = await awaitWithAbort(
       open(normalized, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)),
@@ -165,30 +157,14 @@ async function readOptionalTlsFile(
     );
     throwIfAborted(signal);
     const openedStats = await awaitWithAbort(fileHandle.stat(), signal);
-    if (!openedStats.isFile()) {
-      failTlsFileRead(
-        role,
-        normalized,
-        "must refer to a regular file (directories, devices, and FIFOs are not supported).",
-      );
-    }
+    if (!openedStats.isFile()) fail(NOT_A_REGULAR_FILE);
     if (
       openedStats.dev !== pathStats.dev ||
       openedStats.ino !== pathStats.ino
     ) {
-      failTlsFileRead(
-        role,
-        normalized,
-        "changed while being opened; select a stable file and retry.",
-      );
+      fail("changed while being opened; select a stable file and retry.");
     }
-    if (openedStats.size > MAX_TLS_FILE_SIZE_BYTES) {
-      failTlsFileRead(
-        role,
-        normalized,
-        `exceeds the ${MAX_TLS_FILE_SIZE_BYTES / 1024 / 1024} MiB size limit.`,
-      );
-    }
+    if (openedStats.size > MAX_TLS_FILE_SIZE_BYTES) fail(EXCEEDS_SIZE_LIMIT);
 
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -208,13 +184,7 @@ async function readOptionalTlsFile(
         break;
       }
       totalBytes += bytesRead;
-      if (totalBytes > MAX_TLS_FILE_SIZE_BYTES) {
-        failTlsFileRead(
-          role,
-          normalized,
-          `exceeds the ${MAX_TLS_FILE_SIZE_BYTES / 1024 / 1024} MiB size limit.`,
-        );
-      }
+      if (totalBytes > MAX_TLS_FILE_SIZE_BYTES) fail(EXCEEDS_SIZE_LIMIT);
       chunks.push(chunk.subarray(0, bytesRead));
     }
     throwIfAborted(signal);
