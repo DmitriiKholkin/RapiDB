@@ -37,11 +37,14 @@ import {
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import {
+  approximateNumericFilterTolerance,
   BaseDBDriver,
+  baseTypeName,
   canonicalizeApproximateNumericPersistedEditValue,
   canonicalizeExactNumericText,
   formatDatetimeForDisplay,
   isoToLocalDateStr,
+  isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
@@ -59,6 +62,7 @@ import {
   isMutationNotExecutedError,
   MutationNotExecutedError,
 } from "./mutationExecutionState";
+import { numberWithoutTrailingZeros } from "./numericUtils";
 import {
   addPostgresAffectedRows,
   BoundedPostgresQuery,
@@ -887,15 +891,6 @@ function isCircleValue(value: object): value is {
 function hasFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
-function trimPostgresIntervalNumber(value: number): string {
-  if (Number.isInteger(value)) {
-    return String(value);
-  }
-  return value
-    .toString()
-    .replace(/(\.\d*?[1-9])0+$/, "$1")
-    .replace(/\.0+$/, "");
-}
 function formatPostgresIntervalLikeValue(value: object): string | null {
   const record = value as Record<string, unknown>;
   const knownKeys = new Set([
@@ -935,15 +930,15 @@ function formatPostgresIntervalLikeValue(value: object): string | null {
   const normalizedSeconds =
     seconds + milliseconds / 1000 + microseconds / 1_000_000;
   let iso = "P";
-  if (years !== 0) iso += `${trimPostgresIntervalNumber(years)}Y`;
-  if (months !== 0) iso += `${trimPostgresIntervalNumber(months)}M`;
-  if (days !== 0) iso += `${trimPostgresIntervalNumber(days)}D`;
+  if (years !== 0) iso += `${numberWithoutTrailingZeros(years)}Y`;
+  if (months !== 0) iso += `${numberWithoutTrailingZeros(months)}M`;
+  if (days !== 0) iso += `${numberWithoutTrailingZeros(days)}D`;
   if (hours !== 0 || minutes !== 0 || normalizedSeconds !== 0) {
     iso += "T";
-    if (hours !== 0) iso += `${trimPostgresIntervalNumber(hours)}H`;
-    if (minutes !== 0) iso += `${trimPostgresIntervalNumber(minutes)}M`;
+    if (hours !== 0) iso += `${numberWithoutTrailingZeros(hours)}H`;
+    if (minutes !== 0) iso += `${numberWithoutTrailingZeros(minutes)}M`;
     if (normalizedSeconds !== 0) {
-      iso += `${trimPostgresIntervalNumber(normalizedSeconds)}S`;
+      iso += `${numberWithoutTrailingZeros(normalizedSeconds)}S`;
     }
   }
 
@@ -1028,11 +1023,6 @@ function postgresTemporalCastType(
       : "time";
   }
   return nativeType.includes("with time zone") ? "timestamptz" : "timestamp";
-}
-function approximateNumericFilterTolerance(rawValue: string): number {
-  const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
-  const precision = Math.min(Math.max(fraction + 2, 6), 12);
-  return 10 ** -precision;
 }
 
 function parsePostgresRoutineIdentity(value: string | undefined): {
@@ -3788,7 +3778,7 @@ export class PostgresDriver extends BaseDBDriver {
     }
   }
   mapTypeCategory(nativeType: string): TypeCategory {
-    const ct = nativeType.toLowerCase().split("(")[0].trim();
+    const ct = baseTypeName(nativeType);
     if (
       nativeType.toLowerCase().endsWith("[]") ||
       nativeType.toLowerCase().startsWith("_") ||
@@ -3869,7 +3859,7 @@ export class PostgresDriver extends BaseDBDriver {
     nativeType: string,
     _category: TypeCategory,
   ): ValueSemantics {
-    const ct = nativeType.toLowerCase().split("(")[0].trim();
+    const ct = baseTypeName(nativeType);
     if (ct === "boolean" || ct === "bool") return "boolean";
     if (ct === "bit" || ct === "varbit" || ct === "bit varying") {
       return "bit";
@@ -3886,7 +3876,7 @@ export class PostgresDriver extends BaseDBDriver {
     return super.isFilterable(nativeType, category);
   }
   protected override supportsExactTextFilter(nativeType: string): boolean {
-    const ct = nativeType.toLowerCase().split("(")[0].trim();
+    const ct = baseTypeName(nativeType);
     return (
       ["text", "varchar", "char", "bpchar", "name"].includes(ct) ||
       ct.startsWith("character")
@@ -4225,7 +4215,7 @@ export class PostgresDriver extends BaseDBDriver {
     expectedValue: unknown,
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
-    const baseType = column.nativeType.toLowerCase().split("(")[0].trim();
+    const baseType = baseTypeName(column.nativeType);
     if (column.category === "integer") {
       return this.checkExactNumericPersistedEdit(
         column,
@@ -4387,15 +4377,8 @@ export class PostgresDriver extends BaseDBDriver {
         normalizedOptions,
       );
     }
-    if (
-      column.category === "date" ||
-      column.category === "time" ||
-      column.category === "datetime"
-    ) {
-      return {
-        ok: true,
-        shouldVerify: false,
-      };
+    if (isTemporalCategory(column.category)) {
+      return { ok: true, shouldVerify: false };
     }
     if (column.category === "text") {
       if (["char", "bpchar", "character"].includes(baseType)) {
@@ -4493,7 +4476,7 @@ export class PostgresDriver extends BaseDBDriver {
       if (operator !== "eq" && operator !== "neq") {
         return null;
       }
-      const spatialType = column.nativeType.toLowerCase().split("(")[0].trim();
+      const spatialType = baseTypeName(column.nativeType);
       const searchValue = val.trim();
       if (!searchValue) {
         return null;
@@ -4629,7 +4612,7 @@ export class PostgresDriver extends BaseDBDriver {
       !Number.isNaN(Number(val)) &&
       val !== ""
     ) {
-      const ct = column.nativeType.toLowerCase().split("(")[0].trim();
+      const ct = baseTypeName(column.nativeType);
       const sqlOp = this.sqlOperator(operator);
       if (column.category === "decimal") {
         return { sql: `${col} ${sqlOp} $${paramIndex}`, params: [val] };
@@ -4669,8 +4652,7 @@ export class PostgresDriver extends BaseDBDriver {
         params: [val[0], val[1]],
       };
     }
-    const isName =
-      column.nativeType.toLowerCase().split("(")[0].trim() === "name";
+    const isName = baseTypeName(column.nativeType) === "name";
     const citextSchema = column.postgresCitextSchema;
     if (
       column.category === "text" &&

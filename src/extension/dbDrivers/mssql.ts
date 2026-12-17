@@ -24,10 +24,14 @@ import {
 } from "../utils/singleReadOnlySelect";
 import { scanSqlForCap } from "../utils/sqlStatementScan";
 import {
+  approximateNumericFilterTolerance,
   BaseDBDriver,
+  baseTypeName,
   formatDatetimeForDisplay,
   hasExplicitTimezone,
+  isComparisonFilterOperator,
   isoToLocalDateStr,
+  isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
@@ -1771,11 +1775,6 @@ function mssqlTextParamExpr(column: ColumnTypeMeta, value: string): string {
 function mssqlLiteralContainsPattern(value: string): string {
   return literalContainsPattern(value).replace(/\[/g, "[[]");
 }
-function approximateNumericFilterTolerance(rawValue: string): number {
-  const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
-  const precision = Math.min(Math.max(fraction + 2, 6), 12);
-  return 10 ** -precision;
-}
 function mssqlExactNumericFilterLiteral(
   column: ColumnTypeMeta,
   rawValue: string,
@@ -1949,9 +1948,6 @@ export function cleanMssqlDefault(raw: string): string {
   return s;
 }
 const escapeMssqlId = (s: string) => s.replace(/]/g, "]]");
-function baseTypeName(typeName: string): string {
-  return typeName.toLowerCase().split("(")[0].trim();
-}
 type MssqlSpatialInput = { wkt: string; srid: number | null };
 function parseMssqlSpatialInput(
   value: string,
@@ -5489,16 +5485,8 @@ export class MSSQLDriver extends BaseDBDriver {
     columns: ColumnTypeMeta[],
     tableReference?: string,
   ): string {
-    const pkCols = columns
-      .filter((column) => column.isPrimaryKey)
-      .sort(
-        (left, right) =>
-          (left.primaryKeyOrdinal ?? Number.MAX_SAFE_INTEGER) -
-          (right.primaryKeyOrdinal ?? Number.MAX_SAFE_INTEGER),
-      );
-    if (pkCols.length > 0) {
-      return `ORDER BY ${pkCols.map((column) => `${tableReference ? `${tableReference}.` : ""}${this.quoteIdentifier(column.name)}`).join(", ")}`;
-    }
+    const byPrimaryKey = super.buildOrderByDefault(columns, tableReference);
+    if (byPrimaryKey) return byPrimaryKey;
     const comparableCols = columns.filter((column) =>
       this.isComparableOrderColumn(column),
     );
@@ -5704,11 +5692,7 @@ export class MSSQLDriver extends BaseDBDriver {
     if (column.category === "binary") {
       return this.checkBinaryPersistedEdit(column, expectedValue, options);
     }
-    if (
-      column.category === "date" ||
-      column.category === "time" ||
-      column.category === "datetime"
-    ) {
+    if (isTemporalCategory(column.category)) {
       const baseType = baseTypeName(column.nativeType);
       const precision =
         /^(?:time|datetime2|datetimeoffset)(?:\(\s*(\d+)\s*\))?$/i.exec(
@@ -5939,7 +5923,7 @@ export class MSSQLDriver extends BaseDBDriver {
           params: parts,
         };
       }
-      if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
+      if (isComparisonFilterOperator(operator)) {
         const sqlOp = operator === "neq" ? "<>" : this.sqlOperator(operator);
         return {
           sql: `${col} ${sqlOp} CAST(? AS date)`,
@@ -5966,7 +5950,7 @@ export class MSSQLDriver extends BaseDBDriver {
           params: parts,
         };
       }
-      if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
+      if (isComparisonFilterOperator(operator)) {
         if (operator === "eq" || operator === "neq") {
           const diffUpperBound = mssqlDisplayedTemporalDiffUpperBound(v);
           if (diffUpperBound !== null) {
@@ -6014,7 +5998,7 @@ export class MSSQLDriver extends BaseDBDriver {
           params: parts,
         };
       }
-      if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
+      if (isComparisonFilterOperator(operator)) {
         if (operator === "eq" || operator === "neq") {
           const normalizedValue = datetimeFilterLiteral(v);
           const baseType = baseTypeName(column.nativeType);

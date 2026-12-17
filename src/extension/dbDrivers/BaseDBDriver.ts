@@ -28,6 +28,7 @@ import {
   DATE_FILTER_FORMAT,
   DATETIME_FILTER_FORMAT,
   invalidTypedFilterValueError,
+  isComparisonFilterOperator,
   isTemporalFilterText,
   isTimeFilterText,
   NUMBER_FILTER_FORMAT,
@@ -132,6 +133,9 @@ export {
   isoToLocalDateStr,
   normalizeSqlDatetimeOffsetSpacing,
 };
+export function baseTypeName(typeName: string): string {
+  return typeName.toLowerCase().split("(")[0].trim();
+}
 export function hexFromBuffer(val: Buffer): string {
   return `0x${val.toString("hex")}`;
 }
@@ -277,10 +281,13 @@ function normalizeDateFilterValue(value: string): string | null {
 }
 
 export {
+  approximateNumericFilterTolerance,
   assertFilterBetweenOrder,
   DATE_FILTER_FORMAT,
   DATETIME_FILTER_FORMAT,
   invalidTypedFilterValueError,
+  isComparisonFilterOperator,
+  isTemporalCategory,
   isTemporalFilterText,
   isTimeFilterText,
   NUMBER_FILTER_FORMAT,
@@ -1635,6 +1642,45 @@ export abstract class BaseDBDriver implements IDBDriver {
     val: string | [string, string],
     paramIndex: number,
   ): FilterConditionResult | null;
+  /**
+   * `BETWEEN` for a pair, `IN` for a comma-separated list and a comparison for
+   * one value, with every operand built by `operand`. Null for any other
+   * operator and value shape.
+   */
+  protected buildOperandFilter(
+    target: string,
+    operator: FilterOperator,
+    val: string | [string, string],
+    operand: (raw: string) => { sql: string; value: unknown } = (raw) => ({
+      sql: "?",
+      value: raw,
+    }),
+  ): FilterConditionResult | null {
+    if (operator === "between" && Array.isArray(val)) {
+      const low = operand(val[0]);
+      const high = operand(val[1]);
+      return {
+        sql: `${target} BETWEEN ${low.sql} AND ${high.sql}`,
+        params: [low.value, high.value],
+      };
+    }
+    if (typeof val !== "string") return null;
+    if (operator === "in") {
+      const operands = splitSqlFilterList(val).map((part) => operand(part));
+      return {
+        sql: `${target} IN (${operands.map((part) => part.sql).join(", ")})`,
+        params: operands.map((part) => part.value),
+      };
+    }
+    if (isComparisonFilterOperator(operator)) {
+      const { sql, value } = operand(val);
+      return {
+        sql: `${target} ${this.sqlOperator(operator)} ${sql}`,
+        params: [value],
+      };
+    }
+    return null;
+  }
   protected isNumericCategory(cat: TypeCategory): boolean {
     return cat === "integer" || cat === "float" || cat === "decimal";
   }

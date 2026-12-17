@@ -27,7 +27,13 @@ import {
   type SqlCapToken,
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
-import { BaseDBDriver, formatDatetimeForDisplay } from "./BaseDBDriver";
+import {
+  approximateNumericFilterTolerance,
+  BaseDBDriver,
+  formatDatetimeForDisplay,
+  isComparisonFilterOperator,
+  isTemporalCategory,
+} from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
@@ -58,6 +64,7 @@ import {
 import {
   canonicalizeExactNumeric,
   numberToDecimalString,
+  numberWithoutTrailingZeros,
 } from "./numericUtils";
 import {
   isServerReportedQueryError,
@@ -1122,16 +1129,6 @@ function readMysqlGeometryDouble(
   return view.getFloat64(offset, littleEndian);
 }
 
-function mysqlGeometryNumber(value: number): string {
-  if (Number.isInteger(value)) {
-    return String(value);
-  }
-  return value
-    .toString()
-    .replace(/(\.\d*?[1-9])0+$/, "$1")
-    .replace(/\.0+$/, "");
-}
-
 function parseMysqlWkbGeometry(
   view: DataView,
   offset: number,
@@ -1156,7 +1153,7 @@ function parseMysqlWkbGeometry(
     cursor += 8;
     const y = readMysqlGeometryDouble(view, cursor, littleEndian);
     cursor += 8;
-    const body = `${mysqlGeometryNumber(x)} ${mysqlGeometryNumber(y)}`;
+    const body = `${numberWithoutTrailingZeros(x)} ${numberWithoutTrailingZeros(y)}`;
     return {
       geometryType,
       body,
@@ -1174,7 +1171,9 @@ function parseMysqlWkbGeometry(
       cursor += 8;
       const y = readMysqlGeometryDouble(view, cursor, littleEndian);
       cursor += 8;
-      points.push(`${mysqlGeometryNumber(x)} ${mysqlGeometryNumber(y)}`);
+      points.push(
+        `${numberWithoutTrailingZeros(x)} ${numberWithoutTrailingZeros(y)}`,
+      );
     }
     const body = points.join(", ");
     return {
@@ -1198,7 +1197,9 @@ function parseMysqlWkbGeometry(
         cursor += 8;
         const y = readMysqlGeometryDouble(view, cursor, littleEndian);
         cursor += 8;
-        points.push(`${mysqlGeometryNumber(x)} ${mysqlGeometryNumber(y)}`);
+        points.push(
+          `${numberWithoutTrailingZeros(x)} ${numberWithoutTrailingZeros(y)}`,
+        );
       }
       rings.push(`(${points.join(", ")})`);
     }
@@ -6344,15 +6345,8 @@ export class MySQLDriver extends BaseDBDriver {
     if (column.category === "json") {
       return this.checkJsonPersistedEdit(column, expectedValue, options, true);
     }
-    if (
-      column.category === "date" ||
-      column.category === "time" ||
-      column.category === "datetime"
-    ) {
-      return {
-        ok: true,
-        shouldVerify: false,
-      };
+    if (isTemporalCategory(column.category)) {
+      return { ok: true, shouldVerify: false };
     }
     if (this.hasBitSemantics(column)) {
       return this.checkNormalizedPersistedEdit(
@@ -6520,8 +6514,7 @@ export class MySQLDriver extends BaseDBDriver {
       };
     }
     if (this.hasBitSemantics(column)) {
-      const bitOperand = "CAST(? AS UNSIGNED)";
-      const parseFilterValue = (raw: string): string => {
+      const filter = this.buildOperandFilter(col, operator, val, (raw) => {
         const parsed = parseMysqlBitValue(raw, column.nativeType);
         if (!parsed) {
           throw markRequestRefusal(
@@ -6530,85 +6523,23 @@ export class MySQLDriver extends BaseDBDriver {
             ),
           );
         }
-        return parsed.canonical;
-      };
-      if (typeof val === "string") {
-        if (operator === "in") {
-          const parts = splitSqlFilterList(val);
-          return {
-            sql: `${col} IN (${parts.map(() => bitOperand).join(", ")})`,
-            params: parts.map(parseFilterValue),
-          };
-        }
-        if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
-          const op = this.sqlOperator(operator);
-          return {
-            sql: `${col} ${op} ${bitOperand}`,
-            params: [parseFilterValue(val)],
-          };
-        }
-      }
-      if (operator === "between" && Array.isArray(val)) {
-        return {
-          sql: `${col} BETWEEN ${bitOperand} AND ${bitOperand}`,
-          params: [parseFilterValue(val[0]), parseFilterValue(val[1])],
-        };
-      }
+        return { sql: "CAST(? AS UNSIGNED)", value: parsed.canonical };
+      });
+      if (filter) return filter;
     }
     if (column.category === "date") {
-      if (operator === "between" && Array.isArray(val)) {
-        return {
-          sql: `${col} BETWEEN ? AND ?`,
-          params: [
-            normalizeMysqlDateInput(val[0]) ?? val[0],
-            normalizeMysqlDateInput(val[1]) ?? val[1],
-          ],
-        };
-      }
-      if (typeof val === "string" && operator === "in") {
-        const parts = splitSqlFilterList(val).map(
-          (part) => normalizeMysqlDateInput(part) ?? part,
-        );
-        return {
-          sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
-          params: parts,
-        };
-      }
-      if (
-        typeof val === "string" &&
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)
-      ) {
-        const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
-        return {
-          sql: `${col} ${sqlOp} ?`,
-          params: [normalizeMysqlDateInput(val) ?? val],
-        };
-      }
+      const filter = this.buildOperandFilter(col, operator, val, (raw) => ({
+        sql: "?",
+        value: normalizeMysqlDateInput(raw) ?? raw,
+      }));
+      if (filter) return filter;
     }
     if (column.category === "time") {
-      if (operator === "between" && Array.isArray(val)) {
-        return {
-          sql: `${col} BETWEEN CAST(? AS TIME(6)) AND CAST(? AS TIME(6))`,
-          params: [val[0], val[1]],
-        };
-      }
-      if (typeof val === "string" && operator === "in") {
-        const parts = splitSqlFilterList(val);
-        return {
-          sql: `${col} IN (${parts.map(() => "CAST(? AS TIME(6))").join(", ")})`,
-          params: parts,
-        };
-      }
-      if (
-        typeof val === "string" &&
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)
-      ) {
-        const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
-        return {
-          sql: `${col} ${sqlOp} CAST(? AS TIME(6))`,
-          params: [val],
-        };
-      }
+      const filter = this.buildOperandFilter(col, operator, val, (raw) => ({
+        sql: "CAST(? AS TIME(6))",
+        value: raw,
+      }));
+      if (filter) return filter;
     }
     if (column.category === "datetime") {
       const epochCol = `UNIX_TIMESTAMP(${col})`;
@@ -6684,10 +6615,7 @@ export class MySQLDriver extends BaseDBDriver {
           params: groups.flat().map((part) => part.value),
         };
       }
-      if (
-        typeof val === "string" &&
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)
-      ) {
+      if (typeof val === "string" && isComparisonFilterOperator(operator)) {
         const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
         return compare(operand(val), sqlOp);
       }
@@ -6701,7 +6629,7 @@ export class MySQLDriver extends BaseDBDriver {
       (operator === "eq" || operator === "neq")
     ) {
       const numericValue = Number(val);
-      const tolerance = this.approximateNumericTolerance(val);
+      const tolerance = approximateNumericFilterTolerance(val);
       const comparisonTolerance = `GREATEST(?, ABS(?) * ?)`;
       if (operator === "neq") {
         return {
@@ -6780,7 +6708,7 @@ export class MySQLDriver extends BaseDBDriver {
       );
     }
     const v = typeof val === "string" ? val : val[0];
-    if (!["date", "time", "datetime"].includes(column.category)) {
+    if (!isTemporalCategory(column.category)) {
       return this.buildContainsFilter(
         col,
         literalContainsPattern(v),
@@ -6905,10 +6833,5 @@ export class MySQLDriver extends BaseDBDriver {
   private isApproximateNumericType(nativeType: string): boolean {
     const base = mysqlTypeName(nativeType);
     return base === "float" || base === "real" || base === "double";
-  }
-  private approximateNumericTolerance(rawValue: string): number {
-    const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
-    const precision = Math.min(Math.max(fraction + 2, 6), 12);
-    return 10 ** -precision;
   }
 }

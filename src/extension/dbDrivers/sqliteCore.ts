@@ -4,7 +4,13 @@ import { normalizeNumericToken } from "../../shared/numericNormalization";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
 import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
 import { type SqlCapToken, scanSqlForCap } from "../utils/sqlStatementScan";
-import { BaseDBDriver, looksLikeDateInput } from "./BaseDBDriver";
+import {
+  approximateNumericFilterTolerance,
+  BaseDBDriver,
+  isComparisonFilterOperator,
+  isTemporalCategory,
+  looksLikeDateInput,
+} from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { literalContainsPattern } from "./literalContains";
 import { MutationNotExecutedError } from "./mutationExecutionState";
@@ -324,11 +330,6 @@ function extractSqliteCheckConstraints(
   return checks;
 }
 
-function approximateNumericFilterTolerance(rawValue: string): number {
-  const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
-  const precision = Math.min(Math.max(fraction + 2, 6), 12);
-  return 10 ** -precision;
-}
 function sqliteDeclaredTypeBase(typeName: string): string {
   return typeName.toUpperCase().trim().split("(")[0].trim();
 }
@@ -1014,11 +1015,6 @@ function splitSqliteDecimalOperands(
     numeric: parts.filter((part) => !text.includes(part)),
     text,
   };
-}
-function isSqliteTemporalCategory(
-  category: string,
-): category is "date" | "time" | "datetime" {
-  return category === "date" || category === "time" || category === "datetime";
 }
 function isSqliteTextInTemporalList(
   category: "date" | "time" | "datetime",
@@ -2799,15 +2795,8 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (column.category === "uuid") {
       return this.checkUuidPersistedEdit(column, expectedValue, options);
     }
-    if (
-      column.category === "date" ||
-      column.category === "time" ||
-      column.category === "datetime"
-    ) {
-      return {
-        ok: true,
-        shouldVerify: false,
-      };
+    if (isTemporalCategory(column.category)) {
+      return { ok: true, shouldVerify: false };
     }
     if (column.category === "text") {
       return this.checkTextPersistedEdit(column, expectedValue, options);
@@ -2832,7 +2821,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   ): string | [string, string] | undefined {
     const { category } = column;
     if (
-      isSqliteTemporalCategory(category) &&
+      isTemporalCategory(category) &&
       operator === "in" &&
       typeof value === "string"
     ) {
@@ -2951,7 +2940,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         return literals.join(", ");
       }
       if (
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
+        isComparisonFilterOperator(operator) &&
         typeof normalized === "string"
       ) {
         const literal = normalizeLiteral(normalized);
@@ -3026,24 +3015,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       )
     ) {
       const normalized = super.normalizeFilterValue(column, operator, val);
-      if (operator === "between" && Array.isArray(normalized)) {
-        return { sql: `${col} BETWEEN ? AND ?`, params: normalized };
-      }
-      if (typeof normalized === "string") {
-        if (operator === "in") {
-          const parts = splitSqlFilterList(normalized);
-          return {
-            sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
-            params: parts,
-          };
-        }
-        if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
-          return {
-            sql: `${col} ${this.sqlOperator(operator)} ?`,
-            params: [normalized],
-          };
-        }
-      }
+      const filter =
+        normalized === undefined
+          ? null
+          : this.buildOperandFilter(col, operator, normalized);
+      if (filter) return filter;
     }
     if (
       this.hasBooleanSemantics(column) &&
@@ -3072,10 +3048,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           params: parts,
         };
       }
-      if (
-        typeof val === "string" &&
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)
-      ) {
+      if (typeof val === "string" && isComparisonFilterOperator(operator)) {
         return {
           sql: `${col} ${this.sqlOperator(operator)} ?`,
           params: [exactSqliteIntegerFilterToken(val)],
@@ -3161,10 +3134,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           params: [val],
         };
       }
-      if (
-        typeof val === "string" &&
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)
-      ) {
+      if (typeof val === "string" && isComparisonFilterOperator(operator)) {
         const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
         return {
           sql: `${sqliteDateKeyExpression(col)} ${sqlOp} ${literal}`,
@@ -3208,10 +3178,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           },
         );
       }
-      if (
-        ["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator) &&
-        typeof val === "string"
-      ) {
+      if (isComparisonFilterOperator(operator) && typeof val === "string") {
         const literal = normalizeLiteral(val);
         if (literal) {
           const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
@@ -3252,15 +3219,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         params,
       };
     }
-    if (operator === "between" && Array.isArray(val)) {
-      return { sql: `${col} BETWEEN ? AND ?`, params: [val[0], val[1]] };
-    }
-    if (operator === "in" && typeof val === "string") {
-      const parts = splitSqlFilterList(val);
-      return {
-        sql: `${col} IN (${parts.map(() => "?").join(", ")})`,
-        params: parts,
-      };
+    if (operator === "between" || operator === "in") {
+      const filter = this.buildOperandFilter(col, operator, val);
+      if (filter) return filter;
     }
     const v = typeof val === "string" ? val : val[0];
     if (operator === "like" || operator === "ilike") {

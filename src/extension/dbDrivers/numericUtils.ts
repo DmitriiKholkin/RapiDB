@@ -20,6 +20,15 @@ export interface ExactNumericPrecisionValue {
 
 const MAX_EXACT_NUMERIC_EXPONENT = 16383;
 
+export function numberWithoutTrailingZeros(value: number): string {
+  if (Number.isInteger(value)) {
+    return String(value);
+  }
+  return value
+    .toString()
+    .replace(/(\.\d*?[1-9])0+$/, "$1")
+    .replace(/\.0+$/, "");
+}
 export function numberToDecimalString(value: number): string {
   const raw = value.toString();
   if (!/[eE]/.test(raw)) {

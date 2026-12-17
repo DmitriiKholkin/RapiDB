@@ -48,6 +48,20 @@ export function isTimeFilterText(value: string): boolean {
     (match[3] === undefined || Number(match[3]) < 60)
   );
 }
+const COMPARISON_FILTER_OPERATORS = ["eq", "neq", "gt", "gte", "lt", "lte"];
+export function isComparisonFilterOperator(operator: string): boolean {
+  return COMPARISON_FILTER_OPERATORS.includes(operator);
+}
+export function isTemporalCategory(
+  category: string,
+): category is "date" | "time" | "datetime" {
+  return category === "date" || category === "time" || category === "datetime";
+}
+export function approximateNumericFilterTolerance(rawValue: string): number {
+  const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
+  const precision = Math.min(Math.max(fraction + 2, 6), 12);
+  return 10 ** -precision;
+}
 function temporalBoundKey(value: string): { zoned: boolean; key: number } {
   const match = TEMPORAL_FILTER_TEXT_RE.exec(value.trim());
   if (!match) return { zoned: false, key: Number.NaN };

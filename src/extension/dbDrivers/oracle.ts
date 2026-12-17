@@ -32,7 +32,9 @@ import {
   DATETIME_FILTER_FORMAT,
   formatDatetimeForDisplay,
   invalidTypedFilterValueError,
+  isComparisonFilterOperator,
   isHexLike,
+  isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { BoundedQueryRows, queryCollectionLimit } from "./boundedQueryRows";
@@ -5455,11 +5457,7 @@ END;`,
         options,
       );
     }
-    if (
-      column.category === "date" ||
-      column.category === "time" ||
-      column.category === "datetime"
-    ) {
+    if (isTemporalCategory(column.category)) {
       const type = oracleTypeName(column.nativeType);
       const precision =
         type === "DATE"
@@ -5813,7 +5811,7 @@ END;`,
         oracleTypeName(column.nativeType) === "DATE"
           ? normalized.replace(/\.\d+$/, "")
           : normalized;
-      if (["eq", "neq", "gt", "gte", "lt", "lte"].includes(operator)) {
+      if (isComparisonFilterOperator(operator)) {
         const sqlOp = operator === "neq" ? "<>" : this.sqlOperator(operator);
         return {
           sql: `${temporalExpr} ${sqlOp} :${paramIndex}`,
