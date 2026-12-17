@@ -16,10 +16,6 @@ import type {
 } from "./types";
 import { colKey, resolveFilterOperators } from "./types";
 
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 export function isPlainRecord(
   value: unknown,
 ): value is Record<string, unknown> {

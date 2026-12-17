@@ -15,7 +15,7 @@ import {
   oracleAlternativeQuoteEnd,
   readPostgresDollarQuoteTag,
   toPostgresWireText,
-  words,
+  wordSet,
 } from "./sqlStatementScan";
 
 const ALLOWED_READ_ONLY_QUERY: ReadOnlyQueryDecision = { allowed: true };
@@ -34,7 +34,7 @@ function isUnclassifiable(sanitized: string): boolean {
   );
 }
 
-const SQLITE_READ_ONLY_PRAGMAS = words(`
+const SQLITE_READ_ONLY_PRAGMAS = wordSet(`
   application_id auto_vacuum busy_timeout cache_size cache_spill collation_list
   compile_options count_changes data_version database_list encoding
   foreign_key_check foreign_key_list foreign_keys freelist_count function_list
@@ -47,7 +47,7 @@ const SQLITE_READ_ONLY_PRAGMAS = words(`
   threads trusted_schema user_version wal_autocheckpoint
 `);
 
-const SQLITE_PRAGMA_ARGUMENT_SAFE_ALLOWLIST = words(`
+const SQLITE_PRAGMA_ARGUMENT_SAFE_ALLOWLIST = wordSet(`
   foreign_key_check foreign_key_list index_info index_list index_xinfo
   integrity_check quick_check table_info table_list table_xinfo
 `);
@@ -61,21 +61,21 @@ const DIALECT_ALLOWLISTS: Readonly<
   sql: new Set(["values", "explain"]),
 };
 
-const SQL_MUTATION_KEYWORDS = words(`
+const SQL_MUTATION_KEYWORDS = wordSet(`
   alter analyze attach backup begin call checkpoint cluster comment commit copy
   create delete detach drop exec execute grant insert kill lock merge pragma
   refresh reindex release replace reset restore revoke rollback savepoint set
   start truncate update upsert use vacuum
 `);
 
-const SQL_EXPRESSION_CONTEXT_PREVIOUS_TOKENS = words(`
+const SQL_EXPRESSION_CONTEXT_PREVIOUS_TOKENS = wordSet(`
   where and or by having = < > + - / %
 `);
 
 const SEMICOLON_SEPARATED_STATEMENT_DIALECTS: ReadonlySet<QueryEditorSqlDialect> =
   new Set(["postgresql", "mysql", "sqlite"]);
 
-const SQL_EXPRESSION_OPERATOR_WORDS = words(`
+const SQL_EXPRESSION_OPERATOR_WORDS = wordSet(`
   and or is isnull notnull in not between like ilike similar collate at escape
   glob regexp rlike div mod xor
 `);
@@ -83,25 +83,25 @@ const SQL_EXPRESSION_OPERATOR_WORDS = words(`
 const TRANSACTION_CONTROL_KEYWORDS: Readonly<
   Partial<Record<QueryEditorSqlDialect, ReadonlySet<string>>>
 > = {
-  postgresql: words(`
+  postgresql: wordSet(`
     abort begin commit end execute prepare release rollback savepoint set start
   `),
-  mysql: words(`
+  mysql: wordSet(`
     begin commit release rollback savepoint set start
   `),
 };
 
-const TRANSACTION_CONTROL_IDENTIFIER_PREVIOUS_TOKENS = words(`
+const TRANSACTION_CONTROL_IDENTIFIER_PREVIOUS_TOKENS = wordSet(`
   from join as on then else when character char describe desc table
 `);
 
-const TRANSACTION_CONTROL_IDENTIFIER_NEXT_TOKENS = words(`
+const TRANSACTION_CONTROL_IDENTIFIER_NEXT_TOKENS = wordSet(`
   asc desc nulls from as on where using then else when end group order limit
   offset union except intersect join inner left right full cross natural having
   window over filter
 `);
 
-const POSTGRES_EXPLAIN_OPTIONS = words(`
+const POSTGRES_EXPLAIN_OPTIONS = wordSet(`
   buffers costs format generic_plan memory serialize settings summary timing
   verbose wal
 `);
@@ -125,7 +125,7 @@ const SELECT_INTO_STATEMENT_KEYWORDS = new Set([
   "delete",
 ]);
 
-const SQL_MUTATING_FUNCTIONS = words(`
+const SQL_MUTATING_FUNCTIONS = wordSet(`
   nextval setval pg_terminate_backend pg_cancel_backend pg_reload_conf pg_notify
   pg_create_logical_replication_slot pg_create_physical_replication_slot
   pg_create_restore_point pg_drop_replication_slot pg_replication_slot_advance
@@ -148,7 +148,7 @@ const SQL_MUTATING_FUNCTIONS = words(`
   openquery opendatasource
 `);
 
-const SQL_TEXT_SESSION_FUNCTIONS = words(`
+const SQL_TEXT_SESSION_FUNCTIONS = wordSet(`
   query_to_xml query_to_xmlschema query_to_xml_and_xmlschema cursor_to_xml
   cursor_to_xmlschema ts_stat xpath_table crosstab crosstab2 crosstab3 crosstab4
   connectby
@@ -157,7 +157,7 @@ const SQL_TEXT_SESSION_FUNCTIONS = words(`
 const SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS: Readonly<Record<string, number>> =
   { ts_rewrite: 3 };
 
-const SQL_SERVER_FILE_FUNCTIONS = words(`
+const SQL_SERVER_FILE_FUNCTIONS = wordSet(`
   pg_read_file pg_read_binary_file pg_stat_file pg_current_logfile pg_file_read
   pg_file_length pg_file_write pg_file_rename pg_file_unlink pg_file_sync
   pg_logdir_ls lo_import lo_export load_file readfile writefile fsdir
@@ -443,7 +443,7 @@ function readOnlyClassifiedStatements(
     : undefined;
 }
 
-const SQL_STATEMENT_START_WORDS = words(`
+const SQL_STATEMENT_START_WORDS = wordSet(`
   abort alter analyse analyze attach backup begin call checkpoint close cluster
   comment commit copy create deallocate declare delete desc describe detach
   discard do drop end exec execute explain fetch flush grant handler import
@@ -532,7 +532,7 @@ export function findUncheckedSqlTextCall(
   return index < 0 ? undefined : `${tokens[index].toLowerCase()}()`;
 }
 
-const SQL_NON_ROUTINE_CALL_WORDS = words(`
+const SQL_NON_ROUTINE_CALL_WORDS = wordSet(`
   all and any array as between by case cast convert cube distinct else except
   exists extract filter from grouping having if in intersect interval is join
   lateral like not on or over overlay partition position rollup row select sets

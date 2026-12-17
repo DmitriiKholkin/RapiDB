@@ -16,6 +16,7 @@ import {
 } from "../driverRuntimeConfig";
 import { resolveConnectionTlsSettings } from "../services/connectionTls";
 import { createOwnedSshConnectionAgentFactory } from "../services/sshConnectionAgent";
+import { errorMessage } from "../utils/errorHandling";
 import {
   isRoundTripJsonNumberToken,
   JsonNumericPrecisionError,
@@ -43,7 +44,6 @@ import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
-  errorMessage,
   exactFilterValues,
   flattenRootRecord,
   inferColumnsFromRows,

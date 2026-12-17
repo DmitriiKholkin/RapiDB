@@ -2914,26 +2914,25 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (normalized === undefined) {
       return normalized;
     }
-    if (column.category === "time" || column.category === "datetime") {
-      const typeName = column.category;
-      const { normalizeLiteral } = SQLITE_TEMPORAL_FILTERS[typeName];
+    if (category === "time" || category === "datetime") {
+      const { normalizeLiteral } = SQLITE_TEMPORAL_FILTERS[category];
       if (operator === "between" && Array.isArray(normalized)) {
         const startLiteral = normalizeLiteral(normalized[0]);
         const endLiteral = normalizeLiteral(normalized[1]);
         if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, typeName);
+          throw invalidSqliteTemporalFilterError(column.name, category);
         }
         return [startLiteral, endLiteral];
       }
       if (operator === "in" && typeof normalized === "string") {
         const parts = splitSqlFilterList(normalized);
         if (parts.length === 0) {
-          throw invalidSqliteTemporalFilterError(column.name, typeName);
+          throw invalidSqliteTemporalFilterError(column.name, category);
         }
         const literals = parts.map((part) => {
           const literal = normalizeLiteral(part);
           if (!literal) {
-            throw invalidSqliteTemporalFilterError(column.name, typeName);
+            throw invalidSqliteTemporalFilterError(column.name, category);
           }
           return literal;
         });
@@ -2948,7 +2947,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           return literal;
         }
         if (operator !== "eq" && operator !== "neq") {
-          throw invalidSqliteTemporalFilterError(column.name, typeName);
+          throw invalidSqliteTemporalFilterError(column.name, category);
         }
         return normalized;
       }
@@ -3143,15 +3142,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       }
     }
     if (column.category === "time" || column.category === "datetime") {
-      const typeName = column.category;
-      const temporal = SQLITE_TEMPORAL_FILTERS[typeName];
+      const category = column.category;
+      const temporal = SQLITE_TEMPORAL_FILTERS[category];
       const columnKey = temporal.columnKey(col);
       const { normalizeLiteral, operandKey } = temporal;
       if (operator === "between" && Array.isArray(val)) {
         const startLiteral = normalizeLiteral(val[0]);
         const endLiteral = normalizeLiteral(val[1]);
         if (!startLiteral || !endLiteral) {
-          throw invalidSqliteTemporalFilterError(column.name, typeName);
+          throw invalidSqliteTemporalFilterError(column.name, category);
         }
         return {
           sql: `${columnKey} BETWEEN ${operandKey} AND ${operandKey}`,
@@ -3160,11 +3159,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       }
       if (operator === "in" && typeof val === "string") {
         const parts = splitSqlFilterList(val);
-        if (typeName === "time" && parts.length === 0) {
-          throw invalidSqliteTemporalFilterError(column.name, typeName);
+        if (category === "time" && parts.length === 0) {
+          throw invalidSqliteTemporalFilterError(column.name, category);
         }
         return sqliteTemporalInCondition(
-          typeName,
+          category,
           col,
           columnKey,
           operandKey,
@@ -3172,7 +3171,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           (part) => {
             const literal = normalizeLiteral(part);
             if (!literal) {
-              throw invalidSqliteTemporalFilterError(column.name, typeName);
+              throw invalidSqliteTemporalFilterError(column.name, category);
             }
             return [literal];
           },
@@ -3193,7 +3192,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             params: [val],
           };
         }
-        throw invalidSqliteTemporalFilterError(column.name, typeName);
+        throw invalidSqliteTemporalFilterError(column.name, category);
       }
     }
     if (

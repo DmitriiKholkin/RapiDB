@@ -36,15 +36,14 @@ async function confirmSingleDriverInsert(
     getDriver: () => driver,
     getQueryEditorPresentation: () => undefined,
   });
-  const tableDataService = new TableMutationService(
-    connectionManager as never,
-    { getColumns: async () => [] },
-  );
+  const mutations = new TableMutationService(connectionManager as never, {
+    getColumns: async () => [],
+  });
   const controller = new TableMutationPreviewController({
     connectionId: config.id,
     tableName: "items",
     connectionManager: connectionManager as never,
-    tableDataService,
+    mutations,
     notifyWarning: vi.fn(),
   });
   const insert: PreparedInsertPlan = {
@@ -89,15 +88,14 @@ async function confirmSingleVerifiedInsert(options: {
     getDriver: () => driver,
     getQueryEditorPresentation: () => undefined,
   });
-  const tableDataService = new TableMutationService(
-    connectionManager as never,
-    { getColumns: async () => [] },
-  );
+  const mutations = new TableMutationService(connectionManager as never, {
+    getColumns: async () => [],
+  });
   const controller = new TableMutationPreviewController({
     connectionId: config.id,
     tableName: "items",
     connectionManager: connectionManager as never,
-    tableDataService,
+    mutations,
     notifyWarning: vi.fn(),
   });
   const insert: PreparedInsertPlan = {
@@ -232,7 +230,7 @@ describe("mutation outcome semantics", () => {
         getConnection: () => ({ ...config, type: "pg", readOnly: false }),
         getQueryEditorPresentation: () => undefined,
       }),
-      tableDataService: {
+      mutations: {
         executePreparedInsertPlan: vi.fn().mockRejectedValue(error),
         executePreparedDeletePlan: vi.fn(),
       },
@@ -306,7 +304,7 @@ describe("mutation outcome semantics", () => {
       connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
       }),
-      tableDataService: {
+      mutations: {
         executePreparedInsertPlan,
         executePreparedDeletePlan: vi.fn(),
       },
@@ -380,7 +378,7 @@ describe("mutation outcome semantics", () => {
         connectionId: config.id,
         tableName: "items",
         connectionManager: connectionManager as never,
-        tableDataService: service,
+        mutations: service,
         notifyWarning: vi.fn(),
       });
       const insert: PreparedInsertPlan = {

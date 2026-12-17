@@ -255,13 +255,13 @@ interface TableSchemaSnapshot {
   readonly signature: string;
 }
 
-function pickTruthy<T extends object>(
+function pickTruthy<T extends object, K extends keyof T & string>(
   source: T,
-  keys: readonly (keyof T & string)[],
-) {
+  keys: readonly K[],
+): Partial<Pick<T, K>> {
   return Object.fromEntries(
     keys.flatMap((key) => (source[key] ? [[key, source[key]]] : [])),
-  );
+  ) as Partial<Pick<T, K>>;
 }
 
 function droppedDraftWarning(subject: string, reason: string): string {
@@ -277,7 +277,7 @@ export class TablePanel {
   private readonly panel: vscode.WebviewPanel;
   private readonly key: string;
   private readonly context: vscode.ExtensionContext;
-  private readonly svc: TableReadService;
+  private readonly reads: TableReadService;
   private readonly mutations: TableMutationService;
   private readonly connectionManager: ConnectionManager;
   private readonly connectionId: string;
@@ -352,8 +352,8 @@ export class TablePanel {
     this.panel = panel;
     this.key = TablePanel.panelKey(connectionId, database, schema, table);
     this.context = context;
-    this.svc = new TableReadService(connectionManager);
-    this.mutations = new TableMutationService(connectionManager, this.svc);
+    this.reads = new TableReadService(connectionManager);
+    this.mutations = new TableMutationService(connectionManager, this.reads);
     this.connectionManager = connectionManager;
     this.connectionId = connectionId;
     this.database = database;
@@ -376,7 +376,7 @@ export class TablePanel {
       connectionId,
       tableName: this.getDisplayTableName(),
       connectionManager,
-      tableDataService: this.mutations,
+      mutations: this.mutations,
       notifyWarning: (message) => {
         void vscode.window.showWarningMessage(
           `[RapiDB] ${redactDiagnosticText(message, this.diagnosticContext())}`,
@@ -448,7 +448,7 @@ export class TablePanel {
         }
       }
 
-      this.svc.clearForConnection(connectionId);
+      this.reads.clearForConnection(connectionId);
     });
 
     attachPanelMessageHandler(
@@ -488,7 +488,7 @@ export class TablePanel {
       this.initializationPromise = undefined;
     }
     this.metadataInvalidated = true;
-    this.svc.clearForConnection(this.connectionId);
+    this.reads.clearForConnection(this.connectionId);
     ++this.schemaRefreshGeneration;
     this.schemaRefreshPromise = Promise.resolve();
   }
@@ -1373,7 +1373,7 @@ export class TablePanel {
       this.heldTarget === undefined &&
       this.connectionManager.isConnected(this.connectionId)
     ) {
-      this.svc.clearForConnection(this.connectionId);
+      this.reads.clearForConnection(this.connectionId);
       await this._handleReady();
     }
   }
@@ -1382,7 +1382,7 @@ export class TablePanel {
     if (this.heldTarget || (this.initialized && this.metadataInvalidated))
       return;
     this.resetBrowsingSnapshot();
-    this.svc.clearForConnection(this.connectionId);
+    this.reads.clearForConnection(this.connectionId);
     const generation = ++this.schemaRefreshGeneration;
     this.schemaRefreshPromise = this.loadTableColumns()
       .then((columns) => {
@@ -1425,9 +1425,9 @@ export class TablePanel {
         ?.getSQLiteAttachmentTarget?.(schema);
       if (!target) throw new Error(SQLITE_ATTACHMENT_CHANGED);
       this.sqliteAttachmentTarget ??= target;
-      this.svc.bindSQLiteAttachmentTarget(this.sqliteAttachmentTarget);
+      this.reads.bindSQLiteAttachmentTarget(this.sqliteAttachmentTarget);
     }
-    return this.svc.getColumns(
+    return this.reads.getColumns(
       this.connectionId,
       this.database,
       this.schema,
@@ -1654,7 +1654,7 @@ export class TablePanel {
         ? undefined
         : this.inFlightPageRequests.get(requestKey);
       if (!inFlightRequest) {
-        const pageRequest = this.svc
+        const pageRequest = this.reads
           .getPage(
             this.connectionId,
             this.database,
@@ -2214,7 +2214,7 @@ export class TablePanel {
                 assertSession,
                 format,
               )
-            : this.svc.exportAll(
+            : this.reads.exportAll(
                 this.connectionId,
                 this.database,
                 this.schema,
@@ -2363,7 +2363,7 @@ export class TablePanel {
     assertSession?.();
     signal.throwIfAborted();
     const driver = this.connectionManager.getDriver(this.connectionId);
-    for await (const chunk of this.svc.getPageChunks(
+    for await (const chunk of this.reads.getPageChunks(
       this.connectionId,
       this.database,
       this.schema,

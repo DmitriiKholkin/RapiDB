@@ -89,7 +89,7 @@ interface TableMutationPreviewControllerOptions {
   connectionId: string;
   tableName: string;
   connectionManager: ConnectionManager;
-  tableDataService: Pick<
+  mutations: Pick<
     TableMutationService,
     "executePreparedInsertPlan" | "executePreparedDeletePlan"
   >;
@@ -106,7 +106,7 @@ export class TableMutationPreviewController {
   private readonly connectionId: string;
   private readonly tableName: string;
   private readonly connectionManager: ConnectionManager;
-  private readonly tableDataService: Pick<
+  private readonly mutations: Pick<
     TableMutationService,
     "executePreparedInsertPlan" | "executePreparedDeletePlan"
   >;
@@ -116,7 +116,7 @@ export class TableMutationPreviewController {
     this.connectionId = options.connectionId;
     this.tableName = options.tableName;
     this.connectionManager = options.connectionManager;
-    this.tableDataService = options.tableDataService;
+    this.mutations = options.mutations;
     this.notifyWarning = options.notifyWarning;
   }
 
@@ -191,7 +191,7 @@ export class TableMutationPreviewController {
 
       for (const insertPlan of preview.plan.inserts) {
         try {
-          await this.tableDataService.executePreparedInsertPlan(insertPlan);
+          await this.mutations.executePreparedInsertPlan(insertPlan);
           succeededCount++;
           insertApplied = true;
         } catch (error: unknown) {
@@ -274,7 +274,7 @@ export class TableMutationPreviewController {
     if (preview.kind === "deleteRows") {
       onDeleteStart?.();
       try {
-        await this.tableDataService.executePreparedDeletePlan(preview.plan);
+        await this.mutations.executePreparedDeletePlan(preview.plan);
         const identities =
           preview.plan.rowIdentities ?? preview.plan.verificationCriteriaList;
         return {
@@ -311,7 +311,7 @@ export class TableMutationPreviewController {
     }
 
     try {
-      await this.tableDataService.executePreparedInsertPlan(preview.plan);
+      await this.mutations.executePreparedInsertPlan(preview.plan);
 
       return {
         type: "insertResult",

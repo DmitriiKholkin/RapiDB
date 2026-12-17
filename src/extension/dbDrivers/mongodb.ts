@@ -52,6 +52,7 @@ import {
   connectionLossDetail,
   lostTopology,
 } from "../utils/connectionLoss";
+import { errorMessage } from "../utils/errorHandling";
 import {
   JsonNumericPrecisionError,
   parseJsonForWrite,
@@ -101,7 +102,6 @@ import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
-  errorMessage,
   inferColumnsFromRows,
   isPlainRecord,
   mapRecordValues,

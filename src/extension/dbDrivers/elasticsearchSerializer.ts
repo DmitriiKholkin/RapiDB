@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { errors, Serializer } from "@elastic/elasticsearch";
+import { errorMessage } from "../utils/errorHandling";
 import {
   isRoundTripJsonNumberToken,
   JsonNumericPrecisionError,
   parseJsonForWrite,
 } from "../utils/jsonWriteSafety";
-import { errorMessage } from "./nosqlUtils";
 
 export function stringifyElasticsearchJson(
   value: unknown,

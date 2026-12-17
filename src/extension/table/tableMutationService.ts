@@ -32,6 +32,7 @@ import type {
   TransactionOperation,
 } from "../dbDrivers/types";
 import { pMapWithLimit } from "../utils/concurrency";
+import { errorMessage } from "../utils/errorHandling";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
 import { buildInsertRowOperation } from "./insertSql";
 import { prepareInsertVerification } from "./insertVerification";
@@ -59,10 +60,6 @@ import {
 } from "./updateSql";
 
 const DELETE_VERIFICATION_CONCURRENCY_LIMIT = 8;
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function notExecuted(error: unknown): MutationNotExecutedError {
   return new MutationNotExecutedError(errorMessage(error), error);
@@ -200,7 +197,7 @@ export class TableMutationService {
     table: string,
     values: Record<string, unknown>,
   ): Promise<PreparedInsertPlan> {
-    const driver = this.writableDriver(connectionId, "insert data");
+    const driver = this.requireWritableDriver(connectionId, "insert data");
     const columns = await this.columnsProvider.getColumns(
       connectionId,
       database,
@@ -341,7 +338,7 @@ export class TableMutationService {
     const manager = this.connectionManager;
     let driver: IDBDriver;
     try {
-      driver = this.writableDriver(plan.connectionId, "insert data");
+      driver = this.requireWritableDriver(plan.connectionId, "insert data");
     } catch (error) {
       throw notExecuted(error);
     }
@@ -458,7 +455,7 @@ export class TableMutationService {
     if (primaryKeyValuesList.length === 0) {
       return null;
     }
-    const driver = this.writableDriver(connectionId, "delete data");
+    const driver = this.requireWritableDriver(connectionId, "delete data");
     const backend = this.connectionManager.getConnection(connectionId)?.type;
     const observedBackend = observedNoSqlDeleteBackend(backend);
     const missingNoSqlObservation = () =>
@@ -712,7 +709,7 @@ export class TableMutationService {
       new DeleteExecutionError(unattemptedDeleteResult(identities, message));
     let driver: IDBDriver;
     try {
-      driver = this.writableDriver(plan.connectionId, "delete data");
+      driver = this.requireWritableDriver(plan.connectionId, "delete data");
     } catch (error) {
       throw unattempted(errorMessage(error));
     }
@@ -976,7 +973,10 @@ export class TableMutationService {
       };
     });
   }
-  private writableDriver(connectionId: string, action: string): IDBDriver {
+  private requireWritableDriver(
+    connectionId: string,
+    action: string,
+  ): IDBDriver {
     assertConnectionWritable(this.connectionManager, connectionId, action);
     const reconnectBlock =
       this.connectionManager.getAutomaticReconnectBlockReason(connectionId);

@@ -512,7 +512,7 @@ describe("B12 service and preview results", () => {
       connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
       }),
-      tableDataService: {
+      mutations: {
         executePreparedDeletePlan: svc.executePreparedDeletePlan.bind(svc),
         executePreparedInsertPlan: vi.fn(),
       },
@@ -549,7 +549,7 @@ describe("B12 service and preview results", () => {
       connectionManager: createFakeConnectionManager({
         getQueryEditorPresentation: () => undefined,
       }),
-      tableDataService: {
+      mutations: {
         executePreparedDeletePlan: execute,
         executePreparedInsertPlan: vi.fn(),
       },
@@ -608,7 +608,7 @@ describe("B12 service and preview results", () => {
       connectionId: config.id,
       tableName: "items",
       connectionManager: manager as never,
-      tableDataService: {
+      mutations: {
         executePreparedDeletePlan:
           tableMutationService.executePreparedDeletePlan.bind(
             tableMutationService,

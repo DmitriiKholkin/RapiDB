@@ -3,10 +3,10 @@ import type { ConnectionConfig } from "../../src/extension/connectionManagerMode
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import type { DriverCapabilities } from "../../src/extension/dbDrivers/types";
 import {
-  boundQueryToRowLimit,
   getQueryExecutionBlockReason,
   MYSQL_EXECUTABLE_COMMENT_MESSAGE,
   preflightQuery,
+  resolveRowLimitProbe,
 } from "../../src/extension/utils/queryPreflight";
 import { createSqlReadOnlyQueryGuard } from "../../src/extension/utils/readOnlyGuards";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
@@ -274,10 +274,10 @@ describe("query pre-flight", () => {
     });
   });
 
-  describe("boundQueryToRowLimit", () => {
+  describe("resolveRowLimitProbe", () => {
     it("asks a driver that bounds results itself for one probe row", () => {
       expect(
-        boundQueryToRowLimit(
+        resolveRowLimitProbe(
           manager({ type: "pg" }, { boundedQueryResults: true }),
           "c",
           25,
@@ -287,7 +287,7 @@ describe("query pre-flight", () => {
 
     it("reports a driver that does not bound results itself", () => {
       expect(
-        boundQueryToRowLimit(manager({ type: "mongodb" }, {}), "c", 10),
+        resolveRowLimitProbe(manager({ type: "mongodb" }, {}), "c", 10),
       ).toEqual({ hardCapProbeLimit: 11, driverBounded: false });
     });
   });

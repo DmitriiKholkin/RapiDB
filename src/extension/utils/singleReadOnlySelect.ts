@@ -4,7 +4,7 @@ import {
   oracleReadBlock,
   type SqlRange,
 } from "./oracleReadBinding";
-import { type SqlCapToken, scanSqlForCap, words } from "./sqlStatementScan";
+import { type SqlCapToken, scanSqlForCap, wordSet } from "./sqlStatementScan";
 
 type Dialect = "mssql" | "oracle";
 
@@ -19,14 +19,14 @@ const COMMON_BUILT_INS = `
   replace round row_number rtrim sign sin sqrt sum tan translate trim upper`;
 
 const BUILT_INS: Record<Dialect, ReadonlySet<string>> = {
-  mssql: words(
+  mssql: wordSet(
     `${COMMON_BUILT_INS} ceiling char charindex concat_ws count_big dateadd datediff
      datediff_big datefromparts datename datepart db_id db_name eomonth format getdate
      getutcdate isnull left len log newid patindex replicate reverse right schema_name
      space stdev string_agg stuff substring sysdatetime sysdatetimeoffset sysutcdatetime
      user_name var`,
   ),
-  oracle: words(
+  oracle: wordSet(
     `${COMMON_BUILT_INS} add_months ceil chr decode initcap instr length lengthb listagg
      ln log lpad mod months_between next_day nvl nvl2 regexp_count regexp_instr
      regexp_like regexp_replace regexp_substr rpad stddev substr sys_context sys_guid
@@ -35,18 +35,18 @@ const BUILT_INS: Record<Dialect, ReadonlySet<string>> = {
 };
 
 const CAST_TYPES: Record<Dialect, ReadonlySet<string>> = {
-  mssql: words(
+  mssql: wordSet(
     `bigint binary bit char date datetime datetime2 datetimeoffset dec decimal float
      int integer money nchar numeric nvarchar real smalldatetime smallint time timestamp
      tinyint uniqueidentifier varbinary varchar`,
   ),
-  oracle: words(
+  oracle: wordSet(
     `binary_float binary_double char date dec decimal float int integer nchar number
      numeric nvarchar2 raw real smallint timestamp varchar varchar2`,
   ),
 };
 
-const RESERVED = words(
+const RESERVED = wordSet(
   `all alter and any apply as asc backup begin between break browse bulk by call case
    checkpoint close commit connect continue create cross dbcc deallocate declare delete
    deny desc disable distinct drop dump else enable end escape except exec execute
@@ -61,7 +61,7 @@ const RESERVED = words(
    window with within writetext`,
 );
 
-const MSSQL_RESERVED = words(
+const MSSQL_RESERVED = wordSet(
   `add authorization cascade check clustered coalesce collate column compute constraint
    contains containstable convert current current_date current_time current_timestamp current_user
    cursor database default disk distributed double errlvl exit external file fillfactor foreign

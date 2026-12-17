@@ -5,9 +5,11 @@ import { DEFAULT_DRIVER_ENTITY_MANIFEST } from "../../src/extension/dbDrivers/ty
 const subscribe = () => ({ dispose() {} });
 
 /**
- * A connection manager for tests that says "nothing known, nothing happening"
- * for every member the extension calls unconditionally. Pass the members a
- * test cares about; they replace the defaults.
+ * A connection manager for tests with a default for every member the extension
+ * calls unconditionally. Each default keeps the extension on the path it took
+ * when a test fake had no such member, so it is not always the empty answer:
+ * `isConnected` is `true`, and `beginConnect` returns an attempt that never
+ * settles. Pass the members a test cares about; they replace the defaults.
  */
 export function createFakeConnectionManager<T extends object>(
   overrides?: T,

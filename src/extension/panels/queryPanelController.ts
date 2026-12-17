@@ -61,9 +61,9 @@ import {
 } from "../utils/exportService";
 import { logger } from "../utils/logger";
 import {
-  boundQueryToRowLimit,
   getQueryExecutionBlockReason,
   mayQueryChangeSchema,
+  resolveRowLimitProbe,
 } from "../utils/queryPreflight";
 import {
   type FormattedQueryResultSet,
@@ -759,7 +759,7 @@ export class QueryPanelController {
       this.connectionManager.getQueryRowLimit(),
       QUERY_LIMIT_POLICY.hardCap,
     );
-    const { hardCapProbeLimit, driverBounded } = boundQueryToRowLimit(
+    const { hardCapProbeLimit, driverBounded } = resolveRowLimitProbe(
       this.connectionManager,
       connectionId,
       effectiveRowLimit,

@@ -28,6 +28,7 @@ import {
   resolveConnectionTlsSettings,
 } from "../services/connectionTls";
 import { pMapWithLimit } from "../utils/concurrency";
+import { errorMessage } from "../utils/errorHandling";
 import {
   isRoundTripJsonNumberToken,
   parseJsonForWrite,
@@ -46,7 +47,6 @@ import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
-  errorMessage,
   flattenRootRecord,
   inferColumnsFromRows,
   isComparableAs,

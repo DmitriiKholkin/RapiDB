@@ -89,3 +89,7 @@ export function normalizeUnknownError(
 
   return new Error(formatUnknownErrorMessage(error));
 }
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

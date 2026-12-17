@@ -78,7 +78,7 @@ function uncheckedSqlTextMessage(call: string): string {
   return `[RapiDB] Queries that use ${call} are not available here: it runs SQL passed to it as text, which cannot be checked.`;
 }
 
-export interface BoundedQuery {
+export interface RowLimitProbe {
   hardCapProbeLimit: number;
   driverBounded: boolean;
 }
@@ -138,11 +138,11 @@ export function getQueryExecutionBlockReason(
   return undefined;
 }
 
-export function boundQueryToRowLimit(
+export function resolveRowLimitProbe(
   connectionManager: QueryPreflightConnectionManager,
   connectionId: string,
   rowLimit: number,
-): BoundedQuery {
+): RowLimitProbe {
   return {
     hardCapProbeLimit: rowLimit + 1,
     driverBounded:
@@ -152,7 +152,7 @@ export function boundQueryToRowLimit(
 }
 
 export type QueryPreflightResult =
-  | ({ ok: true } & BoundedQuery)
+  | ({ ok: true } & RowLimitProbe)
   | { ok: false; error: string };
 
 export function preflightQuery(
@@ -173,6 +173,6 @@ export function preflightQuery(
   }
   return {
     ok: true,
-    ...boundQueryToRowLimit(connectionManager, connectionId, rowLimit),
+    ...resolveRowLimitProbe(connectionManager, connectionId, rowLimit),
   };
 }

@@ -73,6 +73,7 @@ import {
   getSshTcpForwardTransport,
   getTlsServername,
 } from "../driverRuntimeConfig";
+import { errorMessage } from "../utils/errorHandling";
 import {
   isRawNumberToken,
   parseJsonPreservingRawNumbers,
@@ -95,7 +96,6 @@ import {
   applyFilters,
   applySort,
   createNoSqlUnsupportedMetadataHandlers,
-  errorMessage,
   inferColumnsFromRows,
   mapRecordValues,
   NOSQL_DRIVER_DEFAULTS,
