@@ -358,6 +358,33 @@ describe("DynamoDB structured display/edit contract", () => {
 
   it.each([
     [
+      "number set",
+      "<<1, abc>>",
+      '"abc" in the DynamoDB number set is not a number.',
+    ],
+    [
+      "number set",
+      "<<>>",
+      "A DynamoDB number set cannot be empty. Enter at least one value.",
+    ],
+    [
+      "binary set",
+      "<<0x01, abc>>",
+      '"abc" in the DynamoDB binary set is not hex (0x...) or canonical base64.',
+    ],
+    [
+      "string set",
+      "<<'a', abc>>",
+      "Quote the DynamoDB string set value abc, such as 'abc'.",
+    ],
+  ])("names what is wrong with %s input %s", (nativeType, input, message) => {
+    expect(getDynamoDbNativeCellValidationError(input, nativeType)).toBe(
+      message,
+    );
+  });
+
+  it.each([
+    [
       "[9007199254740992,9007199254740993]",
       ["9007199254740992", "9007199254740993"],
     ],

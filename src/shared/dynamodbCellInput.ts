@@ -18,6 +18,16 @@ const BASE64_ALPHABET =
 
 class DynamoDbSetInputError extends Error {}
 
+function emptySetError(subtype: DynamoDbSetSubtype): DynamoDbSetInputError {
+  return new DynamoDbSetInputError(
+    `A DynamoDB ${subtype} set cannot be empty. Enter at least one value.`,
+  );
+}
+
+function shownSetEntry(entry: string): string {
+  return JSON.stringify(entry.length > 80 ? `${entry.slice(0, 80)}…` : entry);
+}
+
 export function validateDynamoDbNumberPrecision(text: string): void {
   const digits = text
     .split(/[eE]/, 1)[0]
@@ -69,16 +79,20 @@ export function parseDynamoDbNumberSetInput(text: string): string[] {
 }
 
 export function parseDynamoDbNumberSetEntries(values: unknown): string[] {
+  if (Array.isArray(values) && values.length === 0)
+    throw emptySetError("number");
   if (
     !Array.isArray(values) ||
-    values.length === 0 ||
     !values.every((entry): entry is string => typeof entry === "string")
   )
     throw new DynamoDbSetInputError(NUMBER_SET_INPUT_ERROR);
 
   const comparisonTokens = values.map((entry) => {
     const match = NUMBER_RE.exec(entry);
-    if (!match) throw new DynamoDbSetInputError(NUMBER_SET_INPUT_ERROR);
+    if (!match)
+      throw new DynamoDbSetInputError(
+        `${shownSetEntry(entry)} in the DynamoDB number set is not a number.`,
+      );
     const [, sign, integer = "", fraction, leadingDotFraction, rawExponent] =
       match;
     const digits = integer + (fraction ?? leadingDotFraction ?? "");
@@ -145,20 +159,30 @@ export function parseDynamoDbBinarySetEntries(
         : "Enter a non-empty DynamoDB binary set of hex or canonical base64 strings.",
     );
   };
-  if (!Array.isArray(values) || values.length === 0) return fail();
+  if (Array.isArray(values) && values.length === 0)
+    throw emptySetError("binary");
+  if (!Array.isArray(values)) return fail();
+  const failOn = (entry: string): never => {
+    throw new DynamoDbSetInputError(
+      format === "envelope"
+        ? `${shownSetEntry(entry)} in the DynamoDB binary set is not canonical base64.`
+        : `${shownSetEntry(entry)} in the DynamoDB binary set is not hex (0x...) or canonical base64.`,
+    );
+  };
   const base64Values = values.map((value: unknown) => {
     if (typeof value !== "string") return fail();
     const entry = format === "cell" ? value.trim() : value;
     if (format === "cell" && /^(?:0x|\\x)/i.test(entry)) {
       const hex = entry.slice(2);
-      if (hex.length % 2 !== 0 || !/^[a-f\d]*$/i.test(hex)) return fail();
+      if (hex.length % 2 !== 0 || !/^[a-f\d]*$/i.test(hex))
+        return failOn(entry);
       return btoa(
         hex.replace(/../g, (byte) =>
           String.fromCharCode(Number.parseInt(byte, 16)),
         ),
       );
     }
-    if ((!entry && value) || !isCanonicalBase64(entry)) return fail();
+    if ((!entry && value) || !isCanonicalBase64(entry)) return failOn(value);
     return entry;
   });
   if (new Set(base64Values).size !== base64Values.length) {
@@ -210,6 +234,7 @@ export function parseDynamoDbSetLiteral(
   };
   if (!value.startsWith("<<") || !value.endsWith(">>")) return fail();
   const body = value.slice(2, -2);
+  if (body.trim() === "") throw emptySetError(subtype);
   const entries: string[] = [];
   let pos = 0;
   while (pos < body.length) {
@@ -247,7 +272,13 @@ export function parseDynamoDbSetLiteral(
       const start = pos;
       while (pos < body.length && body[pos] !== ",") pos++;
       entry = body.slice(start, pos).trim();
-      if (!entry || subtype === "string") return fail();
+      if (!entry) return fail();
+      if (subtype === "string") {
+        const shown = entry.length > 80 ? `${entry.slice(0, 80)}…` : entry;
+        throw new DynamoDbSetInputError(
+          `Quote the DynamoDB string set value ${shown}, such as '${shown.replaceAll("'", "''")}'.`,
+        );
+      }
     }
     entries.push(entry);
     while (/\s/.test(body[pos] ?? "") && pos < body.length) pos++;

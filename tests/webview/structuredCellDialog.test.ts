@@ -18,15 +18,18 @@ const xmlColumn: Pick<ColumnTypeMeta, "category" | "nativeType"> = {
 
 describe("DynamoDB native structured drafts", () => {
   it.each([
-    "[]",
-    '["not-base64!"]',
-  ])("rejects invalid Binary Set JSON %s", (text) => {
+    ["[]", "A DynamoDB binary set cannot be empty. Enter at least one value."],
+    [
+      '["not-base64!"]',
+      '"not-base64!" in the DynamoDB binary set is not hex (0x...) or canonical base64.',
+    ],
+  ])("rejects invalid Binary Set JSON %s", (text, message) => {
     expect(
       getStructuredCellDraftValidationError(text, {
         category: "array",
         nativeType: "binary set",
       }),
-    ).toMatch(/non-empty DynamoDB binary set/);
+    ).toBe(message);
   });
   it.each([
     '["0x01", "Ag=="]',
