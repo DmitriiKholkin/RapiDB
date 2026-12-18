@@ -164,6 +164,44 @@ describe("Oracle preview SQL literals", () => {
     expect(preview).toContain("+00:00");
   });
 
+  it.each([
+    [
+      "TIMESTAMP WITH TIME ZONE",
+      "2030-01-01 00:00:00 -08:00",
+      "2030-01-01 00:00:00.0 -08:00",
+    ],
+    [
+      "TIMESTAMP(6) WITH LOCAL TIME ZONE",
+      "2030-01-01T00:00:00-05",
+      "2030-01-01 00:00:00.0 -05:00",
+    ],
+    [
+      "TIMESTAMP WITH TIME ZONE",
+      "2030-01-01 00:00:00.5 -08:00",
+      "2030-01-01 00:00:00.5 -08:00",
+    ],
+  ])("binds %s %s with fractional seconds so Oracle keeps a negative offset", (nativeType, input, bound) => {
+    const driver = new OracleDriver(baseConfig as ConnectionConfig);
+    const column = buildColumn("TS", nativeType, "datetime");
+    const operation = buildInsertRowOperation(
+      driver,
+      "db",
+      "APP",
+      "T",
+      { TS: input },
+      [column],
+    );
+
+    expect(operation.params).toEqual([bound]);
+    expect(
+      driver.materializePreviewInsertSql(operation.sql, operation.params, [
+        column,
+      ]),
+    ).toBe(
+      `INSERT INTO "APP"."T" ("TS") VALUES (TO_TIMESTAMP_TZ('${bound}', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'))`,
+    );
+  });
+
   it("preserves full exact numeric literals in insert previews", () => {
     const driver = new OracleDriver(baseConfig as ConnectionConfig);
     const operation = buildInsertRowOperation(

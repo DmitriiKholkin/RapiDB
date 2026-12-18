@@ -1309,6 +1309,18 @@ function oracleTemporalBindText(
   return `${normalized.text} ${timezone}`;
 }
 
+// The TZ mask 'HH24:MI:SS.FF TZH:TZM' reads the "-" of a negative offset as
+// the separator of a missing .FF and drops the sign, so always bind a fraction.
+function oracleTemporalSqlBindText(
+  value: unknown,
+  column: ColumnTypeMeta,
+): string | null {
+  const text = oracleTemporalBindText(value, column);
+  return text && isTimezoneAwareOracleTemporal(column.nativeType)
+    ? text.replace(/^(\S+ \d{2}:\d{2}:\d{2}) /, "$1.0 ")
+    : text;
+}
+
 function normalizeOracleTemporalFilterValue(
   value: string,
   column: ColumnTypeMeta,
@@ -5036,7 +5048,7 @@ END;`,
     }
     if (value === null || value === undefined) return value;
     if (value instanceof Date && this.isDatetimeWithTime(column.nativeType)) {
-      const text = oracleTemporalBindText(value, column);
+      const text = oracleTemporalSqlBindText(value, column);
       if (text === null)
         throw new TypeError(
           `Column "${column.name}" expects a valid Oracle temporal value.`,
@@ -5062,7 +5074,7 @@ END;`,
     if (column.category === "binary")
       return super.coerceInputValue(value, column);
     if (this.isDatetimeWithTime(column.nativeType)) {
-      const text = oracleTemporalBindText(value, column);
+      const text = oracleTemporalSqlBindText(value, column);
       if (text === null)
         throw new TypeError(
           `Column "${column.name}" expects a valid Oracle temporal value.`,

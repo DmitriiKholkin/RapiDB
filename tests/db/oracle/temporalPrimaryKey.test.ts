@@ -231,6 +231,39 @@ describe("Oracle exact temporal primary keys (live)", () => {
     );
   });
 
+  it("inserts, matches and updates negative-offset TIMESTAMP WITH TIME ZONE values without fractional seconds", async () => {
+    await withTable(
+      "ID NUMBER(10) PRIMARY KEY, TS TIMESTAMP WITH TIME ZONE, AMOUNT NUMBER(10)",
+      async ({ driver, service, mutations, scope, table, apply }) => {
+        const stored = async () =>
+          (
+            await driver.query(
+              `SELECT TO_CHAR(TS, 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), AMOUNT FROM ${table}`,
+            )
+          ).rows.map(({ __col_0, __col_1 }) => [__col_0, __col_1]);
+        await insertTableRow(mutations, ...scope, {
+          ID: 1,
+          TS: "2001-01-01 00:00:00 -05:00",
+          AMOUNT: 1,
+        });
+        expect(await stored()).toEqual([["2001-01-01 00:00:00 -05:00", 1]]);
+        const page = await service.getPage(...scope, 1, 10, []);
+        expect(
+          await apply(page, { ID: 1 }, { AMOUNT: 2 }, page.rows[0]),
+        ).toMatchObject({ success: true });
+        expect(
+          await apply(
+            page,
+            { ID: 1 },
+            { TS: "2030-01-01 00:00:00 -08:00" },
+            { ...page.rows[0], AMOUNT: 2 },
+          ),
+        ).toMatchObject({ success: true });
+        expect(await stored()).toEqual([["2030-01-01 00:00:00 -08:00", 2]]);
+      },
+    );
+  });
+
   it.each([
     "TIMESTAMP(9)",
     "TIMESTAMP(9) WITH LOCAL TIME ZONE",
