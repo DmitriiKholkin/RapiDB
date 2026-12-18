@@ -15,7 +15,36 @@
   - Oracle: a write whose trigger or PL/SQL code raised an error is reported as unknown, because that code may have committed work.
   - Oracle: a failed DDL statement with `ORA-00902` after pending changes is reported as unknown, not as rolled back.
   - Redis: a script stopped by the time limit after it changed data is reported as partial, with the interrupted command unknown.
-- MCP on SQLite: `execute_write` refuses statements that would return the database file's path, such as `PRAGMA database_list`, as `run_query` already did.
+- MCP on SQLite: `execute_write` refuses statements that would return the database file's path, such as `PRAGMA database_list`, as `run_query` already did. Quoted spellings such as `"database_list"` or `main.[database_list]` are refused too.
+- Oracle: **Format** and **Show DDL** keep each SQL\*Plus `/` line on its own line. A formatted package or trigger was joined to the next statement and saved in an invalid state when run.
+- Oracle: Add Row and cell edits keep a negative offset such as `-08:00` in a `TIMESTAMP WITH TIME ZONE` value without fractional seconds. It was stored as `+08:00` before.
+- Oracle: a `CREATE` that Oracle saves with a compile error is shown in the query editor as a finished run with its error, without the "Previous query outcome is unknown" banner. MCP still reports it as unknown.
+- Oracle: `BINARY_DOUBLE` and `BINARY_FLOAT` cells accept `NaN`, `Infinity` and `-Infinity`, and `BINARY_DOUBLE` accepts any value that is exactly a double, such as `0.30000000000000004`.
+- PostgreSQL: valid `inet`, `cidr`, `macaddr`, `tsvector` and `tsquery` edits that the server rewrites into its own spelling, such as `10.0.0.1/32`, are saved. They were rolled back as failed verification before.
+- SQL Server: **Show DDL** keeps the names of user-named `DEFAULT` constraints.
+- SQL Server: a `bit` filter accepts `0`, `1`, `true` or `false` and refuses other values.
+- SQLite: numbers typed into a column without a declared type, or `ANY` in a `STRICT` table, are stored as numbers, not as text.
+- SQLite: `REAL` cells accept any value that is exactly a double, and `Infinity` and `-Infinity`.
+- SQLite: the ERD shows a column without a declared type as `(no type)` instead of `text`.
+- MongoDB: autocomplete keeps the schema of the other collections when one collection has a document too large to sample.
+- MongoDB: a hex value that is not 16 bytes is refused in a UUID field.
+- MongoDB: an aggregate ending in `$out` or `$merge` shows "Affected row count unavailable" instead of "0 rows affected".
+- MongoDB: an update the server rejects, such as a duplicate key, is reported as not executed instead of having an unknown outcome.
+- MongoDB `_id`, Elasticsearch `_id` and DynamoDB key attributes are read-only in existing rows. Add Row still sets them.
+- DynamoDB: **Not equal** on a binary attribute keeps items that lack the attribute, as DynamoDB's own `<>` does for other types.
+- DynamoDB: the set dialogs name the value that is not valid and say that a set cannot be empty.
+- Redis: keyspace tab titles and the Apply confirmation name the database, such as `db5.orders:*`.
+- Redis: a single `EVAL` or `FCALL` that wrote and then failed says it may have written.
+- Redis: deleting a stream in the Table Viewer explains why it is refused instead of suggesting Refresh and retry.
+- Table Viewer: an export stops with a message naming a MongoDB or DynamoDB field the grid has not loaded, instead of leaving it out of the file without a word.
+- Table Viewer: after a refused sort, page or page size (Elasticsearch's 10,000-row limit, Redis key limits), the next read uses the last settings that worked. A refused filter clears the old rows.
+- Table Viewer: a delete the server refuses, for example because of a foreign key, says no rows were deleted. A refused NoSQL update says no changes were written.
+- Table Viewer: a reversed **Between** says which value goes in which box.
+- Query editor: a result cut at the 10,000-row ceiling no longer suggests raising **RapiDB: Query Row Limit**, which cannot lift it.
+- ERD: when **Hide non-focus** or **Hide isolated** changes which tables are shown, the view fits the remaining tables.
+- MySQL: rollback refusals say "an INSERT trigger" and "an UPDATE trigger".
+- MCP log: a lost connection is logged once, without a mutation outcome for reads.
+- The usage notes explain the `json-null` and `json-value` markers in JSON exports.
 
 ## 0.1.20 (2026-12-12)
 
