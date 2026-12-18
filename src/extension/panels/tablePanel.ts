@@ -220,11 +220,7 @@ function titleObjectKindLabel(
 }
 
 function shouldShowSchemaPrefix(connectionType: string | undefined): boolean {
-  return (
-    connectionType !== "mongodb" &&
-    connectionType !== "dynamodb" &&
-    connectionType !== "redis"
-  );
+  return connectionType !== "mongodb" && connectionType !== "dynamodb";
 }
 
 function tableDisplayName(
@@ -374,7 +370,11 @@ export class TablePanel {
     this.sessionGeneration = this.currentSessionGeneration();
     this.previewController = new TableMutationPreviewController({
       connectionId,
-      tableName: this.getDisplayTableName(),
+      // Redis keyspaces of different databases share names; name the DB.
+      tableName:
+        this.connectionType() === "redis" && schema
+          ? `${schema}.${this.getDisplayTableName()}`
+          : this.getDisplayTableName(),
       connectionManager,
       mutations: this.mutations,
       notifyWarning: (message) => {

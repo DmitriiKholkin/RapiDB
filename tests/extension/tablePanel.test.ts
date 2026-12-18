@@ -3054,7 +3054,7 @@ describe("TablePanel", () => {
     });
   });
 
-  it("uses connection-specific object labels in the tab title", () => {
+  it("uses connection-specific object labels in the tab title", async () => {
     const redisManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Cache", type: "redis" })),
       getConnectionLoss: () => undefined,
@@ -3073,9 +3073,30 @@ describe("TablePanel", () => {
 
     expect(vscodeMock.createWebviewPanel).toHaveBeenLastCalledWith(
       "rapidb.tablePanel",
-      "activity:* (keyspace) [Cache]",
+      "db0.activity:* (keyspace) [Cache]",
       expect.anything(),
       expect.anything(),
+    );
+
+    TablePanel.createOrShow(
+      { extensionUri: {} } as never,
+      redisManager as never,
+      "conn-redis",
+      "db5",
+      "db5",
+      "activity",
+    );
+    expect(vscodeMock.createWebviewPanel).toHaveBeenLastCalledWith(
+      "rapidb.tablePanel",
+      "db5.activity:* (keyspace) [Cache]",
+      expect.anything(),
+      expect.anything(),
+    );
+    const { TableMutationPreviewController } = await import(
+      "../../src/extension/panels/tableMutationPreviewController"
+    );
+    expect(TableMutationPreviewController).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tableName: "db5.activity:*" }),
     );
 
     TablePanel.disposeAll();
@@ -3090,7 +3111,7 @@ describe("TablePanel", () => {
     );
     expect(vscodeMock.createWebviewPanel).toHaveBeenLastCalledWith(
       "rapidb.tablePanel",
-      "All keys (keyspace) [Cache]",
+      "db0.All keys (keyspace) [Cache]",
       expect.anything(),
       expect.anything(),
     );
