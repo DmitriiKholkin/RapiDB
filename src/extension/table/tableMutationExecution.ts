@@ -838,12 +838,15 @@ function buildDriverApplyResult(
   const message =
     failedRows.length === 0
       ? `The update was applied to ${appliedCount} row(s), but the driver reported an error. Refresh the table and verify the data. ${error}`
-      : (error ??
-        (unknownCount > 0
+      : error !== undefined
+        ? appliedCount === 0 && unknownCount === 0
+          ? `No changes were written. ${error}`
+          : error
+        : unknownCount > 0
           ? "One or more row outcomes are unknown. Refresh the table and verify before retrying."
           : appliedCount > 0
             ? `The update partially succeeded (${appliedCount} of ${executableRowIndexes.length} row(s)). Refresh the table and verify before retrying.`
-            : "One or more rows changed after they were loaded. Refresh the table and retry."));
+            : "One or more rows changed after they were loaded. Refresh the table and retry.";
   return {
     success: false,
     error: message,

@@ -10,6 +10,7 @@ import type {
   SqlDriver,
 } from "../../src/extension/dbDrivers/types";
 import { assertTransactionAffectedRows } from "../../src/extension/dbDrivers/types";
+import { DriverUpdateRowsError } from "../../src/extension/dbDrivers/updateRowOutcomes";
 import { buildWhere } from "../../src/extension/table/filterSql";
 import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
 import {
@@ -1290,6 +1291,42 @@ describe("table helpers", () => {
       changesPossible: outcomeUnknown,
       outcomeUnknown,
       rowOutcomes: [{ rowIndex: 0, success: false, status, message }],
+    });
+  });
+
+  it("says no change was written when the driver refused every row", async () => {
+    const driver: IDBDriver = {
+      ...fakeDriver,
+      updateRows: async () => {
+        throw new DriverUpdateRowsError(
+          "Item size to update has exceeded the maximum allowed size",
+          {
+            affectedRows: 0,
+            updateRowOutcomes: [{ rowIndex: 0, status: "not_applied" }],
+          },
+        );
+      },
+    };
+
+    expect(
+      await applyChangesTransactional(
+        createFakeConnectionManager({
+          getConnection: () => ({ id: "conn-1" }),
+          getDriver: () => driver,
+        }),
+        "conn-1",
+        "main",
+        "public",
+        "fixture_rows",
+        [{ primaryKeys: { id: 1 }, changes: { display_name: "Big" } }],
+        columns,
+      ),
+    ).toMatchObject({
+      success: false,
+      error:
+        "No changes were written. Item size to update has exceeded the maximum allowed size",
+      changesPossible: false,
+      outcomeUnknown: false,
     });
   });
 
