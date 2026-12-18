@@ -217,14 +217,27 @@ export function formatSQLOrError(
   if (dialect === "postgresql" && hasPostgresStringContinuation(sql)) {
     return { result: sql };
   }
-  try {
-    const result = sqlFormatterFormat(sql, {
+  const formatPart = (part: string) =>
+    sqlFormatterFormat(part, {
       language: dialect as SqlFormatterLanguage,
       tabWidth: 2,
       keywordCase: "upper",
       linesBetweenQueries: 1,
       indentStyle: "standard",
     });
+  try {
+    if (dialect === "plsql") {
+      // sql-formatter reads a SQL*Plus "/" line as division and joins it to
+      // the next statement, which Oracle then cannot run.
+      const parts = sql.split(/^[ \t]*\/[ \t]*\r?$/m);
+      return {
+        result: parts
+          .map((part) => (part.trim() ? formatPart(part) : ""))
+          .join("\n/\n")
+          .trim(),
+      };
+    }
+    const result = formatPart(sql);
     return { result };
   } catch (err: unknown) {
     return {

@@ -107,6 +107,30 @@ describe("PostgreSQL query formatting", () => {
   });
 });
 
+describe("Oracle query formatting", () => {
+  it.each([
+    [
+      "a package spec and body",
+      "CREATE OR REPLACE PACKAGE p AS\n  FUNCTION f RETURN NUMBER;\nEND p;\n/\nCREATE OR REPLACE PACKAGE BODY p AS\n  FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nEND p;\n/\n",
+      2,
+    ],
+    [
+      "a trigger followed by ALTER TRIGGER, with CRLF and a spaced slash",
+      "CREATE OR REPLACE TRIGGER t BEFORE UPDATE ON x FOR EACH ROW\r\nBEGIN :NEW.n := 1; END;\r\n  /  \r\nALTER TRIGGER t ENABLE",
+      1,
+    ],
+  ])("keeps the slash after %s on a line of its own", (_label, source, slashes) => {
+    const formatted = formatSQLOrError(source, "plsql");
+    if (!("result" in formatted)) throw new Error(formatted.error);
+    const lines = formatted.result.split("\n").map((line) => line.trim());
+    expect(lines.filter((line) => line === "/")).toHaveLength(slashes);
+    expect(lines.some((line) => line.startsWith("/") && line !== "/")).toBe(
+      false,
+    );
+    expect(formatSQLOrError(formatted.result, "plsql")).toEqual(formatted);
+  });
+});
+
 describe("query panel formatting on open", () => {
   const targetSessionKey = "a".repeat(64);
   beforeEach(() => {
