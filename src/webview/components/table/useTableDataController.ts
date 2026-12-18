@@ -1215,7 +1215,13 @@ export function useTableDataController({
         readIdentityFailedRef.current
       )
         return;
-      const { fetchId, error: nextError, isFilterError, retryable } = payload;
+      const {
+        fetchId,
+        error: nextError,
+        isFilterError,
+        retryable,
+        refused,
+      } = payload;
       if (
         fetchId === undefined
           ? reconciliationFetchIdRef.current !== null ||
@@ -1242,7 +1248,10 @@ export function useTableDataController({
         fetchEpochRef.current,
       );
       const committedSnapshot = committedSnapshotRef.current;
+      // Only a refusal fails alike on retry; after a timeout or a lost
+      // connection, Retry and Refresh ask for the requested view again.
       const refusedFilterChange =
+        refused === true &&
         hasCommittedDataRef.current &&
         failedSnapshot !== undefined &&
         committedSnapshot !== null &&
@@ -1283,7 +1292,7 @@ export function useTableDataController({
         setErrorRetryable(retryable !== false);
       } else {
         setReadError(nextError);
-        if (committedSnapshot) {
+        if (refused === true && committedSnapshot) {
           const restoreSort =
             JSON.stringify(requestedSortRef.current) !==
             JSON.stringify(committedSnapshot.sort);

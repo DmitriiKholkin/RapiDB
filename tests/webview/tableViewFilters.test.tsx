@@ -295,6 +295,7 @@ describe("TableView", () => {
       dispatchIncomingMessage("tableError", {
         fetchId: lastFetchPayload().fetchId,
         error: "Redis filtering read the 2000-key safety limit.",
+        refused: true,
       }),
     );
 

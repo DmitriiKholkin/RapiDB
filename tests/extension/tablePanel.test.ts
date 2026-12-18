@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
+import { markRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
 import { QueryPanelController } from "../../src/extension/panels/queryPanelController";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
@@ -3201,6 +3202,60 @@ describe("TablePanel", () => {
         isFilterError: true,
       },
     });
+  });
+
+  it("tells the webview which read errors were refusals", async () => {
+    getPageMock
+      .mockRejectedValueOnce(
+        markRequestRefusal(new Error("Redis key paging hit the limit.")),
+      )
+      .mockRejectedValueOnce(new Error("Query timed out."));
+    TablePanel.createOrShow(
+      { extensionUri: {} } as never,
+      createFakeConnectionManager({
+        getConnection: vi.fn(() => ({ name: "Main" })),
+        getConnectionLoss: () => undefined,
+        onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
+        getDefaultPageSize: vi.fn(() => 25),
+      }) as never,
+      "conn-1",
+      "db1",
+      "public",
+      "users",
+    );
+    const panel = createdPanel();
+    if (!panel) throw new Error("Expected table panel instance");
+
+    for (const fetchId of [3, 4]) {
+      await panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId, page: 2, pageSize: 25, filters: [], sort: null },
+      });
+    }
+
+    expect(
+      panel.webview.postMessage.mock.calls
+        .map(([message]: [{ type: string }]) => message)
+        .filter(({ type }: { type: string }) => type === "tableError"),
+    ).toEqual([
+      {
+        type: "tableError",
+        payload: {
+          fetchId: 3,
+          error: "Redis key paging hit the limit.",
+          isFilterError: false,
+          refused: true,
+        },
+      },
+      {
+        type: "tableError",
+        payload: {
+          fetchId: 4,
+          error: "Query timed out.",
+          isFilterError: false,
+        },
+      },
+    ]);
   });
 
   it("redacts the table's unexpected driver errors in the toast and the console", async () => {

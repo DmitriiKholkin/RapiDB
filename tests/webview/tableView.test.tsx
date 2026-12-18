@@ -585,6 +585,7 @@ describe("TableView", () => {
       dispatchIncomingMessage("tableError", {
         fetchId: lastFetchPayload().fetchId,
         error: "Sorting exceeded the 10000-row safety limit.",
+        refused: true,
       }),
     );
     expect(screen.getByText(/10000-row safety limit/)).toBeTruthy();
@@ -594,6 +595,22 @@ describe("TableView", () => {
     expect(lastFetchPayload()).toEqual(
       expect.objectContaining({ page: 1, sort: null }),
     );
+  });
+  it("keeps the requested page after a read error that was not a refusal", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData({ totalCount: 60 });
+    clearPostedMessages();
+    await user.click(screen.getByRole("button", { name: "Next →" }));
+    expect(lastFetchPayload().page).toBe(2);
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Query timed out after 30000 ms.",
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(lastFetchPayload().page).toBe(2);
   });
   it("offers no Retry when the host says retrying cannot help", async () => {
     renderTableView();

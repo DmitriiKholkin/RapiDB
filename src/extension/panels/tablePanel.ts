@@ -23,6 +23,7 @@ import {
   redisKeyspaceDisplayName,
   redisKeyspaceFileName,
 } from "../dbDrivers/redisKeyspace";
+import { isRequestRefusal } from "../dbDrivers/requestRefusal";
 import { isSqlDeleteBackend } from "../dbDrivers/sqlDeleteSnapshot";
 import {
   SQLITE_ATTACHMENT_CHANGED,
@@ -1786,6 +1787,7 @@ export class TablePanel {
         fetchId,
         error: normalizeUnknownError(err, this.diagnosticContext()).message,
         isFilterError,
+        ...(isRequestRefusal(err) ? { refused: true } : {}),
       });
     }
   }
