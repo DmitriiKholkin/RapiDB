@@ -13,6 +13,7 @@ import {
   parseOptionalPayloadRecord,
   parseRequiredPayloadRecord,
   readConnectionType,
+  readOneOf,
   readOptionalBoolean,
   readOptionalString,
   readRequiredString,
@@ -21,6 +22,7 @@ import {
   type ClipboardReadPayload,
   type ClipboardWritePayload,
   parseClipboardWritePayload,
+  readClipboardRequest,
 } from "./table";
 
 export type QueryEditorLanguage = "sql" | "javascript" | "plaintext" | "json";
@@ -100,76 +102,34 @@ export interface QueryInitialState
   editorPresentation?: QueryEditorPresentation;
 }
 
-const QUERY_EDITOR_LANGUAGES: ReadonlySet<QueryEditorLanguage> = new Set([
+const QUERY_EDITOR_LANGUAGES: readonly QueryEditorLanguage[] = [
   "sql",
   "javascript",
   "plaintext",
   "json",
-]);
+];
 
-const QUERY_EDITOR_MODES: ReadonlySet<QueryEditorMode> = new Set([
-  "sql",
-  "text",
-]);
+const QUERY_EDITOR_MODES: readonly QueryEditorMode[] = ["sql", "text"];
 
-const QUERY_EDITOR_SQL_DIALECTS: ReadonlySet<QueryEditorSqlDialect> = new Set([
+const QUERY_EDITOR_SQL_DIALECTS: readonly QueryEditorSqlDialect[] = [
   "postgresql",
   "mysql",
   "transactsql",
   "sqlite",
   "plsql",
   "sql",
-]);
-
-function readQueryEditorLanguage(
-  value: unknown,
-): QueryEditorLanguage | undefined {
-  return typeof value === "string" &&
-    QUERY_EDITOR_LANGUAGES.has(value as QueryEditorLanguage)
-    ? (value as QueryEditorLanguage)
-    : undefined;
-}
-
-function readQueryEditorMode(value: unknown): QueryEditorMode | undefined {
-  return typeof value === "string" &&
-    QUERY_EDITOR_MODES.has(value as QueryEditorMode)
-    ? (value as QueryEditorMode)
-    : undefined;
-}
-
-function readQueryEditorSqlDialect(
-  value: unknown,
-): QueryEditorSqlDialect | undefined {
-  return typeof value === "string" &&
-    QUERY_EDITOR_SQL_DIALECTS.has(value as QueryEditorSqlDialect)
-    ? (value as QueryEditorSqlDialect)
-    : undefined;
-}
-
-function isEmptyPresentation(presentation: QueryEditorPresentation): boolean {
-  return (
-    presentation.queryMode === undefined &&
-    presentation.formatOnOpen === undefined &&
-    presentation.editorLanguage === undefined &&
-    presentation.sqlDialect === undefined &&
-    presentation.allowFormatting === undefined
-  );
-}
+];
 
 function readQueryEditorPresentation(
-  value: unknown,
-): QueryEditorPresentation | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-  const presentation: QueryEditorPresentation = {
-    queryMode: readQueryEditorMode(value.queryMode),
+  value: Record<string, unknown>,
+): QueryEditorPresentation {
+  return {
+    queryMode: readOneOf(value.queryMode, QUERY_EDITOR_MODES),
     formatOnOpen: readOptionalBoolean(value, "formatOnOpen"),
-    editorLanguage: readQueryEditorLanguage(value.editorLanguage),
-    sqlDialect: readQueryEditorSqlDialect(value.sqlDialect),
+    editorLanguage: readOneOf(value.editorLanguage, QUERY_EDITOR_LANGUAGES),
+    sqlDialect: readOneOf(value.sqlDialect, QUERY_EDITOR_SQL_DIALECTS),
     allowFormatting: readOptionalBoolean(value, "allowFormatting"),
   };
-  return isEmptyPresentation(presentation) ? undefined : presentation;
 }
 
 export function parseQueryInitialState(
@@ -182,39 +142,24 @@ export function parseQueryInitialState(
     return null;
   }
 
-  const editorPresentation = readQueryEditorPresentation(
-    input.editorPresentation,
+  const nested: QueryEditorPresentation = isRecord(input.editorPresentation)
+    ? readQueryEditorPresentation(input.editorPresentation)
+    : {};
+  const topLevel = readQueryEditorPresentation(input);
+  const presentation: QueryEditorPresentation = {
+    queryMode: nested.queryMode ?? topLevel.queryMode,
+    formatOnOpen: nested.formatOnOpen ?? topLevel.formatOnOpen,
+    editorLanguage: nested.editorLanguage ?? topLevel.editorLanguage,
+    sqlDialect: nested.sqlDialect ?? topLevel.sqlDialect,
+    allowFormatting: nested.allowFormatting ?? topLevel.allowFormatting,
+  };
+  const hasPresentation = Object.values(presentation).some(
+    (field) => field !== undefined,
   );
-
-  const queryMode =
-    editorPresentation?.queryMode ?? readQueryEditorMode(input.queryMode);
-  const formatOnOpen =
-    editorPresentation?.formatOnOpen ??
-    readOptionalBoolean(input, "formatOnOpen");
-  const editorLanguage =
-    editorPresentation?.editorLanguage ??
-    readQueryEditorLanguage(input.editorLanguage);
-  const sqlDialect =
-    editorPresentation?.sqlDialect ??
-    readQueryEditorSqlDialect(input.sqlDialect);
-  const allowFormatting =
-    editorPresentation?.allowFormatting ??
-    readOptionalBoolean(input, "allowFormatting");
 
   const queryText =
     readOptionalString(input, "queryText") ??
     readOptionalString(input, "initialSql");
-
-  const finalPresentation: QueryEditorPresentation | undefined = (() => {
-    const candidate: QueryEditorPresentation = {
-      queryMode,
-      formatOnOpen,
-      editorLanguage,
-      sqlDialect,
-      allowFormatting,
-    };
-    return isEmptyPresentation(candidate) ? undefined : candidate;
-  })();
 
   return {
     view: "query",
@@ -233,10 +178,10 @@ export function parseQueryInitialState(
     ...(input.queryRunStatus === true ? { queryRunStatus: true } : {}),
     queryText,
     initialSql: queryText,
-    formatOnOpen,
+    formatOnOpen: presentation.formatOnOpen,
     isBookmarked: readOptionalBoolean(input, "isBookmarked"),
-    editorLanguage,
-    editorPresentation: finalPresentation,
+    editorLanguage: presentation.editorLanguage,
+    editorPresentation: hasPresentation ? presentation : undefined,
   };
 }
 
@@ -565,14 +510,8 @@ export function parseQueryPanelMessage(
 
     case "readClipboard": {
       const payload = parseRequiredPayloadRecord(envelope);
-      if (!payload) {
-        return null;
-      }
-      const requestId = readRequiredString(payload, "requestId");
-      const recipient = readRequiredString(payload, "recipient");
-      return requestId && recipient
-        ? { type: envelope.type, payload: { requestId, recipient } }
-        : null;
+      const request = payload ? readClipboardRequest(payload) : null;
+      return request ? { type: envelope.type, payload: request } : null;
     }
 
     case "exportResultsCSV":

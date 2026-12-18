@@ -357,7 +357,7 @@ function readOperationId(payload: Record<string, unknown>): string | null {
   return readRequiredString(payload, "operationId");
 }
 
-function readClipboardRequest(
+export function readClipboardRequest(
   payload: Record<string, unknown>,
 ): ClipboardReadPayload | null {
   const requestId = readRequiredString(payload, "requestId");

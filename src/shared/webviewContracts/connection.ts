@@ -2,9 +2,8 @@ import {
   CONNECTION_MCP_ACCESS_MODES,
   CONNECTION_TLS_MODES,
   type ConnectionConfig,
-  type ConnectionMcpAccess,
   type ConnectionSshConfig,
-  type ConnectionTlsMode,
+  type ConnectionTlsConfig,
 } from "../connectionConfig";
 import type { PanelRetentionState, WebviewMessageEnvelope } from "./shared";
 import {
@@ -12,6 +11,7 @@ import {
   parseEnvelope,
   parseRequiredPayloadRecord,
   readConnectionType,
+  readOneOf,
   readOptionalBoolean,
   readOptionalNumber,
   readOptionalString,
@@ -82,51 +82,20 @@ export interface ConnectionFormInitialState extends PanelRetentionState {
   mcpAccessUnavailable?: boolean;
 }
 
-const CONNECTION_FORM_BROWSE_TARGETS: ReadonlySet<ConnectionFormBrowseTarget> =
-  new Set(["filePath", "tlsCaFile", "tlsCertFile", "tlsKeyFile"]);
+const CONNECTION_FORM_BROWSE_TARGETS: readonly ConnectionFormBrowseTarget[] = [
+  "filePath",
+  "tlsCaFile",
+  "tlsCertFile",
+  "tlsKeyFile",
+];
 
-const SSH_AUTH_METHODS: ReadonlySet<
-  NonNullable<ConnectionSshConfig["authMethod"]>
-> = new Set(["password", "privateKey"]);
+const SSH_AUTH_METHODS: readonly NonNullable<
+  ConnectionSshConfig["authMethod"]
+>[] = ["password", "privateKey"];
 
-const SSH_HOST_VERIFICATION_MODES: ReadonlySet<
-  NonNullable<ConnectionSshConfig["hostVerificationMode"]>
-> = new Set(["manual", "trustOnFirstUse"]);
-
-function readConnectionMcpAccess(
-  value: unknown,
-): ConnectionMcpAccess | undefined {
-  return CONNECTION_MCP_ACCESS_MODES.find((mode) => mode === value);
-}
-
-function readConnectionSshAuthMethod(
-  value: unknown,
-): ConnectionSshConfig["authMethod"] | undefined {
-  return typeof value === "string" &&
-    SSH_AUTH_METHODS.has(
-      value as NonNullable<ConnectionSshConfig["authMethod"]>,
-    )
-    ? (value as ConnectionSshConfig["authMethod"])
-    : undefined;
-}
-
-function readConnectionSshHostVerificationMode(
-  value: unknown,
-): ConnectionSshConfig["hostVerificationMode"] | undefined {
-  return typeof value === "string" &&
-    SSH_HOST_VERIFICATION_MODES.has(
-      value as NonNullable<ConnectionSshConfig["hostVerificationMode"]>,
-    )
-    ? (value as ConnectionSshConfig["hostVerificationMode"])
-    : undefined;
-}
-
-function readConnectionTlsMode(value: unknown): ConnectionTlsMode | undefined {
-  return typeof value === "string" &&
-    CONNECTION_TLS_MODES.includes(value as ConnectionTlsMode)
-    ? (value as ConnectionTlsMode)
-    : undefined;
-}
+const SSH_HOST_VERIFICATION_MODES: readonly NonNullable<
+  ConnectionSshConfig["hostVerificationMode"]
+>[] = ["manual", "trustOnFirstUse"];
 
 function readConnectionTlsConfig(
   value: unknown,
@@ -137,10 +106,11 @@ function readConnectionTlsConfig(
   if (!isRecord(value)) {
     return null;
   }
-  const mode = readConnectionTlsMode(value.mode);
+  const mode = readOneOf(value.mode, CONNECTION_TLS_MODES);
   if (mode === undefined) {
     return null;
   }
+  const tls: ConnectionTlsConfig = { mode };
   for (const field of [
     "caFilePath",
     "certFilePath",
@@ -148,27 +118,13 @@ function readConnectionTlsConfig(
     "keyPassphrase",
     "serverNameOverride",
   ] as const) {
-    if (value[field] !== undefined && typeof value[field] !== "string") {
+    const fieldValue = value[field];
+    if (fieldValue !== undefined && typeof fieldValue !== "string") {
       return null;
     }
+    tls[field] = fieldValue;
   }
-  return {
-    mode,
-    caFilePath: readOptionalString(value, "caFilePath"),
-    certFilePath: readOptionalString(value, "certFilePath"),
-    keyFilePath: readOptionalString(value, "keyFilePath"),
-    keyPassphrase: readOptionalString(value, "keyPassphrase"),
-    serverNameOverride: readOptionalString(value, "serverNameOverride"),
-  };
-}
-
-function readConnectionFormBrowseTarget(
-  value: unknown,
-): ConnectionFormBrowseTarget | undefined {
-  return typeof value === "string" &&
-    CONNECTION_FORM_BROWSE_TARGETS.has(value as ConnectionFormBrowseTarget)
-    ? (value as ConnectionFormBrowseTarget)
-    : undefined;
+  return tls;
 }
 
 function parseConnectionSshConfig(
@@ -181,9 +137,10 @@ function parseConnectionSshConfig(
     host: readOptionalString(value, "host"),
     port: readOptionalNumber(value, "port"),
     username: readOptionalString(value, "username"),
-    authMethod: readConnectionSshAuthMethod(value.authMethod),
-    hostVerificationMode: readConnectionSshHostVerificationMode(
+    authMethod: readOneOf(value.authMethod, SSH_AUTH_METHODS),
+    hostVerificationMode: readOneOf(
       value.hostVerificationMode,
+      SSH_HOST_VERIFICATION_MODES,
     ),
     password: readOptionalString(value, "password"),
     privateKey: readOptionalString(value, "privateKey"),
@@ -238,7 +195,7 @@ function parseConnectionBase(input: unknown): SanitizedConnectionConfig | null {
     name,
     type,
     readOnly: readOptionalBoolean(input, "readOnly"),
-    mcpAccess: readConnectionMcpAccess(input.mcpAccess),
+    mcpAccess: readOneOf(input.mcpAccess, CONNECTION_MCP_ACCESS_MODES),
     host: readOptionalString(input, "host"),
     port: readOptionalNumber(input, "port"),
     database: type === "oracle" ? undefined : database,
@@ -264,26 +221,16 @@ function parseConnectionBase(input: unknown): SanitizedConnectionConfig | null {
       input,
       "mongoUriHasCredentials",
     ),
-    mongoScheme:
-      input.mongoScheme === "mongodb+srv"
-        ? "mongodb+srv"
-        : input.mongoScheme === "mongodb"
-          ? "mongodb"
-          : undefined,
-    mongoConnectionMode:
-      input.mongoConnectionMode === "uri" ||
-      input.mongoConnectionMode === "fields"
-        ? input.mongoConnectionMode
-        : undefined,
-    mongoAuthMethod:
-      input.mongoAuthMethod === "none" || input.mongoAuthMethod === "password"
-        ? input.mongoAuthMethod
-        : undefined,
-    authMechanism:
-      input.authMechanism === "SCRAM-SHA-1" ||
-      input.authMechanism === "SCRAM-SHA-256"
-        ? input.authMechanism
-        : undefined,
+    mongoScheme: readOneOf(input.mongoScheme, ["mongodb+srv", "mongodb"]),
+    mongoConnectionMode: readOneOf(input.mongoConnectionMode, [
+      "uri",
+      "fields",
+    ]),
+    mongoAuthMethod: readOneOf(input.mongoAuthMethod, ["none", "password"]),
+    authMechanism: readOneOf(input.authMechanism, [
+      "SCRAM-SHA-1",
+      "SCRAM-SHA-256",
+    ]),
     authSource: readOptionalString(input, "authSource"),
     awsRegion: readOptionalString(input, "awsRegion"),
     awsAccessKeyId: readOptionalString(input, "awsAccessKeyId"),
@@ -301,49 +248,34 @@ function parseConnectionBase(input: unknown): SanitizedConnectionConfig | null {
   };
 }
 
-function readStoredSecretFlags(input: Record<string, unknown>) {
-  return {
-    hasStoredSecret: readOptionalBoolean(input, "hasStoredSecret"),
-    hasStoredConnectionUriCredentials: readOptionalBoolean(
-      input,
-      "hasStoredConnectionUriCredentials",
-    ),
-    keepConnectionUriCredentials: readOptionalBoolean(
-      input,
-      "keepConnectionUriCredentials",
-    ),
-    hasStoredMongoUriCredentials: readOptionalBoolean(
-      input,
-      "hasStoredMongoUriCredentials",
-    ),
-    keepMongoUriCredentials: readOptionalBoolean(
-      input,
-      "keepMongoUriCredentials",
-    ),
-    clearPassword: readOptionalBoolean(input, "clearPassword"),
-    clearApiKey: readOptionalBoolean(input, "clearApiKey"),
-    clearAwsCredentials: readOptionalBoolean(input, "clearAwsCredentials"),
-    clearSshPassphrase: readOptionalBoolean(input, "clearSshPassphrase"),
-    clearTlsKeyPassphrase: readOptionalBoolean(input, "clearTlsKeyPassphrase"),
-    hasStoredApiKey: readOptionalBoolean(input, "hasStoredApiKey"),
-    hasStoredAwsCredentials: readOptionalBoolean(
-      input,
-      "hasStoredAwsCredentials",
-    ),
-    hasStoredSshPassword: readOptionalBoolean(input, "hasStoredSshPassword"),
-    hasStoredSshPrivateKey: readOptionalBoolean(
-      input,
-      "hasStoredSshPrivateKey",
-    ),
-    hasStoredSshPassphrase: readOptionalBoolean(
-      input,
-      "hasStoredSshPassphrase",
-    ),
-    hasStoredTlsKeyPassphrase: readOptionalBoolean(
-      input,
-      "hasStoredTlsKeyPassphrase",
-    ),
-  };
+const STORED_SECRET_FLAGS = [
+  "hasStoredSecret",
+  "hasStoredConnectionUriCredentials",
+  "keepConnectionUriCredentials",
+  "hasStoredMongoUriCredentials",
+  "keepMongoUriCredentials",
+  "clearPassword",
+  "clearApiKey",
+  "clearAwsCredentials",
+  "clearSshPassphrase",
+  "clearTlsKeyPassphrase",
+  "hasStoredApiKey",
+  "hasStoredAwsCredentials",
+  "hasStoredSshPassword",
+  "hasStoredSshPrivateKey",
+  "hasStoredSshPassphrase",
+  "hasStoredTlsKeyPassphrase",
+] as const;
+
+function readBooleanFlags<const K extends string>(
+  input: Record<string, unknown>,
+  keys: readonly K[],
+): Record<K, boolean | undefined> {
+  const flags = {} as Record<K, boolean | undefined>;
+  for (const key of keys) {
+    flags[key] = readOptionalBoolean(input, key);
+  }
+  return flags;
 }
 
 export function parseConnectionFormExistingState(
@@ -355,13 +287,12 @@ export function parseConnectionFormExistingState(
   }
   return {
     ...base,
-    ...readStoredSecretFlags(input),
-    hasStoredAwsKeyPair: readOptionalBoolean(input, "hasStoredAwsKeyPair"),
-    hasAmbiguousStoredUri: readOptionalBoolean(input, "hasAmbiguousStoredUri"),
-    credentialBindingMismatch: readOptionalBoolean(
-      input,
+    ...readBooleanFlags(input, [
+      ...STORED_SECRET_FLAGS,
+      "hasStoredAwsKeyPair",
+      "hasAmbiguousStoredUri",
       "credentialBindingMismatch",
-    ),
+    ]),
   };
 }
 
@@ -380,7 +311,7 @@ export function parseConnectionFormSubmission(
       "clearAmbiguousStoredUri",
     ),
     ssh: parseConnectionSshConfig(input.ssh),
-    ...readStoredSecretFlags(input),
+    ...readBooleanFlags(input, STORED_SECRET_FLAGS),
   };
 }
 
@@ -449,7 +380,7 @@ export function parseConnectionFormPanelMessage(
       if (!payload) {
         return null;
       }
-      const target = readConnectionFormBrowseTarget(payload.target);
+      const target = readOneOf(payload.target, CONNECTION_FORM_BROWSE_TARGETS);
       return target ? { type: envelope.type, payload: { target } } : null;
     }
 

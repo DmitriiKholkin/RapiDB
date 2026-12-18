@@ -71,16 +71,17 @@ export function readPositiveInteger(value: unknown): number | undefined {
   return undefined;
 }
 
+export function readOneOf<const T extends string>(
+  value: unknown,
+  values: readonly T[],
+): T | undefined {
+  return values.find((candidate) => candidate === value);
+}
+
 export function readConnectionType(
   value: unknown,
 ): ConnectionType | "" | undefined {
-  if (value === "") {
-    return "";
-  }
-  return typeof value === "string" &&
-    CONNECTION_TYPES.includes(value as ConnectionType)
-    ? (value as ConnectionType)
-    : undefined;
+  return value === "" ? "" : readOneOf(value, CONNECTION_TYPES);
 }
 
 export function parseEnvelope(input: unknown): WebviewMessageEnvelope | null {
