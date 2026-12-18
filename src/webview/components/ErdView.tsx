@@ -974,8 +974,17 @@ const edgeTypes = {
   erdRelationship: RelationshipEdge,
 };
 
-const ErdControls = React.memo(function ErdControls(): React.JSX.Element {
+const ErdControls = React.memo(function ErdControls({
+  fitRequest,
+}: {
+  fitRequest: number;
+}): React.JSX.Element {
   const { fitView, zoomIn, zoomOut } = useReactFlow();
+
+  useEffect(() => {
+    if (fitRequest === 0) return;
+    void fitView({ ...reactFlowFitViewOptions, duration: 220 });
+  }, [fitRequest, fitView]);
 
   const handleZoomIn = useCallback(() => {
     zoomIn({ duration: 220 });
@@ -1065,6 +1074,11 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
 
   const normalizedSearch = search.trim().toLowerCase();
   const shouldHideUnmatched = hideUnmatched && Boolean(normalizedSearch);
+  // Fit the view when a filter changes which tables are shown, so the
+  // remaining tables are not left outside the viewport.
+  const visibilityFilterKey = `${hideIsolated}|${shouldHideUnmatched ? normalizedSearch : ""}`;
+  const visibilityFilterKeyRef = useRef(visibilityFilterKey);
+  const [fitRequest, setFitRequest] = useState(0);
 
   const saveViewState = useCallback(() => {
     updateWebviewState((current) => {
@@ -1298,7 +1312,12 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
     }));
     flowNodesRef.current = nodes;
     setFlowNodes(nodes);
-  }, [preparedFlowNodes]);
+    // Request the fit in the same render that hands React Flow the new nodes.
+    if (visibilityFilterKeyRef.current !== visibilityFilterKey) {
+      visibilityFilterKeyRef.current = visibilityFilterKey;
+      setFitRequest((request) => request + 1);
+    }
+  }, [preparedFlowNodes, visibilityFilterKey]);
 
   const flowEdges = useMemo<ErdFlowEdge[]>(() => {
     return visibleGraph.edges.map((edge) => {
@@ -1648,7 +1667,7 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
               maxZoom={2}
             >
               <style>{reactFlowControlsThemeCss}</style>
-              <ErdControls />
+              <ErdControls fitRequest={fitRequest} />
               {lodLevel !== "placeholder" ? (
                 <Background
                   gap={lodLevel === "full" ? 18 : 34}

@@ -1040,6 +1040,7 @@ describe("ErdView", () => {
       expect(screen.getByText("public.orders")).toBeTruthy();
       expect(screen.getByText("Showing 2 of 2 tables")).toBeTruthy();
     });
+    fitViewMock.mockClear();
 
     await user.click(screen.getByRole("checkbox", { name: "Hide non-focus" }));
 
@@ -1048,6 +1049,8 @@ describe("ErdView", () => {
       expect(screen.getByText("public.orders")).toBeTruthy();
       expect(screen.getByText("Showing 2 of 2 tables")).toBeTruthy();
     });
+    // The focus filter fits the view to the tables it leaves visible.
+    expect(fitViewMock).toHaveBeenCalledTimes(1);
 
     clearPostedMessages();
 
