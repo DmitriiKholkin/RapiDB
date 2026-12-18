@@ -1020,7 +1020,7 @@ describe("ErdView", () => {
 
     await act(async () => {
       dispatchIncomingMessage("erdGraph", {
-        graph: sampleGraph(),
+        graph: graphWithHiddenNode(),
         fromCache: true,
         loadedAt: "2026-05-02T12:00:00.000Z",
       });
@@ -1030,15 +1030,15 @@ describe("ErdView", () => {
       expect(screen.getByText("cached")).toBeTruthy();
     });
 
-    await user.type(
-      screen.getByRole("textbox", { name: "Search tables and columns" }),
-      "users",
-    );
+    const searchBox = screen.getByRole("textbox", {
+      name: "Search tables and columns",
+    });
+    await user.type(searchBox, "user");
 
     await waitFor(() => {
       expect(screen.getByText("public.users")).toBeTruthy();
       expect(screen.getByText("public.orders")).toBeTruthy();
-      expect(screen.getByText("Showing 2 of 2 tables")).toBeTruthy();
+      expect(screen.getByText("Showing 3 of 3 tables")).toBeTruthy();
     });
     fitViewMock.mockClear();
 
@@ -1047,9 +1047,16 @@ describe("ErdView", () => {
     await waitFor(() => {
       expect(screen.getByText("public.users")).toBeTruthy();
       expect(screen.getByText("public.orders")).toBeTruthy();
-      expect(screen.getByText("Showing 2 of 2 tables")).toBeTruthy();
+      expect(screen.getByText("Showing 2 of 3 tables")).toBeTruthy();
     });
     // The focus filter fits the view to the tables it leaves visible.
+    expect(fitViewMock).toHaveBeenCalledTimes(1);
+
+    // A keystroke that leaves the same tables visible does not fit again.
+    await user.type(searchBox, "s");
+    await waitFor(() => {
+      expect(screen.getByText("Showing 2 of 3 tables")).toBeTruthy();
+    });
     expect(fitViewMock).toHaveBeenCalledTimes(1);
 
     clearPostedMessages();

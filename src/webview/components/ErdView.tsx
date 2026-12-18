@@ -1078,6 +1078,7 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
   // remaining tables are not left outside the viewport.
   const visibilityFilterKey = `${hideIsolated}|${shouldHideUnmatched ? normalizedSearch : ""}`;
   const visibilityFilterKeyRef = useRef(visibilityFilterKey);
+  const visibleNodeIdsKeyRef = useRef<string | null>(null);
   const [fitRequest, setFitRequest] = useState(0);
 
   const saveViewState = useCallback(() => {
@@ -1312,9 +1313,19 @@ function ScopedErdView({ scopeKey }: { scopeKey: string }): React.JSX.Element {
     }));
     flowNodesRef.current = nodes;
     setFlowNodes(nodes);
-    // Request the fit in the same render that hands React Flow the new nodes.
-    if (visibilityFilterKeyRef.current !== visibilityFilterKey) {
-      visibilityFilterKeyRef.current = visibilityFilterKey;
+    // Request the fit in the same render that hands React Flow the new nodes,
+    // only when the filter changed the set of visible tables.
+    const visibleNodeIdsKey = JSON.stringify(
+      nodes.map((node) => node.id).sort(),
+    );
+    const filterChanged =
+      visibilityFilterKeyRef.current !== visibilityFilterKey;
+    const visibleSetChanged =
+      visibleNodeIdsKeyRef.current !== null &&
+      visibleNodeIdsKeyRef.current !== visibleNodeIdsKey;
+    visibilityFilterKeyRef.current = visibilityFilterKey;
+    visibleNodeIdsKeyRef.current = visibleNodeIdsKey;
+    if (filterChanged && visibleSetChanged) {
       setFitRequest((request) => request + 1);
     }
   }, [preparedFlowNodes, visibilityFilterKey]);
