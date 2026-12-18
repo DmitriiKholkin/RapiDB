@@ -2758,9 +2758,19 @@ export class RedisDriver implements IDBDriver {
           if (
             results.length === 0 &&
             !(
+              error instanceof ErrorReply &&
               (options?.ownSession ||
-                (options?.retainScriptFailure && commands.length > 1)) &&
-              error instanceof ErrorReply
+                (options?.retainScriptFailure &&
+                  (commands.length > 1 ||
+                    describeRedisRejectedCommand(
+                      commands,
+                      rawReplies,
+                      closedTransactions,
+                      index,
+                      multiIndex,
+                      error,
+                      false,
+                    ).status !== "failed")))
             )
           ) {
             throw error;

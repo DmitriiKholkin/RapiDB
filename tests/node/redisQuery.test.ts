@@ -177,6 +177,28 @@ describe("RedisDriver — query()", () => {
   });
 
   it.each([
+    ["EVAL \"redis.call('SET', KEYS[1], 'x')\" 1 k", "ERR boom", true],
+    ["GET k", "WRONGTYPE Operation against a key", false],
+    ["SET k", "ERR wrong number of arguments for 'set' command", false],
+  ] as const)("in the editor, a lone %s that may have written before its error says so", async (sql, message, mayHaveWritten) => {
+    const { driver, sendCommand } = createDriver();
+    sendCommand.mockRejectedValueOnce(new ErrorReply(message));
+    const run = driver.query(sql, undefined, { retainScriptFailure: true });
+    if (!mayHaveWritten) {
+      await expect(run).rejects.toThrow(message);
+      return;
+    }
+    const result = await run;
+    expect(result.error).toContain(message);
+    expect(result.serverReportedError).toBe(true);
+    expect(result.writeReport).toEqual({
+      status: "unknown",
+      summary:
+        "The failing statement itself may have written before returning the error.",
+    });
+  });
+
+  it.each([
     ["SET a 1; SET b 2; SET c 3", false],
     ["GET a; GET b; SET c 3", true],
   ] as const)("returns completed statements when the query is aborted mid-statement: %s", async (script, onlyReads) => {
