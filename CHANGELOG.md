@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- MySQL: a table with 4,096 columns and a primary key now shows its rows in the Table Viewer. It opened as an empty grid before.
+- MySQL and MariaDB: an executable comment (`/*!...*/`, `/*M!...*/`) placed after a lone carriage return inside a `--` or `#` comment is now refused like any other. The server ends such a comment only at a line feed, so it would have run the comment's contents.
+- MySQL and MariaDB: the driver itself now refuses a script with an executable comment before it opens a connection, so no statement of that script is sent.
+
 ## 0.1.20 (2026-12-12)
 
 ### New: let AI agents read your databases (MCP)
