@@ -17,6 +17,9 @@ export const noSqlDeleteObservationError = {
     "DynamoDB Table Viewer delete is unavailable: DynamoDB does not provide a row version or an atomic condition that compares the entire item, including newly added attributes.",
 } satisfies Record<ObservedNoSqlDeleteBackend, string>;
 
+export const redisStreamDeleteObservationError =
+  "Redis Table Viewer delete is unavailable for streams: the grid never reads a stream's whole value, so it cannot check that the key is unchanged before deleting it. Use the Query Editor to delete such keys deliberately.";
+
 export function isNoSqlDeleteObservationId(value: unknown): value is string {
   return (
     typeof value === "string" &&

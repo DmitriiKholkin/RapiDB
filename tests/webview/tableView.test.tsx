@@ -914,6 +914,28 @@ describe("TableView", () => {
       payload: { primaryKeysList: [{ _id: "first", _identity: "first-key" }] },
     });
   });
+  it.each([
+    ["stream", false],
+    ["hash", true],
+  ] as const)("refuses a Redis %s delete without an observation (refresh hint=%s)", async (type, refreshHint) => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData({
+      columnDefs: [
+        { ...columns[0], name: "key", type: "text", category: "text" },
+        { ...columns[1], name: "type" },
+      ],
+      primaryKeyColumns: ["key"],
+      noSqlDeleteBackend: "redis",
+      dataRows: [{ key: "qa_fix:k", type }],
+    });
+    clearPostedMessages();
+    await user.click(screen.getByRole("checkbox", { name: "Select row 1" }));
+    await user.click(screen.getByRole("button", { name: /Delete/ }));
+    expect(getPostedMessages()).toEqual([]);
+    const message = screen.getByText(/Redis Table Viewer delete/).textContent;
+    expect(message).toContain("Use the Query Editor");
+    expect(message?.includes("Refresh and retry")).toBe(refreshHint);
+  });
   it("blocks a NULL component of a composite row key", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData({

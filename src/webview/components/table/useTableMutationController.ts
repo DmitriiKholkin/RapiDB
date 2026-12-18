@@ -11,6 +11,7 @@ import { mssqlSqlVariantKeyChangeMessage } from "../../../shared/mssqlSqlVariant
 import {
   noSqlDeleteObservationError,
   type ObservedNoSqlDeleteBackend,
+  redisStreamDeleteObservationError,
 } from "../../../shared/noSqlDeleteObservation";
 import { MISSING_DELETE_OBSERVATION } from "../../../shared/sqlDeleteObservation";
 import type {
@@ -1967,7 +1968,19 @@ export function useTableMutationController({
       (noSqlBackend === "dynamodb" ||
         noSqlDeleteObservationIds?.some((id) => id === null))
     ) {
-      setLocalMutationError(noSqlDeleteObservationError[noSqlBackend], true);
+      const onlyStreams =
+        noSqlBackend === "redis" &&
+        selectedIndexes.every(
+          (index, position) =>
+            noSqlDeleteObservationIds?.[position] !== null ||
+            rowsRef.current[index]?.type === "stream",
+        );
+      setLocalMutationError(
+        onlyStreams
+          ? redisStreamDeleteObservationError
+          : noSqlDeleteObservationError[noSqlBackend],
+        true,
+      );
       return;
     }
     const sqlDeleteObservations = selectedIndexes.map((index) =>
