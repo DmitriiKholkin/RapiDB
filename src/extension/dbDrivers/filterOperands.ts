@@ -116,10 +116,14 @@ export function assertFilterBetweenOrder(
     }
   }
   if (order === 1) {
+    const [high, low] = shown.map((bound) => JSON.stringify(bound));
+    const reason = `[RapiDB Filter] Column ${column.name} between needs the lower bound first: ${high} is greater than ${low}, so it would match nothing.`;
+    // The Table Viewer has two boxes; MCP read_table takes a JSON pair.
     throw markRequestRefusal(
       new Error(
-        `[RapiDB Filter] Column ${column.name} between needs the lower bound first: ${JSON.stringify(shown[0])} is greater than ${JSON.stringify(shown[1])}, so it would match nothing. Pass [${JSON.stringify(shown[1])}, ${JSON.stringify(shown[0])}].`,
+        `${reason} Put ${low} in the first box and ${high} in the second.`,
       ),
+      `${reason} Pass [${low}, ${high}].`,
     );
   }
 }

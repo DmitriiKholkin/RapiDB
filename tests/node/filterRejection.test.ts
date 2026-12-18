@@ -4,7 +4,10 @@ import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
-import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
+import {
+  isRequestRefusal,
+  requestRefusalMessage,
+} from "../../src/extension/dbDrivers/requestRefusal";
 import {
   type ColumnTypeMeta,
   type FilterExpression,
@@ -78,6 +81,28 @@ it("counts SQL Server filter and paging binds before running count or page SQL",
       isRequestRefusal(error) && /SQL Server.*2,100/.test(error.message),
   );
   expect(query).not.toHaveBeenCalled();
+});
+
+it("asks the Table Viewer and MCP for the lower Between bound first in their own terms", () => {
+  const driver = new MSSQLDriver({ id: "ms-bt", name: "MS", type: "mssql" });
+  let error: unknown;
+  try {
+    buildWhere(
+      driver,
+      [{ column: "value", operator: "between", value: ["100", "1"] }],
+      [column("integer", "int")],
+    );
+  } catch (caught) {
+    error = caught;
+  }
+  const reason =
+    '[RapiDB Filter] Column value between needs the lower bound first: "100" is greater than "1", so it would match nothing.';
+  expect((error as Error).message).toBe(
+    `${reason} Put "1" in the first box and "100" in the second.`,
+  );
+  expect(isRequestRefusal(error) && requestRefusalMessage(error)).toBe(
+    `${reason} Pass ["1", "100"].`,
+  );
 });
 
 it("filters a SQL Server bit column by true or false and names 0 or 1 otherwise", () => {
