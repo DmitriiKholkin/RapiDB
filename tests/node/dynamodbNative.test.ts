@@ -426,12 +426,14 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
       { user_id: "empty", email: Buffer.alloc(0) },
       { user_id: "zero", email: Buffer.from([0]) },
       { user_id: "data", email: Buffer.from([0, 255, 100, 1]) },
+      { user_id: "null", email: null },
+      { user_id: "missing" },
     ];
     const { driver, queueResponses } = createDriver({
       columns: [...createColumns().slice(0, 2), binaryColumn],
     });
     queueResponses(
-      ...Array.from({ length: 4 }, () => ({
+      ...Array.from({ length: 5 }, () => ({
         Items: items.map((item) => marshall(item)),
       })),
     );
@@ -449,9 +451,14 @@ describe("DynamoDB lossless marker filter inputs (R9)", () => {
     expect(
       (await read("eq", emptyBinaryCellMarker)).rows.map((row) => row.user_id),
     ).toEqual(["empty"]);
+    // Not equal keeps a NULL or missing attribute, as DynamoDB's own <> does
+    // for every attribute type.
     expect(
       (await read("neq", "0x")).rows.map((row) => row.user_id).sort(),
-    ).toEqual(["data", "zero"]);
+    ).toEqual(["data", "missing", "null", "zero"]);
+    expect(
+      (await read("neq", "0x00ff6401")).rows.map((row) => row.user_id).sort(),
+    ).toEqual(["empty", "missing", "null", "zero"]);
     expect(
       (await read("in", "0x,0x00")).rows.map((row) => row.user_id).sort(),
     ).toEqual(["empty", "zero"]);

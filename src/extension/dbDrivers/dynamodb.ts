@@ -5498,12 +5498,23 @@ export class DynamoDBDriver implements IDBDriver {
           )
         ) {
           const rawRow = this.tableRawRows.get(row);
-          const typed = this.matchDynamoScalarEquality(
-            rawRow && Object.hasOwn(rawRow, filter.column)
-              ? ownField(rawRow, filter.column)
-              : undefined,
-            values.map((value) => this.coerceFilterParameter(column, value)),
+          const expected = values.map((value) =>
+            this.coerceFilterParameter(column, value),
           );
+          // As in DynamoDB's =, <> and IN, a missing attribute equals no value.
+          const typed =
+            rawRow &&
+            !Object.hasOwn(rawRow, filter.column) &&
+            expected.every(
+              (value) => this.dynamoScalarKind(value) !== undefined,
+            )
+              ? false
+              : this.matchDynamoScalarEquality(
+                  rawRow && Object.hasOwn(rawRow, filter.column)
+                    ? ownField(rawRow, filter.column)
+                    : undefined,
+                  expected,
+                );
           if (typed !== undefined) {
             return filter.operator === "neq" ? !typed : typed;
           }
