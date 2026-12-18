@@ -45,6 +45,7 @@ import {
   buildWhere,
   validateFilterExpressions,
 } from "../../src/extension/table/filterSql";
+import { ConnectionLossError } from "../../src/extension/utils/connectionLoss";
 import {
   installLoggerSink,
   type LogRecord,
@@ -1676,6 +1677,22 @@ describe("McpToolService", () => {
       }
       expect(logs).toHaveLength(1);
       expect(logs[0].message).toContain("connection lost: ");
+    });
+
+    it("logs a lost connection during a read once, without a mutation outcome", async () => {
+      const harness = createHarness([connection("pg")]);
+      const summary = "The database server refused the connection.";
+      harness.driver.query.mockRejectedValue(
+        new ConnectionLossError(summary, "connect ECONNREFUSED", {
+          note: "Mutation outcome may be unknown. Refresh and verify the data before retrying.",
+        }),
+      );
+
+      await harness.tools.runQuery({ connectionId: "pg-1", query: "SELECT 1" });
+
+      expect(logs.at(-1)?.message).toMatch(
+        /connection lost: The database server refused the connection\. Details: connect ECONNREFUSED$/,
+      );
     });
 
     it.each([

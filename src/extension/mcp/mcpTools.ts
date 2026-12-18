@@ -77,6 +77,7 @@ import { validateFilterExpressions } from "../table/filterSql";
 import { TableReadService } from "../table/tableReadService";
 import {
   CONNECTION_CHECK_TIMEOUT_SECONDS,
+  ConnectionLossError,
   classifyConnectionLoss,
   connectionLossSummary,
 } from "../utils/connectionLoss";
@@ -4657,13 +4658,27 @@ export class McpToolService {
   ): { message: string; logMessage: string } {
     const name =
       this.connectionManager.getConnection(connectionId)?.name ?? connectionId;
+    // A ConnectionLossError's message repeats the summary and may carry a
+    // mutation note that a read does not need; execute_write reports its
+    // outcome on its own.
+    const detail =
+      error instanceof ConnectionLossError
+        ? error.detail === undefined
+          ? undefined
+          : new Error(`Details: ${error.detail}`)
+        : error;
+    const logDetail =
+      detail === undefined
+        ? ""
+        : ` ${this.logDetail(
+            detail,
+            this.connectionManager.getConnectionDiagnosticContext(
+              connectionId,
+            ) ?? this.connectionManager.getConnection(connectionId),
+          )}`;
     return {
       message: `Connection "${name}" cannot reach its database. ${summary} ${CHECK_NETWORK_ACCESS}`,
-      logMessage: `connection lost: ${summary} ${this.logDetail(
-        error,
-        this.connectionManager.getConnectionDiagnosticContext(connectionId) ??
-          this.connectionManager.getConnection(connectionId),
-      )}`,
+      logMessage: `connection lost: ${summary}${logDetail}`,
     };
   }
 
