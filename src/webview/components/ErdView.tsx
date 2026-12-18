@@ -798,13 +798,7 @@ const nodeTypes = {
   tableNode: TableNode,
 };
 
-type CardinalityEnd =
-  | "one"
-  | "many"
-  | "oneOnly"
-  | "zeroOrOne"
-  | "oneOrMany"
-  | "zeroOrMany";
+type CardinalityEnd = "one" | "many" | "oneOnly" | "zeroOrOne" | "zeroOrMany";
 
 function mapCardinalityEnds(
   cardinality: ErdGraph["edges"][number]["cardinality"] | undefined,
@@ -845,7 +839,6 @@ const CARDINALITY_GLYPHS: Record<
   many: { paths: CROWS_FOOT_PATHS },
   oneOnly: { paths: [BAR_PATH, OUTER_BAR_PATH] },
   zeroOrOne: { circle: true, paths: [BAR_PATH] },
-  oneOrMany: { paths: [OUTER_BAR_PATH, ...CROWS_FOOT_PATHS] },
   zeroOrMany: { circle: true, paths: CROWS_FOOT_PATHS },
 };
 
