@@ -1,5 +1,6 @@
 import type { SortingState } from "@tanstack/react-table";
 import { useEffect, useMemo, useState } from "react";
+import { QUERY_LIMIT_POLICY } from "../../../../shared/safetyContracts";
 import type { QueryResultExportPayload } from "../../../../shared/webviewContracts";
 import {
   hasQueryResultDetails,
@@ -215,6 +216,7 @@ export function QueryModeTableGrid({
 
   const { rowCount, executionTimeMs, truncated, truncatedAt } = displayedResult;
   const truncatedCount = truncatedAt ?? rowCount;
+  const cutAtHardCap = truncatedCount >= QUERY_LIMIT_POLICY.hardCap;
   const returnedRowsText = rowCountIsReturned
     ? truncated
       ? `${truncatedCount.toLocaleString()} of ${formatRowCount(rowCount)} returned (display truncated)`
@@ -391,11 +393,24 @@ export function QueryModeTableGrid({
                 to the query to show more, up to{" "}
                 <em>RapiDB: Query Row Limit</em>.
               </span>
+            ) : rowCountIsReturned && cutAtHardCap ? (
+              <span>
+                Result limited to{" "}
+                <strong>{formatRowCount(truncatedCount)}</strong>, the most the
+                query editor shows. Narrow the query to see other rows.
+              </span>
             ) : rowCountIsReturned ? (
               <span>
                 Result limited to{" "}
                 <strong>{formatRowCount(truncatedCount)}</strong>. Increase{" "}
                 <em>RapiDB: Query Row Limit</em> in settings to show more.
+              </span>
+            ) : cutAtHardCap ? (
+              <span>
+                Result limited to{" "}
+                <strong>{truncatedCount.toLocaleString()}</strong> rows, the
+                most the query editor shows. The query returned more data. Add a
+                row limit to your query.
               </span>
             ) : (
               <span>

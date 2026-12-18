@@ -525,10 +525,16 @@ describe("TableGrid query mode", () => {
   it.each([
     [
       true,
+      2,
       "Result limited to 2 rows: a query without .limit(n) shows only its first documents. Add .limit(n) to the query to show more",
     ],
-    [false, "Increase RapiDB: Query Row Limit in settings to show more."],
-  ])("explains a returned-rows cut (default limit %s)", (defaultLimit, advice) => {
+    [false, 2, "Increase RapiDB: Query Row Limit in settings to show more."],
+    [
+      false,
+      10_000,
+      "Result limited to 10,000 rows, the most the query editor shows. Narrow the query to see other rows.",
+    ],
+  ])("explains a returned-rows cut (default limit %s, cut at %i)", (defaultLimit, cutAt, advice) => {
     render(
       <TableGrid
         mode="query"
@@ -540,7 +546,7 @@ describe("TableGrid query mode", () => {
           rowCount: 2,
           executionTimeMs: 1,
           truncated: true,
-          truncatedAt: 2,
+          truncatedAt: cutAt,
           ...(defaultLimit
             ? { truncatedAtDefaultLimit: true as const }
             : { rowCountKind: "returned" as const }),
