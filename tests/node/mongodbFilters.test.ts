@@ -14,6 +14,7 @@ import {
 } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { markRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import type { FilterOperator } from "../../src/extension/dbDrivers/types";
 import type { FilterExpression } from "../../src/shared/tableTypes";
 
@@ -416,6 +417,41 @@ describe("MongoDBDriver schema type inference", () => {
     ).toBe(4);
 
     expect(describedTypeByName).toEqual(typeByName);
+  });
+
+  it("keeps an oversized schema sample out of the bulk schema but not out of describeColumns", async () => {
+    const driver = new MongoDBDriver({
+      id: "mongodb-schema-oversized",
+      type: "mongodb",
+      name: "mongo-schema-oversized",
+      host: "localhost",
+      port: 27017,
+      database: "test",
+    });
+    const fail = (error: Error) =>
+      Object.assign(driver, {
+        // biome-ignore lint/correctness/useYield: throws before the first document
+        readSchemaDocuments: async function* () {
+          throw error;
+        },
+      });
+    fail(
+      markRequestRefusal(
+        new Error("MongoDB Table Viewer stopped reading the schema sample"),
+      ),
+    );
+
+    await expect(
+      driver.describeTable("test", "test", "large"),
+    ).resolves.toEqual([]);
+    await expect(
+      driver.describeColumns("test", "test", "large"),
+    ).rejects.toThrow("stopped reading the schema sample");
+
+    fail(new DOMException("cancelled", "AbortError"));
+    await expect(driver.describeTable("test", "test", "large")).rejects.toThrow(
+      "cancelled",
+    );
   });
 
   it("keeps table page column types from BSON schema sampling", async () => {

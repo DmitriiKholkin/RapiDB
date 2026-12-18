@@ -3717,11 +3717,16 @@ export class MongoDBDriver implements IDBDriver {
     _schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
+    // The bulk schema (autocomplete, tree) lists a collection whose sample
+    // the read budget refuses without its fields; describeColumns still fails.
     const columns = await this.describeSchemaColumns(
       database,
       table,
       MONGODB_SCHEMA_SAMPLE_LIMIT,
-    );
+    ).catch((error: unknown) => {
+      if (isRequestRefusal(error)) return [];
+      throw error;
+    });
     return columns.map((column) => ({
       name: column.name,
       type: column.type,
