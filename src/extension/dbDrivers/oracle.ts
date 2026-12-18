@@ -496,6 +496,20 @@ function oracleFloatPrecision(nativeType?: string): number | null {
   if (precision < 126) return Math.ceil(precision * 0.30103);
   return null;
 }
+/** NaN or ±Infinity, as the grid shows them, for BINARY_FLOAT/BINARY_DOUBLE; else null. */
+function oracleBinaryFloatNonFiniteInput(
+  value: unknown,
+  nativeType: string,
+): number | null {
+  const type = oracleTypeName(nativeType);
+  if (type !== "BINARY_DOUBLE" && type !== "BINARY_FLOAT") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? null : value;
+  if (typeof value !== "string") return null;
+  const match = /^\s*(?:NaN|([+-]?)Infinity)\s*$/.exec(value);
+  if (!match) return null;
+  if (match[1] === undefined) return Number.NaN;
+  return match[1] === "-" ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+}
 function normalizeOracleFloatValue(value: unknown): string | null {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return null;
@@ -731,7 +745,11 @@ function parseOracleRoutineIdentity(value: string | undefined): {
   };
 }
 function oracleNumberBind(value: unknown): unknown {
-  if (typeof value !== "number" || !Number.isFinite(value) || value === 0) {
+  // A plain bind refuses NaN and stores Infinity as NaN.
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    return { type: oracledb.DB_TYPE_BINARY_DOUBLE, val: value };
+  }
+  if (typeof value !== "number" || value === 0) {
     return value;
   }
   const magnitude = Math.abs(value);
@@ -5044,6 +5062,11 @@ END;`,
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
       return oracleTimestampPreviewLiteral(value);
     }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      return Number.isNaN(value)
+        ? "BINARY_DOUBLE_NAN"
+        : `${value < 0 ? "-" : ""}BINARY_DOUBLE_INFINITY`;
+    }
     if (Buffer.isBuffer(value)) {
       return `HEXTORAW('${formatHexSqlPreviewLiteral(value)}')`;
     }
@@ -5072,6 +5095,11 @@ END;`,
     }
     if (typeof value !== "string") return value;
     if (column.category === "float") {
+      const nonFinite = oracleBinaryFloatNonFiniteInput(
+        value,
+        column.nativeType,
+      );
+      if (nonFinite !== null) return nonFinite;
       const trimmed = value.trim();
       if (trimmed !== "") {
         if (oracleTypeName(column.nativeType) === "FLOAT") {
@@ -5445,7 +5473,29 @@ END;`,
       );
     }
     if (column.category === "float") {
-      const significantDigits = oracleFloatPrecision(column.nativeType);
+      if (
+        oracleBinaryFloatNonFiniteInput(expectedValue, column.nativeType) !==
+        null
+      ) {
+        return this.checkNormalizedPersistedEdit(
+          column,
+          expectedValue,
+          options,
+          (value) => {
+            const nonFinite = oracleBinaryFloatNonFiniteInput(
+              value,
+              column.nativeType,
+            );
+            return nonFinite === null ? null : { canonical: String(nonFinite) };
+          },
+        );
+      }
+      // BINARY_DOUBLE is an 8-byte double: 17 digits accept every value that
+      // round-trips through a double, such as 0.30000000000000004.
+      const significantDigits =
+        oracleTypeName(column.nativeType) === "BINARY_DOUBLE"
+          ? 17
+          : oracleFloatPrecision(column.nativeType);
       if (significantDigits !== null) {
         return this.checkApproximateNumericPersistedEdit(
           column,

@@ -316,4 +316,29 @@ describe("Oracle exact temporal primary keys (live)", () => {
       },
     );
   });
+
+  it("saves NaN, ±Infinity and 17-digit doubles in BINARY_DOUBLE and BINARY_FLOAT", async () => {
+    await withTable(
+      "ID NUMBER PRIMARY KEY, BD BINARY_DOUBLE, BF BINARY_FLOAT",
+      async ({ driver, service, scope, table, apply }) => {
+        await driver.query(`INSERT INTO ${table} VALUES (1, 0, 0)`);
+        const page = await service.getPage(...scope, 1, 10, []);
+        let originals: Record<string, unknown> = page.rows[0] ?? {};
+        for (const [bd, bf] of [
+          ["NaN", "-Infinity"],
+          ["Infinity", "NaN"],
+          ["0.30000000000000004", "1.5"],
+        ]) {
+          expect(
+            await apply(page, { ID: 1 }, { BD: bd, BF: bf }, originals),
+          ).toMatchObject({ success: true });
+          const [row] = (await driver.query(`SELECT BD, BF FROM ${table}`))
+            .rows;
+          expect(Object.values(row ?? {}).map(String)).toEqual([bd, bf]);
+          originals =
+            (await service.getPage(...scope, 1, 10, [])).rows[0] ?? {};
+        }
+      },
+    );
+  });
 });

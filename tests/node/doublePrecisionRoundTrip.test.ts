@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
+import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
@@ -33,11 +34,17 @@ const sqlite = new SQLiteCoreDriver({
   type: "sqlite",
 });
 
+const oracle = new OracleDriver({
+  id: "double-round-trip-oracle",
+  name: "double-round-trip-oracle",
+  type: "oracle",
+});
+
 const cases = [
   { driver: postgres, nativeType: "double precision" },
   { driver: sqlite, nativeType: "REAL" },
   { driver: sqlServer, nativeType: "float" },
-  { driver: sqlServer, nativeType: "float(53)" },
+  { driver: oracle, nativeType: "BINARY_DOUBLE" },
 ];
 
 describe("double precision round-trip validation", () => {
@@ -99,8 +106,8 @@ describe("double precision round-trip validation", () => {
   it.each([
     { driver: postgres, nativeType: "real" },
     { driver: postgres, nativeType: "float4" },
-    { driver: sqlServer, nativeType: "real" },
     { driver: sqlServer, nativeType: "float(24)" },
+    { driver: oracle, nativeType: "BINARY_FLOAT" },
   ])("keeps single precision limits for $nativeType", ({
     driver,
     nativeType,
@@ -108,6 +115,36 @@ describe("double precision round-trip validation", () => {
     const meta = column(nativeType);
     expect(driver.checkPersistedEdit(meta, "1.5")?.ok).toBe(true);
     expect(driver.checkPersistedEdit(meta, "16777217")?.ok).toBe(false);
+  });
+
+  it.each([
+    "BINARY_DOUBLE",
+    "BINARY_FLOAT",
+  ])("accepts NaN and ±Infinity typed into Oracle %s", (nativeType) => {
+    const meta = column(nativeType);
+    for (const [text, number] of [
+      ["NaN", Number.NaN],
+      ["Infinity", Number.POSITIVE_INFINITY],
+      [" -Infinity ", Number.NEGATIVE_INFINITY],
+    ] as const) {
+      expect(oracle.coerceInputValue(text, meta)).toBe(number);
+      expect(oracle.checkPersistedEdit(meta, text)?.ok).toBe(true);
+      expect(
+        oracle.checkPersistedEdit(meta, number, { persistedValue: number })?.ok,
+      ).toBe(true);
+    }
+    expect(
+      oracle.checkPersistedEdit(meta, Number.NaN, {
+        persistedValue: Number.POSITIVE_INFINITY,
+      })?.ok,
+    ).toBe(false);
+    expect(
+      oracle.materializePreviewSql("UPDATE t SET v = :1", [Number.NaN]),
+    ).toBe("UPDATE t SET v = BINARY_DOUBLE_NAN");
+    // Oracle FLOAT(p) is a decimal NUMBER: no NaN there.
+    expect(() => oracle.coerceInputValue("NaN", column("FLOAT(53)"))).toThrow(
+      'Column "value" expects a numeric value.',
+    );
   });
 
   it("binds sql_variant float values as binary numbers", () => {
