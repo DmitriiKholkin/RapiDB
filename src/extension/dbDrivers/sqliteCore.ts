@@ -229,6 +229,23 @@ function sqliteNumericFilterBind(value: string): number | bigint | null {
     : null;
 }
 
+/** A number typed the way the grid shows it, for a column with no affinity, else null. */
+function sqliteUntypedNumberInput(value: string): number | bigint | null {
+  if (/^-?(?:0|[1-9]\d*)$/.test(value)) {
+    const integer = BigInt(value);
+    if (
+      value === "-0" ||
+      integer > SQLITE_INT64_MAX ||
+      integer < SQLITE_INT64_MIN
+    )
+      return null;
+    // A JS number binds as REAL; only a BigInt binds as INTEGER.
+    return integer;
+  }
+  const number = Number(value);
+  return Number.isFinite(number) && String(number) === value ? number : null;
+}
+
 function normalizeSqliteIntegerTrailingDot(value: string): string {
   return value.replace(/^(\s*[+-]?\d+)\.(?=([eE][+-]?\d+)?\s*$)/, "$1");
 }
@@ -2630,7 +2647,19 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         return parsedBlob;
       }
     }
+    // No affinity converts the text in an untyped or STRICT ANY column.
+    if (typeof value === "string" && column.sqliteUntyped) {
+      const number = sqliteUntypedNumberInput(value);
+      if (number !== null) return number;
+    }
     return super.coerceInputValue(value, column);
+  }
+  /** The grid already sends a stored number as a number; text stays text. */
+  coerceOriginalValue(value: unknown, column: ColumnTypeMeta): unknown {
+    return this.coerceInputValue(
+      value,
+      column.sqliteUntyped ? { ...column, sqliteUntyped: undefined } : column,
+    );
   }
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string {
     const key = this.quoteIdentifier(column.name);

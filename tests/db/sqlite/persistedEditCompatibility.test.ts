@@ -77,6 +77,53 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     ]);
   });
 
+  it.each([
+    ["", "43", 43, "integer"],
+    [" STRICT", "3.25", 3.25, "real"],
+    ["", "9007199254740993", "9007199254740993", "integer"],
+    [" STRICT", "007", "007", "text"],
+  ])("stores %s untyped/ANY input %s with the kind the user typed", async (strict, value, stored, storage) => {
+    const s = await setup();
+    await s.driver.query(
+      `CREATE TABLE qa_mixed (id INTEGER PRIMARY KEY, mixed ${strict ? "ANY" : ""})${strict}; INSERT INTO qa_mixed VALUES(1,42),(2,'42')`,
+    );
+    const page = await s.service.getPage(
+      s.config.id,
+      "",
+      "main",
+      "qa_mixed",
+      1,
+      10,
+      [],
+    );
+    const result = await applyChangesTransactional(
+      s.manager as never,
+      s.config.id,
+      "",
+      "main",
+      "qa_mixed",
+      page.rows.map((row, index) => ({
+        primaryKeys: { ...page.sqliteRowIdentities?.[index] },
+        changes: { mixed: value },
+        originalValues: { mixed: row.mixed },
+      })),
+      page.columns,
+    );
+    expect(result).toMatchObject({ success: true });
+    expect(result.warning).toBeUndefined();
+    await insertTableRow(s.mutations, s.config.id, "", "main", "qa_mixed", {
+      id: 3,
+      mixed: value,
+    });
+    const rows = await s.driver.query(
+      "SELECT mixed, typeof(mixed) FROM qa_mixed ORDER BY id",
+      [],
+    );
+    expect(rows.rows).toEqual(
+      [1, 2, 3].map(() => ({ __col_0: stored, __col_1: storage })),
+    );
+  });
+
   it("leaves STRICT integer enforcement to the actual SQLite table", async () => {
     const s = await setup(true);
     const meta = s.columns.find((column) => column.name === "amount");

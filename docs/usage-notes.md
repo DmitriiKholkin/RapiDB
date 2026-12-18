@@ -310,6 +310,8 @@ MongoDB Table Viewer can edit and delete existing documents only on a verified s
 
 SQLite Table Viewers for attached databases are bound to the attachment they originally read. You can still run `ATTACH` and `DETACH` in the Query Editor. If you detach a viewer's alias, even if you reattach the same file or reuse an in-memory alias, close and reopen the viewer to work with the new attachment. Refresh does not switch targets or transfer pending edits or previews. Drafts for attached databases and SQLite's `temp` schema are not restored across extension restarts because the original attachment cannot be verified.
 
+In a SQLite column with no declared type, or `ANY` in a `STRICT` table, an edited or inserted value written the way the grid shows a number (`43`, `-7`, `3.25`, `1e+300`) is stored as an integer (signed 64-bit range) or a real, and anything else as text (`007`, `+5`, `1.50`, ` 43`, `-0`, `1e999`).
+
 Temporal-value verification is driver-specific: SQL Server and Oracle verify explicitly edited dates/times, while PostgreSQL, MySQL, and SQLite retain their existing temporal verification exceptions. Exact temporal persistence is not guaranteed by this safeguard for those three drivers.
 
 MySQL `TINYINT(1)` is not restricted to boolean storage. Values outside `0`/`1` are preserved in query results, table reads, row keys, and exports rather than converted to booleans.
