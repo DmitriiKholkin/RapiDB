@@ -5067,6 +5067,8 @@ export class DynamoDBDriver implements IDBDriver {
             ? schema.keys.indexOf(name) + 1
             : undefined,
           primaryKeyRole,
+          // DynamoDB cannot change key attributes; Add Row still sets them.
+          ...(isPrimaryKey ? { insertOnly: true as const } : {}),
           isForeignKey: false,
           filterable,
           filterOperators,

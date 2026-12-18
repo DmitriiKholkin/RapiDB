@@ -3535,6 +3535,8 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
         defaultValue: undefined,
         isPrimaryKey: true,
         primaryKeyOrdinal: 1,
+        // Elasticsearch cannot change a document's _id; Add Row may set it.
+        insertOnly: true,
         isForeignKey: false,
         filterable: true,
         filterOperators: resolveFilterOperators(idCategory, {

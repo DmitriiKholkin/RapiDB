@@ -225,6 +225,9 @@ describe("DynamoDBDriver metadata", () => {
       { primaryKeyRole: "partition", primaryKeyOrdinal: 1 },
       { primaryKeyRole: "sort", primaryKeyOrdinal: 2 },
     ]);
+    expect(
+      second.columns.filter((column) => column.insertOnly).map((c) => c.name),
+    ).toEqual(["pk", "sk"]);
     expect(second.rows[0]?.amount).toBe("9007199254740993.1250");
   });
 

@@ -691,6 +691,9 @@ describe("Elasticsearch read-to-mutation identity", () => {
       { name: "_identity", nullable: false, isReadOnly: true },
     ]);
     expect(
+      page.columns.filter((column) => column.insertOnly).map((c) => c.name),
+    ).toEqual(["_id"]);
+    expect(
       await driver.getIndexes("default", "indices", "current"),
     ).toMatchObject([
       { columns: ["_id", "_identity"], unique: true, primary: true },
