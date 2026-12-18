@@ -58,6 +58,7 @@ import {
   buildUndoRedoSnapshot,
   canEditColumn,
   canOpenColumn,
+  canUpdateColumn,
   clonePendingEdits,
   createInsertDraft,
   getRetainedPendingEdits,
@@ -1537,7 +1538,7 @@ export function useTableMutationController({
       if (
         isBusy() ||
         !canEditRowsRef.current ||
-        !canEditColumn(column) ||
+        !canUpdateColumn(column) ||
         (newVal === null && !column.nullable)
       ) {
         return;
@@ -1821,6 +1822,7 @@ export function useTableMutationController({
         Boolean(keyChangeBlockReason) ||
         (rowKind === "persisted" &&
           (!canEditRowsRef.current ||
+            !canUpdateColumn(column) ||
             rowIdx === undefined ||
             Boolean(rowBlockReason) ||
             Boolean(

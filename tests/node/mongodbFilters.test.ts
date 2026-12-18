@@ -377,6 +377,9 @@ describe("MongoDBDriver schema type inference", () => {
     );
 
     expect(typeByName.get("_id")).toBe("objectId");
+    expect(columns.filter((column) => column.insertOnly)).toEqual([
+      expect.objectContaining({ name: "_id" }),
+    ]);
     expect(typeByName.get("t_double")).toBe("double");
     expect(typeByName.get("t_string")).toBe("string");
     expect(typeByName.get("t_object")).toBe("object");

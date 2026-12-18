@@ -281,6 +281,8 @@ export interface ColumnMeta {
   defaultValue?: string;
   identityGeneration?: IdentityGenerationKind;
   isReadOnly?: boolean;
+  /** Writable in a new row, read-only on existing rows (MongoDB _id). */
+  insertOnly?: true;
   sortUnsupportedReason?: string;
   onUpdateExpression?: string;
   isComputed?: boolean;

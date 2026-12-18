@@ -859,6 +859,39 @@ describe("TableView", () => {
     expect(postedMessagesOfType("deleteRows")).toHaveLength(0);
     expect(postedMessagesOfType("applyChanges")).toHaveLength(0);
   });
+  it("opens an insert-only Mongo _id read-only on existing rows but not in Add Row", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData({
+      renderOverrides: { mongoRowIdentity: true },
+      columnDefs: [
+        {
+          ...columns[0],
+          name: "_id",
+          type: "string",
+          nativeType: "string",
+          category: "text",
+          insertOnly: true,
+        },
+        columns[1],
+      ],
+      primaryKeyColumns: ["_id"],
+      dataRows: [{ _id: "one", name: "Visible" }],
+      mongoIdTypes: ["string"],
+    });
+    clearPostedMessages();
+    await user.dblClick(getBodyCell("_id"));
+    expect(
+      (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Add Row" }));
+    await user.dblClick(getBodyCell("_id"));
+    expect(
+      (screen.getByLabelText(/^Cell (data|value)$/) as HTMLInputElement)
+        .readOnly,
+    ).toBe(false);
+  });
   it("opens unverified Elasticsearch source read-only without blocking full rows or deletion", async () => {
     const user = userEvent.setup({ delay: null });
     const reason = "Elasticsearch updates require a complete stored _source.";

@@ -6823,6 +6823,8 @@ export class MongoDBDriver implements IDBDriver {
         defaultValue: undefined,
         isPrimaryKey,
         primaryKeyOrdinal: isPrimaryKey ? 1 : undefined,
+        // MongoDB refuses to change _id; a new document may still set it.
+        ...(isPrimaryKey ? { insertOnly: true as const } : {}),
         isForeignKey: false,
         filterable,
         filterOperators: [...filterOperators],

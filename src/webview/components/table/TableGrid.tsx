@@ -77,6 +77,7 @@ import {
   buildColumnHeaderTitle,
   canEditColumn,
   canOpenColumn,
+  canUpdateColumn,
   FILTER_H,
   HEADER_H,
   INSERT_DEFAULT_SENTINEL,
@@ -690,7 +691,7 @@ function TableDataGrid({
           readOnly:
             !isDraft &&
             (!canEditRows ||
-              !canEditColumn(column) ||
+              !canUpdateColumn(column) ||
               redisBinarySnapshotDisplay(currentValue, column.nativeType) !==
                 undefined ||
               Boolean(getRowUpdateBlockReason?.(rowIdx))),
@@ -987,7 +988,7 @@ function TableDataGrid({
         0,
         visiblePasteColumns,
         rows.length,
-        canEditColumn,
+        canUpdateColumn,
         { mongoTypes: mongoColumnTypes },
       );
 
@@ -1276,7 +1277,7 @@ function TableDataGrid({
                   postgresEnum={editColumn.postgresEnum}
                   readOnly={
                     !canEditRows ||
-                    !canEditColumn(column) ||
+                    !canUpdateColumn(column) ||
                     Boolean(getRowUpdateBlockReason?.(rowIdx))
                   }
                   onCommit={(value) =>

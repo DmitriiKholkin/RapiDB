@@ -479,6 +479,10 @@ export function canEditColumn(column?: ColumnMeta): column is ColumnMeta {
   return !!column && !isColumnReadOnly(column);
 }
 
+export function canUpdateColumn(column?: ColumnMeta): column is ColumnMeta {
+  return canEditColumn(column) && !column.insertOnly;
+}
+
 export function canOpenColumn(
   column: ColumnMeta | undefined,
   rowKind: "persisted" | "draft",
