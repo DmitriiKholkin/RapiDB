@@ -141,6 +141,11 @@ const MYSQL_MAX_RETAINED_RESULT_SETS = 100;
 const MYSQL_MAX_RETAINED_RESULT_COLUMNS = 4096;
 const MYSQL_JSON_FIELD_TYPE = 245;
 
+type MysqlQueryExecutionOptions = QueryExecutionOptions & {
+  // An internal table read retains the columns it selected, which may exceed the limit for user SQL.
+  retainedResultColumns?: number;
+};
+
 function mysqlQueryColumnMeta(field: FieldPacket): QueryColumnMeta {
   const nativeType = field.type ?? field.columnType;
   const typeName = field.typeName?.trim().toLowerCase();
@@ -3192,7 +3197,7 @@ export class MySQLDriver extends BaseDBDriver {
   async query(
     sql: string,
     params?: unknown[],
-    operationContext?: QueryExecutionOptions,
+    operationContext?: MysqlQueryExecutionOptions,
   ): Promise<QueryResult> {
     const start = Date.now();
     const hardCap = queryCollectionLimit(operationContext?.hardCap);
@@ -3249,7 +3254,7 @@ export class MySQLDriver extends BaseDBDriver {
     statements: string[],
     params: unknown[] | undefined,
     hardCap: number | undefined,
-    operationContext: QueryExecutionOptions | undefined,
+    operationContext: MysqlQueryExecutionOptions | undefined,
     start: number,
     backslashes?: MysqlBackslashes,
   ): Promise<QueryResult> {
@@ -3293,7 +3298,12 @@ export class MySQLDriver extends BaseDBDriver {
             sql: statements[0],
             values: params as QueryOptions["values"],
           });
-          return this._parseQueryResponse(rawRows, fields, Date.now() - start);
+          return this._parseQueryResponse(
+            rawRows,
+            fields,
+            Date.now() - start,
+            operationContext?.retainedResultColumns,
+          );
         },
       );
     }
@@ -3305,7 +3315,12 @@ export class MySQLDriver extends BaseDBDriver {
           const [rawRows, fields] = await this.queryArrayRows(connection, {
             sql: statements[0],
           });
-          return this._parseQueryResponse(rawRows, fields, Date.now() - start);
+          return this._parseQueryResponse(
+            rawRows,
+            fields,
+            Date.now() - start,
+            operationContext?.retainedResultColumns,
+          );
         },
       );
     }
@@ -4725,7 +4740,11 @@ export class MySQLDriver extends BaseDBDriver {
             ", ",
           )} FROM ${qualifiedTableName} ${whereClause} ${orderByClause} ${pagination.sql}`,
         [...whereParams, ...pagination.params],
-        { signal, ...(request.readOnly ? { readOnly: true } : {}) },
+        {
+          signal,
+          ...(request.readOnly ? { readOnly: true } : {}),
+          retainedResultColumns: selectExpressions.length + extra.length,
+        },
       );
     const dataResult = await read(deleteSnapshot?.expressions).catch(
       (error: unknown) => {
@@ -4735,6 +4754,11 @@ export class MySQLDriver extends BaseDBDriver {
       },
     );
     if (dataResult.error !== undefined) throw new Error(dataResult.error);
+    if (dataResult.resultSetsTruncated) {
+      throw new Error(
+        "[RapiDB] The MySQL table page result was dropped by the result size limit.",
+      );
+    }
 
     const fetchedRows = dataResult.rows.map((row) =>
       Object.fromEntries(
@@ -4870,11 +4894,16 @@ export class MySQLDriver extends BaseDBDriver {
     rawRows: MysqlQueryRows,
     fields: MysqlQueryFields,
     executionTimeMs: number,
+    retainedResultColumns = 0,
   ): QueryResult {
+    const columnLimit = Math.max(
+      MYSQL_MAX_RETAINED_RESULT_COLUMNS,
+      retainedResultColumns,
+    );
     const resultGroups = splitMysqlQueryResults(rawRows, fields);
     if (
       resultGroups.length === 1 &&
-      (resultGroups[0].fields?.length ?? 0) <= MYSQL_MAX_RETAINED_RESULT_COLUMNS
+      (resultGroups[0].fields?.length ?? 0) <= columnLimit
     ) {
       const result = resultGroups[0];
       return this._parseQueryResult(
@@ -4895,8 +4924,7 @@ export class MySQLDriver extends BaseDBDriver {
       }
       if (
         resultSets.length >= MYSQL_MAX_RETAINED_RESULT_SETS ||
-        retainedColumnCount + (group.fields?.length ?? 0) >
-          MYSQL_MAX_RETAINED_RESULT_COLUMNS
+        retainedColumnCount + (group.fields?.length ?? 0) > columnLimit
       ) {
         resultSetsTruncated = true;
         continue;

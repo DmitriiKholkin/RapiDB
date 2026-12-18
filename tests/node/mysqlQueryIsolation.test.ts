@@ -306,6 +306,88 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     expect(next.sql).toEqual(["SELECT 2", "DO 0"]);
   });
 
+  it.each([
+    0, 1,
+  ])("reads a 4096-column table page whose TIMESTAMP key adds a 4097th result column (server adds %i unrequested columns)", async (unrequested) => {
+    const { driver, connection, sql } = harness();
+    const column = (
+      name: string,
+      nativeType: string,
+      isPrimaryKey = false,
+    ) => ({
+      name,
+      type: nativeType,
+      nativeType,
+      category: "integer" as const,
+      nullable: false,
+      isPrimaryKey,
+      isForeignKey: false,
+      filterable: true,
+      filterOperators: [],
+      valueSemantics: "plain" as const,
+    });
+    vi.spyOn(driver, "describeColumns").mockResolvedValue([
+      { ...column("ts", "timestamp", true), primaryKeyOrdinal: 1 },
+      ...Array.from({ length: 4095 }, (_, n) => column(`c${n}`, "tinyint")),
+    ]);
+    connection.query.mockImplementation(async (input) => {
+      const text = typeof input === "string" ? input : input.sql;
+      sql.push(text);
+      if (!text.startsWith("SELECT")) return [{ serverStatus: 2 }, []];
+      if (text.startsWith("SELECT COUNT"))
+        return [[[1]], [{ name: "cnt", columnType: 8 }]];
+      const width =
+        (text.match(/ AS `__rapidb_col_\d+`/g)?.length ?? 0) + unrequested;
+      return [
+        [Array.from({ length: width }, (_, n) => n)],
+        Array.from({ length: width }, (_, n) => ({
+          name: `__rapidb_col_${n}`,
+          columnType: 3,
+        })),
+      ];
+    });
+    const page = driver.readTablePage({
+      database: "db",
+      schema: "db",
+      table: "wide",
+      page: 1,
+      pageSize: 10,
+      filters: [],
+      sort: null,
+      skipCount: false,
+    });
+    if (unrequested > 0) {
+      await expect(page).rejects.toThrow(
+        "[RapiDB] The MySQL table page result was dropped by the result size limit.",
+      );
+      return;
+    }
+    expect(await page).toMatchObject({
+      totalCount: 1,
+      rows: [{ c4094: 4095 }],
+    });
+  });
+
+  it("still drops an arbitrary query result wider than 4096 columns and reports it", async () => {
+    const { driver, connection } = harness();
+    connection.query.mockImplementation(async (input) =>
+      (typeof input === "string" ? input : input.sql) === "SELECT wide"
+        ? [
+            [Array(4097).fill(1)],
+            Array.from({ length: 4097 }, (_, n) => ({
+              name: `c${n}`,
+              columnType: 3,
+            })),
+          ]
+        : [{ serverStatus: 2 }, []],
+    );
+    expect(await driver.query("SELECT wide")).toMatchObject({
+      columns: [],
+      rows: [],
+      resultSetsTruncated: true,
+    });
+  });
+
   it("keeps the native query error when read-only rollback also fails", async () => {
     const { driver, connection, sql } = harness();
     connection.query.mockImplementation(async (input) => {
