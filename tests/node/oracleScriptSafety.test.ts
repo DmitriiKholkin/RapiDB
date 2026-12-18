@@ -3,6 +3,10 @@ import {
   OracleDriver,
   splitOracleStatements,
 } from "../../src/extension/dbDrivers/oracle";
+import {
+  isServerReportedQueryError,
+  queryNoEffectReason,
+} from "../../src/extension/dbDrivers/queryErrorOutcome";
 
 function oracleHarness(execute: (sql: string, params?: unknown[]) => unknown) {
   const connection = {
@@ -180,6 +184,16 @@ describe("Oracle PL/SQL compilation errors", () => {
     );
     expect(lookups).toEqual([[null, "P", "PROCEDURE"]]);
     expect(connection.commit).not.toHaveBeenCalled();
+    // The server answered: the run completed with an error, not an unknown outcome.
+    expect(isServerReportedQueryError(rejected)).toBe(true);
+    // MCP's own session keeps it unknown (mcpExecuteWrite pins the outcome).
+    const mcpRejected = await driver
+      .query("CREATE OR REPLACE PROCEDURE p AS BEGIN x; END;", undefined, {
+        ownSession: true,
+      })
+      .catch((error: unknown) => error);
+    expect(isServerReportedQueryError(mcpRejected)).toBe(false);
+    expect(queryNoEffectReason(mcpRejected)).toBeUndefined();
   });
 
   function allErrorsByType(
@@ -288,11 +302,16 @@ describe("Oracle PL/SQL compilation errors", () => {
         : { rowsAffected: 1 };
     });
 
-    await expect(
-      driver.query(
-        'CREATE OR REPLACE PACKAGE BODY "App"."Pkg" AS\nPROCEDURE p IS BEGIN x; END;\nEND;\n/\nINSERT INTO t VALUES (1);',
+    const result = await driver.query(
+      'CREATE OR REPLACE PACKAGE BODY "App"."Pkg" AS\nPROCEDURE p IS BEGIN x; END;\nEND;\n/\nINSERT INTO t VALUES (1);',
+    );
+    expect(result).toMatchObject({
+      error: expect.stringMatching(
+        /Oracle compilation failed for Pkg[\s\S]*PACKAGE BODY/,
       ),
-    ).rejects.toThrow(/Oracle compilation failed for Pkg[\s\S]*PACKAGE BODY/);
+      serverReportedError: true,
+      failedStatement: { number: 1, of: 2 },
+    });
 
     const executed = userStatements(connection);
     expect(executed.some((sql) => sql.startsWith("INSERT"))).toBe(false);

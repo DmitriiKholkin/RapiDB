@@ -1958,4 +1958,66 @@ describe("execute_write", () => {
       );
     });
   });
+
+  // ORA-24344: the DDL ran and committed the object, saved INVALID.
+  it.each([
+    ["a single CREATE", ""],
+    ["statement 1 of 2", "\n/\nINSERT INTO t VALUES (1)"],
+  ])("does not report an Oracle compile error in %s as failed", async (_, tail) => {
+    const harness = createHarness([connection("oracle")]);
+    const engine = new OracleDriver({
+      id: "oracle-compile",
+      name: "oracle-compile",
+      type: "oracle",
+    });
+    const session = {
+      execute: vi.fn(async (sql: string) =>
+        /all_errors/.test(sql)
+          ? {
+              rows: [
+                {
+                  TYPE: "PROCEDURE",
+                  LINE: 1,
+                  POSITION: 40,
+                  TEXT: "PLS-00103: Encountered the symbol END",
+                  ATTRIBUTE: "ERROR",
+                },
+              ],
+            }
+          : /^\s*CREATE/i.test(sql)
+            ? {
+                warning: {
+                  code: "NJS-700",
+                  message:
+                    "NJS-700: creation succeeded with compilation errors",
+                },
+              }
+            : { rowsAffected: 1 },
+      ),
+      commit: vi.fn(async () => {}),
+      rollback: vi.fn(async () => {}),
+      close: vi.fn(async (_options?: unknown) => {}),
+      break: vi.fn(async () => {}),
+    };
+    Reflect.set(
+      engine,
+      "pool",
+      createFakeConnectionManager({
+        getConnection: vi.fn(async () => session),
+      }),
+    );
+    harness.driver.query.mockImplementation((sql, ...rest) =>
+      engine.query(
+        sql,
+        ...(rest as [undefined?, Parameters<IDBDriver["query"]>[2]?]),
+      ),
+    );
+    const data = parse(
+      await write(harness, {
+        statement: `CREATE OR REPLACE PROCEDURE qa_fix_p AS BEGIN NULL END;${tail}`,
+      }),
+    );
+    expect(data.outcome).toBe("unknown");
+    expect(JSON.stringify(data)).not.toMatch(/Nothing took effect/);
+  });
 });

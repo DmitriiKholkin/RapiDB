@@ -1488,6 +1488,8 @@ function oracleCompiledObject(
           : [kind],
   };
 }
+/** Errors for objects Oracle saved in an invalid state (ORA-24344). */
+const oracleCompilationFailures = new WeakSet<object>();
 function isOracleCompilationWarning(warning: unknown): boolean {
   if (!warning || typeof warning !== "object") return false;
   const { code, errorNum, message } = warning as {
@@ -3477,6 +3479,17 @@ export class OracleDriver extends BaseDBDriver {
       };
     } catch (error) {
       failed = true;
+      // The editor treats ORA-24344 as a finished statement with an error.
+      // MCP's own session keeps it unknown: its "failed" would understate a
+      // DDL that committed the invalid object.
+      if (
+        operationContext?.ownSession !== true &&
+        error !== null &&
+        typeof error === "object" &&
+        oracleCompilationFailures.has(error)
+      ) {
+        Object.assign(error, { errorNum: 24344, code: "ORA-24344" });
+      }
       let rollbackError: unknown;
       await conn?.rollback().catch((rollbackFailure: unknown) => {
         rollbackError = rollbackFailure;
@@ -4226,12 +4239,14 @@ END;`,
         (row) =>
           `${row.TYPE} line ${row.LINE}, column ${row.POSITION}: ${String(row.TEXT ?? "").trim()}`,
       );
-    throw new Error(
+    const error = new Error(
       [
         `Oracle compilation failed${object ? ` for ${object.name}` : ""}; the object was saved in an invalid state. ${warning.message}`,
         ...details,
       ].join("\n"),
     );
+    oracleCompilationFailures.add(error);
+    throw error;
   }
   async runTransaction(
     operations: import("./types").TransactionOperation[],
