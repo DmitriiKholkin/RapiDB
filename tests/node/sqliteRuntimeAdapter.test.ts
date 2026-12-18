@@ -575,6 +575,28 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     expect(result.truncated).toBe(true);
   });
 
+  it("reports the rows a failed INSERT OR FAIL kept in a table whose quoted name holds a doubled quote", async () => {
+    const { driver } = await createDriver();
+    await driver.connect();
+    await driver.query(
+      'CREATE TABLE odd (id INTEGER PRIMARY KEY); CREATE TRIGGER odd_audit AFTER INSERT ON odd BEGIN SELECT 1; END; CREATE TABLE "odd""name" (id INTEGER PRIMARY KEY);',
+    );
+
+    const result = await driver.query(
+      'PRAGMA user_version; INSERT OR FAIL INTO "odd""name" VALUES (44),(44);',
+      undefined,
+      { ownSession: true },
+    );
+
+    expect(await readSingleValue(driver, 'SELECT id FROM "odd""name"')).toBe(
+      44,
+    );
+    expect(result.writeReport?.status).toBe("partial");
+    expect(result.writeReport?.summary).toContain(
+      "Statement 2 kept the changes it made before the error",
+    );
+  });
+
   it("filters weakly typed INTEGER values using raw SQLite equality semantics", async () => {
     const { driver } = await createDriver();
     const typedIntegerColumn: ColumnTypeMeta = {

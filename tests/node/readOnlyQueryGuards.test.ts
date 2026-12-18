@@ -193,6 +193,37 @@ describe("readonly query guards", () => {
     });
   });
 
+  it.each([
+    ["pg", PostgresDriver],
+    ["mysql", MySQLDriver],
+    ["sqlite", SQLiteDriver],
+  ] as const)("allows a %s read through several CTEs and refuses it when a later CTE writes", (type, Driver) => {
+    const guard = requireReadOnlyQueryGuard(
+      new Driver({
+        id: `${type}-several-ctes`,
+        name: `${type}-several-ctes`,
+        type,
+        host: "localhost",
+        filePath: "/tmp/test.db",
+      } as ConnectionConfig).getCapabilities().readOnlyQueryGuard,
+    );
+
+    expect(
+      guard(
+        "WITH src AS (SELECT id FROM items), other AS (SELECT id FROM src) SELECT id FROM other ORDER BY id;",
+      ),
+    ).toEqual({ allowed: true });
+    expect(
+      guard(
+        "WITH src AS (SELECT id FROM items), moved AS (DELETE FROM items RETURNING id) SELECT id FROM moved;",
+      ),
+    ).toEqual({
+      allowed: false,
+      reason:
+        "[RapiDB] Read-only SQL connections allow only read-only queries.",
+    });
+  });
+
   it("classifies MSSQL SQL and fails closed for arbitrary Oracle SQL", () => {
     const mssqlDriver = new MSSQLDriver({
       id: "mssql-readonly-guard",
