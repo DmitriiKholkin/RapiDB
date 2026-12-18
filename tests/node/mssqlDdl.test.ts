@@ -143,4 +143,58 @@ describe("MSSQL DDL generation", () => {
       "CREATE TABLE [test_schema].[employees] (\n  [emp_id] int NOT NULL PRIMARY KEY\n);",
     );
   });
+
+  it("keeps user-named DEFAULT constraint names and leaves system names out", async () => {
+    const driver = makeDriver();
+    const column = {
+      DATA_TYPE: "nvarchar",
+      max_length: 100,
+      precision: 0,
+      scale: 0,
+      IS_NULLABLE: 0,
+      is_identity: 0,
+      is_computed: 0,
+      COMPUTED_DEFINITION: null,
+      is_persisted: 0,
+      IS_PK: 0,
+      PK_ORDINAL: null,
+    };
+    attachPool(driver, (sql) => {
+      if (sql.includes("INFORMATION_SCHEMA.TABLES")) {
+        return { recordset: [{ TABLE_TYPE: "BASE TABLE" }] };
+      }
+      if (sql.includes("AS idx_name")) return { recordset: [] };
+      if (sql.includes("AS constraint_name")) return { recordset: [] };
+      if (sql.includes("sys.columns")) {
+        return {
+          recordset: [
+            {
+              ...column,
+              COLUMN_NAME: "note",
+              COLUMN_DEFAULT: "(N'dflt')",
+              DEFAULT_NAME: "df_note]x",
+              DEFAULT_IS_SYSTEM_NAMED: false,
+            },
+            {
+              ...column,
+              COLUMN_NAME: "tag",
+              COLUMN_DEFAULT: "(N't')",
+              DEFAULT_NAME: "DF__notes__tag__1A2B3C4D",
+              DEFAULT_IS_SYSTEM_NAMED: true,
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected SQL: ${sql}`);
+    });
+
+    const ddl = await driver.getCreateTableDDL("test_db", "dbo", "notes");
+
+    expect(ddl).toBe(
+      "CREATE TABLE [dbo].[notes] (\n" +
+        "  [note] nvarchar(50) NOT NULL CONSTRAINT [df_note]]x] DEFAULT (N'dflt'),\n" +
+        "  [tag] nvarchar(50) NOT NULL DEFAULT (N't')\n" +
+        ");",
+    );
+  });
 });

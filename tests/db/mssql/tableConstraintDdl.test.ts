@@ -90,3 +90,48 @@ it("recreates table constraints in the current database with their trust and ena
     ]);
   }
 });
+
+it("recreates a user-named DEFAULT constraint under its own name", async () => {
+  const config = await resolveConnectionSeed("mssql");
+  if (!config.database) throw new Error("Missing SQL Server database fixture.");
+  const driver = createDriver("mssql", config);
+  const table = `qa_fix_df_${process.pid}`;
+  const copy = `qa_fix_df_copy_${process.pid}`;
+  const named = `qa_fix_df_note_${process.pid}`;
+  await driver.connect();
+  try {
+    const setup = await driver.query(
+      `CREATE TABLE dbo.${table} (note nvarchar(50) NOT NULL CONSTRAINT ${named} DEFAULT N'dflt', tag int DEFAULT 1)`,
+    );
+    expect(setup.error).toBeUndefined();
+    const ddl = await driver.getCreateTableDDL(config.database, "dbo", table);
+    expect(ddl).toContain(
+      `[note] nvarchar(50) NOT NULL CONSTRAINT [${named}] DEFAULT (N'dflt')`,
+    );
+    expect(ddl).toMatch(/\[tag\] int DEFAULT \(\(1\)\)/);
+
+    expect(
+      (await driver.query(`DROP TABLE dbo.${table}`)).error,
+    ).toBeUndefined();
+    const recreated = await driver.query(
+      ddl.split(`[${table}]`).join(`[${copy}]`),
+    );
+    expect(recreated.error).toBeUndefined();
+    const defaults = await driver.query(`
+      SELECT c.name, CAST(dc.is_system_named AS int), dc.name
+      FROM sys.default_constraints dc
+      JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
+      WHERE dc.parent_object_id = OBJECT_ID('dbo.${copy}')
+      ORDER BY c.name`);
+    expect(defaults.rows).toEqual([
+      { __col_0: "note", __col_1: 0, __col_2: named },
+      expect.objectContaining({ __col_0: "tag", __col_1: 1 }),
+    ]);
+  } finally {
+    await driver
+      .query(
+        `DROP TABLE IF EXISTS dbo.${copy}; DROP TABLE IF EXISTS dbo.${table};`,
+      )
+      .finally(() => driver.disconnect());
+  }
+});

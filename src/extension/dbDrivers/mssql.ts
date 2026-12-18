@@ -747,6 +747,8 @@ interface DdlColumnRow {
   COMPUTED_DEFINITION: string | null;
   is_persisted: boolean | number;
   COLUMN_DEFAULT: string | null;
+  DEFAULT_NAME?: string | null;
+  DEFAULT_IS_SYSTEM_NAMED?: boolean | number | null;
   COLLATION_NAME: string | null;
   IDENTITY_SEED: string | null;
   IDENTITY_INCREMENT: string | null;
@@ -4053,6 +4055,8 @@ export class MSSQLDriver extends BaseDBDriver {
            cc.definition                       AS COMPUTED_DEFINITION,
            cc.is_persisted,
            dc.definition                       AS COLUMN_DEFAULT,
+           dc.name                             AS DEFAULT_NAME,
+           dc.is_system_named                  AS DEFAULT_IS_SYSTEM_NAMED,
            CASE WHEN c.collation_name <> CONVERT(sysname, DATABASEPROPERTYEX(@database, 'Collation'))
                 THEN c.collation_name END      AS COLLATION_NAME,
            CONVERT(nvarchar(128), idc.seed_value)      AS IDENTITY_SEED,
@@ -4108,7 +4112,13 @@ export class MSSQLDriver extends BaseDBDriver {
       const identity = isSetFlag(row.is_identity)
         ? ` IDENTITY(${row.IDENTITY_SEED ?? 1},${row.IDENTITY_INCREMENT ?? 1})`
         : "";
-      const def = row.COLUMN_DEFAULT ? ` DEFAULT ${row.COLUMN_DEFAULT}` : "";
+      const defaultName =
+        row.DEFAULT_NAME && !isSetFlag(row.DEFAULT_IS_SYSTEM_NAMED)
+          ? ` CONSTRAINT ${this.quoteIdentifier(row.DEFAULT_NAME)}`
+          : "";
+      const def = row.COLUMN_DEFAULT
+        ? `${defaultName} DEFAULT ${row.COLUMN_DEFAULT}`
+        : "";
       const pk =
         !primary && pkCols.length === 1 && row.IS_PK === 1
           ? " PRIMARY KEY"
