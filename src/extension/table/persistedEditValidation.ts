@@ -7,7 +7,11 @@ import type {
   ApplyResultPayload,
   ApplyRowOutcome,
 } from "../../shared/webviewContracts";
-import type { ColumnTypeMeta, IDBDriver } from "../dbDrivers/types";
+import {
+  type ColumnTypeMeta,
+  type IDBDriver,
+  isSqlDriver,
+} from "../dbDrivers/types";
 import { unknownSqlMutationColumns, writableEntries } from "./updateSql";
 
 export interface PersistedEditFailure {
@@ -21,7 +25,7 @@ export function applyRowTypeHints(
   originalTypes: Record<string, MongoValueTypeHint> | undefined,
 ): Map<string, ColumnTypeMeta> {
   const rowColumnMap = new Map(columnMap);
-  if (driver.getCapabilities?.().tabularRead !== "nosql") return rowColumnMap;
+  if (isSqlDriver(driver)) return rowColumnMap;
   for (const [name, hint] of Object.entries(originalTypes ?? {})) {
     if (
       hint.nativeType === "null" ||

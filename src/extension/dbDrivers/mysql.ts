@@ -535,8 +535,8 @@ function splitMySQLQueryScript(
   };
 }
 
-// The splitter and statement classifiers cannot see inside an executable
-// comment, so refuse one under every backslash reading before anything is sent.
+// hasExecutableMysqlComment keeps the driver exactly as strict as the pre-flight.
+// The per-statement scan under both backslash modes is independent of the pre-flight and catches what it misses.
 function refuseExecutableMysqlComment(
   sql: string,
   statementsFor: (backslashEscapes: boolean) => string[],

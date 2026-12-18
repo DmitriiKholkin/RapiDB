@@ -4,6 +4,22 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
 import { MYSQL_EXECUTABLE_COMMENT_MESSAGE } from "../../src/extension/utils/sqlStatementScan";
 
+const detector = vi.hoisted(() => ({ misses: false }));
+vi.mock(
+  "../../src/extension/utils/sqlStatementScan",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("../../src/extension/utils/sqlStatementScan")
+      >();
+    return {
+      ...actual,
+      hasExecutableMysqlComment: (sql: string) =>
+        !detector.misses && actual.hasExecutableMysqlComment(sql),
+    };
+  },
+);
+
 function harness(status: unknown = { serverStatus: 2 }) {
   const sql: string[] = [];
   const connection = {
@@ -390,12 +406,11 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     });
   });
 
-  it.each([
-    ["SELECT 1; /*!50000 DROP TABLE x */", undefined, 10],
-    ["/*M!100100 DROP TABLE x */", undefined, undefined],
-    ["SELECT ? /*!50000 , 1 */", [1], undefined],
-    ["SELECT 'a\\'; /*!50000 DROP TABLE x */ -- '", undefined, 10],
-  ])("refuses an executable comment before taking a connection: %s", async (script, params, hardCap) => {
+  async function expectRefusedBeforeConnection(
+    script: string,
+    params: unknown[] | undefined,
+    hardCap: number | undefined,
+  ) {
     const { driver, connection, sql, tracked } = harness();
     const pool = tracked.pool as { getConnection: ReturnType<typeof vi.fn> };
     const error = await driver
@@ -408,6 +423,29 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     expect(pool.getConnection).not.toHaveBeenCalled();
     expect(connection.destroy).not.toHaveBeenCalled();
     expect(tracked.activeQueryConnectionSlots).toBe(0);
+  }
+
+  it.each([
+    ["SELECT 1; /*!50000 DROP TABLE x */", undefined, 10],
+    ["SELECT 1 -- \r/*M!100100 , 2 */\n", undefined, undefined],
+    ["SELECT ? /*!50000 , 1 */", [1], undefined],
+    ["SELECT 'a\\'; /*!50000 DROP TABLE x */ -- '", undefined, 10],
+  ])(
+    "refuses an executable comment before taking a connection: %j",
+    expectRefusedBeforeConnection,
+  );
+
+  it("refuses an executable comment with its own statement scanner when the pre-flight detector misses it", async () => {
+    detector.misses = true;
+    try {
+      await expectRefusedBeforeConnection(
+        "SELECT 1; /*!50000 DROP TABLE x */",
+        undefined,
+        10,
+      );
+    } finally {
+      detector.misses = false;
+    }
   });
 
   it("sends executable-comment characters inside a string and a quoted identifier", async () => {
