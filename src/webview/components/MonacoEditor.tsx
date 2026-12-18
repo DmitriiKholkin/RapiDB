@@ -214,11 +214,18 @@ const ORACLE_Q_QUOTE_CLOSERS: Readonly<Record<string, string>> = {
   "<": ">",
 };
 
-/** Splits at "/" lines, but not inside Oracle comments and literals. */
-function splitAtSqlPlusSlashLines(sql: string): string[] {
-  const parts: string[] = [];
+type TextSpan = readonly [start: number, end: number];
+
+/** "/" lines and q-quoted literals outside Oracle comments and literals. */
+function scanOracleText(sql: string): {
+  slashLines: TextSpan[];
+  qQuotes: TextSpan[];
+  unterminatedQQuote: boolean;
+} {
+  const slashLines: TextSpan[] = [];
+  const qQuotes: TextSpan[] = [];
+  let unterminatedQQuote = false;
   const slashLine = /[ \t]*\/[ \t]*(?=\r?\n|$)/y;
-  let start = 0;
   let i = 0;
   const skipTo = (end: number) => {
     i = end < 0 ? sql.length : end;
@@ -227,8 +234,8 @@ function splitAtSqlPlusSlashLines(sql: string): string[] {
     if (i === 0 || sql[i - 1] === "\n") {
       slashLine.lastIndex = i;
       if (slashLine.test(sql)) {
-        parts.push(sql.slice(start, i));
-        start = i = slashLine.lastIndex;
+        slashLines.push([i, slashLine.lastIndex]);
+        i = slashLine.lastIndex;
         continue;
       }
     }
@@ -242,6 +249,8 @@ function splitAtSqlPlusSlashLines(sql: string): string[] {
       const open = i + qQuote[0].length;
       const close = ORACLE_Q_QUOTE_CLOSERS[sql[open]] ?? sql[open];
       const end = sql.indexOf(`${close}'`, open + 1);
+      if (end < 0) unterminatedQQuote = true;
+      else qQuotes.push([i, end + 2]);
       skipTo(end < 0 ? end : end + 2);
     } else if (sql[i] === "'" || sql[i] === '"') {
       const quote = sql[i];
@@ -252,8 +261,55 @@ function splitAtSqlPlusSlashLines(sql: string): string[] {
       skipTo(j + 1);
     } else i++;
   }
+  return { slashLines, qQuotes, unterminatedQQuote };
+}
+
+/** Splits at "/" lines, but not inside Oracle comments and literals. */
+function splitAtSqlPlusSlashLines(sql: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (const [lineStart, lineEnd] of scanOracleText(sql).slashLines) {
+    parts.push(sql.slice(start, lineStart));
+    start = lineEnd;
+  }
   parts.push(sql.slice(start));
   return parts;
+}
+
+/**
+ * sql-formatter splits a multi-line q'[...]' after the q, which changes the
+ * literal. Formats with each q-quoted literal swapped for a placeholder name
+ * and puts the literals back verbatim, or refuses.
+ */
+function formatOracleKeepingQQuotes(
+  sql: string,
+  format: (masked: string) => string,
+): { result: string } | { error: string } {
+  const { qQuotes, unterminatedQQuote } = scanOracleText(sql);
+  if (unterminatedQQuote) {
+    return {
+      error:
+        "The script has an unterminated q'...' literal, so it was not formatted.",
+    };
+  }
+  let prefix = "rapidb_qlit";
+  while (sql.toLowerCase().includes(prefix)) prefix += "x";
+  let masked = sql;
+  for (const [index, [start, end]] of [...qQuotes.entries()].reverse()) {
+    masked = `${masked.slice(0, start)}${prefix}${index}_${masked.slice(end)}`;
+  }
+  let result = format(masked);
+  for (const [index, [start, end]] of qQuotes.entries()) {
+    const pieces = result.split(`${prefix}${index}_`);
+    if (pieces.length !== 2) {
+      return {
+        error:
+          "RapiDB could not format the script without changing a q'...' literal, so it was not formatted.",
+      };
+    }
+    result = pieces.join(sql.slice(start, end));
+  }
+  return { result };
 }
 
 export function formatSQLOrError(
@@ -278,13 +334,12 @@ export function formatSQLOrError(
     if (dialect === "plsql") {
       // sql-formatter reads a SQL*Plus "/" line as division and joins it to
       // the next statement, which Oracle then cannot run.
-      const parts = splitAtSqlPlusSlashLines(sql);
-      return {
-        result: parts
+      return formatOracleKeepingQQuotes(sql, (masked) =>
+        splitAtSqlPlusSlashLines(masked)
           .map((part) => (part.trim() ? formatPart(part) : ""))
           .join("\n/\n")
           .trim(),
-      };
+      );
     }
     const result = formatPart(sql);
     return { result };

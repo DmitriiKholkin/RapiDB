@@ -141,6 +141,24 @@ describe("Oracle query formatting", () => {
     const formatted = formatSQLOrError(source, "plsql");
     expect(formatted).toEqual({ result: expect.stringContaining(kept) });
   });
+
+  it.each([
+    ["a multi-line q'[...]'", "q'[it's\n  /\n]'"],
+    ["a single-line q'{...}'", "q'{a  }  b}'"],
+    ["a multi-line nq'!...!'", "nq'!a\nb!'"],
+  ])("keeps %s literal byte-identical", (_label, literal) => {
+    const source = `select ${literal} as v, 1 from dual where x = ${literal}`;
+    const formatted = formatSQLOrError(source, "plsql");
+    if (!("result" in formatted)) throw new Error(formatted.error);
+    expect(formatted.result.split(literal)).toHaveLength(3);
+    expect(formatted.result).toMatch(/^SELECT\n/);
+  });
+
+  it("refuses to format an unterminated q-quoted literal", () => {
+    expect(formatSQLOrError("SELECT q'[a\nb FROM dual", "plsql")).toEqual({
+      error: expect.stringContaining("q'"),
+    });
+  });
 });
 
 describe("query panel formatting on open", () => {
