@@ -497,6 +497,9 @@ export function findServerFileAccess(
   if (dialect === "sqlite" && readsSqliteFilePathPragma(queryText)) {
     return `PRAGMA ${SQLITE_FILE_PATH_PRAGMA}`;
   }
+  if (dialect === "sqlite" && readsSqliteFilePathTableLiteral(queryText)) {
+    return SQLITE_FILE_PATH_TABLE;
+  }
   for (const statement of sanitized.split(";")) {
     const tokens = tokenizeSql(statement, dialect);
     for (const [index, token] of tokens.entries()) {
@@ -536,6 +539,49 @@ function readsSqliteFilePathPragma(queryText: string): boolean {
     );
   });
 }
+
+/** SQLite reads a string literal where a table name goes as that name. */
+function readsSqliteFilePathTableLiteral(queryText: string): boolean {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(queryText, "sqlite");
+  } catch {
+    return queryText.toLowerCase().includes(SQLITE_FILE_PATH_TABLE);
+  }
+  return tokens.some(
+    (token, index) =>
+      token.kind === "literal" &&
+      sqliteNameOf(token)?.toLowerCase() === SQLITE_FILE_PATH_TABLE &&
+      isSqliteTablePosition(tokens, index),
+  );
+}
+
+function isSqliteTablePosition(tokens: SqlCapToken[], index: number): boolean {
+  const previous = tokens[index - 1]?.text.toLowerCase();
+  if (previous === "from" || previous === "join" || previous === ".") {
+    return true;
+  }
+  if (previous !== ",") return false;
+  // A comma joins tables only in a FROM list: find the clause it belongs to.
+  let depth = 0;
+  for (let at = index - 2; at >= 0; at--) {
+    const text = tokens[at].text.toLowerCase();
+    if (text === ")") depth++;
+    else if (text === "(") {
+      if (depth === 0) return false;
+      depth--;
+    } else if (depth > 0 || tokens[at].kind !== "word") {
+      if (text === ";") return false;
+    } else if (text === "from" || text === "join") return true;
+    else if (SQLITE_NON_TABLE_LIST_CLAUSES.has(text)) return false;
+  }
+  return false;
+}
+
+const SQLITE_NON_TABLE_LIST_CLAUSES = wordSet(`
+  select where values set on using group having order limit returning into
+  window
+`);
 
 export function findUncheckedSqlTextCall(
   queryText: string,
