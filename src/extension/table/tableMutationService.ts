@@ -54,6 +54,7 @@ import type {
   TableColumnsProvider,
 } from "./tableDataContracts";
 import { tableDataReference } from "./tableDataReference";
+import { notExecutedTransactionMessage } from "./tableMutationExecution";
 import {
   appendPrimaryKeyComparison,
   coercePrimaryKeyValues,
@@ -831,7 +832,7 @@ export class TableMutationService {
       );
     } catch (error) {
       if (!committed && isMutationNotExecutedError(error)) {
-        throw unattempted(errorMessage(error));
+        throw unattempted(notExecutedTransactionMessage(error));
       }
       throw new DeleteExecutionError(
         buildDeleteResult(

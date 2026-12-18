@@ -1,4 +1,5 @@
 import { ObjectId } from "mongodb";
+import { DatabaseError } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DeleteExecutionError,
@@ -7,7 +8,9 @@ import {
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { MutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { PostgresStatementRejectedAndRolledBackError } from "../../src/extension/dbDrivers/postgresStatementRejection";
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import { createTimeoutAwareDriver } from "../../src/extension/dbDrivers/timeout";
 import type {
@@ -670,6 +673,39 @@ describe("B12 service and preview results", () => {
       { database: "db" },
     );
     expect(prepared.operations[0].expectedAffectedRows).toBe(2);
+  });
+
+  it.each([
+    [
+      new PostgresStatementRejectedAndRolledBackError(
+        new DatabaseError('violates foreign key constraint "fk"', 0, "error"),
+      ),
+      "PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ",
+    ],
+    [
+      new MutationNotExecutedError("ORA-02292: integrity constraint violated"),
+      "Transaction was not executed; no changes were made. ",
+    ],
+  ])("says no rows were deleted when the server rejected the delete (%#)", async (rejection, outcome) => {
+    const prepared = plan([{ id: 1 }, { id: 2 }], "sql");
+    const error = await service({
+      deleteRows: vi.fn(),
+      runTransaction: vi.fn(async () => {
+        throw rejection;
+      }),
+    })
+      .executePreparedDeletePlan(prepared)
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      deleteResult: {
+        success: false,
+        affectedRows: 0,
+        changesPossible: false,
+        outcomeUnknown: false,
+        error: `${outcome}${rejection.message}`,
+        rowOutcomes: [{ status: "skipped" }, { status: "skipped" }],
+      },
+    });
   });
 
   it.each([

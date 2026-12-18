@@ -722,6 +722,18 @@ export async function executePreparedApplyPlan(
   }
 }
 
+export function notExecutedTransactionMessage(
+  error: unknown,
+  postgresRejectedAndRolledBack = isPostgresStatementRejectedAndRolledBack(
+    error,
+  ),
+): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return postgresRejectedAndRolledBack
+    ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
+    : `Transaction was not executed; no changes were made. ${detail}`;
+}
+
 function transactionFailedResult(
   connectionManager: ConnectionManager,
   connectionId: string,
@@ -740,11 +752,9 @@ function transactionFailedResult(
   const detail = error instanceof Error ? error.message : String(error);
   const message = !executionStarted
     ? detail
-    : postgresRejectedAndRolledBack
-      ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
-      : notExecuted
-        ? `Transaction was not executed; no changes were made. ${detail}`
-        : `Transaction failed; its outcome may be unknown. Refresh and verify the data before retrying. ${detail}`;
+    : notExecuted
+      ? notExecutedTransactionMessage(error, postgresRejectedAndRolledBack)
+      : `Transaction failed; its outcome may be unknown. Refresh and verify the data before retrying. ${detail}`;
   return {
     success: false,
     error: message,
