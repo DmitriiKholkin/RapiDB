@@ -286,6 +286,50 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     ).toEqual([{ d: "two\nlines" }]);
   });
 
+  it("saves valid non-canonical network and text-search input", async () => {
+    const table = "canon";
+    const scope = [config.id, database(), schema, table] as const;
+    await driver.query(
+      `CREATE TABLE ${q(table)} (id integer PRIMARY KEY, ip inet, net cidr, mac macaddr, v tsvector, tq tsquery)`,
+    );
+    await driver.query(`INSERT INTO ${q(table)} (id) VALUES (1)`);
+    const columns = await service.getColumns(...scope);
+    const result = await applyChangesTransactional(
+      manager as never,
+      ...scope,
+      [
+        {
+          primaryKeys: { id: 1 },
+          changes: {
+            ip: "::FFFF:1.2.3.4",
+            net: "10.1",
+            mac: "08-00-2B-01-02-03",
+            v: "y:2 x:1",
+            tq: "a&b",
+          },
+        },
+      ],
+      columns,
+    );
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({ success: true });
+    expect(
+      rowsFromQuery(
+        await driver.query(
+          `SELECT ip::text, net::text, mac::text, v::text, tq::text FROM ${q(table)}`,
+        ),
+      ),
+    ).toEqual([
+      {
+        ip: "::ffff:1.2.3.4/128",
+        net: "10.1.0.0/16",
+        mac: "08:00:2b:01:02:03",
+        v: "'x':1 'y':2",
+        tq: "'a' & 'b'",
+      },
+    ]);
+  });
+
   it("claims no rollback when the session ends with a fatal error", async () => {
     const failure = (sql: string) =>
       driver.query(sql).then(

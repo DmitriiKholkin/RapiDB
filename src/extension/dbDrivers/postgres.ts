@@ -849,6 +849,14 @@ const PG_GEOMETRIC_TYPES = new Set([
   "polygon",
   "circle",
 ]);
+const POSTGRES_SERVER_NORMALIZED_TEXT_TYPES = new Set([
+  "inet",
+  "cidr",
+  "macaddr",
+  "macaddr8",
+  "tsvector",
+  "tsquery",
+]);
 
 function pgIdentityGenerationKind(
   identityKind: string | null | undefined,
@@ -4381,6 +4389,13 @@ export class PostgresDriver extends BaseDBDriver {
       return { ok: true, shouldVerify: false };
     }
     if (column.category === "text") {
+      // PostgreSQL rewrites valid input of these types into its own spelling
+      // (10.0.0.1/32 -> 10.0.0.1, y:2 x:1 -> 'x':1 'y':2), so a text comparison
+      // would reject saved values. Like money and interval, they are not
+      // compared client-side.
+      if (POSTGRES_SERVER_NORMALIZED_TEXT_TYPES.has(baseType)) {
+        return null;
+      }
       if (["char", "bpchar", "character"].includes(baseType)) {
         return this.checkFixedWidthCharPersistedEdit(
           column,
