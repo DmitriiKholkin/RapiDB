@@ -3,7 +3,11 @@ import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { normalizeNumericToken } from "../../shared/numericNormalization";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
 import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
-import { type SqlCapToken, scanSqlForCap } from "../utils/sqlStatementScan";
+import {
+  type SqlCapToken,
+  scanSqlForCap,
+  sqliteNameOf,
+} from "../utils/sqlStatementScan";
 import {
   approximateNumericFilterTolerance,
   BaseDBDriver,
@@ -447,15 +451,6 @@ function sqliteDmlTarget(
   if (tokens[index + 1]?.text !== ".") return { table: first };
   const table = sqliteNameOf(tokens[index + 2]);
   return table === undefined ? undefined : { schema: first, table };
-}
-
-function sqliteNameOf(token: SqlCapToken | undefined): string | undefined {
-  if (token?.kind === "word") return token.text;
-  if (token?.kind !== "quoted" && token?.kind !== "literal") return undefined;
-  const text = token.text;
-  if (text.startsWith("[")) return text.slice(1, -1);
-  if (!/^['"`]/.test(text)) return undefined;
-  return text.slice(1, -1).replaceAll(text[0].repeat(2), text[0]);
 }
 
 function sqliteFoldCase(name: string): string {

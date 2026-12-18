@@ -14,6 +14,9 @@ import {
   isMysqlDashCommentStart,
   oracleAlternativeQuoteEnd,
   readPostgresDollarQuoteTag,
+  type SqlCapToken,
+  scanSqlForCap,
+  sqliteNameOf,
   toPostgresWireText,
   wordSet,
 } from "./sqlStatementScan";
@@ -491,6 +494,9 @@ export function findServerFileAccess(
       ? undefined
       : "text that cannot be classified";
   }
+  if (dialect === "sqlite" && readsSqliteFilePathPragma(queryText)) {
+    return `PRAGMA ${SQLITE_FILE_PATH_PRAGMA}`;
+  }
   for (const statement of sanitized.split(";")) {
     const tokens = tokenizeSql(statement, dialect);
     for (const [index, token] of tokens.entries()) {
@@ -504,17 +510,31 @@ export function findServerFileAccess(
       }
       if (dialect !== "sqlite") continue;
       if (keyword === SQLITE_FILE_PATH_TABLE) return keyword;
-      if (
-        index === 0 &&
-        keyword === "pragma" &&
-        (tokens[2] === "." ? tokens[3] : tokens[1])?.toLowerCase() ===
-          SQLITE_FILE_PATH_PRAGMA
-      ) {
-        return `PRAGMA ${SQLITE_FILE_PATH_PRAGMA}`;
-      }
     }
   }
   return undefined;
+}
+
+function readsSqliteFilePathPragma(queryText: string): boolean {
+  let tokens: SqlCapToken[];
+  try {
+    tokens = scanSqlForCap(queryText, "sqlite");
+  } catch {
+    return queryText.toLowerCase().includes(SQLITE_FILE_PATH_PRAGMA);
+  }
+  return tokens.some((token, index) => {
+    if (
+      token.kind !== "word" ||
+      token.text.toLowerCase() !== "pragma" ||
+      (index > 0 && tokens[index - 1].text !== ";")
+    ) {
+      return false;
+    }
+    const name = tokens[index + 2]?.text === "." ? index + 3 : index + 1;
+    return (
+      sqliteNameOf(tokens[name])?.toLowerCase() === SQLITE_FILE_PATH_PRAGMA
+    );
+  });
 }
 
 export function findUncheckedSqlTextCall(

@@ -348,3 +348,14 @@ export function scanSqlForCap(
   }
   return tokens;
 }
+
+export function sqliteNameOf(
+  token: SqlCapToken | undefined,
+): string | undefined {
+  if (token?.kind === "word") return token.text;
+  if (token?.kind !== "quoted" && token?.kind !== "literal") return undefined;
+  const text = token.text;
+  if (text.startsWith("[")) return text.slice(1, -1);
+  if (!/^['"`]/.test(text)) return undefined;
+  return text.slice(1, -1).replaceAll(text[0].repeat(2), text[0]);
+}

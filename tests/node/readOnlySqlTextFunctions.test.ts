@@ -126,9 +126,21 @@ describe("server file access finder", () => {
   });
 
   it.each([
+    'PRAGMA "Database_List"',
+    "PRAGMA [database_list]",
+    'PRAGMA "main".`database_list`',
+    "pragma 'database_list'",
+  ])("finds the SQLite file path pragma however it is quoted: %s", (query) => {
+    expect(findServerFileAccess(query, "sqlite", "sqliteFilePath")).toBe(
+      "PRAGMA database_list",
+    );
+  });
+
+  it.each([
     ["postgresql", "SELECT 'pg_read_file(''/etc/passwd'')'"],
     ["postgresql", "SELECT 1 -- pg_read_file('/etc/passwd')"],
     ["sqlite", "PRAGMA table_info(database_list)"],
+    ["sqlite", "PRAGMA \"table_info\"('database_list')"],
     ["postgresql", "SELECT * FROM pragma_database_list"],
   ] as const)("%s: finds nothing in %s", (dialect, query) => {
     expect(findServerFileAccess(query, dialect)).toBeUndefined();
