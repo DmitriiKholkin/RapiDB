@@ -29,6 +29,7 @@ import {
   baseTypeName,
   formatDatetimeForDisplay,
   hasExplicitTimezone,
+  invalidTypedFilterValueError,
   isComparisonFilterOperator,
   isoToLocalDateStr,
   isTemporalCategory,
@@ -5016,6 +5017,30 @@ export class MSSQLDriver extends BaseDBDriver {
     _category: TypeCategory,
   ): ValueSemantics {
     return baseTypeName(nativeType) === "bit" ? "bit" : "plain";
+  }
+  override normalizeFilterValue(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    value: string | [string, string] | undefined,
+  ): string | [string, string] | undefined {
+    if (
+      this.hasBitSemantics(column) &&
+      (operator === "eq" || operator === "neq") &&
+      typeof value === "string" &&
+      value.trim() !== ""
+    ) {
+      const parsed = this.parseBooleanInput(value);
+      if (parsed === null) {
+        throw invalidTypedFilterValueError(
+          column.name,
+          operator,
+          value.trim(),
+          "0 or 1 (true or false also work)",
+        );
+      }
+      return parsed ? "1" : "0";
+    }
+    return super.normalizeFilterValue(column, operator, value);
   }
   isDatetimeWithTime(nativeType: string): boolean {
     const ct = baseTypeName(nativeType);

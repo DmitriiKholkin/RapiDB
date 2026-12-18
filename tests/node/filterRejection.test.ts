@@ -80,6 +80,31 @@ it("counts SQL Server filter and paging binds before running count or page SQL",
   expect(query).not.toHaveBeenCalled();
 });
 
+it("filters a SQL Server bit column by true or false and names 0 or 1 otherwise", () => {
+  const driver = new MSSQLDriver({ id: "ms-bit", name: "MS", type: "mssql" });
+  const bit: ColumnTypeMeta = {
+    ...column("integer", "bit"),
+    valueSemantics: "bit",
+    filterOperators: ["eq", "neq", "is_null", "is_not_null"],
+  };
+  expect(
+    buildWhere(
+      driver,
+      [{ column: "value", operator: "eq", value: "true" }],
+      [bit],
+    ).params,
+  ).toEqual([1]);
+  expect(() =>
+    buildWhere(
+      driver,
+      [{ column: "value", operator: "neq", value: "2" }],
+      [bit],
+    ),
+  ).toThrow(
+    '[RapiDB Filter] Column value cannot compare "2" with neq: it expects 0 or 1 (true or false also work).',
+  );
+});
+
 it.each([
   ["text", "VARCHAR2", "x", "y"],
   ["integer", "NUMBER", "1", "2"],
