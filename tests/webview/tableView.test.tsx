@@ -27,6 +27,7 @@ import {
   compositeKeyColumns,
   dispatchIncomingMessage,
   getBodyCell,
+  getHeaderCell,
   getLastPostedMessage,
   initializeCommittedTableData,
   lastFetchPayload,
@@ -573,6 +574,26 @@ describe("TableView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(getPostedMessages()).toEqual([{ type: "ready" }]);
     expect(screen.queryByText('Connection "PG" is disconnected.')).toBeNull();
+  });
+  it("drops a refused sort over loaded rows so Refresh rereads the shown view", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData();
+    clearPostedMessages();
+    await user.click(getHeaderCell("id"));
+    expect(lastFetchPayload().sort).toEqual({ column: "id", direction: "asc" });
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Sorting exceeded the 10000-row safety limit.",
+      }),
+    );
+    expect(screen.getByText(/10000-row safety limit/)).toBeTruthy();
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(lastFetchPayload()).toEqual(
+      expect.objectContaining({ page: 1, sort: null }),
+    );
   });
   it("offers no Retry when the host says retrying cannot help", async () => {
     renderTableView();

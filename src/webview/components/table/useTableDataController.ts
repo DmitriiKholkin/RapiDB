@@ -1238,7 +1238,17 @@ export function useTableDataController({
         !hasCommittedDataRef.current &&
         refreshRefetchRef.current &&
         fetchHadFiltersRef.current;
-      if (isFilterError || keepFilterControls) {
+      const failedSnapshot = fetchSnapshotsRef.current.get(
+        fetchEpochRef.current,
+      );
+      const committedSnapshot = committedSnapshotRef.current;
+      const refusedFilterChange =
+        hasCommittedDataRef.current &&
+        failedSnapshot !== undefined &&
+        committedSnapshot !== null &&
+        JSON.stringify(failedSnapshot.filters) !==
+          JSON.stringify(committedSnapshot.filters);
+      if (isFilterError || keepFilterControls || refusedFilterChange) {
         setError(null);
         if (isFilterError) setFilterError(nextError);
         else setReadError(nextError);
@@ -1273,6 +1283,24 @@ export function useTableDataController({
         setErrorRetryable(retryable !== false);
       } else {
         setReadError(nextError);
+        if (committedSnapshot) {
+          const restoreSort =
+            JSON.stringify(requestedSortRef.current) !==
+            JSON.stringify(committedSnapshot.sort);
+          const restorePage =
+            requestedPageRef.current !== committedSnapshot.page;
+          const restorePageSize =
+            requestedPageSizeRef.current !== committedSnapshot.pageSize;
+          if (restoreSort || restorePage || restorePageSize) {
+            skipNextFetchRef.current = true;
+            requestedSortRef.current = committedSnapshot.sort;
+            requestedPageRef.current = committedSnapshot.page;
+            requestedPageSizeRef.current = committedSnapshot.pageSize;
+            setRequestedSort(committedSnapshot.sort);
+            setRequestedPage(committedSnapshot.page);
+            setRequestedPageSize(committedSnapshot.pageSize);
+          }
+        }
       }
 
       finishReadError(fetchEpochRef.current);

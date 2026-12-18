@@ -274,6 +274,35 @@ describe("TableView", () => {
     expect(screen.getByText("Server rejected the filter")).toBeTruthy();
     expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
   });
+  it("does not show rows of the previous filter under a filter the host refused", async () => {
+    await initializeCommittedTableData({
+      columnDefs: [
+        columns[0],
+        {
+          ...columns[1],
+          filterOperators: [...columns[1].filterOperators, "is_null"],
+        },
+      ],
+    });
+    clearPostedMessages();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "name filter operator" }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Is NULL/ }));
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Redis filtering read the 2000-key safety limit.",
+      }),
+    );
+
+    expect(screen.getByText(/2000-key safety limit/)).toBeTruthy();
+    expect(screen.queryByText("Alice")).toBeNull();
+    expect(screen.queryByText("2 rows total")).toBeNull();
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+  });
   it("combines immediate edits to different filters in the same batch", async () => {
     await initializeCommittedTableData({
       columnDefs: columns.map((column) => ({
