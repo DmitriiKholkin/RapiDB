@@ -101,6 +101,15 @@ describe("readOnly bypass regressions (stage 1)", () => {
     }
   });
 
+  it.each([
+    ["--\r`\n/*!50000 DROP TABLE x */", true],
+    ["# \r'\n/*M!100100 DROP TABLE x */", true],
+    ["SELECT 1 -- \r/*!50000 , 2 */\n", true],
+    ["SELECT 1 -- /*!50000 , 2 */\r\n", false],
+  ])("finds executable comments whether or not a lone CR ends a MySQL line comment: %j", (sql, expected) => {
+    expect(hasExecutableMysqlComment(sql)).toBe(expected);
+  });
+
   it("blocks executable comments when quote boundaries depend on NO_BACKSLASH_ESCAPES", () => {
     const ambiguousSql = String.raw`SELECT 'foo\' /*!50000 UNION SELECT 1 */`;
     expect(hasExecutableMysqlComment(ambiguousSql)).toBe(true);

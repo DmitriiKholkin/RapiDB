@@ -72,10 +72,13 @@ export function isAmbiguousMysqlDashComment(
 }
 
 export function hasExecutableMysqlComment(sql: string): boolean {
-  return (
-    scanForExecutableMysqlComment(sql, true, true) ||
-    scanForExecutableMysqlComment(sql, false, false) ||
-    scanForExecutableMysqlComment(sql, true, false)
+  // The MySQL and MariaDB servers end a `--` or `#` comment only at LF, so a
+  // lone CR is comment text there. Scan both ways so neither reading hides one.
+  return (sql.includes("\r") ? [true, false] : [true]).some(
+    (crEndsLineComment) =>
+      scanForExecutableMysqlComment(sql, true, true, crEndsLineComment) ||
+      scanForExecutableMysqlComment(sql, false, false, crEndsLineComment) ||
+      scanForExecutableMysqlComment(sql, true, false, crEndsLineComment),
   );
 }
 
@@ -83,6 +86,7 @@ function scanForExecutableMysqlComment(
   sql: string,
   backslashEscapesSingleQuotes: boolean,
   backslashEscapesDoubleQuotes: boolean,
+  crEndsLineComment: boolean,
 ): boolean {
   let index = 0;
   while (index < sql.length) {
@@ -113,7 +117,11 @@ function scanForExecutableMysqlComment(
     }
 
     if (isMysqlDashCommentStart(sql, index) || char === "#") {
-      while (index < sql.length && sql[index] !== "\n" && sql[index] !== "\r") {
+      while (
+        index < sql.length &&
+        sql[index] !== "\n" &&
+        !(crEndsLineComment && sql[index] === "\r")
+      ) {
         index += 1;
       }
       continue;

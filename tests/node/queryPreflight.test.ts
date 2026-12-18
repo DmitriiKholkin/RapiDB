@@ -65,6 +65,16 @@ describe("query pre-flight", () => {
       ).toBeUndefined();
     });
 
+    it("refuses a MySQL executable comment after a line comment that holds a lone CR", () => {
+      expect(
+        getQueryExecutionBlockReason(
+          manager({ type: "mysql" }),
+          "c",
+          "--\r`\n/*!50000 DROP TABLE x */",
+        ),
+      ).toBe(MYSQL_EXECUTABLE_COMMENT_MESSAGE);
+    });
+
     it("applies the read-only guard to a read-only connection", () => {
       const pg = manager({ type: "pg", readOnly: true });
       expect(getQueryExecutionBlockReason(pg, "c", "SELECT 1")).toBeUndefined();
