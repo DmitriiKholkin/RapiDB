@@ -1154,6 +1154,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     return { backslashEscapes: false };
   }
 
+  /** A REAL infinity is bound as a JS number; SQLite reads 9e999 as Inf. */
+  protected override formatPreviewSqlLiteral(value: unknown): string {
+    if (value === Number.POSITIVE_INFINITY) return "9e999";
+    if (value === Number.NEGATIVE_INFINITY) return "-9e999";
+    return super.formatPreviewSqlLiteral(value);
+  }
+
   private db: SQLiteDatabase | null = null;
   private readonly attachmentGenerations = new Map<
     string,

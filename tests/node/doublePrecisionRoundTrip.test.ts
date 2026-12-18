@@ -147,6 +147,18 @@ describe("double precision round-trip validation", () => {
     );
   });
 
+  it("previews a SQLite REAL infinity as a literal SQLite reads as infinity", () => {
+    const meta = column("REAL");
+    const value = sqlite.coerceInputValue("-Infinity", meta);
+    const original = sqlite.coerceOriginalValue(" Infinity", meta);
+    expect(
+      sqlite.materializePreviewSql(
+        'UPDATE t SET "x" = ? WHERE "x" = ? COLLATE BINARY',
+        [value, original],
+      ),
+    ).toBe('UPDATE t SET "x" = -9e999 WHERE "x" = 9e999 COLLATE BINARY');
+  });
+
   it("binds sql_variant float values as binary numbers", () => {
     const variant: ColumnTypeMeta = {
       ...column("sql_variant"),
