@@ -250,6 +250,16 @@ function sqliteUntypedNumberInput(value: string): number | bigint | null {
   return Number.isFinite(number) && String(number) === value ? number : null;
 }
 
+/** ±Infinity as the grid shows a stored REAL infinity, else null. */
+function sqliteRealInfinityInput(value: unknown): number | null {
+  if (value === Number.POSITIVE_INFINITY || value === Number.NEGATIVE_INFINITY)
+    return value;
+  if (typeof value !== "string") return null;
+  const match = /^\s*([+-]?)Infinity\s*$/.exec(value);
+  if (!match) return null;
+  return match[1] === "-" ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
+}
+
 function normalizeSqliteIntegerTrailingDot(value: string): string {
   return value.replace(/^(\s*[+-]?\d+)\.(?=([eE][+-]?\d+)?\s*$)/, "$1");
 }
@@ -2647,6 +2657,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       const number = sqliteUntypedNumberInput(value);
       if (number !== null) return number;
     }
+    // REAL affinity keeps the text "Infinity" as text; a bound number stores ±Inf.
+    if (column.category === "float" && !column.sqliteUntyped) {
+      const infinity = sqliteRealInfinityInput(value);
+      if (infinity !== null) return infinity;
+    }
     return super.coerceInputValue(value, column);
   }
   /** The grid already sends a stored number as a number; text stays text. */
@@ -2796,10 +2811,23 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       );
     }
     if (column.category === "float") {
+      if (sqliteRealInfinityInput(expectedValue) !== null) {
+        return this.checkNormalizedPersistedEdit(
+          column,
+          expectedValue,
+          options,
+          (value) => {
+            const infinity = sqliteRealInfinityInput(value);
+            return infinity === null ? null : { canonical: String(infinity) };
+          },
+        );
+      }
+      // REAL is an 8-byte double: 17 digits accept every value that
+      // round-trips through a double, such as 0.30000000000000004.
       return this.checkApproximateNumericPersistedEdit(
         column,
         expectedValue,
-        15,
+        17,
         options,
       );
     }

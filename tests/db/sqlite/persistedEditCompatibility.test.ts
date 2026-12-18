@@ -124,6 +124,57 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     );
   });
 
+  it("saves a REAL value the grid shows, at full double precision", async () => {
+    const s = await setup();
+    await s.driver.query(
+      "CREATE TABLE qa_fix_real (id INTEGER PRIMARY KEY, r REAL); INSERT INTO qa_fix_real VALUES (1, 0), (2, 0), (3, 0)",
+    );
+    const columns = await s.service.getColumns(
+      s.config.id,
+      "",
+      "main",
+      "qa_fix_real",
+    );
+    const values = ["0.30000000000000004", "Infinity", "-Infinity"];
+    const result = await applyChangesTransactional(
+      s.manager as never,
+      s.config.id,
+      "",
+      "main",
+      "qa_fix_real",
+      values.map((r, index) => ({
+        primaryKeys: { id: index + 1 },
+        changes: { r },
+      })),
+      columns,
+    );
+    expect(result.error).toBeUndefined();
+    const rows = await s.driver.query(
+      "SELECT quote(r), typeof(r) FROM qa_fix_real ORDER BY id",
+    );
+    expect(rows.rows).toEqual([
+      { __col_0: "0.30000000000000004", __col_1: "real" },
+      { __col_0: "9.0e+999", __col_1: "real" },
+      { __col_0: "-9.0e+999", __col_1: "real" },
+    ]);
+    const back = await applyChangesTransactional(
+      s.manager as never,
+      s.config.id,
+      "",
+      "main",
+      "qa_fix_real",
+      [
+        {
+          primaryKeys: { id: 2 },
+          changes: { r: "1.5" },
+          originalValues: { r: "Infinity" },
+        },
+      ],
+      columns,
+    );
+    expect(back.error).toBeUndefined();
+  });
+
   it("leaves STRICT integer enforcement to the actual SQLite table", async () => {
     const s = await setup(true);
     const meta = s.columns.find((column) => column.name === "amount");

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 
 const column = (nativeType: string): ColumnTypeMeta => ({
@@ -26,10 +27,15 @@ const sqlServer = new MSSQLDriver({
   name: "double-round-trip-mssql",
   type: "mssql",
 });
+const sqlite = new SQLiteCoreDriver({
+  id: "double-round-trip-sqlite",
+  name: "double-round-trip-sqlite",
+  type: "sqlite",
+});
 
 const cases = [
   { driver: postgres, nativeType: "double precision" },
-  { driver: postgres, nativeType: "float8" },
+  { driver: sqlite, nativeType: "REAL" },
   { driver: sqlServer, nativeType: "float" },
   { driver: sqlServer, nativeType: "float(53)" },
 ];
@@ -60,6 +66,10 @@ describe("double precision round-trip validation", () => {
     );
     expect(check?.ok).toBe(false);
     expect(check?.message).toContain("would round to 0.12345678901234568");
+    expect(
+      driver.checkPersistedEdit(column(nativeType), "9007199254740993")
+        ?.message,
+    ).toContain("would round to 9007199254740992.");
   });
 
   it.each(
