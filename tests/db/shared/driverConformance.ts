@@ -184,7 +184,7 @@ export function registerLiveDriverConformanceTests(
       await disposeLiveDriverHarness(harness);
     });
 
-    if (["postgres", "mssql", "sqlite"].includes(engineId)) {
+    if (["postgres", "mssql", "sqlite", "mysql"].includes(engineId)) {
       it("collects original SQL with a driver-owned row budget and exact result counts", async () => {
         expect(harness.driver.getCapabilities?.().boundedQueryResults).toBe(
           true,
@@ -245,7 +245,9 @@ export function registerLiveDriverConformanceTests(
         });
         expect(Number(parameterized.rows[0].__col_0)).toBe(7);
       });
+    }
 
+    if (["postgres", "mssql", "sqlite"].includes(engineId)) {
       it("finishes native mutations and RETURNING/OUTPUT after the retained row budget fills", async () => {
         const table = harness.driver.qualifiedTableName(
           harness.databaseName,
