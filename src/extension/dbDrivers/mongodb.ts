@@ -5758,7 +5758,9 @@ export class MongoDBDriver implements IDBDriver {
         });
       } catch (error: unknown) {
         throw failedDriverUpdateRows(
-          error,
+          writeMayHaveApplied && isServerReportedQueryError(error)
+            ? new MutationNotExecutedError(errorMessage(error), error)
+            : error,
           request.updates.length,
           updateRowOutcomes,
           rowIndex,

@@ -985,6 +985,74 @@ describe("MongoDB table mutations", () => {
     });
   });
 
+  it.each([
+    [
+      "duplicate key",
+      new MongoServerError({ code: 11000, errmsg: "E11000 duplicate key" }),
+      false,
+    ],
+    [
+      "validation",
+      new MongoServerError({ code: 121, errmsg: "Document failed validation" }),
+      false,
+    ],
+    [
+      "interrupted",
+      new MongoServerError({
+        code: 11601,
+        errmsg: "operation was interrupted",
+      }),
+      true,
+    ],
+    ["network", new Error("connection reset"), true],
+  ] as const)("reports a %s error on a single-document table update as not executed only when the server answered", async (_name, error, unknown) => {
+    const { driver, mockUpdateOne } = createMockDriver();
+    mockUpdateOne.mockRejectedValueOnce(error);
+    const idColumn: ColumnTypeMeta = {
+      name: "_id",
+      type: "string",
+      nativeType: "string",
+      category: "text",
+      nullable: false,
+      isPrimaryKey: true,
+      isForeignKey: false,
+      filterable: true,
+      filterOperators: ["eq"],
+      valueSemantics: "plain",
+    };
+    const emailColumn: ColumnTypeMeta = {
+      ...idColumn,
+      name: "email",
+      isPrimaryKey: false,
+    };
+    const result = await applyChangesTransactional(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "test", type: "mongodb" }),
+        getDriver: () => driver,
+      }),
+      "test",
+      "testdb",
+      "",
+      "users",
+      [
+        {
+          primaryKeys: {
+            _id: { $rapidbMongoId: { type: "string", value: "s3" } },
+          },
+          changes: { email: "a@x" },
+        },
+      ],
+      [idColumn, emailColumn],
+    );
+    expect(result).toMatchObject({
+      success: false,
+      error: expect.stringContaining(error.message),
+      changesPossible: unknown,
+      outcomeUnknown: unknown,
+      rowOutcomes: [{ status: unknown ? "unknown" : "not_applied" }],
+    });
+  });
+
   it("keeps per-row BSON _id types across table reads, previews, updates and deletes", async () => {
     const { driver, mockToArray, mockUpdateOne, mockDeleteOne } =
       createMockDriver();
