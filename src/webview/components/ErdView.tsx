@@ -635,10 +635,11 @@ const TableNode = React.memo(function TableNode({
 
       <div style={{ padding: "8px 10px", fontSize: 11 }}>
         {node.columns.map((column) => {
+          const columnType = column.type || "(no type)";
           const columnTypeLabel =
-            column.nullable && !column.type.endsWith("?")
-              ? `${column.type}?`
-              : column.type;
+            column.nullable && !columnType.endsWith("?")
+              ? `${columnType}?`
+              : columnType;
 
           if (!isFullLOD) {
             const contentWidthPx = CARD_WIDTH - 20;

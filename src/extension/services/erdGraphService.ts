@@ -448,7 +448,12 @@ export class ErdGraphService {
       isView: detail.object.isView,
       columns: detail.columns.map((column) => ({
         name: column.name,
-        type: column.nativeType,
+        // A SQLite column without a declared type has none; only STRICT ANY
+        // keeps its name.
+        type:
+          column.sqliteUntyped && !/^any$/i.test(column.nativeType.trim())
+            ? ""
+            : column.nativeType,
         isPrimaryKey: column.isPrimaryKey,
         primaryKeyRole: column.primaryKeyRole,
         isForeignKey: column.isForeignKey,

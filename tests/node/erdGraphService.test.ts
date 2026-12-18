@@ -652,6 +652,15 @@ describe("ErdGraphService", () => {
         isForeignKey: table === "orders",
         nullable: false,
       },
+      // SQLite: no declared type (reported as text) and a STRICT ANY column.
+      ...["text", "any"].map((nativeType) => ({
+        name: `untyped_${nativeType}`,
+        nativeType,
+        sqliteUntyped: true,
+        isPrimaryKey: false,
+        isForeignKey: false,
+        nullable: true,
+      })),
     ]);
     const getForeignKeys = vi.fn(async (_database, _schema, table) => {
       if (table === "orders") {
@@ -713,6 +722,9 @@ describe("ErdGraphService", () => {
       isPrimaryKey: true,
       primaryKeyRole: "partition",
     });
+    expect(
+      result.graph.nodes[0]?.columns.slice(2).map((column) => column.type),
+    ).toEqual(["", "any"]);
     expect(result.graph.edges).toEqual([
       {
         id: JSON.stringify([
