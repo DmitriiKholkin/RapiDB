@@ -218,7 +218,7 @@ Bare JavaScript bigint values must also fit signed BSON int64, including nested 
 
 MongoDB `NumberDecimal(...)` requires exactly one string argument, such as `NumberDecimal("0.123456789012345678901")`. Numeric arguments are rejected before any operation in the script is sent because JavaScript can round them before Decimal128 conversion.
 
-MongoDB `BinData(subtype, base64)` requires an integer subtype from 0 to 255 and a canonical base64 string (including padding when needed). Invalid literals are rejected before any operation in the script is sent, rather than silently decoding to different bytes.
+MongoDB `BinData(subtype, base64)` requires an integer subtype from 0 to 255 and a canonical base64 string (including padding when needed). Invalid literals are rejected before any operation in the script is sent, rather than silently decoding to different bytes. In the Table Viewer, `0x` hex entered in a field sampled as UUID (BinData subtype 3 or 4) must be exactly 16 bytes; other lengths are refused before anything is sent, since drivers reject UUIDs of another length. Use `BinData(0, "<base64>")` to store other binary data there.
 
 MongoDB regular expressions preserve the `i`, `m`, `s`, and `u` flags in BSON. JavaScript-only flags `d`, `g`, `v`, and `y` are rejected before any operation in the script is sent; they must never be silently dropped or converted into different matching rules for an update or delete.
 

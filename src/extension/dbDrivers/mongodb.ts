@@ -2209,7 +2209,14 @@ function coerceMongoBinaryValue(
 ): Binary | string {
   if (/^(?:0x|\\x)/i.test(value)) {
     if (!strict && !isHexLike(value)) return value;
-    return new Binary(parseHexToBuffer(value), binarySubtypeFromColumn(column));
+    const bytes = parseHexToBuffer(value);
+    const subtype = binarySubtypeFromColumn(column);
+    if (strict && (subtype === 3 || subtype === 4) && bytes.length !== 16) {
+      throw new Error(
+        `MongoDB field ${column.name} holds UUIDs (BinData subtype ${subtype}), which must be exactly 16 bytes; ${value} has ${bytes.length}. Enter 32 hex digits, or BinData(0, "<base64>") for other binary data.`,
+      );
+    }
+    return new Binary(bytes, subtype);
   }
   try {
     return parseMongoDisplayBinData(value) ?? value;

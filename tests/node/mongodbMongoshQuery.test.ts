@@ -1326,6 +1326,17 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
       ),
     ).toBe("0x112233445566778899aabbccddeeffff");
     expect(
+      driver.coerceTableEditValue(
+        "0x112233445566778899aabbccddeeffff",
+        binData4Column,
+      ),
+    ).toMatchObject({ sub_type: 4, position: 16 });
+    for (const short of ["0xdeadbeef", "0xdead"]) {
+      expect(() => driver.coerceTableEditValue(short, binData4Column)).toThrow(
+        /UUID.*16 bytes/,
+      );
+    }
+    expect(
       driver.formatOutputValue(
         driver.coerceInputValue("2024-07-04T12:00:00.000Z", dateColumn),
         dateColumn,
