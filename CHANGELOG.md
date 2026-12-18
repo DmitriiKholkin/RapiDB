@@ -7,6 +7,15 @@
 - MySQL: a table with 4,096 columns and a primary key now shows its rows in the Table Viewer. It opened as an empty grid before.
 - MySQL and MariaDB: an executable comment (`/*!...*/`, `/*M!...*/`) placed after a lone carriage return inside a `--` or `#` comment is now refused like any other. The server ends such a comment only at a line feed, so it would have run the comment's contents.
 - MySQL and MariaDB: the driver itself now refuses a script with an executable comment before it opens a connection, so no statement of that script is sent.
+- SQLite: an **Equals** or **Not equals** filter with a number on a `REAL`, `FLOAT` or `DOUBLE` column no longer matches stored text and blobs, such as `'abc'` for `0`. This applies to the Table Viewer and to MCP `read_table`.
+- MongoDB: negative zero (`-0.0`) in a document or filter is kept as Double `-0`, as in mongosh. It was stored as Int32 `0` before.
+- MCP writes say truthfully what happened in more cases:
+  - SQL Server: a write whose trigger throws is reported as failed with nothing changed, not as work that stays.
+  - SQL Server: error 3609 from a trigger is reported as an unknown outcome with the server's error, not as a lost connection.
+  - Oracle: a write whose trigger or PL/SQL code raised an error is reported as unknown, because that code may have committed work.
+  - Oracle: a failed DDL statement with `ORA-00902` after pending changes is reported as unknown, not as rolled back.
+  - Redis: a script stopped by the time limit after it changed data is reported as partial, with the interrupted command unknown.
+- MCP on SQLite: `execute_write` refuses statements that would return the database file's path, such as `PRAGMA database_list`, as `run_query` already did.
 
 ## 0.1.20 (2026-12-12)
 
