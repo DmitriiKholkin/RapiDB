@@ -5800,7 +5800,7 @@ export class MySQLDriver extends BaseDBDriver {
           }
           if (events.has(event)) {
             throw new Error(
-              `Cannot verify rollback safety for ${name}: a ${event} trigger may have non-transactional side effects.`,
+              `Cannot verify rollback safety for ${name}: ${event === "DELETE" ? "a" : "an"} ${event} trigger may have non-transactional side effects.`,
             );
           }
         }
