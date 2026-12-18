@@ -129,6 +129,18 @@ describe("Oracle query formatting", () => {
     );
     expect(formatSQLOrError(formatted.result, "plsql")).toEqual(formatted);
   });
+
+  it.each([
+    [
+      "a block comment",
+      "/* old\n/\nend */ SELECT 1 FROM dual",
+      "/* old\n/\nend */",
+    ],
+    ["a string literal", "SELECT 'a\n/\nb' FROM dual", "'a\n/\nb'"],
+  ])("does not split at a slash line inside %s", (_label, source, kept) => {
+    const formatted = formatSQLOrError(source, "plsql");
+    expect(formatted).toEqual({ result: expect.stringContaining(kept) });
+  });
 });
 
 describe("query panel formatting on open", () => {

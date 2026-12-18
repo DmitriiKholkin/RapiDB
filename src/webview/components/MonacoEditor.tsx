@@ -207,6 +207,55 @@ export interface MonacoEditorHandle {
   selectAllKeepCursorEndScrollTop(): void;
 }
 
+const ORACLE_Q_QUOTE_CLOSERS: Readonly<Record<string, string>> = {
+  "[": "]",
+  "{": "}",
+  "(": ")",
+  "<": ">",
+};
+
+/** Splits at "/" lines, but not inside Oracle comments and literals. */
+function splitAtSqlPlusSlashLines(sql: string): string[] {
+  const parts: string[] = [];
+  const slashLine = /[ \t]*\/[ \t]*(?=\r?\n|$)/y;
+  let start = 0;
+  let i = 0;
+  const skipTo = (end: number) => {
+    i = end < 0 ? sql.length : end;
+  };
+  while (i < sql.length) {
+    if (i === 0 || sql[i - 1] === "\n") {
+      slashLine.lastIndex = i;
+      if (slashLine.test(sql)) {
+        parts.push(sql.slice(start, i));
+        start = i = slashLine.lastIndex;
+        continue;
+      }
+    }
+    const rest = sql.slice(i, i + 3);
+    const qQuote = /^[nN]?[qQ]'/.exec(rest);
+    if (rest.startsWith("--")) skipTo(sql.indexOf("\n", i));
+    else if (rest.startsWith("/*")) {
+      const end = sql.indexOf("*/", i + 2);
+      skipTo(end < 0 ? end : end + 2);
+    } else if (qQuote && !/[\w$#]/.test(sql[i - 1] ?? "")) {
+      const open = i + qQuote[0].length;
+      const close = ORACLE_Q_QUOTE_CLOSERS[sql[open]] ?? sql[open];
+      const end = sql.indexOf(`${close}'`, open + 1);
+      skipTo(end < 0 ? end : end + 2);
+    } else if (sql[i] === "'" || sql[i] === '"') {
+      const quote = sql[i];
+      let j = i + 1;
+      while (j < sql.length && !(sql[j] === quote && sql[j + 1] !== quote)) {
+        j += sql[j] === quote ? 2 : 1;
+      }
+      skipTo(j + 1);
+    } else i++;
+  }
+  parts.push(sql.slice(start));
+  return parts;
+}
+
 export function formatSQLOrError(
   sql: string,
   dialect = "sql",
@@ -229,7 +278,7 @@ export function formatSQLOrError(
     if (dialect === "plsql") {
       // sql-formatter reads a SQL*Plus "/" line as division and joins it to
       // the next statement, which Oracle then cannot run.
-      const parts = sql.split(/^[ \t]*\/[ \t]*\r?$/m);
+      const parts = splitAtSqlPlusSlashLines(sql);
       return {
         result: parts
           .map((part) => (part.trim() ? formatPart(part) : ""))
