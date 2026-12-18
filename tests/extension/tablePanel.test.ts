@@ -1547,6 +1547,55 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    "mongodb",
+    "dynamodb",
+  ])("fails a %s export on a field the table view has never shown instead of dropping it", async (kind) => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    connectionManager.getConnection.mockReturnValue({
+      name: "Main",
+      type: kind,
+    });
+    const driver =
+      kind === "mongodb"
+        ? new MongoDBDriver({ id: "qa", name: "QA", type: "mongodb" })
+        : new DynamoDBDriver({ id: "qa", name: "QA", type: "dynamodb" });
+    const formatRow = Reflect.get(
+      driver,
+      kind === "mongodb" ? "toRow" : "formatDynamoRowForDisplay",
+    );
+    const source = { id: "1", name: "one", rare: "RARE-ATTR" };
+    const nativeSource =
+      kind === "mongodb"
+        ? BSON.deserialize(BSON.serialize(source), { promoteValues: false })
+        : source;
+    connectionManager.getDriver.mockReturnValue(driver as never);
+    getPageMock.mockResolvedValueOnce({
+      columns: [
+        { name: "id", nativeType: "string", category: "text" },
+        { name: "name", nativeType: "string", category: "text" },
+      ],
+      rows: [formatRow.call(driver, nativeSource)],
+      totalCount: 1,
+    } as never);
+    let exportError: unknown;
+    exportTableDataMock.mockImplementationOnce(async ({ loadChunks }) => {
+      try {
+        for await (const _chunk of loadChunks(new AbortController().signal));
+      } catch (error) {
+        exportError = error;
+      }
+    });
+    await panel.webview.dispatchMessage({
+      type: "exportJSON",
+      payload: {
+        limitToPage: { page: 1, pageSize: 25 },
+        columnOrder: ["id", "name"],
+      },
+    });
+    expect((exportError as Error | undefined)?.message).toMatch(/"rare"/);
+  });
+
+  it.each([
     "exportCSV",
   ])("forwards cancellation into the page-only %s read and rejects a late page", async (type) => {
     const { panel } = await openSchemaRefreshPath();
@@ -1679,7 +1728,13 @@ describe("TablePanel", () => {
   it.each([
     "exportCSV",
   ])("keeps visible-column positions and metadata across sparse chunks for full %s", async (type) => {
-    const { panel } = await openSchemaRefreshPath();
+    const { panel, refresh } = await openSchemaRefreshPath();
+    // "hidden" is a known column the user hid, so leaving it out is intended.
+    await refresh([
+      { name: "id", isPrimaryKey: true },
+      { name: "name", isPrimaryKey: false },
+      { name: "hidden", isPrimaryKey: false },
+    ]);
     const id = {
       name: "id",
       category: "integer",

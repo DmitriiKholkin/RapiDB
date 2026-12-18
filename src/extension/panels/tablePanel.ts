@@ -311,7 +311,7 @@ export class TablePanel {
   private readonly noSqlDeletePages: Array<
     Map<string, NoSqlDeleteObservation>
   > = [];
-  private readonly dynamoExportColumns = new Map<string, ColumnTypeMeta>();
+  private readonly noSqlExportColumns = new Map<string, ColumnTypeMeta>();
   private sqliteAttachmentTarget?: SQLiteAttachmentTarget;
   private heldTarget: "changed" | "removed" | undefined;
   private connectingNoticeShown = false;
@@ -476,7 +476,7 @@ export class TablePanel {
 
   private invalidateConnection(): void {
     ++this.connectionGeneration;
-    this.dynamoExportColumns.clear();
+    this.noSqlExportColumns.clear();
     this.previewController.clear();
     this.pageReadAbortController.abort();
     this.noSqlDeletePages.length = 0;
@@ -1717,12 +1717,18 @@ export class TablePanel {
               }) satisfies ColumnTypeMeta,
           );
         for (const column of extraColumns) {
-          this.dynamoExportColumns.set(column.name, column);
+          this.noSqlExportColumns.set(column.name, column);
         }
       } else if (connectionType === "mongodb") {
         extraColumns = result.columns.filter(
           (column) => !snapshotColumnNames.has(column.name),
         );
+        for (const column of extraColumns) {
+          this.noSqlExportColumns.set(column.name, {
+            ...column,
+            exportCategory: "other",
+          });
+        }
       }
       let noSqlDeleteObservationIds: Array<string | null> | undefined;
       if (result.noSqlDeleteObservations) {
@@ -2149,12 +2155,17 @@ export class TablePanel {
       : undefined;
     const connectionType = this.connectionType();
     const observedColumns =
-      connectionType === "dynamodb"
+      connectionType === "dynamodb" || connectionType === "mongodb"
         ? columnOrder?.flatMap((name) => {
-            const column = this.dynamoExportColumns.get(name);
+            const column = this.noSqlExportColumns.get(name);
             return column ? [column] : [];
           })
         : undefined;
+    // MongoDB projects each document onto the selection itself, which would
+    // drop a field the table view has never shown before reorderChunks can
+    // refuse it. reorderChunks projects onto columnOrder instead.
+    const driverColumnSelection =
+      connectionType === "mongodb" ? undefined : columnOrder;
     const pageMayLackSnapshot =
       connectionType === "mysql" ||
       connectionType === "mssql" ||
@@ -2210,7 +2221,7 @@ export class TablePanel {
                 sort,
                 filterExpressions,
                 signal,
-                columnOrder,
+                driverColumnSelection,
                 assertSession,
                 format,
               )
@@ -2223,7 +2234,7 @@ export class TablePanel {
                 sort,
                 filterExpressions,
                 signal,
-                columnOrder,
+                driverColumnSelection,
                 format,
               ),
           columnOrder,
@@ -2299,6 +2310,14 @@ export class TablePanel {
         .filter((column) => !knownColumns.has(column.name))
         .map((column) => [column.name, column]),
     );
+    // Columns the table view has shown: leaving one of these out of
+    // columnOrder is the user's choice (hidden). Any other field in the data
+    // would vanish without anyone choosing it, so the export fails instead.
+    const shownColumnNames = new Set([
+      ...knownColumns.keys(),
+      ...this.noSqlExportColumns.keys(),
+      ...columnOrder,
+    ]);
 
     for await (const chunk of chunks) {
       for (const column of chunk.columns) {
@@ -2321,6 +2340,15 @@ export class TablePanel {
         }
         return column;
       });
+      for (const row of chunk.rows) {
+        for (const name of Object.keys(row)) {
+          if (!shownColumnNames.has(name)) {
+            throw new Error(
+              `Export stopped: column "${name}" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. Refresh the table and retry, or use a query or a database-native export to include it.`,
+            );
+          }
+        }
+      }
 
       const missingCells: Array<
         NonNullable<ChunkedExportData["missingCells"]>[number]

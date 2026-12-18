@@ -1211,6 +1211,13 @@ export function registerTableServiceIntegrationTests(
       )) {
         chunkSizes.push(chunk.rows.length);
         totalRows += chunk.rows.length;
+        // The Table Viewer export refuses a row field that is not a column.
+        const columnNames = new Set(chunk.columns.map(({ name }) => name));
+        for (const row of chunk.rows) {
+          expect(
+            Object.keys(row).filter((key) => !columnNames.has(key)),
+          ).toEqual([]);
+        }
       }
 
       expect(chunkSizes).toEqual([50, 50, 28]);
