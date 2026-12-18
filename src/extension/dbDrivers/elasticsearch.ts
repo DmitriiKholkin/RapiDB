@@ -3041,7 +3041,10 @@ export class ElasticsearchDriver implements IDBDriver {
         throw failedDriverUpdateRows(
           serverRejected
             ? new MutationNotExecutedError(
-                `${request.updates.length === 1 ? "No document was written." : "The rejected document was not written."} ${errorMessage(error)}`,
+                // With nothing written yet, the apply result already says "No changes were written."
+                updateRowOutcomes.some(({ status }) => status !== "not_applied")
+                  ? `The rejected document was not written. ${errorMessage(error)}`
+                  : errorMessage(error),
                 error,
               )
             : error,

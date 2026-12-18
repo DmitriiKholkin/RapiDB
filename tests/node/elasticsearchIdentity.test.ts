@@ -400,8 +400,9 @@ describe("Elasticsearch read-to-mutation identity", () => {
       ],
     });
     if (mode === "document rejection") {
-      expect(result.error).toContain("No document was written.");
-      expect(result.error).toContain("document_parsing_exception");
+      expect(result.error).toMatch(
+        /^No changes were written\. [^.]*document_parsing_exception/,
+      );
     }
   });
 
