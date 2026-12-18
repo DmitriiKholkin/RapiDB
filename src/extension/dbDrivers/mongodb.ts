@@ -4462,12 +4462,16 @@ export class MongoDBDriver implements IDBDriver {
               sdk.signal,
             ),
           );
+          const result = this.buildMongoDocumentRowsQueryResult(
+            docs,
+            startedAt,
+            resultLimit,
+          );
+          // MongoDB does not report how many documents $out or $merge wrote.
           return markDefaultCut(
-            this.buildMongoDocumentRowsQueryResult(
-              docs,
-              startedAt,
-              resultLimit,
-            ),
+            pipelineEndsWithWriteStage(pipeline)
+              ? { ...result, affectedRowsUnknown: true }
+              : result,
           );
         },
         createIndex: async () => {

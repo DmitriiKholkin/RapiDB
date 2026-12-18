@@ -462,6 +462,29 @@ describe("MongoDB script outcome by what each completed statement changed", () =
       await fixture.close();
     }
   });
+
+  it.each([
+    "db.items.aggregate([{$match: {n: {$lt: 5}}}, {$out: 'other'}])",
+    "db.items.aggregate([{$merge: {into: 'other'}}])",
+  ])("does not claim 0 rows affected for %s", async (statement) => {
+    const fixture = await startMongoWireFixture((command) =>
+      command.listCollections ? catalog : emptyCursor("test.items"),
+    );
+    const driver = new MongoDBDriver({
+      ...config,
+      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test`,
+    });
+    try {
+      await driver.connect();
+      const result = await driver.query(statement);
+      expect(result.error).toBeUndefined();
+      expect(result.affectedRows).toBeUndefined();
+      expect(result.affectedRowsUnknown).toBe(true);
+    } finally {
+      await driver.disconnect();
+      await fixture.close();
+    }
+  });
 });
 
 describe("MongoDB Query Editor writes on a connection with w=0", () => {
