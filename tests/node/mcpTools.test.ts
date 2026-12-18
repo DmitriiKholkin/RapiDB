@@ -31,6 +31,7 @@ import {
   type IDBDriver,
   type QueryExecutionOptions,
   type QueryResult,
+  type SqlDriver,
 } from "../../src/extension/dbDrivers/types";
 import { MCP_GENERIC_ERROR_MESSAGE } from "../../src/extension/mcp/mcpErrors";
 import { MCP_LIMITS, type McpLimits } from "../../src/extension/mcp/mcpLimits";
@@ -1997,7 +1998,7 @@ describe("McpToolService", () => {
           isForeignKey: false,
         });
       const filterOn = (
-        driver: IDBDriver,
+        driver: SqlDriver,
         nativeType: string,
         filter: { operator: string; value?: string | [string, string] },
       ) =>

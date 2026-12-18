@@ -29,8 +29,10 @@ import type {
   IDBDriver,
   NoSqlDeleteObservation,
   PreparedObservedDelete,
+  SqlDriver,
   TransactionOperation,
 } from "../dbDrivers/types";
+import { isSqlDriver } from "../dbDrivers/types";
 import { pMapWithLimit } from "../utils/concurrency";
 import { errorMessage } from "../utils/errorHandling";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
@@ -223,7 +225,7 @@ export class TableMutationService {
     );
     if (failure) throw new PersistedEditValidationError(failure);
     const writableValues = filterWritableRecord(values, columnMetaByName);
-    if (driver.insertRow) {
+    if (driver.insertRow || !isSqlDriver(driver)) {
       const coercedValues = coerceTableEditRecord(
         driver,
         writableValues,
@@ -478,7 +480,7 @@ export class TableMutationService {
     const columnMetaByName = new Map(
       columns.map((column) => [column.name, column]),
     );
-    if (driver.deleteRows) {
+    if (driver.deleteRows || !isSqlDriver(driver)) {
       if (observations !== undefined) {
         throw new Error(MISSING_DELETE_OBSERVATION);
       }
@@ -759,6 +761,9 @@ export class TableMutationService {
       }
       return;
     }
+    if (!isSqlDriver(driver)) {
+      throw unattempted("Delete is not supported by this driver.");
+    }
 
     try {
       const risk = await driver.getMutationAtomicityRisk?.(
@@ -841,7 +846,7 @@ export class TableMutationService {
     }
   }
   private async verifyRowsDeleted(
-    driver: IDBDriver,
+    driver: SqlDriver,
     database: string,
     schema: string,
     table: string,
@@ -874,7 +879,7 @@ export class TableMutationService {
     }
   }
   private async rowExistsByCriteria(
-    driver: IDBDriver,
+    driver: SqlDriver,
     database: string,
     from: string,
     columns: ColumnTypeMeta[],
@@ -909,7 +914,7 @@ export class TableMutationService {
     return result.rows.length > 0;
   }
   private buildDeleteUniqueKeyBatchOperations(
-    driver: IDBDriver,
+    driver: SqlDriver,
     qualifiedTableName: string,
     columnMetaByName: Map<string, ColumnTypeMeta>,
     primaryKeyColumn: string,
@@ -938,7 +943,7 @@ export class TableMutationService {
     return operations;
   }
   private buildDeletePrimaryKeyOperations(
-    driver: IDBDriver,
+    driver: SqlDriver,
     qualifiedTableName: string,
     columnMetaByName: Map<string, ColumnTypeMeta>,
     rows: Record<string, unknown>[],

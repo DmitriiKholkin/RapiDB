@@ -7,6 +7,7 @@ import {
 import type {
   ColumnTypeMeta,
   IDBDriver,
+  SqlDriver,
 } from "../../src/extension/dbDrivers/types";
 import { assertTransactionAffectedRows } from "../../src/extension/dbDrivers/types";
 import { buildWhere } from "../../src/extension/table/filterSql";
@@ -122,7 +123,7 @@ const compositePrimaryKeyColumns: ColumnTypeMeta[] = [
   },
 ];
 
-const fakeDriver: IDBDriver = {
+const fakeDriver: SqlDriver = {
   connect: async () => undefined,
   disconnect: async () => undefined,
   isConnected: () => true,
@@ -220,7 +221,7 @@ describe("table helpers", () => {
     const updateRows = vi.fn(async () => ({ affectedRows: 1 }));
     const deleteRows = vi.fn(async () => ({ affectedRows: 1 }));
     const preview = vi.fn(() => "preview");
-    const driver: IDBDriver = {
+    const driver: SqlDriver = {
       ...fakeDriver,
       query,
       runTransaction: transaction,
@@ -433,7 +434,7 @@ describe("table helpers", () => {
   });
 
   it("builds Oracle-safe default-only insert SQL using explicit DEFAULT expressions", () => {
-    const oracleLikeDriver: IDBDriver = {
+    const oracleLikeDriver: SqlDriver = {
       ...fakeDriver,
       quoteIdentifier: (name: string) => `"${name}"`,
       qualifiedTableName: (_database: string, schema: string, table: string) =>

@@ -3,6 +3,7 @@ import type {
   ColumnTypeMeta,
   IDBDriver,
   MutationSqlExpression,
+  SqlDriver,
 } from "../dbDrivers/types";
 import { tableDataReference } from "./tableDataReference";
 
@@ -108,7 +109,7 @@ export function coercePrimaryKeyValues(
 }
 
 export function appendPrimaryKeyComparison(
-  driver: IDBDriver,
+  driver: SqlDriver,
   column: ColumnTypeMeta | string,
   value: unknown,
   params: unknown[],
@@ -147,7 +148,7 @@ function appendMutationExpression(
 }
 
 export function buildUpdateRowSql(
-  drv: IDBDriver,
+  drv: SqlDriver,
   database: string,
   schema: string,
   table: string,

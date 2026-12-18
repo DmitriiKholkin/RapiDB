@@ -73,6 +73,7 @@ import type {
   QueryExecutionOptions,
   QueryResult,
   SchemaInfo,
+  SqlDialect,
   TableConstraintMeta,
   TableInfo,
   TransactionContext,
@@ -645,7 +646,7 @@ function findApproximateNumericPrecisionLoss(
     roundedValue: rounded.canonical,
   };
 }
-export abstract class BaseDBDriver implements IDBDriver {
+export abstract class BaseDBDriver implements IDBDriver, SqlDialect {
   protected readonly connectionLoss = new ConnectionLossSignal();
 
   protected constructor(

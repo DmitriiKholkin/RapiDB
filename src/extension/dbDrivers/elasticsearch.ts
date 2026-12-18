@@ -48,7 +48,6 @@ import {
   flattenRootRecord,
   inferColumnsFromRows,
   mapRowToQueryRow,
-  NOSQL_DRIVER_DEFAULTS,
   pageRows,
   stringifyCommandPayload,
   sumWriteReportCounts,
@@ -3305,8 +3304,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     }
   }
 
-  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
-
   qualifiedTableName(
     _database: string,
     _schema: string,
@@ -3314,8 +3311,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
   ): string {
     return table;
   }
-
-  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY _id";
@@ -3433,17 +3428,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     return value;
   }
 
-  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
-
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return stringifyCommandPayload("es_insert", { table: qualifiedTableName });
   }
-
-  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
-
-  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
-
-  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): Client {
     if (!this.client || !this.connected) {

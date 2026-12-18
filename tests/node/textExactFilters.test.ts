@@ -14,6 +14,7 @@ import type {
   ColumnTypeMeta,
   FilterExpression,
   IDBDriver,
+  SqlDriver,
 } from "../../src/extension/dbDrivers/types";
 import { resolveFilterOperators } from "../../src/extension/dbDrivers/types";
 import {
@@ -54,7 +55,7 @@ function enrich(driver: IDBDriver, nativeType: string): ColumnTypeMeta {
 }
 
 function where(
-  driver: IDBDriver,
+  driver: SqlDriver,
   column: ColumnTypeMeta,
   operator: "eq" | "neq" | "in",
   value: string,

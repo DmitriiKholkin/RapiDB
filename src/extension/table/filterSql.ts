@@ -4,11 +4,11 @@ import { splitSqlFilterList } from "../dbDrivers/sqlFilterPrelude";
 import type {
   ColumnTypeMeta,
   FilterExpression,
-  IDBDriver,
+  SqlDriver,
 } from "../dbDrivers/types";
 
 export function buildWhere(
-  drv: IDBDriver,
+  drv: SqlDriver,
   filters: FilterExpression[],
   cols: ColumnTypeMeta[],
 ): { clause: string; params: unknown[] } {
@@ -175,7 +175,7 @@ export function validateFilterExpressions(
 }
 
 function normalizeFilterCondition(
-  drv: IDBDriver,
+  drv: SqlDriver,
   column: ColumnTypeMeta,
   filter: FilterExpression,
   paramIndex: number,

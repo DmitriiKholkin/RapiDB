@@ -9,7 +9,6 @@ import type {
   ColumnTypeMeta,
   DriverSortConfig,
   ForeignKeyMeta,
-  PaginationResult,
   QueryWriteReport,
   TableConstraintMeta,
   TriggerMeta,
@@ -583,39 +582,3 @@ export function createNoSqlUnsupportedMetadataHandlers(driverName: string): {
       unsupported(`${driverName} routine definition`),
   };
 }
-
-export const NOSQL_DRIVER_DEFAULTS = {
-  quoteIdentifier(name: string): string {
-    return name;
-  },
-  buildPagination(
-    offset: number,
-    limit: number,
-    _paramIndex: number,
-  ): PaginationResult {
-    return {
-      sql: "LIMIT ? OFFSET ?",
-      params: [limit, offset],
-    };
-  },
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: never,
-    value: string | [string, string] | undefined,
-    _paramIndex: number,
-  ) {
-    return {
-      sql: `${column.name}:${String(operator)}`,
-      params: value === undefined ? [] : Array.isArray(value) ? value : [value],
-    };
-  },
-  buildInsertValueExpr(_column: ColumnTypeMeta, _paramIndex: number): string {
-    return "?";
-  },
-  buildSetExpr(column: ColumnTypeMeta): string {
-    return `${column.name} = ?`;
-  },
-  materializePreviewSql(sql: string): string {
-    return sql;
-  },
-};

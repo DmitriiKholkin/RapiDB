@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ConnectionType } from "../../shared/connectionTypes";
 import type { SqlDeleteObservation } from "../../shared/sqlDeleteObservation";
 import { mssqlSqlVariantPrimaryKeyExpression } from "./mssqlSqlVariantIdentity";
-import type { ColumnTypeMeta, IDBDriver } from "./types";
+import type { ColumnTypeMeta, SqlDriver } from "./types";
 
 interface SqlDeleteSnapshot {
   readonly expressions: readonly string[];
@@ -23,7 +23,7 @@ export function isSqlDeleteBackend(type: ConnectionType | undefined): boolean {
 
 export function buildSqlDeleteSnapshot(
   backend: ConnectionType | undefined,
-  driver: Pick<IDBDriver, "quoteIdentifier" | "buildTablePrimaryKeyExpr">,
+  driver: Pick<SqlDriver, "quoteIdentifier" | "buildTablePrimaryKeyExpr">,
   columns: readonly ColumnTypeMeta[],
 ): SqlDeleteSnapshot | undefined {
   if (!columns.some((column) => column.isPrimaryKey)) return undefined;

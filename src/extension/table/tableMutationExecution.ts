@@ -13,10 +13,12 @@ import type {
   DriverUpdateRowOutcome,
   IDBDriver,
   MutationSqlExpression,
+  SqlDriver,
   TransactionOperation,
   TransactionOptions,
   TransactionVerification,
 } from "../dbDrivers/types";
+import { isSqlDriver } from "../dbDrivers/types";
 import { DriverUpdateRowsError } from "../dbDrivers/updateRowOutcomes";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
 import {
@@ -49,6 +51,9 @@ import {
   filterWritableRecord,
 } from "./updateSql";
 
+const ATOMIC_APPLY_REFUSAL =
+  "This backend cannot guarantee an atomic multi-operation apply. Apply one row at a time.";
+
 export function getAtomicApplyRefusal(
   driver: Pick<IDBDriver, "supportsAtomicUpdateRows"> | undefined,
   apply: PreparedApplyPlan | null,
@@ -67,7 +72,7 @@ export function getAtomicApplyRefusal(
   ) {
     return null;
   }
-  return "This backend cannot guarantee an atomic multi-operation apply. Apply one row at a time.";
+  return ATOMIC_APPLY_REFUSAL;
 }
 
 export async function executeAtomicSqlApplyPlan(
@@ -96,6 +101,9 @@ export async function executeAtomicSqlApplyPlan(
     const driver = connectionManager.getDriver(connectionId);
     if (!driver) {
       return { success: false, error: "Not connected" };
+    }
+    if (!isSqlDriver(driver)) {
+      return { success: false, error: ATOMIC_APPLY_REFUSAL };
     }
     const database = apply?.database ?? inserts[0]?.database;
     const sqliteAttachmentTarget =
@@ -277,7 +285,7 @@ export function prepareApplyChangesPlan(
       : null,
   );
 
-  if (driver.updateRows) {
+  if (driver.updateRows || !isSqlDriver(driver)) {
     const skippedRows = new Set<number>();
     const coercedUpdates = updates.map((update, rowIndex) => {
       const rowColumnMap = applyRowTypeHints(
@@ -658,6 +666,9 @@ export async function executePreparedApplyPlan(
       };
     }
   }
+  if (!isSqlDriver(driver)) {
+    return { success: false, error: "Driver does not support updates." };
+  }
 
   let executionStarted = false;
   try {
@@ -975,7 +986,7 @@ function buildSkippedOutcome(
   };
 }
 function buildTransactionOptions(
-  driver: IDBDriver,
+  driver: SqlDriver,
   plan: PreparedApplyPlan,
 ): TransactionOptions {
   const {
@@ -1075,7 +1086,7 @@ function buildTransactionOptions(
 }
 
 function buildVerificationKeyWhereParts(
-  driver: IDBDriver,
+  driver: SqlDriver,
   columns: Map<string, ColumnTypeMeta>,
   keys: Record<string, unknown>,
   params: unknown[],
@@ -1098,7 +1109,7 @@ function buildVerificationKeyWhereParts(
 }
 
 function buildMySQLUpdatedKeyGuard(
-  driver: IDBDriver,
+  driver: SqlDriver,
   qualified: string,
   columns: Map<string, ColumnTypeMeta>,
   oldKey: Record<string, unknown>,

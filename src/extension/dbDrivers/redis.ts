@@ -54,7 +54,6 @@ import {
   isRangeCategory,
   mapRecordValues,
   mapRowToQueryRow,
-  NOSQL_DRIVER_DEFAULTS,
   pageRows,
   stringifyCommandPayload,
   unsupported,
@@ -3863,8 +3862,6 @@ export class RedisDriver implements IDBDriver {
     }
   }
 
-  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
-
   qualifiedTableName(
     _database: string,
     _schema: string,
@@ -3872,8 +3869,6 @@ export class RedisDriver implements IDBDriver {
   ): string {
     return table;
   }
-
-  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY key";
@@ -3907,19 +3902,11 @@ export class RedisDriver implements IDBDriver {
     return value;
   }
 
-  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
-
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return stringifyCommandPayload("redis_insert", {
       table: qualifiedTableName,
     });
   }
-
-  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
-
-  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
-
-  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): ReturnType<typeof createClient> {
     if (!this.client || !this.connected) {

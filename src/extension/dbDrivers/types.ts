@@ -586,7 +586,6 @@ export interface IDBDriver {
     table: string,
   ): Promise<string | null>;
   readonly usesLockedTableMutationChecks?: boolean;
-  quoteIdentifier(name: string): string;
   qualifiedTableName(database: string, schema: string, table: string): string;
   getTableDataReference?(
     database: string,
@@ -605,11 +604,6 @@ export interface IDBDriver {
     columns?: readonly ColumnTypeMeta[],
   ): unknown;
   shouldFallbackTableDataProjection?(error: unknown): boolean;
-  buildPagination(
-    offset: number,
-    limit: number,
-    paramIndex: number,
-  ): PaginationResult;
   buildOrderByDefault(cols: ColumnTypeMeta[], tableReference?: string): string;
   buildTableDataOrderExpression?(
     columnName: string,
@@ -670,12 +664,6 @@ export interface IDBDriver {
     operator: FilterOperator,
     value: string | [string, string] | undefined,
   ): string | [string, string] | undefined;
-  buildFilterCondition(
-    column: ColumnTypeMeta,
-    operator: FilterOperator,
-    value: string | [string, string] | undefined,
-    paramIndex: number,
-  ): FilterConditionResult | null;
   buildCursorValueExpr?(column: ColumnTypeMeta): string | undefined;
   buildCursorComparison?(
     column: ColumnTypeMeta,
@@ -688,8 +676,6 @@ export interface IDBDriver {
     qualifiedTableName: string,
     columns?: readonly ColumnTypeMeta[],
   ): string;
-  buildInsertValueExpr(column: ColumnTypeMeta, paramIndex: number): string;
-  buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string;
   buildMutationValueExpr?(
     column: ColumnTypeMeta,
     value: unknown,
@@ -697,7 +683,31 @@ export interface IDBDriver {
     originalValue?: unknown,
     paramIndex?: number,
   ): MutationSqlExpression | null;
+}
+
+/** SQL text builders. Drivers that read and write tables through their own hooks do not provide them. */
+export interface SqlDialect {
+  quoteIdentifier(name: string): string;
+  buildPagination(
+    offset: number,
+    limit: number,
+    paramIndex: number,
+  ): PaginationResult;
+  buildFilterCondition(
+    column: ColumnTypeMeta,
+    operator: FilterOperator,
+    value: string | [string, string] | undefined,
+    paramIndex: number,
+  ): FilterConditionResult | null;
+  buildInsertValueExpr(column: ColumnTypeMeta, paramIndex: number): string;
+  buildSetExpr(column: ColumnTypeMeta, paramIndex: number): string;
   materializePreviewSql(sql: string, params?: readonly unknown[]): string;
+}
+
+export type SqlDriver = IDBDriver & SqlDialect;
+
+export function isSqlDriver(driver: IDBDriver): driver is SqlDriver {
+  return driver.getCapabilities?.().tabularRead !== "nosql";
 }
 export interface TransactionContext extends DriverOperationContext {}
 

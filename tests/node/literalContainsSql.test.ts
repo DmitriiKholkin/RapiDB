@@ -6,10 +6,7 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
-import type {
-  ColumnTypeMeta,
-  IDBDriver,
-} from "../../src/extension/dbDrivers/types";
+import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { resolveFilterOperators } from "../../src/extension/dbDrivers/types";
 import { buildWhere } from "../../src/extension/table/filterSql";
 import { TableReadService } from "../../src/extension/table/tableReadService";
@@ -191,7 +188,7 @@ describe("H1 shared builders and dialect edge cases", () => {
       const meta = column();
       meta.filterOperators.push("in");
       const result = buildWhere(
-        createDriver() as IDBDriver,
+        createDriver(),
         [{ column: "value", operator: "in", value: "%, _, \\" }],
         [meta],
       );

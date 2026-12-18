@@ -106,7 +106,6 @@ import {
   isPlainRecord,
   mapRecordValues,
   mapRowToQueryRow,
-  NOSQL_DRIVER_DEFAULTS,
   pageRows,
   setOwnField,
   splitInFilterValues,
@@ -6002,14 +6001,10 @@ export class MongoDBDriver implements IDBDriver {
     }
   }
 
-  quoteIdentifier = NOSQL_DRIVER_DEFAULTS.quoteIdentifier;
-
   qualifiedTableName(database: string, _schema: string, table: string): string {
     const db = database || this.defaultDatabaseName();
     return `${db}.${table}`;
   }
-
-  buildPagination = NOSQL_DRIVER_DEFAULTS.buildPagination;
 
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "ORDER BY _id";
@@ -6437,8 +6432,6 @@ export class MongoDBDriver implements IDBDriver {
     return this.normalizeInlineFilterScalar(column, value);
   }
 
-  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
-
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     const dotIdx = qualifiedTableName.indexOf(".");
     const db = dotIdx !== -1 ? qualifiedTableName.slice(0, dotIdx) : "";
@@ -6447,12 +6440,6 @@ export class MongoDBDriver implements IDBDriver {
     const dbRef = db ? `db.getSiblingDB(${JSON.stringify(db)})` : "db";
     return `${this.buildCollectionRef(dbRef, coll)}.insertOne({ })`;
   }
-
-  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
-
-  buildSetExpr = NOSQL_DRIVER_DEFAULTS.buildSetExpr;
-
-  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private buildUri(): string {
     if (this.config.mongoConnectionMode === "fields")

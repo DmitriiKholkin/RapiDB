@@ -2,6 +2,7 @@ import { isServerGeneratedColumn } from "../../shared/tableTypes";
 import type {
   ColumnTypeMeta,
   IDBDriver,
+  SqlDriver,
   TransactionOperation,
 } from "../dbDrivers/types";
 import {
@@ -18,7 +19,7 @@ export interface InsertReturning {
 }
 
 export function buildInsertRowOperation(
-  drv: IDBDriver,
+  drv: SqlDriver,
   database: string,
   schema: string,
   table: string,
@@ -108,7 +109,7 @@ export function buildInsertRowOperation(
 }
 
 function withReturning(
-  driver: IDBDriver,
+  driver: SqlDriver,
   operation: TransactionOperation,
   returning: InsertReturning | undefined,
   renderOutput: (output: string) => string,

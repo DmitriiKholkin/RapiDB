@@ -1,7 +1,7 @@
 import { canonicalizeExactNumeric } from "../dbDrivers/numericUtils";
 import type {
   ColumnTypeMeta,
-  IDBDriver,
+  SqlDriver,
   TransactionOperation,
   TransactionVerification,
 } from "../dbDrivers/types";
@@ -14,7 +14,7 @@ import { tableDataReference } from "./tableDataReference";
 import { writableEntries } from "./updateSql";
 
 export function prepareInsertVerification(
-  driver: IDBDriver,
+  driver: SqlDriver,
   backend: string | undefined,
   database: string,
   schema: string,

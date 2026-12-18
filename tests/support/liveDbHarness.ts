@@ -1,12 +1,14 @@
+import assert from "node:assert/strict";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import type { DriverTimeoutSettingsProvider } from "../../src/extension/dbDrivers/timeout";
-import type {
-  IDBDriver,
-  QueryResult,
+import {
+  isSqlDriver,
+  type QueryResult,
+  type SqlDriver,
 } from "../../src/extension/dbDrivers/types";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import {
@@ -41,7 +43,7 @@ export const shortLiveTimeouts: DriverTimeoutSettingsProvider = () => ({
 export interface LiveDriverHarness {
   engineId: DbEngineId;
   connection: ConnectionConfig;
-  driver: IDBDriver;
+  driver: SqlDriver;
   databaseName: string;
   schemaName: string;
   dispose: () => Promise<void>;
@@ -63,7 +65,7 @@ export async function createLiveDriverHarness(
     connection = await resolveConnectionSeed(engineId);
   }
 
-  let driver: IDBDriver;
+  let driver: SqlDriver;
   let dispose: () => Promise<void>;
 
   if (transport === "ssh") {
@@ -85,6 +87,7 @@ export async function createLiveDriverHarness(
     });
     const session = await connectLiveDriverViaManager(sshConnection);
     connection = sshConnection;
+    assert(isSqlDriver(session.driver));
     driver = session.driver;
     dispose = async () => {
       await disposeManagedLiveDriverSession(session);
@@ -119,7 +122,7 @@ export function createDriver(
   engineId: DbEngineId,
   connection: ConnectionConfig,
   timeouts?: DriverTimeoutSettingsProvider,
-): IDBDriver {
+): SqlDriver {
   switch (engineId) {
     case "sqlite":
       return new SQLiteDriver(connection, timeouts);

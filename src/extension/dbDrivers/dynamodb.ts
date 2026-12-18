@@ -98,7 +98,6 @@ import {
   createNoSqlUnsupportedMetadataHandlers,
   inferColumnsFromRows,
   mapRecordValues,
-  NOSQL_DRIVER_DEFAULTS,
   ownField,
   pageRows,
   splitInFilterValues,
@@ -133,7 +132,6 @@ import type {
   IndexMeta,
   MongoValueTypeHint,
   MutationPreviewData,
-  PaginationResult,
   QueryExecutionOptions,
   QueryResult,
   SchemaInfo,
@@ -2157,17 +2155,6 @@ export class DynamoDBDriver implements IDBDriver {
     return this.quoteIdentifier(table);
   }
 
-  buildPagination(
-    _offset: number,
-    limit: number,
-    _paramIndex: number,
-  ): PaginationResult {
-    return {
-      sql: "LIMIT ?",
-      params: [limit],
-    };
-  }
-
   buildOrderByDefault(_cols: ColumnTypeMeta[]): string {
     return "";
   }
@@ -2315,8 +2302,6 @@ export class DynamoDBDriver implements IDBDriver {
     return value;
   }
 
-  buildFilterCondition = NOSQL_DRIVER_DEFAULTS.buildFilterCondition;
-
   buildInsertDefaultValuesSql(qualifiedTableName: string): string {
     return this.formatNativePreviewEnvelope({
       operation: "PutItem",
@@ -2326,14 +2311,6 @@ export class DynamoDBDriver implements IDBDriver {
       },
     });
   }
-
-  buildInsertValueExpr = NOSQL_DRIVER_DEFAULTS.buildInsertValueExpr;
-
-  buildSetExpr(column: ColumnTypeMeta): string {
-    return `${this.quoteIdentifier(column.name)} = ?`;
-  }
-
-  materializePreviewSql = NOSQL_DRIVER_DEFAULTS.materializePreviewSql;
 
   private requireClient(): DynamoDBClient {
     const metadata = getMetadataContext();

@@ -21,7 +21,9 @@ import type {
   FilterExpression,
   IDBDriver,
   QueryResult,
+  SqlDriver,
 } from "../dbDrivers/types";
+import { isSqlDriver } from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
@@ -410,7 +412,7 @@ export class TableReadService {
     assertExportSession?.();
     signal?.throwIfAborted();
     const startTime = performance.now();
-    const { driver, type } = this.getConnectionDriver(connectionId);
+    const { driver, type } = this.getSqlConnectionDriver(connectionId);
 
     const qualifiedTableName = driver.qualifiedTableName(
       database,
@@ -883,7 +885,7 @@ export class TableReadService {
   }
 
   private resolveFallbackOrderBy(
-    driver: IDBDriver,
+    driver: SqlDriver,
     columns: ColumnTypeMeta[],
     sort: SortConfig | null,
     tableReference?: string,
@@ -1114,7 +1116,7 @@ export class TableReadService {
     columns: ColumnTypeMeta[];
     rows: Record<string, unknown>[];
   }> {
-    const { driver, type } = this.getConnectionDriver(connectionId);
+    const { driver, type } = this.getSqlConnectionDriver(connectionId);
     const qualifiedTableName = driver.qualifiedTableName(
       database,
       schema,
@@ -1289,7 +1291,7 @@ export class TableReadService {
   }
 
   private buildOrderByClause(
-    driver: IDBDriver,
+    driver: SqlDriver,
     order: readonly ExportOrderColumn[],
     tableReference?: string,
   ): string {
@@ -1310,7 +1312,7 @@ export class TableReadService {
   }
 
   private buildCursorCondition(
-    driver: IDBDriver,
+    driver: SqlDriver,
     order: readonly ExportOrderColumn[],
     cursor: ExportCursor,
     paramIndex: number,
@@ -1354,7 +1356,7 @@ export class TableReadService {
   }
 
   private buildExactCursorComparison(
-    driver: IDBDriver,
+    driver: SqlDriver,
     column: ColumnTypeMeta,
     operator: "eq" | "gt" | "lt",
     value: unknown,
@@ -1434,5 +1436,18 @@ export class TableReadService {
     }
 
     return { driver, type: connection.type };
+  }
+
+  private getSqlConnectionDriver(connectionId: string): {
+    driver: SqlDriver;
+    type: ConnectionType;
+  } {
+    const { driver, type } = this.getConnectionDriver(connectionId);
+    if (!isSqlDriver(driver)) {
+      throw new Error(
+        "[RapiDB] This connection does not read tables with SQL.",
+      );
+    }
+    return { driver, type };
   }
 }
