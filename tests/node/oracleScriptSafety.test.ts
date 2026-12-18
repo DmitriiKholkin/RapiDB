@@ -323,6 +323,28 @@ describe("Oracle PL/SQL compilation errors", () => {
     expect(connection.commit).not.toHaveBeenCalled();
   });
 
+  it("says a failed compile after earlier work committed it and saved the object", async () => {
+    const { driver } = oracleHarness((sql) => {
+      if (sql.includes("all_errors")) return { rows: [] };
+      return sql.startsWith("CREATE")
+        ? { warning: COMPILATION_WARNING }
+        : { rowsAffected: 1 };
+    });
+
+    const result = await driver.query(
+      "INSERT INTO qa_fix_t VALUES (1);\nCREATE OR REPLACE PROCEDURE qa_fix_p AS BEGIN x END;\n/\nSELECT 1 FROM dual",
+    );
+    expect(result).toMatchObject({
+      serverReportedError: true,
+      failedStatement: { number: 2, of: 3 },
+      writeReport: {
+        status: "unknown",
+        summary:
+          "Oracle stopped at statement 2 of 3. Statement 2 (CREATE) committed the earlier work before Oracle compiled it, and Oracle saved the object in an invalid state. Later statements were not sent.",
+      },
+    });
+  });
+
   it("fails even when the error details cannot be read", async () => {
     const { driver } = oracleHarness((sql) => {
       if (sql.includes("all_errors")) throw new Error("ORA-00942");

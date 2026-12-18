@@ -3741,17 +3741,26 @@ export class OracleDriver extends BaseDBDriver {
       ) {
         const mayHaveCommitted =
           editorEarlierMayCommit || editorFailingMayCommit;
-        const outcome = !editorAnswered
-          ? "The outcome of that COMMIT is unknown."
-          : closingCommit &&
-              (error as { errorNum?: unknown } | null)?.errorNum === 2091
-            ? "Oracle rolled back the transaction."
-            : "RapiDB rolled back the uncommitted work.";
-        const committed = lastCommit
-          ? ` A ${lastCommit.head === "COMMIT" ? "COMMIT" : "DDL statement"} in the script committed earlier changes; those changes stay.`
-          : mayHaveCommitted
-            ? " A COMMIT, DDL statement or PL/SQL code in the script may have committed earlier work."
-            : "";
+        // ORA-24344: the CREATE ran, so its commit covers all earlier work.
+        const savedInvalid =
+          error !== null &&
+          typeof error === "object" &&
+          oracleCompilationFailures.has(error);
+        const outcome = savedInvalid
+          ? `Statement ${completedStatements + 1} (${failingHead}) committed the earlier work before Oracle compiled it, and Oracle saved the object in an invalid state.`
+          : !editorAnswered
+            ? "The outcome of that COMMIT is unknown."
+            : closingCommit &&
+                (error as { errorNum?: unknown } | null)?.errorNum === 2091
+              ? "Oracle rolled back the transaction."
+              : "RapiDB rolled back the uncommitted work.";
+        const committed = savedInvalid
+          ? ""
+          : lastCommit
+            ? ` A ${lastCommit.head === "COMMIT" ? "COMMIT" : "DDL statement"} in the script committed earlier changes; those changes stay.`
+            : mayHaveCommitted
+              ? " A COMMIT, DDL statement or PL/SQL code in the script may have committed earlier work."
+              : "";
         return withReportedQueryError(
           {
             ...retainedResults(),
@@ -3775,7 +3784,7 @@ export class OracleDriver extends BaseDBDriver {
                 closingCommit
                   ? ""
                   : `Oracle stopped at statement ${completedStatements + 1} of ${statementCount}. `
-              }${outcome}${committed}${editorAnswered ? " A rollback does not undo autonomous transactions or sequence increments." : ""}${!closingCommit && completedStatements + 1 < statementCount ? " Later statements were not sent." : ""}`,
+              }${outcome}${committed}${editorAnswered && !savedInvalid ? " A rollback does not undo autonomous transactions or sequence increments." : ""}${!closingCommit && completedStatements + 1 < statementCount ? " Later statements were not sent." : ""}`,
               counts: { completedStatements },
             },
           },
