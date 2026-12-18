@@ -1,6 +1,8 @@
 import type { Query } from "mysql2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
+import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import { MYSQL_EXECUTABLE_COMMENT_MESSAGE } from "../../src/extension/utils/sqlStatementScan";
 
 function harness(status: unknown = { serverStatus: 2 }) {
   const sql: string[] = [];
@@ -386,6 +388,33 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
       rows: [],
       resultSetsTruncated: true,
     });
+  });
+
+  it.each([
+    ["SELECT 1; /*!50000 DROP TABLE x */", undefined, 10],
+    ["/*M!100100 DROP TABLE x */", undefined, undefined],
+    ["SELECT ? /*!50000 , 1 */", [1], undefined],
+    ["SELECT 'a\\'; /*!50000 DROP TABLE x */ -- '", undefined, 10],
+  ])("refuses an executable comment before taking a connection: %s", async (script, params, hardCap) => {
+    const { driver, connection, sql, tracked } = harness();
+    const pool = tracked.pool as { getConnection: ReturnType<typeof vi.fn> };
+    const error = await driver
+      .query(script, params, { hardCap })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(MYSQL_EXECUTABLE_COMMENT_MESSAGE);
+    expect(isQueryNotSent(error)).toBe(true);
+    expect(sql).toEqual([]);
+    expect(pool.getConnection).not.toHaveBeenCalled();
+    expect(connection.destroy).not.toHaveBeenCalled();
+    expect(tracked.activeQueryConnectionSlots).toBe(0);
+  });
+
+  it("sends executable-comment characters inside a string and a quoted identifier", async () => {
+    const { driver, sql } = harness();
+    const text = `SELECT '/*!50000 x */' FROM ${driver.quoteIdentifier("a`/*!50000 x */b")}`;
+    await driver.query(text);
+    expect(sql).toEqual([text, "DO 0"]);
   });
 
   it("keeps the native query error when read-only rollback also fails", async () => {

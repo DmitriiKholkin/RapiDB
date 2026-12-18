@@ -71,6 +71,12 @@ export function isAmbiguousMysqlDashComment(
   );
 }
 
+export const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
+  "[RapiDB] MySQL/MariaDB executable comments are blocked because the server executes their contents. Remove the `/*!...*/` or `/*M!...*/` wrapper and run the intended statement explicitly.";
+
+export const MYSQL_EXECUTABLE_COMMENT_SCAN_MESSAGE =
+  "Executable MySQL/MariaDB comments are unsupported. Expand their SQL and execute one statement at a time.";
+
 export function hasExecutableMysqlComment(sql: string): boolean {
   // The MySQL and MariaDB servers end a `--` or `#` comment only at LF, so a
   // lone CR is comment text there. Scan both ways so neither reading hides one.
@@ -232,9 +238,7 @@ export function scanSqlForCap(
     }
     if (char === "/" && next === "*") {
       if (dialect === "mysql" && /^\/\*(?:!|M!)/i.test(sql.slice(index))) {
-        fail(
-          "Executable MySQL/MariaDB comments are unsupported. Expand their SQL and execute one statement at a time.",
-        );
+        fail(MYSQL_EXECUTABLE_COMMENT_SCAN_MESSAGE);
       }
       index += 2;
       let comments = 1;

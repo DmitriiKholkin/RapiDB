@@ -23,7 +23,10 @@ import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import { splitMySQLScript } from "../utils/mysqlScriptSplit";
 import {
+  hasExecutableMysqlComment,
   isMysqlDashCommentStart,
+  MYSQL_EXECUTABLE_COMMENT_MESSAGE,
+  MYSQL_EXECUTABLE_COMMENT_SCAN_MESSAGE,
   type SqlCapToken,
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
@@ -530,6 +533,40 @@ function splitMySQLQueryScript(
     if (statements instanceof Error) throw statements;
     return statements;
   };
+}
+
+// The splitter and statement classifiers cannot see inside an executable
+// comment, so refuse one under every backslash reading before anything is sent.
+function refuseExecutableMysqlComment(
+  sql: string,
+  statementsFor: (backslashEscapes: boolean) => string[],
+): void {
+  const found =
+    hasExecutableMysqlComment(sql) ||
+    [true, false].some((backslashEscapes) => {
+      let statements: string[];
+      try {
+        statements = statementsFor(backslashEscapes);
+      } catch {
+        return false;
+      }
+      return statements.some((statement) => {
+        try {
+          scanSqlForCap(statement, "mysql", {
+            backslashes: backslashEscapes ? "escape" : "literal",
+          });
+          return false;
+        } catch (error) {
+          return (
+            error instanceof Error &&
+            error.message === MYSQL_EXECUTABLE_COMMENT_SCAN_MESSAGE
+          );
+        }
+      });
+    });
+  if (found) {
+    throw markQueryNotSent(new Error(MYSQL_EXECUTABLE_COMMENT_MESSAGE));
+  }
 }
 
 function emptyMysqlQueryResult(hardCap: number | undefined): QueryResult {
@@ -3202,6 +3239,7 @@ export class MySQLDriver extends BaseDBDriver {
     const start = Date.now();
     const hardCap = queryCollectionLimit(operationContext?.hardCap);
     if (params && params.length > 0) {
+      refuseExecutableMysqlComment(sql, () => [sql]);
       return this.withTrackedQueryConnection(
         (connection) =>
           this.executeQueryStatements(
@@ -3216,6 +3254,10 @@ export class MySQLDriver extends BaseDBDriver {
       );
     }
     const split = splitMySQLQueryScript(sql);
+    refuseExecutableMysqlComment(
+      sql,
+      Array.isArray(split) ? () => split : split,
+    );
     if (Array.isArray(split) && split.length === 0) {
       return emptyMysqlQueryResult(hardCap);
     }

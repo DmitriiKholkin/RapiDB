@@ -12,10 +12,12 @@ import {
   findUncheckedSqlTextCall,
   mayChangeDatabaseSchema,
 } from "./readOnlyGuards";
-import { hasExecutableMysqlComment } from "./sqlStatementScan";
+import {
+  hasExecutableMysqlComment,
+  MYSQL_EXECUTABLE_COMMENT_MESSAGE,
+} from "./sqlStatementScan";
 
-export const MYSQL_EXECUTABLE_COMMENT_MESSAGE =
-  "[RapiDB] MySQL/MariaDB executable comments are blocked because the server executes their contents. Remove the `/*!...*/` or `/*M!...*/` wrapper and run the intended statement explicitly.";
+export { MYSQL_EXECUTABLE_COMMENT_MESSAGE };
 
 type QueryPreflightConnectionManager = Pick<
   ConnectionManager,
