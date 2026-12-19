@@ -35,7 +35,7 @@ import {
   isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
-import { queryCollectionLimit } from "./boundedQueryRows";
+import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
@@ -349,6 +349,28 @@ const MSSQL_TEDIOUS_EXACT_NUMERIC_PATCH_KEY = Symbol.for(
 );
 const MSSQL_MAX_RETAINED_RESULT_SETS = 100;
 const MSSQL_MAX_RETAINED_RESULT_COLUMNS = 4096;
+
+function isMssqlCatalogScan(sql: string): boolean {
+  if (
+    !/^\s*select\s+(?:top\s*\(\d+\)\s+)?(?:\*|(?:\w+\.)?\w+)\s+from\s+/i.test(
+      sql,
+    )
+  )
+    return false;
+  const read = singleReadOnlySelect(sql, "mssql");
+  return (
+    !("reason" in read) &&
+    !!read.mssqlSources?.length &&
+    read.mssqlSources.every(
+      ({ name }) =>
+        name.length === 2 &&
+        name[0] === "sys" &&
+        /^(?:all_)?(?:objects|columns)$/.test(name[1]),
+    ) &&
+    !/[^\w\s*.();]/.test(sql) &&
+    !/[()]/.test(sql.replace(/^\s*select\s+top\s*\(\d+\)/i, ""))
+  );
+}
 
 interface MssqlResultBudget {
   remainingSets: number;
@@ -2671,7 +2693,8 @@ export class MSSQLDriver extends BaseDBDriver {
     session: MssqlQuerySession,
     sql: string,
     sources: readonly MssqlReadSource[],
-  ): Promise<string> {
+  ): Promise<{ sql: string; plain: boolean }> {
+    let plain = true;
     const refusal = () =>
       markRequestRefusal(
         new Error(
@@ -2717,6 +2740,7 @@ export class MSSQLDriver extends BaseDBDriver {
       tableName: string;
       columnCount: number | string;
       unverified: number | null;
+      computed: number | null;
       is_memory_optimized?: boolean | number | null;
       is_external?: boolean | number | null;
     }
@@ -2736,11 +2760,12 @@ export class MSSQLDriver extends BaseDBDriver {
                  CASE WHEN @database IS NULL THEN DB_NAME()
                       ELSE DB_NAME(DB_ID(@database)) END AS databaseName,
                  s.name AS schemaName, t.name AS tableName,
-                 types.columnCount, types.unverified
+                 types.columnCount, types.unverified, types.computed
           FROM ${catalog}.tables t
           JOIN ${catalog}.schemas s ON s.schema_id = t.schema_id
           CROSS APPLY (
             SELECT COUNT_BIG(c.column_id) AS columnCount,
+                   MAX(CONVERT(int, c.is_computed)) AS computed,
                    MAX(CASE WHEN c.system_type_id IS NULL OR c.system_type_id = 240
                               OR ty.is_assembly_type IS NULL OR ty.is_assembly_type = 1
                             THEN 1 ELSE 0 END) AS unverified
@@ -2797,6 +2822,7 @@ export class MSSQLDriver extends BaseDBDriver {
             verified.unverified !== 0
           )
             throw refusal();
+          plain &&= verified.computed === 0;
           locked.set(canonical, table.objectId);
         } else if (lockedId !== table.objectId) {
           throw refusal();
@@ -2806,7 +2832,7 @@ export class MSSQLDriver extends BaseDBDriver {
       pinnedSql += sql.slice(offset, source.start) + canonical;
       offset = source.end;
     }
-    return pinnedSql + sql.slice(offset);
+    return { sql: pinnedSql + sql.slice(offset), plain };
   }
 
   async query(
@@ -2875,6 +2901,7 @@ export class MSSQLDriver extends BaseDBDriver {
           }
         }
         const lockedRead = read?.mssqlSources;
+        let pinnedPlain = false;
         if (lockedRead) {
           await session.execute(session.request(), (request) =>
             request.batch("BEGIN TRANSACTION;"),
@@ -2884,10 +2911,28 @@ export class MSSQLDriver extends BaseDBDriver {
               "[RapiDB] SQL Server read-only locking transaction did not start. Nothing ran.",
             );
           }
-          batches[0].sql = await this.pinReadOnlySources(
+          const pinned = await this.pinReadOnlySources(
             session,
             batches[0].sql,
             lockedRead,
+          );
+          batches[0].sql = pinned.sql;
+          pinnedPlain =
+            pinned.plain &&
+            /^\s*select\s+\*\s+from\s+\w+(?:\.\w+){0,2}\s*;?\s*$/i.test(sql);
+        }
+        // ROWCOUNT lives only on this leased session, which is reset before
+        // release. Never set it for an arbitrary batch (it also limits DML).
+        const sample =
+          hardCap !== undefined &&
+          operationContext?.allowShortRead &&
+          !params?.length &&
+          batches.length === 1 &&
+          batches[0].repeatCount === 1 &&
+          (pinnedPlain || isMssqlCatalogScan(sql));
+        if (sample && hardCap !== undefined) {
+          await session.execute(session.request(), (request) =>
+            request.batch(`SET ROWCOUNT ${hardCap + 1};`),
           );
         }
         let lastResult: QueryResult = {
@@ -3233,7 +3278,7 @@ export class MSSQLDriver extends BaseDBDriver {
           resultError = new Error(lastResult.error);
           throw resultError;
         }
-        return lastResult;
+        return sample ? sampledResult(lastResult) : lastResult;
       });
     } catch (error) {
       if (failedResult && interruptedAfterCommit) return failedResult;

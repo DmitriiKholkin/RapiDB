@@ -22,6 +22,39 @@ class InspectableOracleDriver extends OracleDriver {
 }
 
 const config = { id: "oracle-regr", name: "Oracle", type: "oracle" as const };
+
+it.each([
+  ["SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 100", 1],
+  ["SELECT my_function(LEVEL) FROM SYS.DUAL CONNECT BY LEVEL <= 100", 2],
+] as const)("closes the cursor after the required fetches: %s", async (sql, calls) => {
+  const oracle = driver();
+  const getRows = vi
+    .fn()
+    .mockResolvedValueOnce([[1], [2], [3]])
+    .mockResolvedValue([]);
+  const close = vi.fn();
+  vi.spyOn(
+    oracle as unknown as { getConnection(): Promise<unknown> },
+    "getConnection",
+  ).mockResolvedValue({
+    execute: async () => ({
+      resultSet: {
+        metaData: [{ name: "N", dbType: oracledb.DB_TYPE_NUMBER }],
+        getRows,
+        close,
+      },
+    }),
+    commit: vi.fn(),
+    close: vi.fn(),
+  });
+  const result = await oracle.query(sql, [], {
+    hardCap: 2,
+    allowShortRead: true,
+  });
+  expect(result.truncated).toBe(true);
+  expect(close).toHaveBeenCalledOnce();
+  expect(getRows).toHaveBeenCalledTimes(calls);
+});
 const driver = () => new InspectableOracleDriver(config);
 
 function mockPool(

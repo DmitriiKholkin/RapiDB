@@ -551,6 +551,28 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     expect(result.rows).toEqual([{ __col_0: 1 }]);
   });
 
+  it("stops a sampled scan, releases the iterator and still evaluates functions past the cap", async () => {
+    const { driver } = await createDriver();
+    await driver.connect();
+    const options = { hardCap: 2, allowShortRead: true };
+    const source =
+      "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n<20)";
+    expect(
+      await driver.query(`${source} SELECT n FROM s`, [], options),
+    ).toMatchObject({
+      rowCount: 2,
+      truncated: true,
+      rows: [{ __col_0: 1 }, { __col_0: 2 }],
+    });
+    await expect(
+      driver.query(
+        `${source} SELECT abs(CASE WHEN n=20 THEN -9223372036854775808 ELSE n END) FROM s`,
+        [],
+        options,
+      ),
+    ).rejects.toThrow(/overflow/i);
+  });
+
   it("applies one row hard cap across all retained script rowsets", async () => {
     const { driver } = await createDriver();
     await driver.connect();

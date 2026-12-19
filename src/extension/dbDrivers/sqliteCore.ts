@@ -1683,7 +1683,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
     }
     if (stmts.length === 1) {
-      return this._executeSingle(stmts[0], [], start, hardCap);
+      return this._executeSingle(
+        stmts[0],
+        [],
+        start,
+        hardCap,
+        operationContext?.allowShortRead,
+      );
     }
     return this._executeScript(
       stmts,
@@ -1701,10 +1707,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     params: unknown[],
     start: number,
     hardCap?: number,
-    onResultSet?: () => void,
+    allowShortRead?: boolean,
   ): QueryResult {
     return this.trackAttachmentChanges(sql, () =>
-      this.executeSingleStatement(sql, params, start, hardCap, onResultSet),
+      this.executeSingleStatement(sql, params, start, hardCap, allowShortRead),
     );
   }
   private executeSingleStatement(
@@ -1712,13 +1718,13 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     params: unknown[],
     start: number,
     hardCap?: number,
-    onResultSet?: () => void,
+    allowShortRead?: boolean,
   ): QueryResult {
     const kind = classifySql(sql);
     const isDml = isSQLiteDmlStatement(sql);
     const db = this.requireDb();
     if (hardCap !== undefined) {
-      const result = db.queryBounded(sql, params, hardCap, onResultSet);
+      const result = db.queryBounded(sql, params, hardCap, allowShortRead);
       const changes =
         result.changes === undefined ? undefined : isDml ? result.changes : 0;
       const affectedRows = !isDml

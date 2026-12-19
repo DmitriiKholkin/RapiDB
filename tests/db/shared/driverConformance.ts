@@ -178,6 +178,78 @@ export function registerLiveDriverConformanceTests(
   options: LiveDriverHarnessOptions = {},
 ): void {
   const transport = options.transport ?? "direct";
+  if (transport === "direct") {
+    it(`${engineId} samples a pure scan and drains the same scan in a script`, async () => {
+      const config = await resolveConnectionSeed(engineId);
+      // node-oracledb accepts only whole seconds for connectTimeout.
+      const driver = createDriver(engineId, config, () => ({
+        ...shortLiveTimeouts(),
+        connectionTimeoutSeconds: 1,
+        connectionTimeoutMs: 1000,
+      }));
+      const range =
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 9) SELECT n FROM seq";
+      const scan = {
+        postgres: "SELECT * FROM pg_catalog.generate_series(1, 9)",
+        mysql: `${range} LIMIT 9`,
+        sqlite: range,
+        oracle: "SELECT LEVEL FROM SYS.DUAL CONNECT BY LEVEL <= 9",
+        mssql: "SELECT TOP (9) object_id FROM sys.all_objects",
+      }[engineId];
+      const options = { hardCap: 2, allowShortRead: true };
+      await driver.connect();
+      try {
+        const result = await driver.query(scan, [], options);
+        expect(result).toMatchObject({ rowCount: 2, truncated: true });
+        expect(result.rows).toHaveLength(2);
+        const extra = engineId === "oracle" ? " FROM SYS.DUAL" : "";
+        const script = await driver.query(
+          `${scan}; SELECT 123 AS sentinel${extra}`,
+          [],
+          options,
+        );
+        expect(script.resultSets?.map((s) => s.rowCount)).toEqual([9, 1]);
+        const exact = await driver.query(scan, [], { ...options, hardCap: 9 });
+        expect(exact.rows).toHaveLength(9);
+        expect(exact.truncated).not.toBe(true);
+        if (engineId !== "sqlite") {
+          const table =
+            engineId === "mysql" || engineId === "oracle"
+              ? "fixture_rows"
+              : "rapidb_test.fixture_rows";
+          // SQL Server and Oracle sample tables only on read-only connections.
+          const readOnly = engineId === "mssql" || engineId === "oracle";
+          const sampled = await driver.query(`SELECT * FROM ${table}`, [], {
+            ...options,
+            hardCap: 1,
+            readOnly,
+          });
+          // MySQL has sent both fixture rows by the time the control
+          // connection checks the process list. EOF keeps the exact count.
+          expect(sampled).toMatchObject({
+            rowCount: engineId === "mysql" ? 2 : 1,
+            truncated: true,
+          });
+          expect(sampled.rows).toHaveLength(1);
+          if (engineId === "postgres") {
+            // A view is read to the end: its rows count past the cap.
+            const view = await driver.query(
+              "SELECT * FROM pg_catalog.pg_tables",
+              [],
+              { ...options, hardCap: 1 },
+            );
+            expect(view.truncated).toBe(true);
+            expect(view.rowCount).toBeGreaterThan(2);
+          }
+          expect(
+            (await driver.query(`SELECT * FROM ${table}`)).rows.length,
+          ).toBeGreaterThan(1);
+        }
+      } finally {
+        await driver.disconnect();
+      }
+    });
+  }
 
   if (
     transport === "direct" &&

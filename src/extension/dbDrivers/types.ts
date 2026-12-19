@@ -148,6 +148,8 @@ export interface QueryExecutionOptions extends DatabaseExecutionScope {
   signal?: AbortSignal;
   deadline?: number;
   hardCap?: number;
+  /** For a proven pure read, a truncated rowCount may count retained rows only. */
+  allowShortRead?: boolean;
   retainScriptFailure?: boolean;
   retainRolledBackResults?: boolean;
   sampleRows?: number;

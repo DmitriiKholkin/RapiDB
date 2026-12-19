@@ -240,7 +240,7 @@ async function createRedisDriverSession(
   };
 }
 
-async function createMongoDriverSession(
+export async function createMongoDriverSession(
   transport: LiveTransport,
 ): Promise<DriverSession<MongoDBDriver>> {
   if (transport === "direct") {

@@ -72,6 +72,7 @@ import {
   addPostgresAffectedRows,
   BoundedPostgresQuery,
   isPostgresTransactionControlCommand,
+  type PostgresPortalLimit,
   type PostgresPreparedStatement,
   type PostgresSavepointStatement,
   type PostgresScriptStatement,
@@ -132,6 +133,29 @@ import {
   REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
 } from "./types";
+
+// Shapes whose early stop has no side effects. generate_series is qualified
+// because search_path can shadow a function; a bare name is checked against
+// the relation the server resolved, after the first overflow row.
+function postgresPortalLimit(
+  sql: string,
+  params: unknown[] | undefined,
+  options: QueryExecutionOptions | undefined,
+): PostgresPortalLimit | undefined {
+  if (!options?.allowShortRead || params?.length || /\P{ASCII}/u.test(sql))
+    return undefined;
+  if (
+    /^\s*select\s+(?:\*\s+from\s+)?pg_catalog\.generate_series\s*\(\s*\d{1,9}\s*,\s*\d{1,9}\s*\)\s*;?\s*$/i.test(
+      sql,
+    )
+  )
+    return "stop";
+  return /^\s*select\s+\*\s+from\s+[a-z_]\w*(?:\.[a-z_]\w*)?\s*;?\s*$/i.test(
+    sql,
+  )
+    ? "verify-table"
+    : undefined;
+}
 
 const POSTGRES_ENTITY_MANIFEST: DriverEntityManifest = {
   dbObjectKinds: [
@@ -2359,6 +2383,7 @@ export class PostgresDriver extends BaseDBDriver {
           rowMode: "array",
         });
       } else {
+        const portalLimit = postgresPortalLimit(sql, params, operationContext);
         const noticesShowSkips =
           operationContext?.ownSession === true &&
           !operationContext.readOnly &&
@@ -2393,6 +2418,7 @@ export class PostgresDriver extends BaseDBDriver {
                 });
               },
             );
+            if (portalLimit) query.limitPortal(portalLimit);
             query.savepointStatements = postgresSavepointStatements(sql);
             query.scriptStatements = scriptStatements;
             if (noticesShowSkips) {
@@ -2577,7 +2603,9 @@ export class PostgresDriver extends BaseDBDriver {
         ...(resultSets.length > 0
           ? {
               resultSets,
-              ...(boundedQuery ? { rowCountKind: "returned" as const } : {}),
+              ...(boundedQuery && !boundedQuery.stoppedEarly
+                ? { rowCountKind: "returned" as const }
+                : {}),
               ...(resultSets.some((resultSet) => resultSet.truncated)
                 ? { truncated: true }
                 : {}),

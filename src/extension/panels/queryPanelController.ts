@@ -904,7 +904,11 @@ export class QueryPanelController {
         retainScriptFailure: true,
         ...(execution.signal ? { signal: execution.signal } : {}),
         ...(this.pinnedTarget ? { database: this.pinnedTarget.database } : {}),
-        ...(driverBounded ? { hardCap: hardCapProbeLimit } : {}),
+        ...(driverBounded
+          ? { hardCap: hardCapProbeLimit, allowShortRead: true }
+          : executionConnection?.type === "mongodb"
+            ? { hardCap: effectiveRowLimit }
+            : {}),
         ...(executionConnection?.type === "sqlite"
           ? { retainRolledBackResults: true }
           : {}),

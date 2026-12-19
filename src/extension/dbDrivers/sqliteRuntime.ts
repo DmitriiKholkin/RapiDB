@@ -25,8 +25,17 @@ interface SQLiteColumnOrigin {
   column: string | null;
 }
 
+const PLAIN_SCAN_OPCODES = new Set(
+  `Init Transaction Goto OpenRead Rewind Rowid Column ResultRow Next Halt
+   Integer Int64 Real String8 String Null Copy SCopy Move Affinity RealAffinity
+   Eq Ne Ge Gt Lt Le Add Subtract If IfNot IsNull NotNull DecrJumpZero
+   InitCoroutine EndCoroutine Yield OpenPseudo OpenEphemeral NewRowid Insert
+   Delete MakeRecord NullRow RowData`.split(/\s+/),
+);
+
 interface BetterSqlite3Statement {
   readonly reader: boolean;
+  readonly readonly: boolean;
   safeIntegers(toggle?: boolean): BetterSqlite3Statement;
   raw(toggle?: boolean): BetterSqlite3Statement;
   columns(): ({ name: string } & SQLiteColumnOrigin)[];
@@ -81,7 +90,7 @@ export interface SQLiteDatabase {
     sql: string,
     params: readonly unknown[],
     limit: number,
-    onResultSet?: () => void,
+    allowShortRead?: boolean,
   ): SQLiteQueryRows & {
     rowCount: number;
     changes?: number;
@@ -572,7 +581,7 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
     sql: string,
     params: readonly unknown[],
     limit: number,
-    onResultSet?: () => void,
+    allowShortRead?: boolean,
   ): ReturnType<SQLiteDatabase["queryBounded"]> {
     const statement = this.database.prepare(sql);
     if (!statement.reader) {
@@ -590,23 +599,49 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
         truncated: false,
       };
     }
-    onResultSet?.();
     const exact = statement.raw().safeIntegers(true);
     const iterator = params.length ? exact.iterate(params) : exact.iterate();
     const rawRows: unknown[][] = [];
     let rowCount = 0;
+    let stopped = false;
     for (const row of iterator) {
       rowCount++;
       if (rawRows.length < limit) {
         rawRows.push(row);
+      } else if (
+        rowCount === limit + 1 &&
+        allowShortRead &&
+        statement.readonly &&
+        /^(select|with)\b/i.test(sql) &&
+        this.isPlainScan(sql)
+      ) {
+        // IteratorClose resets the statement before the savepoint is released.
+        stopped = true;
+        break;
       }
     }
     const columns = statement.columns().map((column) => column.name);
     return {
       ...formatSqliteQueryRows(columns, rawRows),
-      rowCount,
+      rowCount: stopped ? rawRows.length : rowCount,
       truncated: rowCount > rawRows.length,
     };
+  }
+
+  private isPlainScan(sql: string): boolean {
+    // Inspect the compiled program under the active reader's schema snapshot.
+    // This also sees functions in views, generated columns and virtual tables.
+    try {
+      for (const [, opcode] of this.database
+        .prepare(`EXPLAIN ${sql}`)
+        .raw()
+        .iterate()) {
+        if (!PLAIN_SCAN_OPCODES.has(String(opcode))) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   get(sql: string, params: readonly unknown[] = []): unknown {

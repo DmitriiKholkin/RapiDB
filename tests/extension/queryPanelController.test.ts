@@ -1683,6 +1683,7 @@ describe("QueryPanelController", () => {
       requestToken: 1,
       retainScriptFailure: true,
       hardCap: 10001,
+      allowShortRead: true,
     });
     expect(formatQueryResult).toHaveBeenCalledWith(
       expect.objectContaining({ rows: [{ id: 1 }] }),
@@ -1753,6 +1754,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(original, undefined, {
       requestToken: 1,
       hardCap: 11,
+      allowShortRead: true,
       retainScriptFailure: true,
       ...(dialect === "sqlite" ? { retainRolledBackResults: true } : {}),
     });
@@ -1792,6 +1794,7 @@ describe("QueryPanelController", () => {
     expect(query).toHaveBeenCalledWith(original, undefined, {
       requestToken: 1,
       hardCap: 11,
+      allowShortRead: true,
       retainScriptFailure: true,
     });
     expect(view.setLastQueryResult).toHaveBeenCalled();
@@ -2085,6 +2088,7 @@ describe("QueryPanelController", () => {
       expect(query).toHaveBeenCalledWith(queryText, undefined, {
         requestToken: 1,
         hardCap: 101,
+        allowShortRead: true,
         readOnly: true,
         retainScriptFailure: true,
       });

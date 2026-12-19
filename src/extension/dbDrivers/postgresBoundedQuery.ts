@@ -1,6 +1,7 @@
 import pgPackage from "pg/package.json";
 import { BoundedQueryRows } from "./boundedQueryRows";
 import {
+  DatabaseError,
   Query,
   type QueryArrayConfig,
   type QueryArrayResult,
@@ -86,6 +87,38 @@ export interface PostgresScriptStatement {
   prepared?: PostgresPreparedStatement;
 }
 
+interface PortalConnection {
+  parse(options: { text: string; name: string; types: unknown[] }): void;
+  bind(options: { portal: string; statement: string; values: unknown[] }): void;
+  execute(options: { portal: string; rows: number }): void;
+  close(options: { type: "P"; name: string }): void;
+  flush(): void;
+  sync(): void;
+}
+
+/**
+ * "stop": the statement is pure by its text; stop after the probe row.
+ * "verify-table": a `SELECT * FROM name`; stop only if the relation the
+ * server resolved (RowDescription table OID, locked by the open portal) is a
+ * plain heap table.
+ */
+export type PostgresPortalLimit = "stop" | "verify-table";
+
+const SAMPLE_CHECK_PORTAL = "rapidb_sample_check";
+
+// Read while the suspended portal holds ACCESS SHARE on the relation: RLS,
+// rules, kind and column changes need stronger locks. User-defined types run
+// their own output functions; a virtual generated column is an expression.
+function plainHeapTableSql(oid: number): string {
+  return `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relhasrules
+  AND NOT c.relhassubclass AND c.relam = 2
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      AND (a.atttypid >= 16384 OR pg_catalog.to_jsonb(a)->>'attgenerated' = 'v'))
+FROM pg_catalog.pg_class c WHERE c.oid = ${oid}`;
+}
+
 const StreamingQueryBase = Query as unknown as new (
   config: QueryArrayConfig,
   callback: Completion,
@@ -95,6 +128,9 @@ const StreamingQueryBase = Query as unknown as new (
   _accumulateRows: boolean | Completion;
   _canceledDueToError: Error | false;
   _checkForMultirow(): void;
+  queryMode?: string;
+  _getRows(connection: PortalConnection, rows?: number): void;
+  handlePortalSuspended(connection: PortalConnection): void;
   handleCommandComplete(message: { text?: string }, connection: object): void;
   handleError(error: Error, connection: object): void;
   handleReadyForQuery(connection: object): void;
@@ -118,6 +154,8 @@ function assertStreamingCompatibility(
     incompatible("unexpected parser-error state");
   for (const method of [
     "_checkForMultirow",
+    "_getRows",
+    "handlePortalSuspended",
     "handleRowDescription",
     "handleDataRow",
     "handleCommandComplete",
@@ -205,6 +243,11 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
   private seenResultSetCount = 0;
   private retainedColumnCount = 0;
   private statementSkipped = false;
+  private portalLimit: PostgresPortalLimit | undefined;
+  private portalSynced = false;
+  private portalCheck: "idle" | "running" | "plain" = "idle";
+  private sourceTable: number | undefined;
+  stoppedEarly = false;
 
   constructor(
     text: string,
@@ -218,7 +261,73 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
     this.retained = new BoundedQueryRows(limit);
   }
 
+  /** Only for a single statement without parameters. */
+  limitPortal(mode: PostgresPortalLimit): void {
+    this.queryMode = "extended";
+    this.portalLimit = mode;
+  }
+
+  private syncPortal(connection: PortalConnection): void {
+    this.portalSynced = true;
+    connection.sync();
+  }
+
+  override _getRows(connection: PortalConnection, rows?: number): void {
+    if (!this.portalLimit) {
+      super._getRows(connection, rows);
+      return;
+    }
+    // Leave pg's `rows` unset so CommandComplete does not send a Sync of its
+    // own; this class sends exactly one.
+    connection.execute({ portal: "", rows: this.retained.limit + 1 });
+    if (this.portalLimit === "stop") {
+      connection.close({ type: "P", name: "" });
+      this.syncPortal(connection);
+    } else {
+      connection.flush();
+    }
+  }
+
+  override handlePortalSuspended(connection: PortalConnection): void {
+    if (!this.portalLimit) {
+      super.handlePortalSuspended(connection);
+      return;
+    }
+    if (this.portalLimit === "stop") {
+      this.stopPortal();
+      return;
+    }
+    const table = this.sourceTable;
+    if (table === undefined) {
+      this.drainPortal(connection);
+      return;
+    }
+    // The unnamed portal survives a Parse of the unnamed statement.
+    this.portalCheck = "running";
+    connection.parse({ text: plainHeapTableSql(table), name: "", types: [] });
+    connection.bind({ portal: SAMPLE_CHECK_PORTAL, statement: "", values: [] });
+    connection.execute({ portal: SAMPLE_CHECK_PORTAL, rows: 0 });
+    connection.flush();
+  }
+
+  private drainPortal(connection: PortalConnection): void {
+    connection.execute({ portal: "", rows: 0 });
+    this.syncPortal(connection);
+  }
+
+  private stopPortal(): void {
+    this.stoppedEarly = true;
+    if (this.activeResultSet && this._canceledDueToError === false) {
+      this.activeResultSet.completed = this.activeResultSetCompleted = true;
+      this.activeResultSet.rowCount = this.activeResultSet.rows.length;
+    }
+  }
+
   override handleDataRow(message: { fields: unknown[] }): void {
+    if (this.portalCheck !== "idle") {
+      if (message.fields[0] === "t") this.portalCheck = "plain";
+      return;
+    }
     const output = this.activeResultSet;
     if (!output || this._canceledDueToError !== false) return;
     let row: unknown[] | undefined;
@@ -261,7 +370,14 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
 
   override handleRowDescription(message: unknown): void {
     const fields =
-      (message as { fields?: BoundedPgResultField[] }).fields ?? [];
+      (message as { fields?: (BoundedPgResultField & { tableID?: number })[] })
+        .fields ?? [];
+    const tables = new Set(fields.map((field) => field.tableID));
+    const [table] = tables;
+    this.sourceTable =
+      tables.size === 1 && Number.isSafeInteger(table) && table !== 0
+        ? table
+        : undefined;
     this.statementReturnsRows = true;
     this.seenResultSetCount++;
     this.activeResultSet = undefined;
@@ -311,7 +427,22 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
     message: { text?: string },
     connection: object,
   ): void {
+    const portal = connection as PortalConnection;
+    if (this.portalCheck !== "idle") {
+      const plain = this.portalCheck === "plain";
+      this.portalCheck = "idle";
+      portal.close({ type: "P", name: SAMPLE_CHECK_PORTAL });
+      if (plain) {
+        portal.close({ type: "P", name: "" });
+        this.syncPortal(portal);
+        this.stopPortal();
+      } else {
+        this.drainPortal(portal);
+      }
+      return;
+    }
     super.handleCommandComplete(message, connection);
+    if (this.portalLimit && !this.portalSynced) this.syncPortal(portal);
     this.affectedRows = addPostgresAffectedRows(
       this.affectedRows,
       this._result,
@@ -456,6 +587,16 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
   }
 
   override handleError(error: Error, connection: object): void {
+    // Without a Sync the server keeps skipping messages and never sends
+    // ReadyForQuery, so the connection would hang.
+    if (
+      this.portalLimit &&
+      !this.portalSynced &&
+      error instanceof DatabaseError
+    ) {
+      this.portalCheck = "idle";
+      this.syncPortal(connection as PortalConnection);
+    }
     super.handleError(error, connection);
   }
 

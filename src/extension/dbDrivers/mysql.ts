@@ -37,7 +37,7 @@ import {
   isComparisonFilterOperator,
   isTemporalCategory,
 } from "./BaseDBDriver";
-import { queryCollectionLimit } from "./boundedQueryRows";
+import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
@@ -570,6 +570,30 @@ function refuseExecutableMysqlComment(
   if (found) {
     throw markQueryNotSent(new Error(MYSQL_EXECUTABLE_COMMENT_MESSAGE));
   }
+}
+
+// Literal recursive ranges and their Cartesian products have no external
+// sources. Do not generalize this to arbitrary WITH (or even arbitrary LIMIT).
+function sampleMysqlRange(sql: string, probe: number): string | undefined {
+  if (sql.length > 4096) return;
+  const text = sql.trim().replace(/\s+/g, " ");
+  const range =
+    /^WITH RECURSIVE (\w+) *\((\w+)\) AS \(SELECT \d+ UNION ALL SELECT (\w+) *\+ *\d+ FROM (\w+) WHERE (\w+) *<=? *\d+\) SELECT (?:\*|(?:\w+\.)?\w+) FROM (.+) LIMIT (\d+)$/i.exec(
+      text,
+    );
+  if (
+    !range ||
+    range[1] !== range[4] ||
+    range[2] !== range[3] ||
+    range[2] !== range[5] ||
+    !Number.isSafeInteger(Number(range[7])) ||
+    Number(range[7]) <= probe
+  )
+    return;
+  for (const term of range[6].split(/ CROSS JOIN /i)) {
+    if (/^(\w+)(?: \w+)?$/.exec(term)?.[1] !== range[1]) return;
+  }
+  return sql.replace(/\d+(?=\s*$)/, String(probe));
 }
 
 function emptyMysqlQueryResult(hardCap: number | undefined): QueryResult {
@@ -1511,6 +1535,9 @@ type MysqlQueryFields =
   | undefined;
 const MYSQL_POOL_CONNECTION_LIMIT = 5;
 const MYSQL_KILL_QUERY_TIMEOUT_MS = 5000;
+// Connect and check from a separate connection while the read is paused (the
+// server only waits on a blocked write). Long enough for a remote TLS login.
+const MYSQL_SAMPLE_CHECK_TIMEOUT_MS = 2000;
 const MYSQL_SESSION_PROBE_TIMEOUT_MS = 2000;
 const MYSQL_SESSION_INIT_SQL = "SET SESSION autocommit = 1";
 const MYSQL_NO_BACKSLASH_ESCAPES_STATUS = 0x0200;
@@ -1537,6 +1564,62 @@ interface MysqlKillTarget {
   identitySql: string;
   identity: string;
 }
+
+interface MysqlScanProbe {
+  sql: string;
+  schema: string;
+  table: string;
+  columns: number;
+  active: () => boolean;
+}
+
+// A view can expose the original table's column metadata. Match the source
+// in the SQL as well, then verify that exact name while the statement is
+// still executing (and therefore holds its metadata lock).
+function mysqlScanProbe(
+  sql: string,
+  database: string | undefined,
+  fields: FieldPacket[],
+  active: () => boolean,
+): MysqlScanProbe | undefined {
+  const match =
+    /^select\s+\*\s+from\s+(?:([a-z_]\w{0,63})\.)?([a-z_]\w{0,63})$/i.exec(sql);
+  if (!match) return;
+  const schema = match[1] ?? database;
+  const table = match[2];
+  if (
+    !schema ||
+    !fields.every(
+      (field) =>
+        (field.schema ?? field.db) === schema &&
+        field.table === table &&
+        field.orgTable === table &&
+        field.orgName &&
+        field.orgName === field.name,
+    )
+  )
+    return;
+  return { sql, schema, table, columns: fields.length, active };
+}
+
+const MYSQL_SCAN_CHECK = `
+  FROM information_schema.tables t
+  JOIN information_schema.processlist p ON p.id = ?
+  WHERE p.command = 'Query' AND BINARY p.info = BINARY ?
+    AND BINARY t.table_schema = BINARY ? AND BINARY t.table_name = BINARY ?
+    AND t.table_type = 'BASE TABLE' AND t.engine = 'InnoDB'
+    AND (SELECT COUNT(*) FROM information_schema.columns c
+         WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name
+           AND BINARY c.table_schema = BINARY t.table_schema
+           AND BINARY c.table_name = BINARY t.table_name
+         HAVING MAX(COALESCE(c.generation_expression, '') <> ''
+                    OR c.extra LIKE '%VIRTUAL GENERATED%'
+                    OR c.extra LIKE '%STORED GENERATED%') = 0) = ?`;
+// Not "%GENERATED%": MySQL 8 marks DEFAULT CURRENT_TIMESTAMP and other
+// expression defaults DEFAULT_GENERATED, which a read never evaluates.
+const MYSQL_SAMPLE_STOP_UNCONFIRMED =
+  "[RapiDB] MySQL did not confirm that the read stopped at the row limit, so the connection was discarded. Run the query again.";
+
 function mysqlServerIdentitySql(connection: object): string {
   const handshake = Reflect.get(connection, "_handshakePacket");
   const version =
@@ -2728,6 +2811,78 @@ export class MySQLDriver extends BaseDBDriver {
     void kill.finally(() => connection.destroy());
   }
 
+  // A check that fails or runs past its deadline sends no KILL. Once KILL is
+  // sent, the read stays paused until the server answers: resuming earlier
+  // could let a late KILL interrupt the connection's next statement (MySQL and
+  // MariaDB drop a KILL QUERY only if it lands while the thread is idle).
+  private async stopSampledScan(
+    target: MysqlKillTarget,
+    probe: MysqlScanProbe,
+    options: NonNullable<MySQLDriver["killQueryConnectionOptions"]>,
+  ): Promise<"killed" | "declined" | "unknown"> {
+    let killer: Awaited<ReturnType<typeof mysql.createConnection>> | undefined;
+    let late = false;
+    const dispose = () => {
+      const connection = killer;
+      killer = undefined;
+      connection?.destroy();
+    };
+    const checked = (async () => {
+      killer = await mysql.createConnection({
+        ...options,
+        connectTimeout: MYSQL_SAMPLE_CHECK_TIMEOUT_MS,
+      });
+      if (late || !probe.active()) return false;
+      const [rows] = await killer.query({
+        sql: target.identitySql + MYSQL_SCAN_CHECK,
+        values: [
+          target.threadId,
+          probe.sql,
+          probe.schema,
+          probe.table,
+          probe.columns,
+        ],
+        timeout: MYSQL_SAMPLE_CHECK_TIMEOUT_MS,
+      });
+      return (
+        !late &&
+        probe.active() &&
+        Array.isArray(rows) &&
+        rows.length === 1 &&
+        readMysqlServerIdentity(rows)?.identity === target.identity
+      );
+    })().catch(() => false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const verified = await Promise.race([
+        checked,
+        new Promise<false>((resolve) => {
+          timer = setTimeout(
+            () => resolve(false),
+            MYSQL_SAMPLE_CHECK_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      late = true;
+      if (!verified || !killer) return "declined";
+      try {
+        await killer.query({
+          sql: `KILL QUERY ${target.threadId}`,
+          timeout: MYSQL_KILL_QUERY_TIMEOUT_MS,
+        });
+        return "killed";
+      } catch (error) {
+        // An error reply means the server did not run the KILL.
+        return isMysqlServerQueryError(error) ? "declined" : "unknown";
+      }
+    } finally {
+      late = true;
+      clearTimeout(timer);
+      dispose();
+      void checked.finally(dispose);
+    }
+  }
+
   private killServerQuery(target: MysqlKillTarget): Promise<void> | undefined {
     const options = this.killQueryConnectionOptions;
     const { threadId } = target;
@@ -3323,6 +3478,15 @@ export class MySQLDriver extends BaseDBDriver {
         connection.connection as unknown as NativeMysqlConnection,
         { sql: "", rowsAsArray: true },
       );
+      const candidate =
+        operationContext?.allowShortRead &&
+        !operationContext.ownSession &&
+        !operationContext[GENERATED_TABLE_READ] &&
+        statements.length === 1 &&
+        !params?.length &&
+        !/\P{ASCII}/u.test(statements[0])
+          ? statements[0]
+          : undefined;
       return this.withReadOnlyTransaction(
         connection,
         operationContext,
@@ -3332,15 +3496,18 @@ export class MySQLDriver extends BaseDBDriver {
             statements,
             params,
           );
-          return this.executeBoundedScript(
+          const sample = candidate && sampleMysqlRange(candidate, hardCap + 1);
+          const result = await this.executeBoundedScript(
             connection,
-            statements,
+            sample ? [sample] : statements,
             params,
             hardCap,
             start,
             operationContext?.ownSession === true,
             backslashes,
+            !!candidate && !sample,
           );
+          return sample ? sampledResult(result) : result;
         },
       );
     }
@@ -3668,6 +3835,7 @@ export class MySQLDriver extends BaseDBDriver {
     start: number,
     reportWriteProgress: boolean,
     resolvedBackslashes?: MysqlBackslashes,
+    checkScan = false,
   ): Promise<QueryResult> {
     const capturedResultSets: MysqlCapturedResultSet[] = [];
     let retainedRowCount = 0;
@@ -3939,6 +4107,7 @@ export class MySQLDriver extends BaseDBDriver {
             rowsAsArray: true,
           });
           let settled = false;
+          let killedScan = false;
           const timeoutMs = this.getDbOperationTimeoutMs();
           const timer = setTimeout(
             () =>
@@ -3961,6 +4130,20 @@ export class MySQLDriver extends BaseDBDriver {
           };
           const fail = (error: Error) => {
             if (settled) return;
+            // mysql2 emits error then end. Only our acknowledged KILL's
+            // interruption is success, never cancellation or another error.
+            if (
+              killedScan &&
+              activeResultSet &&
+              !operation?.cancelled &&
+              isMysqlServerQueryError(error) &&
+              Reflect.get(error, "errno") === 1317 &&
+              Reflect.get(error, "sqlState") === "70100"
+            ) {
+              activeResultSet.rowCount = activeResultSet.rows.length;
+              onEnd();
+              return;
+            }
             settled = true;
             cleanup();
             if (isMysqlServerQueryError(error)) {
@@ -4012,6 +4195,49 @@ export class MySQLDriver extends BaseDBDriver {
             capturedResultSets.push(activeResultSet);
             retainedColumnCount += nextFields.length;
           };
+          const checkOverflow = (fields: FieldPacket[]) => {
+            if (
+              !checkScan ||
+              seenResultSetCount !== 1 ||
+              !this.autocommitSessions.has(native)
+            )
+              return;
+            const target = this.killTargets.get(native);
+            const killOptions = this.killQueryConnectionOptions;
+            if (
+              !killOptions ||
+              !target ||
+              target.threadId !== connection.threadId ||
+              !Number.isSafeInteger(target.threadId) ||
+              target.threadId <= 0
+            )
+              return;
+            const probe = mysqlScanProbe(
+              sql,
+              this.config.database,
+              fields,
+              () =>
+                !settled &&
+                !operation?.cancelled &&
+                this.activeQueryConnections.has(connection),
+            );
+            if (!probe) return;
+            native.pause();
+            // Resume to drain the packets in flight to EOF or ERR before the
+            // usual ROLLBACK/DO 0. A declined check resumes the full read; a
+            // KILL without an answer never resumes (see stopSampledScan).
+            void this.stopSampledScan(target, probe, killOptions).then(
+              (outcome) => {
+                if (settled) return;
+                if (outcome === "unknown") {
+                  fail(new Error(MYSQL_SAMPLE_STOP_UNCONFIRMED));
+                  return;
+                }
+                killedScan = outcome === "killed";
+                native.resume();
+              },
+            );
+          };
           const onResult = (row: unknown[] | ResultSetHeader) => {
             if (settled) return;
             if (Array.isArray(row)) {
@@ -4020,8 +4246,9 @@ export class MySQLDriver extends BaseDBDriver {
               if (retainedRowCount < limit) {
                 activeResultSet.rows.push(row);
                 retainedRowCount++;
-              } else {
+              } else if (!activeResultSet.truncated) {
                 activeResultSet.truncated = true;
+                checkOverflow(activeResultSet.fields);
               }
             } else {
               affectedRows += row.affectedRows ?? 0;

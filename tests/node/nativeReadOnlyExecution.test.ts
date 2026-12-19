@@ -69,6 +69,60 @@ describe("database-native read-only query execution", () => {
     ]);
   });
 
+  it("sends a simple PostgreSQL scan unchanged as a limited portal, never expressions or scripts", async () => {
+    const sent: { text: string; queryMode?: string }[] = [];
+    const client = {
+      query: vi.fn(async (input: unknown) => {
+        if (typeof input === "string") return { rows: [] };
+        const query = input as {
+          text: string;
+          queryMode?: string;
+          handleReadyForQuery(connection: object): void;
+        };
+        sent.push(query);
+        query.handleReadyForQuery({});
+      }),
+      getTransactionStatus: () => "I",
+      release: vi.fn(),
+    };
+    const driver = new PostgresDriver({ id: "pg", name: "pg", type: "pg" });
+    Object.assign(driver, {
+      _connected: true,
+      pool: {
+        connect: async () => client,
+        waitingCount: 0,
+        idleCount: 1,
+        totalCount: 1,
+      },
+    });
+    for (const sql of [
+      "SELECT * FROM items",
+      "SELECT nextval('s') FROM items",
+      "SELECT * FROM items; SELECT 2",
+    ]) {
+      await driver.query(sql, [], {
+        allowShortRead: true,
+        hardCap: 2,
+        requestToken: 1,
+      });
+    }
+    expect(sent.map((q) => q.queryMode)).toEqual([
+      "extended",
+      undefined,
+      undefined,
+    ]);
+    expect(sent[0].text).toBe("SELECT * FROM items");
+    // No catalog checks or transaction for a result within the cap.
+    expect(
+      client.query.mock.calls
+        .map(([sql]) => sql)
+        .filter(
+          (sql) => typeof sql === "string" && !/^(DISCARD|SET)\b/.test(sql),
+        ),
+    ).toEqual([]);
+    expect(client.release).toHaveBeenCalledTimes(3);
+  });
+
   it("wraps PostgreSQL editor reads in a READ ONLY transaction", async () => {
     const query = vi.fn(async (input: unknown) => {
       if (typeof input === "string") {

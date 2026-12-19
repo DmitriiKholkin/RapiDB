@@ -1,4 +1,16 @@
 import { QUERY_LIMIT_POLICY } from "../../shared/safetyContracts";
+import type { QueryResult } from "./types";
+
+// Only for a single sampled SELECT. Don't expose the probe as a total.
+export function sampledResult(result: QueryResult): QueryResult {
+  const set = result.resultSets?.[0];
+  if (!set?.truncated || result.resultSets?.length !== 1 || result.error)
+    return result;
+  set.rowCount = set.rows.length;
+  result.rowCount = set.rowCount;
+  result.truncated = true;
+  return result;
+}
 
 export function queryCollectionLimit(
   hardCap: number | undefined,

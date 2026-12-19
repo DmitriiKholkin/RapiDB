@@ -1745,6 +1745,64 @@ function oracleReadColumn({
     safeScalar: dbType !== undefined && ORACLE_READ_SCALAR_TYPES.has(dbType),
   };
 }
+
+const ORACLE_PLAIN_SCAN = /^\s*select\s+\*\s+from\s+([a-z]\w{0,127})\s*;?\s*$/i;
+
+interface OracleSampling {
+  batchSize: number;
+  /** Asked once, after the overflow row; false keeps reading everything. */
+  confirm?: () => Promise<boolean>;
+}
+
+// Asked only when the read has more rows than the cap, so a small result pays
+// nothing. Views and virtual columns can run autonomous PL/SQL per row.
+async function plainOracleTable(
+  conn: oracledb.Connection,
+  sql: string,
+): Promise<boolean> {
+  const table = ORACLE_PLAIN_SCAN.exec(sql)?.[1];
+  if (!table) return false;
+  try {
+    const result = await conn.execute(
+      `SELECT 1 FROM SYS.USER_TABLES t
+       WHERE t.table_name = :1 AND SYS_CONTEXT('USERENV','CURRENT_SCHEMA') = USER
+         AND t.temporary = 'N' AND t.nested = 'NO'
+         AND NOT EXISTS (SELECT 1 FROM SYS.USER_EXTERNAL_TABLES e WHERE e.table_name = t.table_name)
+         AND NOT EXISTS (SELECT 1 FROM SYS.USER_POLICIES p WHERE p.object_name = t.table_name)
+         AND NOT EXISTS (SELECT 1 FROM SYS.USER_TAB_COLS c WHERE c.table_name = t.table_name
+                         AND (c.virtual_column = 'YES' OR c.data_type_owner IS NOT NULL))`,
+      [table.toUpperCase()],
+      { autoCommit: false },
+    );
+    return result.rows?.length === 1;
+  } catch {
+    // The read goes on in full; a lost connection fails its next fetch.
+    return false;
+  }
+}
+
+// Literal LEVEL ranges over the system table (including Cartesian products).
+function isOracleNumberSeries(sql: string): boolean {
+  if (/\P{ASCII}/u.test(sql)) return false;
+  const text = sql.trim().replace(/\s+/g, " ").toUpperCase();
+  const range =
+    /^SELECT LEVEL(?: (?:AS )?[A-Z]\w*)? FROM SYS\.DUAL CONNECT BY LEVEL <=? \d+$/;
+  if (range.test(text)) return true;
+  const product = /^SELECT (\*|([A-Z]\w*)\.([A-Z]\w*)) FROM (.+)$/.exec(text);
+  if (!product) return false;
+  return product[4].split(" CROSS JOIN ").every((term, index) => {
+    const source = /^\(([^()]+)\) ([A-Z]\w*)$/.exec(term);
+    return (
+      !!source &&
+      range.test(source[1]) &&
+      (index !== 0 ||
+        product[1] === "*" ||
+        (source[2] === product[2] &&
+          source[1].startsWith(`SELECT LEVEL ${product[3]} FROM `)))
+    );
+  });
+}
+
 export class OracleDriver extends BaseDBDriver {
   protected override getQueryEditorSqlDialect() {
     return "plsql" as const;
@@ -3435,6 +3493,21 @@ export class OracleDriver extends BaseDBDriver {
           !/^(SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|COMMIT|ROLLBACK|SAVEPOINT)$/.test(
             head ?? "",
           );
+        const readConnection = conn;
+        const sample =
+          operationContext?.allowShortRead !== true ||
+          statementCount !== 1 ||
+          params?.length ||
+          limit === undefined
+            ? undefined
+            : isOracleNumberSeries(stmt)
+              ? { batchSize: 512 }
+              : preparedRead !== undefined && ORACLE_PLAIN_SCAN.test(sql)
+                ? {
+                    batchSize: 100,
+                    confirm: () => plainOracleTable(readConnection, sql),
+                  }
+                : undefined;
         const result = await this._execOne(
           conn,
           stmt,
@@ -3447,6 +3520,7 @@ export class OracleDriver extends BaseDBDriver {
             dispatched = true;
           },
           preparedRead?.displayNames,
+          sample,
         );
         completedStatements++;
         editorEarlierMayCommit ||= editorFailingMayCommit;
@@ -4122,6 +4196,7 @@ END;`,
     },
     onDispatch?: () => void,
     displayNames?: readonly (string | undefined)[],
+    sampling?: OracleSampling,
   ): Promise<QueryResult> {
     const checkCancellation = () => checkOracleQueryOperation(operation);
     checkCancellation();
@@ -4141,7 +4216,7 @@ END;`,
     const options: oracledb.ExecuteOptions = {
       outFormat: oracledb.OUT_FORMAT_ARRAY,
       dbObjectAsPojo: true,
-      fetchArraySize: 100,
+      fetchArraySize: sampling?.batchSize ?? 100,
       prefetchRows: 0,
       resultSet: true,
       autoCommit: false,
@@ -4201,9 +4276,18 @@ END;`,
         const collected = new BoundedQueryRows<Record<string, unknown>>(
           retain ? budget.rows : 0,
         );
+        let sample = retain && cursor === res.resultSet ? sampling : undefined;
+        let stopped = false;
         while (true) {
           checkCancellation();
-          const batch = await cursor.getRows(100);
+          const batch = await cursor.getRows(
+            sample
+              ? Math.min(
+                  sample.batchSize,
+                  collected.limit + 1 - collected.rowCount,
+                )
+              : 100,
+          );
           checkCancellation();
           if (batch.length === 0) break;
           for (const row of batch) {
@@ -4222,6 +4306,12 @@ END;`,
             } else {
               collected.rowCount++;
             }
+          }
+          if (sample && collected.truncated) {
+            stopped = !sample.confirm || (await sample.confirm());
+            checkCancellation();
+            if (stopped) break;
+            sample = undefined;
           }
         }
         if (!retain) continue;
@@ -4243,7 +4333,7 @@ END;`,
               : oracleQueryColumnMeta(column),
           ),
           rows: collected.rows,
-          rowCount: collected.rowCount,
+          rowCount: stopped ? collected.rows.length : collected.rowCount,
           truncated: collected.truncated,
         });
       }

@@ -1,3 +1,4 @@
+import { DatabaseError } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { BoundedPostgresQuery } from "../../src/extension/dbDrivers/postgresBoundedQuery";
 import { PostgresQueryResultBudget } from "../../src/extension/dbDrivers/postgresQueryResultBudget";
@@ -28,6 +29,101 @@ function startQuery(cellBytes: number, totalBytes: number) {
 }
 
 describe("PostgreSQL Query Editor byte limits", () => {
+  const portalConnection = () => ({
+    parse: vi.fn(),
+    bind: vi.fn(),
+    execute: vi.fn(),
+    close: vi.fn(),
+    flush: vi.fn(),
+    sync: vi.fn(),
+  });
+
+  it("closes a pure sampled portal and waits for ReadyForQuery instead of fetching another page", () => {
+    const { query, done, fields, row } = startQuery(160, 2000);
+    query.limitPortal("stop");
+    const connection = portalConnection();
+    query._getRows(connection, 11);
+    expect(connection.execute).toHaveBeenCalledWith({ portal: "", rows: 11 });
+    expect(connection.close).toHaveBeenCalledWith({ type: "P", name: "" });
+    expect(connection.sync).toHaveBeenCalledOnce();
+    fields("n");
+    for (let i = 0; i < 11; i++) row(String(i));
+    query.handlePortalSuspended(connection);
+    expect(connection.execute).toHaveBeenCalledOnce();
+    expect(done).not.toHaveBeenCalled();
+    query.handleReadyForQuery(connection);
+    expect(done).toHaveBeenCalledOnce();
+    expect(query.resultSets[0]).toMatchObject({
+      completed: true,
+      truncated: true,
+      rowCount: 10,
+    });
+  });
+
+  it.each([
+    ["t", true],
+    ["f", false],
+  ] as const)("checks the resolved table after the overflow row (plain %s) and stops only a plain one", (answer, stops) => {
+    const { query, row } = startQuery(160, 2000);
+    query.limitPortal("verify-table");
+    const connection = portalConnection();
+    query._getRows(connection, 11);
+    expect(connection.flush).toHaveBeenCalledOnce();
+    expect(connection.sync).not.toHaveBeenCalled();
+    query.handleRowDescription({
+      fields: [{ name: "n", dataTypeID: 25, tableID: 4242, columnID: 1 }],
+    });
+    for (let i = 0; i < 11; i++) row(String(i));
+    query.handlePortalSuspended(connection);
+    expect(connection.parse.mock.calls[0][0].text).toMatch(/c\.oid = 4242$/);
+    expect(connection.execute).toHaveBeenLastCalledWith({
+      portal: "rapidb_sample_check",
+      rows: 0,
+    });
+    query.handleDataRow({ fields: [answer] });
+    query.handleCommandComplete({ text: "SELECT 1" }, connection);
+    expect(connection.close).toHaveBeenCalledWith({
+      type: "P",
+      name: "rapidb_sample_check",
+    });
+    expect(connection.sync).toHaveBeenCalledOnce();
+    if (!stops) {
+      expect(connection.execute).toHaveBeenLastCalledWith({
+        portal: "",
+        rows: 0,
+      });
+      row("11");
+      query.handleCommandComplete({ text: "SELECT 12" }, connection);
+      expect(connection.sync).toHaveBeenCalledOnce();
+    }
+    expect(query.stoppedEarly).toBe(stops);
+    expect(query.resultSets[0]).toMatchObject({
+      rows: expect.any(Array),
+      rowCount: stops ? 10 : 12,
+      truncated: true,
+    });
+    expect(query.resultSets[0].rows).toHaveLength(10);
+  });
+
+  it("sends the single Sync of a verified portal after a short result or a server error", () => {
+    for (const end of ["complete", "error"] as const) {
+      const { query, fields, row } = startQuery(160, 2000);
+      query.limitPortal("verify-table");
+      const connection = portalConnection();
+      query._getRows(connection, 11);
+      fields("n");
+      row("1");
+      if (end === "complete")
+        query.handleCommandComplete({ text: "SELECT 1" }, connection);
+      else
+        query.handleError(
+          new DatabaseError("relation does not exist", 0, "error"),
+          connection,
+        );
+      expect(connection.sync).toHaveBeenCalledOnce();
+      expect(connection.parse).not.toHaveBeenCalled();
+    }
+  });
   it.each([
     ["PREPARE", false],
     ["PREPARE TRANSACTION", true],

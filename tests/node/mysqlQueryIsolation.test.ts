@@ -1,10 +1,12 @@
 import type { Query } from "mysql2";
+import * as mysql from "mysql2/promise";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
 import { MYSQL_EXECUTABLE_COMMENT_MESSAGE } from "../../src/extension/utils/sqlStatementScan";
 
 const detector = vi.hoisted(() => ({ misses: false }));
+vi.mock("mysql2/promise", { spy: true });
 vi.mock(
   "../../src/extension/utils/sqlStatementScan",
   async (importOriginal) => {
@@ -20,7 +22,7 @@ vi.mock(
   },
 );
 
-function harness(status: unknown = { serverStatus: 2 }) {
+function harness(status: unknown = { serverStatus: 2 }, timeoutMs = 1000) {
   const sql: string[] = [];
   const connection = {
     connection: {
@@ -48,8 +50,8 @@ function harness(status: unknown = { serverStatus: 2 }) {
     () => ({
       connectionTimeoutMs: 1000,
       connectionTimeoutSeconds: 1,
-      dbOperationTimeoutMs: 1000,
-      dbOperationTimeoutSeconds: 1,
+      dbOperationTimeoutMs: timeoutMs,
+      dbOperationTimeoutSeconds: timeoutMs / 1000,
     }),
   );
   const tracked = driver as unknown as {
@@ -63,6 +65,184 @@ function harness(status: unknown = { serverStatus: 2 }) {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it.each([
+  false,
+  true,
+])("sends a small scan unchanged without extra probes (readOnly %s)", async (readOnly) => {
+  const { driver, connection, sql } = harness();
+  await driver.query("SELECT * FROM t", [], {
+    hardCap: 2,
+    allowShortRead: true,
+    readOnly,
+  });
+  expect(sql).toEqual([
+    ...(readOnly ? ["START TRANSACTION READ ONLY"] : []),
+    "SELECT * FROM t",
+    ...(readOnly ? ["ROLLBACK"] : []),
+    "DO 0",
+  ]);
+  expect(connection.destroy).toHaveBeenCalledOnce();
+  expect(connection.release).not.toHaveBeenCalled();
+});
+
+// A read paused at its first overflow row while the kill connection checks it.
+function pausedScan(
+  check: (sql: string) => Promise<unknown[]>,
+  onResume: (command: Query) => void,
+  timeoutMs = 1000,
+) {
+  const h = harness({ serverStatus: 2 }, timeoutMs);
+  const native = h.connection.connection;
+  const pause = vi.fn();
+  let command: Query;
+  const resume = vi.fn(() => onResume(command));
+  Object.assign(native, { pause, resume });
+  Object.assign(h.connection, { threadId: 42 });
+  Object.assign(h.driver, {
+    killQueryConnectionOptions: {},
+    killTargets: new WeakMap([
+      [
+        native,
+        { threadId: 42, identitySql: "SELECT identity", identity: "local" },
+      ],
+    ]),
+    autocommitSessions: new WeakSet([native]),
+  });
+  const side = {
+    query: vi.fn(async ({ sql: text }: { sql: string }) => [await check(text)]),
+    destroy: vi.fn(),
+  };
+  const open = vi
+    .spyOn(mysql, "createConnection")
+    .mockResolvedValue(side as never);
+  native.query.mockImplementation((cmd) => {
+    command = cmd;
+    cmd.emit("fields", [
+      {
+        name: "n",
+        orgName: "n",
+        schema: "app",
+        table: "t",
+        orgTable: "t",
+        columnType: 3,
+      },
+    ]);
+    cmd.emit("result", [1]);
+    expect(open).not.toHaveBeenCalled();
+    cmd.emit("result", [2]);
+    if (!pause.mock.calls.length) cmd.emit("end");
+    return cmd;
+  });
+  const verified = [{ connection_id: 43, server_identity: "local" }];
+  const kills = () =>
+    side.query.mock.calls.filter(([q]) => q.sql === "KILL QUERY 42").length;
+  const run = () =>
+    h.driver.query("SELECT * FROM app.t", [], {
+      hardCap: 1,
+      allowShortRead: true,
+      readOnly: true,
+    });
+  return { ...h, pause, resume, side, open, verified, kills, run };
+}
+
+it.each([
+  "kill",
+  "view with late error",
+  "catalog error",
+  "late error",
+])("resumes a paused scan and preserves diagnostics: %s", async (mode) => {
+  const scan = pausedScan(
+    async (text) => {
+      if (mode === "catalog error") throw new Error("catalog unavailable");
+      return text.includes("information_schema.tables") &&
+        mode !== "view with late error"
+        ? scan.verified
+        : [];
+    },
+    (command) => {
+      if (mode !== "catalog error") {
+        command.emit(
+          "error",
+          Object.assign(new Error("late failure"), {
+            errno: mode === "kill" ? 1317 : 1264,
+            sqlState: mode === "kill" ? "70100" : "22003",
+          }),
+        );
+      } else command.emit("result", [3]);
+      command.emit("end");
+    },
+  );
+  try {
+    const result = await scan.run();
+    expect(scan.pause).toHaveBeenCalledOnce();
+    expect(scan.resume).toHaveBeenCalledOnce();
+    expect(scan.kills()).toBe(mode === "kill" || mode === "late error" ? 1 : 0);
+    expect(scan.side.destroy).toHaveBeenCalledOnce();
+    expect(result.truncated).toBe(true);
+    if (mode.endsWith("late error"))
+      expect(result.error).toContain("late failure");
+    else {
+      expect(result.error).toBeUndefined();
+      expect(result.rowCount).toBe(mode === "kill" ? 1 : 3);
+    }
+    expect(scan.sql).toEqual([
+      "START TRANSACTION READ ONLY",
+      "ROLLBACK",
+      "DO 0",
+    ]);
+    expect(scan.connection.destroy).toHaveBeenCalledOnce();
+    expect(scan.connection.release).not.toHaveBeenCalled();
+  } finally {
+    scan.open.mockRestore();
+  }
+});
+
+it("never resumes a scan whose KILL got no answer, and never KILLs after a late check", async () => {
+  // A KILL that may still arrive must not meet the connection's next statement.
+  const unanswered = pausedScan(async (text) => {
+    if (text.startsWith("KILL"))
+      throw Object.assign(new Error("Query inactivity timeout"), {
+        code: "PROTOCOL_SEQUENCE_TIMEOUT",
+        fatal: true,
+      });
+    return text.includes("information_schema.tables")
+      ? unanswered.verified
+      : [];
+  }, vi.fn());
+  try {
+    await expect(unanswered.run()).rejects.toThrow(/did not confirm/);
+    expect(unanswered.resume).not.toHaveBeenCalled();
+    expect(unanswered.kills()).toBe(1);
+  } finally {
+    unanswered.open.mockRestore();
+  }
+
+  vi.useFakeTimers();
+  let answer!: (rows: unknown[]) => void;
+  const late = pausedScan(
+    (text) =>
+      text.includes("information_schema.tables")
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : Promise.resolve([]),
+    (command) => {
+      command.emit("result", [3]);
+      command.emit("end");
+    },
+    10_000,
+  );
+  try {
+    const result = late.run();
+    await vi.advanceTimersByTimeAsync(2000);
+    answer(late.verified);
+    await expect(result).resolves.toMatchObject({ rowCount: 3 });
+    expect(late.kills()).toBe(0);
+  } finally {
+    late.open.mockRestore();
+  }
+});
 
 function failedTransactionHarness(failCleanup?: "DO 0" | "ROLLBACK") {
   const h = harness({ serverStatus: 3 });

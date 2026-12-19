@@ -151,6 +151,35 @@ function createMockDriver() {
 
 describe("MongoDBDriver — mongosh query()", () => {
   it.each([
+    { sampleRows: 1 },
+    { hardCap: 1 },
+  ])("closes listCollections after a single overflow document: %o", async (limit) => {
+    const { driver, mockListCollections } = createMockDriver();
+    const closed = vi.fn();
+    mockListCollections.mockReturnValueOnce(
+      (async function* () {
+        try {
+          yield { name: "users" };
+          yield { name: "orders" };
+          throw new Error("read beyond the probe");
+        } finally {
+          closed();
+        }
+      })(),
+    );
+    expect(
+      await driver.query("db.getCollectionNames()", [], {
+        readOnly: true,
+        ...limit,
+      }),
+    ).toMatchObject({
+      rows: [{ __col_0: "users" }],
+      truncated: true,
+      rowCount: 1,
+    });
+    expect(closed).toHaveBeenCalledOnce();
+  });
+  it.each([
     "db.adminCommand({ dropDatabase: 1 })",
   ])("blocks %s before SDK execution in read-only mode", async (text) => {
     const { driver, mockCommand } = createMockDriver();

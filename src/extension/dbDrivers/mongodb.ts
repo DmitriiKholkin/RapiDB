@@ -4142,15 +4142,28 @@ export class MongoDBDriver implements IDBDriver {
 
       const dbHandlers: Record<string, () => Promise<QueryResult>> = {
         getCollectionNames: async () => {
-          const collections = await this.requireDb(dbName)
-            .listCollections(
-              {},
-              { ...MONGO_AUTHORIZED_COLLECTION_NAMES, ...sdkOptions },
-            )
-            .toArray();
+          const limit = Math.min(
+            rowBudget,
+            options?.sampleRows ?? MONGODB_QUERY_HARD_CAP,
+          );
+          const cursor = this.requireDb(dbName).listCollections(
+            {},
+            {
+              ...MONGO_AUTHORIZED_COLLECTION_NAMES,
+              ...sdkOptions,
+              batchSize: Math.min(limit + 1, 1000),
+            },
+          );
+          const collections: { name: string }[] = [];
+          // The SDK async iterator closes the cursor on break.
+          for await (const { name } of cursor) {
+            collections.push({ name });
+            if (collections.length > limit) break;
+          }
           return this.buildMongoDocumentRowsQueryResult(
-            collections.map((collection) => ({ name: collection.name })),
+            collections,
             startedAt,
+            limit,
           );
         },
         runCommand: async () => {
@@ -4572,7 +4585,18 @@ export class MongoDBDriver implements IDBDriver {
 
     const readOnlyScript = operations.every(isReadOnlyMongoOperation);
     if (operations.length === 1) {
-      const result = await runOperation(operations[0]);
+      // These cursors request their own overflow document. Keep the default
+      // sample of 100 for unsized find/aggregate and never cap a write pipeline.
+      const result = await runOperation(
+        operations[0],
+        readOnlyScript
+          ? Math.min(
+              MONGODB_QUERY_HARD_CAP,
+              options?.hardCap ?? MONGODB_QUERY_HARD_CAP,
+              options?.sampleRows ?? MONGODB_QUERY_HARD_CAP,
+            )
+          : undefined,
+      );
       if (result.error === undefined || result.affectedRowsUnknown !== true)
         throwIfQueryCancelled(options);
       else options?.signal?.throwIfAborted();

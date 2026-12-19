@@ -2449,7 +2449,7 @@ export class McpToolService {
             signal: call.signal,
             deadline: call.deadline,
             ...(prepared.driverBounded
-              ? { hardCap: prepared.hardCapProbeLimit }
+              ? { hardCap: prepared.hardCapProbeLimit, allowShortRead: true }
               : {}),
             ...(input.database !== undefined
               ? { database: input.database }

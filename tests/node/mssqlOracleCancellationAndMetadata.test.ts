@@ -4,7 +4,10 @@ import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MssqlQuerySession } from "../../src/extension/dbDrivers/mssqlQuerySession";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { logger } from "../../src/extension/utils/logger";
-import { mockMssqlSessionPool } from "../helpers/mssqlQuerySessionHarness";
+import {
+  MockMssqlRequest,
+  mockMssqlSessionPool,
+} from "../helpers/mssqlQuerySessionHarness";
 
 afterEach(() => vi.useRealTimers());
 
@@ -52,6 +55,29 @@ function expectSplitVariant(encoded: Buffer, value: string) {
 }
 
 describe("MSSQL query session completion", () => {
+  it("limits a catalog scan on its own session, never a script or FOR JSON", async () => {
+    const scan = "SELECT * FROM sys.all_objects";
+    // ROWCOUNT cuts the objects inside FOR JSON/XML text without a sign.
+    const json = "SELECT name FROM sys.all_objects FOR JSON PATH";
+    const requests = Array.from({ length: 4 }, () => new MockMssqlRequest());
+    const pool = mockMssqlSessionPool(requests);
+    const driver = new MSSQLDriver({
+      id: "sample",
+      name: "sample",
+      type: "mssql",
+    });
+    Object.assign(driver, { pool });
+    for (const sql of [scan, `${scan}; SELECT 1`, json]) {
+      await driver.query(sql, [], { hardCap: 2, allowShortRead: true });
+    }
+    expect(requests.map((r) => r.execute.mock.calls[0]?.[0])).toEqual([
+      "SET ROWCOUNT 3;",
+      scan,
+      `${scan}; SELECT 1`,
+      json,
+    ]);
+    expect(pool.connections[0].reset).toHaveBeenCalledTimes(3);
+  });
   it("does not turn a successful query into an abort when cancelled during cleanup", async () => {
     const pool = mockMssqlSessionPool([]);
     const connection = pool.connections[0];
