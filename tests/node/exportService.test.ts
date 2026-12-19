@@ -618,6 +618,81 @@ describe("exportService", () => {
     expect(output).toContain('"$maxKey":1');
   });
 
+  it("exports MongoDB table CSV with grid display values, not Extended JSON", async () => {
+    const { exportTableDataAsCsv } = await import(
+      "../../src/extension/utils/exportService"
+    );
+    const driver = new MongoDBDriver({
+      id: "mongodb-csv-export",
+      type: "mongodb",
+      name: "mongo-csv-export",
+      host: "localhost",
+      port: 27017,
+      database: "test",
+    });
+    const toRow = (document: Record<string, unknown>) =>
+      (
+        driver as unknown as {
+          toRow(value: Record<string, unknown>): Record<string, unknown>;
+        }
+      ).toRow(document);
+    const column = (
+      name: string,
+      category: ColumnTypeMeta["category"],
+      nativeType: string,
+    ): ColumnTypeMeta => ({
+      name,
+      type: nativeType,
+      category,
+      nativeType,
+      nullable: true,
+      isPrimaryKey: name === "_id",
+      isForeignKey: false,
+      filterable: true,
+      filterOperators: [],
+      valueSemantics: "plain",
+    });
+    const chunk = driver.formatTableExportChunk(
+      {
+        columns: [
+          column("_id", "text", "objectId"),
+          column("n", "integer", "int"),
+          column("big", "integer", "long"),
+          column("f", "float", "double"),
+          column("d", "datetime", "date"),
+          column("nested", "json", "object"),
+          column("gone", "text", "string"),
+        ],
+        rows: [
+          toRow({
+            _id: new ObjectId("64a1b2c3d4e5f67890abcdef"),
+            n: new Int32(11999),
+            big: Long.fromString("-9007199254740993"),
+            f: 5999.5,
+            d: new Date("2024-07-04T12:00:11.123Z"),
+            nested: { a: 1 },
+          }),
+        ],
+      },
+      undefined,
+      "csv",
+    );
+
+    await exportTableDataAsCsv({
+      fileName: "display_values",
+      loadChunks: async function* () {
+        yield chunk;
+      },
+    });
+
+    const output = fs.readFileSync(outputPath, "utf8");
+    expect(output).not.toContain("$number");
+    expect(output).toBe(
+      "_id,n,big,f,d,nested,gone\n" +
+        '64a1b2c3d4e5f67890abcdef,11999,-9007199254740993,5999.5,2024-07-04 12:00:11.123,"{""a"":1}",MISSING\n',
+    );
+  });
+
   it("redacts configured credentials in errors from table export chunks", async () => {
     const { exportTableDataAsCsv } = await import(
       "../../src/extension/utils/exportService"

@@ -5103,6 +5103,19 @@ export class MongoDBDriver implements IDBDriver {
           )
         : document;
     });
+    if (format === "csv") {
+      // CSV keeps the grid's display values (as query CSV does); only JSON
+      // export writes canonical Extended JSON.
+      return {
+        ...chunk,
+        columns: this.withDocumentColumns(
+          chunk.columns,
+          documents,
+          selectedColumns,
+        ),
+        rows: documents.map(formatMongoQueryRow),
+      };
+    }
     return {
       ...chunk,
       columns: this.withDocumentColumns(

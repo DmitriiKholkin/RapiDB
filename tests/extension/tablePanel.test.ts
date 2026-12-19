@@ -1607,14 +1607,9 @@ describe("TablePanel", () => {
     );
     expect(serialized).not.toHaveProperty("sparse");
     if (kind === "mongodb") {
-      expect(serialized.payload).toEqual({
-        $rapiDB: { type: "ordinary-customer-value" },
-        binary: { $binary: { base64: "AQ==", subType: "00" } },
-        exact: { $numberLong: "9007199254740993" },
-        regex: { $regularExpression: { pattern: "a.b", options: "s" } },
-      });
-      expect(chunk.columns[1].exportCategory).toBe("other");
-      expect(serialized._id).toBe("one");
+      // MongoDB table CSV writes the values the grid shows, not Extended JSON.
+      expect(chunk.rows[0].payload).toEqual(row.payload);
+      expect(chunk.rows[0]._id).toBe("one");
     } else {
       expect(serialized.payload.M.$rapiDB.M.type).toEqual({
         S: "ordinary-customer-value",
