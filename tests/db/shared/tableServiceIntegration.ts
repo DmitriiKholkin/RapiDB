@@ -233,6 +233,11 @@ export function registerTableServiceIntegrationTests(
           expect(rejected.error).toMatch(
             /^Transaction was not executed; no changes were made\. ORA-02290/,
           );
+          const missing = await apply(2);
+          expect(missing.outcomeUnknown).toBe(false);
+          expect(missing.error).toMatch(
+            /^Transaction was not executed; no changes were made\. Row not found/,
+          );
 
           await driver.query(
             `CREATE TRIGGER ${q(schema)}.${q(trigger)} BEFORE UPDATE ON ${target} FOR EACH ROW
@@ -253,6 +258,9 @@ END;`,
           expect(Number(logged.rows[0]?.__col_0)).toBe(1);
           const stored = await driver.query(`SELECT ${q("v")} FROM ${target}`);
           expect(Number(stored.rows[0]?.__col_0)).toBe(1);
+          const missingWithTrigger = await apply(2);
+          expect(missingWithTrigger.outcomeUnknown).toBe(true);
+          expect(missingWithTrigger.error).toMatch(/Row not found.*trigger/s);
         } finally {
           for (const statement of cleanup) {
             await driver.query(statement);

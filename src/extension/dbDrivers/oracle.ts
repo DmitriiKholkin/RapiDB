@@ -4317,6 +4317,7 @@ END;`,
       void conn.break().catch(() => undefined);
     };
     let commitAttempted = false;
+    let affectedRowsError: unknown;
     // A trigger can only have fired once a DML statement was sent.
     let dmlSent = false;
     context?.signal.addEventListener("abort", cancel, { once: true });
@@ -4367,7 +4368,12 @@ END;`,
             autoCommit: false,
           },
         );
-        assertTransactionAffectedRows(op, res.rowsAffected ?? 0);
+        try {
+          assertTransactionAffectedRows(op, res.rowsAffected ?? 0);
+        } catch (error) {
+          affectedRowsError = error;
+          throw error;
+        }
         if (outTypes) {
           const outputs = res.outBinds as unknown[][] | undefined;
           const returnedKeys =
@@ -4432,6 +4438,7 @@ END;`,
       }
       if (
         e instanceof GuardedDeleteConflictError ||
+        e === affectedRowsError ||
         (!commitAttempted &&
           !context?.signal.aborted &&
           isServerReportedQueryError(e) &&
