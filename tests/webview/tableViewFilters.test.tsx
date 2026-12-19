@@ -22,6 +22,7 @@ import {
   noPkColumns,
   noPkRows,
   postedMessagesOfType,
+  redisKeyColumns,
   renderTableView,
   rows,
 } from "./tableViewTestKit";
@@ -303,6 +304,43 @@ describe("TableView", () => {
     expect(screen.queryByText("Alice")).toBeNull();
     expect(screen.queryByText("2 rows total")).toBeNull();
     expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+  });
+  it("keeps the filter row when the first read is refused so a key filter can load the key", async () => {
+    renderTableView({ table: "qa_b7" });
+    dispatchIncomingMessage("tableInit", {
+      columns: redisKeyColumns,
+      primaryKeyColumns: ["key"],
+    });
+    await waitFor(() =>
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "Redis key paging reads at most 5000 keys.",
+        refused: true,
+      }),
+    );
+
+    expect(screen.getByText(/at most 5000 keys/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "key filter operator" }),
+    );
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Equals/ }));
+    const input = screen.getByLabelText("key filter value");
+    fireEvent.change(input, { target: { value: "qa_b7:big:1" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "key", operator: "eq", value: "qa_b7:big:1" },
+    ]);
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [{ key: "qa_b7:big:1", value: "one" }],
+        totalCount: 1,
+      }),
+    );
+    expect(screen.getByText("one")).toBeTruthy();
   });
   it("combines immediate edits to different filters in the same batch", async () => {
     await initializeCommittedTableData({
