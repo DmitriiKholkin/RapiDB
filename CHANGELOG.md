@@ -36,9 +36,9 @@
 - Redis: keyspace tab titles and the Apply confirmation name the database, such as `db5.orders:*`.
 - Redis: a single `EVAL` or `FCALL` that wrote and then failed says it may have written.
 - Redis: deleting a stream in the Table Viewer explains why it is refused instead of suggesting Refresh and retry.
-- Table Viewer: an export stops with a message naming a MongoDB or DynamoDB field the grid has not loaded, instead of leaving it out of the file without a word.
+- Table Viewer: an export stops with a message naming a column the grid does not know, instead of leaving it out of the file without a word. This happens with a MongoDB or DynamoDB field found only in rows the grid has not loaded, or a column added after the table was opened. A column you hid is still left out as before.
 - Table Viewer: after a sort, page or page size that is refused (Elasticsearch's 10,000-row limit, Redis key limits), the next read uses the last settings that worked, and a refused filter clears the old rows. After other errors, such as a timeout, Retry asks for the requested page again.
-- Table Viewer: a delete the server refuses, for example because of a foreign key, says no rows were deleted. A refused NoSQL update says once that no changes were written.
+- Table Viewer: a delete the server refuses, for example because of a foreign key, says that no changes were made, as a refused update already did. A refused NoSQL update says once that no changes were written.
 - Table Viewer: a reversed **Between** says which value goes in which box.
 - Query editor: a result cut at the 10,000-row ceiling no longer suggests raising **RapiDB: Query Row Limit**, which cannot lift it.
 - ERD: when **Hide non-focus** or **Hide isolated** changes which tables are shown, the view fits the remaining tables. Typing that leaves the same tables shown does not move the view.
