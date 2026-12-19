@@ -716,13 +716,19 @@ async function oracleTransactionTriggerRisk(
   conn: oracledb.Connection,
   targets: readonly import("./types").TableMutationTarget[] | undefined,
   rowTriggersMayHaveFired: boolean,
-): Promise<string | null> {
-  const possibleWork =
-    "may have run before the error and committed work in an autonomous transaction, which the rollback does not undo.";
+): Promise<{ risk: string | null; readFailed: boolean }> {
+  const possibleWork = `may have run${rowTriggersMayHaveFired ? " before the error" : ""} and committed work in an autonomous transaction, which the rollback does not undo.`;
   if (!targets?.length) {
-    return `RapiDB cannot tell which tables this transaction wrote, so a trigger ${possibleWork}`;
+    return {
+      risk: `RapiDB cannot tell which tables this transaction wrote, so a trigger ${possibleWork}`,
+      readFailed: false,
+    };
   }
+  const checked = new Set<string>();
   for (const { schema, table, event } of targets) {
+    const key = JSON.stringify([schema, table, event]);
+    if (checked.has(key)) continue;
+    checked.add(key);
     const name = `${schema}.${table}`;
     try {
       const result = await conn.execute(
@@ -737,13 +743,19 @@ async function oracleTransactionTriggerRisk(
         { maxRows: 1 },
       );
       if (result.rows?.length) {
-        return `Table ${name} has an enabled ${event} trigger, which ${possibleWork}`;
+        return {
+          risk: `Table ${name} has an enabled ${event} trigger, which ${possibleWork}`,
+          readFailed: false,
+        };
       }
     } catch (error) {
-      return `RapiDB could not list the triggers of ${name} (${oracleErrorMessage(error)}); a trigger ${possibleWork}`;
+      return {
+        risk: `RapiDB could not list the triggers of ${name} (${oracleErrorMessage(error)}); a trigger ${possibleWork}`,
+        readFailed: true,
+      };
     }
   }
-  return null;
+  return { risk: null, readFailed: false };
 }
 
 type OracleStructuredConstraintKind = "json" | "xml";
@@ -4331,7 +4343,10 @@ END;`,
   ): Promise<void> {
     throwIfTransactionCancelled(context);
     const conn = await this.getConnection();
+    // A cancelled session or a failed trigger read is not returned to the pool.
+    let dropConnection = false;
     const cancel = () => {
+      dropConnection = true;
       void conn.break().catch(() => undefined);
     };
     let commitAttempted = false;
@@ -4466,13 +4481,14 @@ END;`,
           isServerReportedQueryError(e) &&
           !hasOraclePlsqlErrorStack(e))
       ) {
-        const triggerRisk = dmlSent
+        const { risk: triggerRisk, readFailed } = dmlSent
           ? await oracleTransactionTriggerRisk(
               conn,
               scope?.mutationTargets,
               rowTriggersMayHaveFired,
             )
-          : null;
+          : { risk: null, readFailed: false };
+        dropConnection ||= readFailed;
         if (triggerRisk) {
           throw Object.assign(
             new Error(`${oracleErrorMessage(e)} ${triggerRisk}`, { cause: e }),
@@ -4485,7 +4501,7 @@ END;`,
     } finally {
       context?.signal.removeEventListener("abort", cancel);
       try {
-        await conn.close();
+        await (dropConnection ? conn.close({ drop: true }) : conn.close());
       } catch {}
     }
   }

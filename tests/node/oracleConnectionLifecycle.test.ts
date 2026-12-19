@@ -108,6 +108,10 @@ it.each([
     expect(isMutationNotExecutedError(error)).toBe(notExecuted);
     expect(String(error)).toContain("ORA-02290");
     expect(connection.rollback).toHaveBeenCalledOnce();
+    // A failed trigger read must not return its session to the pool.
+    expect(connection.close).toHaveBeenCalledWith(
+      ...(notExecuted ? [] : [{ drop: true }]),
+    );
   } finally {
     await driver.disconnect();
   }
@@ -179,6 +183,43 @@ it("keeps a guarded delete that matched no row as not executed when only row tri
           ],
         },
       )
+      .catch((reason: unknown) => reason);
+    expect(isMutationNotExecutedError(error)).toBe(true);
+    expect(triggerQueries).toHaveLength(1);
+  } finally {
+    await driver.disconnect();
+  }
+});
+
+it("reads the triggers of a table once for several rows inserted into it", async () => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  const triggerQueries: string[] = [];
+  connection.execute.mockImplementation(async (sql: string) => {
+    if (sql.startsWith("INSERT")) {
+      throw Object.assign(new Error("ORA-00001: unique constraint violated"), {
+        errorNum: 1,
+        code: "ORA-00001",
+      });
+    }
+    if (sql.includes("all_triggers")) {
+      triggerQueries.push(sql);
+      return { rows: [] };
+    }
+    return {};
+  });
+  await driver.connect();
+  try {
+    const target = {
+      database: "",
+      schema: "APP",
+      table: "T",
+      event: "INSERT",
+    } as const;
+    const error = await driver
+      .runTransaction([{ sql: "INSERT INTO APP.T VALUES (1)" }], undefined, {
+        mutationTargets: [target, { ...target }, { ...target }],
+      })
       .catch((reason: unknown) => reason);
     expect(isMutationNotExecutedError(error)).toBe(true);
     expect(triggerQueries).toHaveLength(1);
