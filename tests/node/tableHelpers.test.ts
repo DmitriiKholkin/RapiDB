@@ -1675,4 +1675,15 @@ describe("table helpers", () => {
       ),
     ).toThrow(/affected 1 row.*expected 2/i);
   });
+
+  it("names a skipping trigger when a checked change matches no row", () => {
+    expect(() =>
+      assertTransactionAffectedRows(
+        { sql: "UPDATE", checkAffectedRows: true },
+        0,
+      ),
+    ).toThrow(
+      "Row not found — the row may have been modified or deleted by another user, or a trigger skipped the change",
+    );
+  });
 });

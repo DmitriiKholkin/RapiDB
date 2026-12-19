@@ -805,7 +805,7 @@ export function assertTransactionAffectedRows(
   }
   if (operation.checkAffectedRows && affectedRows === 0) {
     throw new Error(
-      "Row not found — the row may have been modified or deleted by another user",
+      "Row not found — the row may have been modified or deleted by another user, or a trigger skipped the change",
     );
   }
   if (
