@@ -2534,6 +2534,50 @@ function bsonBinarySubtype(value: unknown): number | undefined {
   return typeof subtype === "number" ? subtype : undefined;
 }
 
+function mongoExtendedJsonWrapperKey(value: object): string | undefined {
+  return Object.keys(value).find(
+    (key) =>
+      MONGO_EJSON_RESERVED_DOCUMENT_KEYS.has(key) ||
+      (key === "$ref" && Object.hasOwn(value, "$id")),
+  );
+}
+
+/** Finds an Extended JSON wrapper key at any depth of plain JSON input. */
+function findMongoExtendedJsonWrapperKey(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const key = findMongoExtendedJsonWrapperKey(entry);
+      if (key !== undefined) return key;
+    }
+    return undefined;
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Object.getPrototypeOf(value) !== Object.prototype
+  ) {
+    return undefined;
+  }
+  const key = mongoExtendedJsonWrapperKey(value);
+  if (key !== undefined) return key;
+  for (const entry of Object.values(value)) {
+    const nested = findMongoExtendedJsonWrapperKey(entry);
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
+// The table editor parses plain JSON, so a wrapper such as {"$date":...}
+// would be stored as a literal sub-document instead of a BSON value.
+function assertNoMongoExtendedJsonWrapper(value: unknown, field: string) {
+  const key = findMongoExtendedJsonWrapperKey(value);
+  if (key !== undefined) {
+    throw new Error(
+      `MongoDB Table Viewer cannot store the key ${JSON.stringify(key)} in field ${JSON.stringify(field)}: Extended JSON wrappers are not converted to BSON types here and would be saved as a literal sub-document. Use the Query Editor with an explicit update or insert for typed values.`,
+    );
+  }
+}
+
 function serializeMongoExportValue(
   value: unknown,
   preserveDbPointer = true,
@@ -2591,11 +2635,7 @@ function serializeMongoExportValue(
     if (value instanceof BSON.BSONValue) {
       return BSON.EJSON.serialize(value, { relaxed: false });
     }
-    const reservedKey = Object.keys(value).find(
-      (key) =>
-        MONGO_EJSON_RESERVED_DOCUMENT_KEYS.has(key) ||
-        (key === "$ref" && Object.hasOwn(value, "$id")),
-    );
+    const reservedKey = mongoExtendedJsonWrapperKey(value);
     if (reservedKey) {
       throw new Error(
         `MongoDB export cannot preserve the literal document key ${JSON.stringify(reservedKey)} in Extended JSON. Use a BSON backup to preserve this document's types.`,
@@ -6151,6 +6191,7 @@ export class MongoDBDriver implements IDBDriver {
         `Invalid MongoDB ${jsonColumn ? "JSON" : column.nativeType} value ${JSON.stringify(value)}. Quote the value to store it as a string.`,
       );
     }
+    assertNoMongoExtendedJsonWrapper(coerced, column.name);
     return coerced;
   }
 
@@ -6383,7 +6424,10 @@ export class MongoDBDriver implements IDBDriver {
       (column.category === "json" || column.category === "array")
     ) {
       try {
-        this.coerceInputValue(expectedValue, column);
+        assertNoMongoExtendedJsonWrapper(
+          this.coerceInputValue(expectedValue, column),
+          column.name,
+        );
       } catch (error) {
         return {
           ok: false,

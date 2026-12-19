@@ -2,8 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
+import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
-import { applyChangesTransactional } from "../support/tableMutations";
+import {
+  applyChangesTransactional,
+  insertTableRow,
+} from "../support/tableMutations";
 
 const sampledBinaryColumn: ColumnTypeMeta = {
   name: "payload",
@@ -220,6 +225,74 @@ describe("AUD-028 Mongo per-row type hints during prevalidation", () => {
       ),
     ).toMatchObject(prevalidationFailed);
     expect(s.updateOne).not.toHaveBeenCalled();
+  });
+
+  it("refuses Extended JSON wrapper keys in nested JSON edits and Add Row before writing", async () => {
+    const s = setup();
+    const insertOne = vi.fn();
+    const insertDriver = new MongoDBDriver({
+      id: "mongo-row-hints",
+      name: "Mongo Row Hints",
+      type: "mongodb",
+    });
+    Object.assign(insertDriver, {
+      connected: true,
+      client: mockStandaloneMongoClient({ insertOne }),
+    });
+    const profileColumn: ColumnTypeMeta = {
+      ...sampledBinaryColumn,
+      name: "profile",
+      type: "object",
+      nativeType: "object",
+      category: "json",
+    };
+    const columns = [idColumn, profileColumn];
+    const typed =
+      '{"name":"Ann","tags":[{"big":{"$numberLong":"9007199254740993"}}]}';
+    const plan = prepareApplyChangesPlan(
+      s.manager as never,
+      "mongo-row-hints",
+      "db",
+      "",
+      "items",
+      [{ primaryKeys, changes: { profile: typed } }],
+      columns,
+    );
+    expect(plan).toMatchObject({
+      executable: false,
+      result: {
+        rowOutcomes: [{ status: "prevalidation_failed", columns: ["profile"] }],
+      },
+    });
+    expect(JSON.stringify(plan)).toMatch(/\$numberLong.*Query Editor/);
+
+    const service = new TableMutationService(
+      createFakeConnectionManager({
+        getDriver: () => insertDriver,
+        getConnection: () => ({ id: "mongo-row-hints", type: "mongodb" }),
+      }),
+      { getColumns: async () => columns },
+    );
+    await expect(
+      insertTableRow(service, "mongo-row-hints", "db", "", "items", {
+        profile: '{"when":{"$date":"2020-01-01T00:00:00Z"}}',
+      }),
+    ).rejects.toThrow(/"\$date".*Query Editor/);
+    expect(insertOne).not.toHaveBeenCalled();
+
+    const plain = '{"name":"Ann","price":"$5","nested":{"$custom":1}}';
+    await applyChangesTransactional(
+      s.manager as never,
+      "mongo-row-hints",
+      "db",
+      "",
+      "items",
+      [{ primaryKeys, changes: { profile: plain } }],
+      columns,
+    );
+    expect(s.updateOne.mock.calls[0][1]).toEqual({
+      $set: { profile: JSON.parse(plain) },
+    });
   });
 
   it("applies a string-hinted edit that carries originalValues", async () => {
