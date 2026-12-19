@@ -2023,6 +2023,15 @@ export class DynamoDBDriver implements IDBDriver {
         "DynamoDB key schema is unavailable (DescribeTable denied or table missing); insert was not sent.",
       );
     }
+    const missingKey = schema.keys.find(
+      (key) =>
+        request.values[key] === undefined || request.values[key] === null,
+    );
+    if (missingKey !== undefined) {
+      throw new MutationNotExecutedError(
+        `Insert was not sent: key attribute '${missingKey}' needs a value. No item was written.`,
+      );
+    }
     const input = this.buildPutItemInput(
       request.table,
       schema.keys,
@@ -2049,9 +2058,13 @@ export class DynamoDBDriver implements IDBDriver {
           error,
         );
       }
-      if (!this.isValidationException(error)) {
-        this.invalidateCursorCacheForTable(request.table);
+      if (this.isValidationException(error)) {
+        throw new MutationNotExecutedError(
+          `Insert rejected by DynamoDB. No item was written: ${errorMessage(error)}`,
+          error,
+        );
       }
+      this.invalidateCursorCacheForTable(request.table);
       throw error;
     }
   }

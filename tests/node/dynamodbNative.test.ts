@@ -1850,6 +1850,56 @@ describe("DynamoDBDriver native API", () => {
     });
   });
 
+  it("reports a PutItem ValidationException or missing key as a definite no-write failure", async () => {
+    const { driver, clientSend } = createDriver();
+    clientSend.mockImplementation(async (command) => {
+      if (command.constructor.name === "PutItemCommand") {
+        throw Object.assign(
+          new Error("Hash primary key values must be under 2048 bytes"),
+          { name: "ValidationException", $fault: "client" },
+        );
+      }
+      if (command.constructor.name === "DescribeTableCommand") {
+        return {
+          Table: {
+            KeySchema: [
+              { AttributeName: "pk", KeyType: "HASH" },
+              { AttributeName: "sk", KeyType: "RANGE" },
+            ],
+            AttributeDefinitions: [
+              { AttributeName: "pk", AttributeType: "S" },
+              { AttributeName: "sk", AttributeType: "N" },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+    const insert = (values: Record<string, unknown>) =>
+      driver.insertRow({
+        database: "us-east-1",
+        schema: "us-east-1",
+        table: "events",
+        values,
+      });
+
+    await expect(insert({ pk: "x".repeat(2100), sk: 1 })).rejects.toMatchObject(
+      {
+        name: "MutationNotExecutedError",
+        executionState: "not-executed",
+        message:
+          "Insert rejected by DynamoDB. No item was written: Hash primary key values must be under 2048 bytes",
+      },
+    );
+    await expect(insert({ pk: "only-pk" })).rejects.toMatchObject({
+      name: "MutationNotExecutedError",
+      executionState: "not-executed",
+      message:
+        "Insert was not sent: key attribute 'sk' needs a value. No item was written.",
+    });
+    expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(1);
+  });
+
   it("uses TransactWriteItems for multi-row table updates", async () => {
     const { driver, clientSend } = createDriver();
 
