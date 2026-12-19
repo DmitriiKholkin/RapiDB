@@ -1013,6 +1013,73 @@ describe("TableView", () => {
       new Map([[0, new Map([["name", "Kept edit"]])]]),
     );
   });
+  it.each([
+    ["clears a failed insert's banner", false],
+    ["keeps an unknown insert outcome's warning", true],
+  ] as const)("%s after a later delete succeeds", (_label, outcomeUnknown) => {
+    const { result } = renderHook(() =>
+      useTableMutationController({
+        canEditRows: true,
+        loadingRef: { current: false },
+        columnsRef: { current: columns },
+        fetchPageRef: { current: vi.fn() },
+        pkColsRef: { current: ["id"] },
+        preserveScrollPositionRef: { current: vi.fn() },
+        rowsRef: { current: rows },
+        mongoIdTypesRef: { current: [] },
+        rowValueTypesRef: { current: [] },
+        selected: new Set([1]),
+      }),
+    );
+    act(() => result.current.startInsertRow());
+    act(() => result.current.applyChanges());
+    act(() =>
+      dispatchIncomingMessage("applyResult", {
+        success: false,
+        error: "All inserts failed: duplicate key",
+        insertApplied: false,
+        changesPossible: outcomeUnknown,
+        outcomeUnknown,
+      }),
+    );
+    expect(result.current.applyStatus?.message).toContain("All inserts failed");
+    act(() => result.current.deleteSelected());
+    act(() =>
+      dispatchIncomingMessage("deleteResult", {
+        success: true,
+        affectedRows: 1,
+        changesPossible: true,
+        outcomeUnknown: false,
+        rowOutcomes: [
+          {
+            rowIndex: 0,
+            primaryKeys: { id: 2 },
+            status: "deleted",
+            success: true,
+          },
+        ],
+      }),
+    );
+    if (outcomeUnknown) {
+      expect(result.current.applyStatus?.message).toContain("unknown");
+    } else {
+      expect(result.current.applyStatus).toBeNull();
+    }
+    expect(result.current.newRows).toHaveLength(1);
+  });
+  it("hides Revert All when only undo history remains", async () => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData();
+    await user.dblClick(getBodyCell("name"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Alicia" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.getByRole("button", { name: "Revert All" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("Undo/redo history retained")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Revert All" })).toBeNull();
+  });
   it("dispatches table export messages directly when all rows are visible", async () => {
     const user = userEvent.setup({ delay: null });
 

@@ -434,7 +434,7 @@ export function TableMutationStatusBar({
                 : "Apply Changes"}
             </button>
           )}
-          {(unsavedRowCount > 0 || hasHistory) && (
+          {unsavedRowCount > 0 && (
             <button
               type="button"
               style={tableButtonStyle("ghost", applying || loading)}

@@ -1224,6 +1224,8 @@ export function useTableMutationController({
           editCell: null,
         }));
       }
+      // A successful write replaces an earlier Apply error, as a successful Apply does.
+      if (success) setApplyStatus(null);
       setMutationError(
         success
           ? null
