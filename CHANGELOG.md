@@ -45,6 +45,19 @@
 - MySQL: rollback refusals say "an INSERT trigger" and "an UPDATE trigger".
 - MCP log: a lost connection is logged once, without a mutation outcome for reads.
 - The usage notes explain the `json-null` and `json-value` markers in JSON exports.
+- Oracle: a Table Viewer write the server rejects (for example a violated constraint) is reported as not executed only when no enabled trigger for that kind of write could have run. A trigger that completed before the error may have committed work in an autonomous transaction, so the outcome is now unknown in that case. A write that matched no row is still not executed unless a statement-level trigger exists.
+- Oracle: an update of a row that another session changed or deleted says it was not executed, as on the other SQL engines, instead of "its outcome may be unknown".
+- MCP on Oracle: a `CREATE` saved with compile errors (ORA-24344) stays unknown in `execute_write`, but the reason now says that the DDL ran and committed, and `databaseError` holds the compile errors.
+- DynamoDB: an Add Row that DynamoDB rejects as invalid (a missing sort key, a key that is too long) says no item was written instead of "Insert outcome is unknown". A missing key attribute is refused before the request is sent.
+- DynamoDB: an **Equals**, **Not equal** or **In list** filter on a binary attribute refuses a value that is neither `0x` hex nor base64, instead of silently matching the wrong items. This applies to MCP `read_table` too.
+- DynamoDB: a string set with duplicate values is refused, as number and binary sets already were. DynamoDB stored it with the duplicates merged before.
+- MongoDB: Table Viewer CSV export writes the values as the grid shows them, such as `11999` and `2024-03-01 10:20:30`, instead of Extended JSON such as `{"$numberInt":"11999"}`. JSON export still writes canonical Extended JSON.
+- MongoDB: Extended JSON wrappers such as `{"$numberLong": …}` or `{"$date": …}` typed into a document cell or Add Row are refused with a pointer to the Query Editor. They were stored as literal sub-documents before, which broke the collection's JSON export.
+- PostgreSQL: a **Contains** filter on an array column matches the text the grid shows, such as `1,2,null`. This applies to MCP `read_table` `like` too.
+- Redis: a prefix with more than 5,000 keys opens with the filter row and the refusal, so an **Equals** or **In list** filter on the key loads those keys. The refusal names these filters instead of MCP's `eq` and `in`. A first page refused on other engines also keeps the filter row.
+- Table Viewer: after a metadata refresh failed (for example a locked SQLite file), Apply, Add Row, Delete and export retry it once instead of repeating the old error until an Explorer refresh.
+- Table Viewer: an edit that matches no row says a trigger may have skipped it, as well as another user changing the row.
+- Table Viewer: a write conflict says "no changes were written" once. A read-only cell dialog offers only **Close**. A successful delete clears an old Apply error, and **Revert All** appears only when there are unsaved changes.
 
 ## 0.1.20 (2026-12-12)
 
