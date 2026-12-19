@@ -239,6 +239,42 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     ).toEqual([1, 2, 4]);
   });
 
+  it("finds an array by any part of the text the grid shows", async () => {
+    await driver.query(
+      `CREATE TABLE ${q("arr")} (id integer PRIMARY KEY, i int[], tx text[], b int[], bx box[], ts timestamp[], js json[], bl boolean[], i2 int[])`,
+    );
+    await driver.query(
+      `INSERT INTO ${q("arr")} VALUES
+        (1, '{1,2,NULL}', '{"a,b",c,"e\\"f"}', '[0:1]={5,6}', '{(1,1),(0,0)}',
+         '{"2024-01-02 03:04:05"}', ARRAY['{"k": 1}']::json[], '{t,f}', '{{1,2},{3,4}}'),
+        (2, '{3}', '{x}', '{5}', '{(9,9),(8,8)}', '{"2025-01-01 00:00:00"}', '{}', '{f}', '{{9}}')`,
+    );
+    const [row] = (
+      await service.getPage(config.id, database(), schema, "arr", 1, 50, [], {
+        column: "id",
+        direction: "asc",
+      })
+    ).rows;
+    const cases: [string, string][] = [
+      ["i", "1,2,null"],
+      ["tx", '"a,b","c"'],
+      ["tx", '"e\\"f"]'],
+      ["b", "[0:1]={5,6}"],
+      ["bx", "(1,1),(0,0)"],
+      ["ts", "2024-01-02 03:04"],
+      ["js", '"k'],
+      ["bl", "[true,false]"],
+      ["i2", "[1,2],[3"],
+    ];
+    for (const [column, needle] of cases) {
+      expect(String(row[column])).toContain(needle);
+      expect({
+        column,
+        ids: await ids("arr", { column, operator: "like", value: needle }),
+      }).toEqual({ column, ids: [1] });
+    }
+  });
+
   it("refuses a NUL character in a text filter before it is sent", async () => {
     const error = await ids("t", {
       column: "tx",

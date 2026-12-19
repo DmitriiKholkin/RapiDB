@@ -4474,8 +4474,17 @@ export class PostgresDriver extends BaseDBDriver {
         return null;
       }
       const arrayValue = typeof val === "string" ? val : val[0];
+      const elementKind = postgresArrayElementKind(column.nativeType);
+      const displayed =
+        postgresArrayElementType(column.nativeType) === "box"
+          ? `${col}::text`
+          : `CASE WHEN left(${col}::text, 1) = '[' THEN ${col}::text ELSE to_json(${
+              elementKind === "numeric" || elementKind === "boolean"
+                ? col
+                : `${col}::text[]`
+            })::text END`;
       return {
-        sql: `to_jsonb(${col})::text ILIKE $${paramIndex} ESCAPE '!'`,
+        sql: `(${displayed}) ILIKE $${paramIndex} ESCAPE '!'`,
         params: [literalContainsPattern(arrayValue)],
       };
     }

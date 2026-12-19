@@ -628,7 +628,7 @@ describe("filter SQL compatibility for complex null-only types", () => {
     );
 
     expect(result).toEqual({
-      sql: `to_jsonb("probe_col")::text ILIKE $1 ESCAPE '!'`,
+      sql: `(CASE WHEN left("probe_col"::text, 1) = '[' THEN "probe_col"::text ELSE to_json("probe_col")::text END) ILIKE $1 ESCAPE '!'`,
       params: ["%1%"],
     });
   });
