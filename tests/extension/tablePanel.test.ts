@@ -2285,6 +2285,84 @@ describe("TablePanel", () => {
     }
   });
 
+  it("retries a failed metadata refresh once when Apply Changes runs", async () => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    const columns = [
+      { name: "id", isPrimaryKey: true },
+      { name: "name", isPrimaryKey: false },
+    ];
+    const failRefresh = async () => {
+      getColumnsMock.mockRejectedValueOnce(new Error("database is locked"));
+      connectionManager.refreshSchemaCache("conn-1");
+      await vi.waitFor(() =>
+        expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+          type: "tableError",
+          payload: {
+            error: "Schema metadata refresh failed: database is locked",
+          },
+        }),
+      );
+    };
+    const apply = (operationId: string) =>
+      panel.webview.dispatchMessage({
+        type: "applyChanges",
+        payload: {
+          operationId,
+          updates: [{ primaryKeys: { id: 1 }, changes: { name: "Edit" } }],
+        },
+      });
+    prepareApplyChangesPlanMock.mockReturnValue({
+      executable: true,
+      plan: {
+        updates: [{ primaryKeys: { id: 1 }, changes: { name: "Edit" } }],
+        skippedRows: [],
+        previewStatements: ["UPDATE users"],
+      },
+    });
+
+    await failRefresh();
+    getColumnsMock.mockRejectedValueOnce(new Error("database is locked"));
+    await apply("op-locked");
+    expect(prepareApplyChangesPlanMock).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "applyResult",
+      payload: expect.objectContaining({
+        operationId: "op-locked",
+        success: false,
+        error: expect.stringMatching(
+          /database is locked\. Nothing was written.*refresh the connection in the RapiDB Explorer/,
+        ),
+      }),
+    });
+
+    getColumnsMock.mockResolvedValue([
+      { name: "id", isPrimaryKey: true },
+      { name: "renamed", isPrimaryKey: false },
+    ]);
+    await apply("op-changed");
+    expect(prepareApplyChangesPlanMock).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "applyResult",
+      payload: expect.objectContaining({
+        operationId: "op-changed",
+        error: expect.stringContaining("Schema metadata changed"),
+      }),
+    });
+
+    getColumnsMock.mockResolvedValue(columns);
+    await panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { page: 1, pageSize: 25, refreshMetadata: true },
+    });
+    await failRefresh();
+    await apply("op-unlocked");
+    expect(prepareApplyChangesPlanMock).toHaveBeenCalledOnce();
+    expect(panel.webview.postMessage).toHaveBeenCalledWith({
+      type: "tableInit",
+      payload: expect.objectContaining({ intent: "metadataRefresh", columns }),
+    });
+  });
+
   it("keeps an unchanged preview valid across duplicate metadata refresh", async () => {
     const { panel, refresh } = await openSchemaRefreshPath();
     prepareDeleteRowsPlanMock.mockResolvedValue({

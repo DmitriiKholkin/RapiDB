@@ -82,6 +82,10 @@ const MUTATION_SESSION_CONFLICT =
 const MUTATION_SCHEMA_CONFLICT =
   "Schema metadata changed. The previous mutation preview cannot be applied; pending work is retained. Review the schema conflict before retrying.";
 
+function withRetryAdvice(error: string, advice: string): string {
+  return `${error}${/[.!?]$/.test(error) ? "" : "."} ${advice} when the database is available, or refresh the connection in the RapiDB Explorer.`;
+}
+
 function assertSQLitePanelIdentities(keys: Record<string, unknown>[]): void {
   if (keys.some((row) => !Object.values(row).every(isSQLitePrimaryKeyValue))) {
     throw new Error(
@@ -331,6 +335,8 @@ export class TablePanel {
   private schemaRefreshGeneration = 0;
   private schemaRefreshPromise: Promise<void> = Promise.resolve();
   private schemaRefreshError: string | null = null;
+  /** The last metadata refresh itself failed, so a retry may succeed. */
+  private schemaRefreshFailed = false;
   private readonly previewSchemas = new Map<
     string,
     {
@@ -499,6 +505,7 @@ export class TablePanel {
     this.reads.clearForConnection(this.connectionId);
     ++this.schemaRefreshGeneration;
     this.schemaRefreshPromise = Promise.resolve();
+    this.schemaRefreshFailed = false;
   }
 
   private diagnosticContext(): unknown {
@@ -755,6 +762,7 @@ export class TablePanel {
       !this.connectionManager.isConnected(this.connectionId) &&
       this.connectionManager.isConnecting(this.connectionId);
     this.schemaRefreshError = notice.message;
+    this.schemaRefreshFailed = false;
     let message: { type: string; payload: unknown } | undefined;
     if (this.initialized) {
       message = { type: "tableConnectionInvalidated", payload: notice };
@@ -1042,16 +1050,54 @@ export class TablePanel {
     await this._handleConfirmMutationPreview(preview);
   }
 
-  private async awaitSchemaRefresh(): Promise<TableSchemaSnapshot> {
+  private async settleSchemaRefresh(): Promise<void> {
     let current: Promise<void>;
     do {
       current = this.schemaRefreshPromise;
       await current;
     } while (current !== this.schemaRefreshPromise);
+  }
+
+  /**
+   * A failed metadata refresh (a locked SQLite file, a dropped packet) is
+   * retried once, so Apply and export recover without an Explorer refresh.
+   * If the retry reads a different table signature, the snapshot from before
+   * the failure is returned: it is no longer current, so callers refuse drafts
+   * made against the old schema.
+   */
+  private async retryFailedSchemaRefresh(): Promise<TableSchemaSnapshot> {
+    await this.settleSchemaRefresh();
+    const previous = this.schemaSnapshot;
+    if (!this.schemaRefreshFailed || this.disposed) return previous;
+    this.refreshMetadata();
+    await this.settleSchemaRefresh();
+    return this.schemaRefreshError === null &&
+      this.schemaSnapshot.signature !== previous.signature
+      ? previous
+      : this.schemaSnapshot;
+  }
+
+  private async awaitSchemaRefresh({
+    retryFailed = false,
+  }: {
+    retryFailed?: boolean;
+  } = {}): Promise<TableSchemaSnapshot> {
+    const retried = retryFailed
+      ? await this.retryFailedSchemaRefresh()
+      : undefined;
+    await this.settleSchemaRefresh();
     if (this.schemaRefreshError)
       throw new Error(
-        `Schema metadata refresh failed: ${this.schemaRefreshError}`,
+        `Schema metadata refresh failed: ${
+          retryFailed && this.schemaRefreshFailed
+            ? withRetryAdvice(
+                this.schemaRefreshError,
+                "Nothing was written; pending work is retained. Retry",
+              )
+            : this.schemaRefreshError
+        }`,
       );
+    if (retried && retried !== this.schemaSnapshot) return retried;
     const verification = this.verifyDynamoDBTarget();
     if (verification) await verification;
     return this.schemaSnapshot;
@@ -1400,6 +1446,7 @@ export class TablePanel {
       .then((columns) => {
         if (!this.disposed && generation === this.schemaRefreshGeneration) {
           this.schemaRefreshError = null;
+          this.schemaRefreshFailed = false;
           this.postTableInit(
             columns,
             this.initialized
@@ -1415,6 +1462,8 @@ export class TablePanel {
           return;
         if (this.invalidateIfDriverGone()) return;
         this.schemaRefreshError = normalizeUnknownError(error).message;
+        this.schemaRefreshFailed =
+          this.schemaRefreshError !== SQLITE_ATTACHMENT_CHANGED;
         void this.postMessage("tableError", {
           error: `Schema metadata refresh failed: ${redactDiagnosticText(this.schemaRefreshError, this.diagnosticContext())}`,
         });
@@ -1531,6 +1580,7 @@ export class TablePanel {
         return;
       }
       this.schemaRefreshError = null;
+      this.schemaRefreshFailed = false;
       this.postTableInit(
         cols,
         this.initialized && this.metadataInvalidated
@@ -1845,7 +1895,7 @@ export class TablePanel {
     const secretContext = this.diagnosticContext();
     try {
       this.assertMutationSession(connectionGeneration);
-      const snapshot = await this.awaitSchemaRefresh();
+      const snapshot = await this.awaitSchemaRefresh({ retryFailed: true });
       this.assertMutationSession(connectionGeneration);
       if (!this.isCurrentSchemaSnapshot(snapshot)) {
         await this.postSchemaConflict(operationId, "applyChanges");
@@ -2048,7 +2098,7 @@ export class TablePanel {
     const secretContext = this.diagnosticContext();
     try {
       this.assertMutationSession(connectionGeneration);
-      const snapshot = await this.awaitSchemaRefresh();
+      const snapshot = await this.awaitSchemaRefresh({ retryFailed: true });
       this.assertMutationSession(connectionGeneration);
       if (!this.isCurrentSchemaSnapshot(snapshot)) {
         await this.postSchemaConflict(operationId, "insertRow");
@@ -2112,7 +2162,7 @@ export class TablePanel {
     const secretContext = this.diagnosticContext();
     try {
       this.assertMutationSession(connectionGeneration);
-      const snapshot = await this.awaitSchemaRefresh();
+      const snapshot = await this.awaitSchemaRefresh({ retryFailed: true });
       this.assertMutationSession(connectionGeneration);
       if (!this.isCurrentSchemaSnapshot(snapshot)) {
         await this.postSchemaConflict(operationId, "deleteRows");
@@ -2339,11 +2389,15 @@ export class TablePanel {
         "Export column selection must be non-empty and contain no duplicates.",
       );
     }
-    await this.schemaRefreshPromise;
+    await this.retryFailedSchemaRefresh();
     assertSession();
     if (this.schemaRefreshError) {
       throw new Error(
-        `Export schema metadata unavailable: ${this.schemaRefreshError}`,
+        `Export schema metadata unavailable: ${
+          this.schemaRefreshFailed
+            ? withRetryAdvice(this.schemaRefreshError, "Retry the export")
+            : this.schemaRefreshError
+        }`,
       );
     }
     const schemaColumns = this.schemaSnapshot.columns;
@@ -2493,15 +2547,20 @@ export class TablePanel {
     }
     let currentSnapshot: TableSchemaSnapshot;
     try {
-      currentSnapshot = await this.awaitSchemaRefresh();
-    } catch {
+      currentSnapshot = await this.awaitSchemaRefresh({ retryFailed: true });
+    } catch (error: unknown) {
       this.previewSchemas.delete(payload.previewToken);
       this.previewController.cancel(payload.previewToken, payload.operationId);
-      if (this.schemaRefreshError === SQLITE_ATTACHMENT_CHANGED) {
+      if (
+        this.schemaRefreshError === SQLITE_ATTACHMENT_CHANGED ||
+        this.schemaRefreshFailed
+      ) {
         const { type, payload: result } = notExecutedMutationResult(
           payload.operationId,
           schema.kind,
-          SQLITE_ATTACHMENT_CHANGED,
+          this.schemaRefreshFailed
+            ? normalizeUnknownError(error, this.diagnosticContext()).message
+            : SQLITE_ATTACHMENT_CHANGED,
         );
         await this.postMessage(type, result);
       } else {
