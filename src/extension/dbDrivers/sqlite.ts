@@ -98,6 +98,11 @@ export class SQLiteDriver extends SQLiteCoreDriver {
   ) {
     return this.call("describeTables", args);
   }
+  override getErdRelations(
+    ...args: Parameters<SQLiteCoreDriver["getErdRelations"]>
+  ) {
+    return this.call("getErdRelations", args);
+  }
   override describeColumns(
     ...args: Parameters<SQLiteCoreDriver["describeColumns"]>
   ) {
@@ -116,10 +121,23 @@ export class SQLiteDriver extends SQLiteCoreDriver {
   ) {
     return this.call("getForeignKeys", args);
   }
-  override getConstraints(
-    ...args: Parameters<SQLiteCoreDriver["getConstraints"]>
+  override async getConstraints(
+    ...[database, schema, table, inputs]: Parameters<
+      SQLiteCoreDriver["getConstraints"]
+    >
   ) {
-    return this.call("getConstraints", args);
+    // Promises do not cross the worker boundary.
+    const [columns, indexes, foreignKeys] = await Promise.all([
+      inputs?.columns,
+      inputs?.indexes,
+      inputs?.foreignKeys,
+    ]);
+    return this.call("getConstraints", [
+      database,
+      schema,
+      table,
+      inputs && { columns, indexes, foreignKeys },
+    ]);
   }
   override getTriggers(...args: Parameters<SQLiteCoreDriver["getTriggers"]>) {
     return this.call("getTriggers", args);

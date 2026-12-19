@@ -39,6 +39,7 @@ import {
 } from "./BaseDBDriver";
 import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
+import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
   interruptedAfterCommitFields,
@@ -3218,7 +3219,12 @@ export class MySQLDriver extends BaseDBDriver {
   async listSchemas(_database: string): Promise<SchemaInfo[]> {
     return [{ name: _database }];
   }
-  async listObjects(database: string, _schema: string): Promise<TableInfo[]> {
+  async listObjects(
+    database: string,
+    _schema: string,
+    { exactName }: { exactName?: string } = {},
+  ): Promise<TableInfo[]> {
+    const params = exactName === undefined ? [database] : [database, exactName];
     const tableRows = await this.queryObjectRows<
       RowDataPacket & {
         name: string;
@@ -3227,8 +3233,8 @@ export class MySQLDriver extends BaseDBDriver {
     >(
       `SELECT TABLE_NAME AS name, TABLE_TYPE AS type
        FROM information_schema.TABLES
-       WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`,
-      [database],
+       WHERE TABLE_SCHEMA = ? ${exactName === undefined ? "" : "AND TABLE_NAME=?"} ORDER BY TABLE_NAME`,
+      params,
     );
     const objects: TableInfo[] = tableRows.map((r) => ({
       schema: database,
@@ -3244,8 +3250,8 @@ export class MySQLDriver extends BaseDBDriver {
       >(
         `SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS type
          FROM information_schema.ROUTINES
-         WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME`,
-        [database],
+         WHERE ROUTINE_SCHEMA = ? ${exactName === undefined ? "" : "AND ROUTINE_NAME=?"} ORDER BY ROUTINE_NAME`,
+        params,
       );
       for (const r of fnRows) {
         objects.push({
@@ -5355,6 +5361,11 @@ export class MySQLDriver extends BaseDBDriver {
          ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
         [database, table],
       );
+    return this.withStatisticsExpression(select);
+  }
+  private async withStatisticsExpression<T>(
+    select: (withExpression: boolean) => Promise<T>,
+  ) {
     if (this.statisticsExpressionSupported === false) return select(false);
     try {
       const rows = await select(true);
@@ -5372,6 +5383,30 @@ export class MySQLDriver extends BaseDBDriver {
       this.statisticsExpressionSupported = false;
       return select(false);
     }
+  }
+  async getErdRelations(
+    database: string,
+    _schema: string,
+    tables: readonly string[],
+  ) {
+    // REFERENCED_TABLE_NAME is populated only for FKs. Avoid a quadratic
+    // TABLE_CONSTRAINTS join and preserve the catalog's FK traversal order.
+    const filter = `TABLE_SCHEMA=? AND TABLE_NAME IN (${tables.map(() => "?").join(",")})`;
+    const binds = [database, ...tables];
+    const select = (expression: boolean) =>
+      this.queryObjectRows<RowDataPacket & ErdRelationRow>(
+        `SELECT TABLE_NAME AS tbl,'T' AS kind,NULL AS key_name,NULL AS col,
+              NULL AS ref_schema,NULL AS ref_table,NULL AS ref_col
+       FROM information_schema.TABLES WHERE ${filter}
+       UNION ALL
+       SELECT TABLE_NAME,'I',INDEX_NAME,${expression ? "COALESCE(COLUMN_NAME,TRIM(EXPRESSION))" : "COLUMN_NAME"},NULL,NULL,NULL
+       FROM information_schema.STATISTICS WHERE ${filter} AND NON_UNIQUE=0
+       UNION ALL
+       SELECT TABLE_NAME,'F',CONSTRAINT_NAME,COLUMN_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME
+       FROM information_schema.KEY_COLUMN_USAGE WHERE ${filter} AND REFERENCED_TABLE_NAME IS NOT NULL`,
+        [...binds, ...binds, ...binds],
+      );
+    return groupErdRelations(await this.withStatisticsExpression(select));
   }
   async getIndexes(
     database: string,

@@ -3279,6 +3279,25 @@ describe("McpToolService", () => {
   });
 
   describe("describe_table", () => {
+    it("uses one exact lookup to distinguish a routine from a missing table", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.describeColumns.mockResolvedValue([]);
+      harness.driver.listObjects.mockResolvedValue([
+        { schema: "public", name: "users", type: "function" },
+      ]);
+      const result = await harness.tools.describeTable({
+        connectionId: "pg-1",
+        database: "app",
+        schema: "public",
+        table: "users",
+      });
+      expect(result.text).toContain("is a function, not a table or view");
+      expect(harness.driver.listObjects).toHaveBeenCalledExactlyOnceWith(
+        "app",
+        "public",
+        { exactName: "users" },
+      );
+    });
     it("returns structure sections and reports a failing section without failing the call", async () => {
       const harness = createHarness([connection("pg")]);
       harness.driver.describeColumns.mockResolvedValue([

@@ -787,11 +787,20 @@ export abstract class BaseDBDriver implements IDBDriver, SqlDialect {
     database: string,
     schema: string,
     table: string,
+    inputs?: import("./types").ConstraintInputs,
   ): Promise<TableConstraintMeta[]> {
+    const read = async <T>(
+      input: import("./types").ConstraintInput<T> | undefined,
+      load: () => Promise<T>,
+    ): Promise<T> => (await input) ?? load();
     const [columns, indexes, foreignKeys] = await Promise.all([
-      this.describeColumns(database, schema, table),
-      this.getIndexes(database, schema, table),
-      this.getForeignKeys(database, schema, table),
+      read(inputs?.columns, () =>
+        this.describeColumns(database, schema, table),
+      ),
+      read(inputs?.indexes, () => this.getIndexes(database, schema, table)),
+      read(inputs?.foreignKeys, () =>
+        this.getForeignKeys(database, schema, table),
+      ),
     ]);
     const constraints: TableConstraintMeta[] = [];
 
@@ -962,6 +971,10 @@ export abstract class BaseDBDriver implements IDBDriver, SqlDialect {
     table: string,
     triggerName: string,
   ): Promise<string>;
+  /** The `nativeType` that `describeColumns` reports for a `describeTable` column. */
+  columnNativeType(column: ColumnMeta): string {
+    return column.type;
+  }
   protected enrichColumn(col: ColumnMeta): ColumnTypeMeta {
     const category = this.mapTypeCategory(col.type);
     const valueSemantics = this.getValueSemantics(col.type, category);

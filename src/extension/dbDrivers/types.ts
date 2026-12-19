@@ -28,6 +28,35 @@ import type {
 } from "../../shared/webviewContracts";
 import type { SQLiteAttachmentTarget } from "./sqliteAttachmentTarget";
 
+export type ErdColumn = Pick<
+  ColumnTypeMeta,
+  | "name"
+  | "nativeType"
+  | "nullable"
+  | "isPrimaryKey"
+  | "primaryKeyRole"
+  | "isForeignKey"
+  | "sqliteRowidAlias"
+  | "sqliteUntyped"
+>;
+
+export interface ErdRelations {
+  foreignKeys: ForeignKeyMeta[];
+  uniqueColumnSets: string[][];
+  columns?: ErdColumn[];
+}
+
+/** Reads of this same table from the current operation. A pending read is
+ * awaited instead of repeated; one that resolves to `undefined` (failed or not
+ * applicable) is read again by the driver. SQLiteDriver resolves them before
+ * the worker boundary. */
+export type ConstraintInput<T> = T | PromiseLike<T | undefined>;
+export interface ConstraintInputs {
+  columns?: ConstraintInput<ColumnTypeMeta[]>;
+  indexes?: ConstraintInput<IndexMeta[]>;
+  foreignKeys?: ConstraintInput<ForeignKeyMeta[]>;
+}
+
 export {
   type ColumnMeta,
   type ColumnTypeMeta,
@@ -447,7 +476,7 @@ export interface IDBDriver {
   listObjects(
     database: string,
     schema: string,
-    options?: { includeAliases?: boolean },
+    options?: { includeAliases?: boolean; exactName?: string },
   ): Promise<TableInfoList>;
   tableExists?(
     database: string,
@@ -487,6 +516,14 @@ export interface IDBDriver {
     filters: readonly FilterExpression[],
     hasCachedSample: boolean,
   ): Promise<ColumnTypeMeta[] | undefined>;
+  /** Only indexes relevant to cardinality. Missing entries are retried individually. */
+  getErdRelations?(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ): Promise<Map<string, ErdRelations>>;
+  /** The `nativeType` that `describeColumns` reports for a `describeTable` column. */
+  columnNativeType?(column: ColumnMeta): string;
   getIndexes(
     database: string,
     schema: string,
@@ -501,6 +538,7 @@ export interface IDBDriver {
     database: string,
     schema: string,
     table: string,
+    inputs?: ConstraintInputs,
   ): Promise<TableConstraintMeta[]>;
   getTriggers(
     database: string,

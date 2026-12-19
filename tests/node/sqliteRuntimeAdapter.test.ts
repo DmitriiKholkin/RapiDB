@@ -1161,6 +1161,45 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     ).toBe(true);
   });
 
+  it("reads ERD relations in getForeignKeys order with describeColumns' key flags", async () => {
+    const { driver } = await createDriver();
+    await driver.connect();
+    await driver.query("CREATE TABLE p (id INTEGER PRIMARY KEY, a, b TEXT)");
+    // Eleven keys: fk_many_10 sorts before fk_many_2 by name.
+    await driver.query(
+      `CREATE TABLE many (id Integer Primary Key, ${Array.from(
+        { length: 11 },
+        (_, i) => `f${i} INT REFERENCES missing${i}(id)`,
+      ).join(", ")}, p_id REFERENCES p)`,
+    );
+    const relations = (
+      await driver.getErdRelations("main", "main", ["many"])
+    ).get("many");
+    const foreignKeys = await driver.getForeignKeys("main", "main", "many");
+    expect(relations?.foreignKeys).toEqual(
+      foreignKeys.map(({ generatedName: _, ...key }) => key),
+    );
+    const columns = await driver.describeColumns("main", "main", "many");
+    expect(relations?.columns).toEqual(
+      columns.map((column) => ({
+        name: column.name,
+        nativeType: column.nativeType,
+        sqliteUntyped: column.sqliteUntyped,
+        nullable: column.nullable,
+        isPrimaryKey: column.isPrimaryKey,
+        sqliteRowidAlias: column.sqliteRowidAlias,
+        isForeignKey: column.isForeignKey,
+      })),
+    );
+    // Pending reads are resolved before they cross the worker boundary.
+    expect(
+      await driver.getConstraints("main", "main", "many", {
+        columns: Promise.resolve(columns),
+        indexes: Promise.resolve(undefined),
+      }),
+    ).toEqual(await driver.getConstraints("main", "main", "many"));
+  });
+
   it("ships no better-sqlite3 files or native binaries in the VSIX", async () => {
     const vscodeIgnore = await readFile(
       new URL("../../.vscodeignore", import.meta.url),

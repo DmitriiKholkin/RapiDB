@@ -16,6 +16,7 @@ import {
   looksLikeDateInput,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
+import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import { literalContainsPattern } from "./literalContains";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
@@ -1432,13 +1433,21 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   async listSchemas(database: string): Promise<SchemaInfo[]> {
     return [{ name: this.resolveSqliteSchema(database, "") }];
   }
-  async listObjects(database: string, schema: string): Promise<TableInfo[]> {
+  async listObjects(
+    database: string,
+    schema: string,
+    { exactName }: { exactName?: string } = {},
+  ): Promise<TableInfo[]> {
     const sqliteSchema = this.resolveSqliteSchema(database, schema);
-    const rows = this.requireDb().all(`SELECT name, type
+    const rows = this.requireDb().all(
+      `SELECT name, type
        FROM ${quoteSqliteIdentifier(sqliteSchema)}.sqlite_master
        WHERE type IN ('table','view')
          AND name NOT LIKE 'sqlite!_%' ESCAPE '!'
-       ORDER BY type DESC, name`) as {
+         ${exactName === undefined ? "" : "AND name=?"}
+       ORDER BY type DESC, name`,
+      exactName === undefined ? [] : [exactName],
+    ) as {
       name: string;
       type: string;
     }[];
@@ -2112,6 +2121,76 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       scriptFailure,
     );
   }
+  async getErdRelations(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    const owner = this.resolveSqliteSchema(database, schema);
+    // describeTable loses declared-vs-implicit TEXT and the rowid alias.
+    // Read those from the same schema-qualified PRAGMAs in one worker call.
+    const rows = this.requireDb().all(
+      `WITH targets AS (
+         SELECT name,type,wr,schema AS owner FROM pragma_table_list
+         WHERE schema=? AND name IN (SELECT value FROM json_each(?))
+       )
+       SELECT t.name AS tbl,'C' AS kind,NULL AS key_name,c.name AS col,
+              NULL AS ref_schema,NULL AS ref_table,NULL AS ref_col,c.cid AS pos,
+              c.type AS declared,c."notnull" AS required,c.pk AS pk,
+              t.type='table' AND t.wr=0 AND NOT EXISTS
+                (SELECT 1 FROM pragma_index_list(t.name,t.owner) WHERE origin='pk') AS can_alias
+       FROM targets t JOIN pragma_table_xinfo(t.name,t.owner) c WHERE c.hidden<>1
+       UNION ALL
+       SELECT t.name,'I',i.name,k.name,NULL,NULL,NULL,k.seqno,NULL,NULL,NULL,NULL
+       FROM targets t JOIN pragma_index_list(t.name,t.owner) i JOIN pragma_index_xinfo(i.name,t.owner) k
+       WHERE (i."unique"=1 OR i.origin='pk') AND i.partial=0 AND k.key=1
+         AND NOT EXISTS (SELECT 1 FROM pragma_index_xinfo(i.name,t.owner) x
+                         WHERE x.key=1 AND (x.cid<0 OR x.name IS NULL))
+       UNION ALL
+       SELECT t.name,'F','fk_'||t.name||'_'||f.id,f."from",t.owner,f."table",
+              COALESCE(f."to",(SELECT name FROM pragma_table_info(f."table",t.owner)
+                WHERE pk>0 AND pk=f.seq+1),''),f.id*65536+f.seq,NULL,NULL,NULL,NULL
+       FROM targets t JOIN pragma_foreign_key_list(t.name,t.owner) f
+       -- getForeignKeys order: by id, not by name (fk_t_10 < fk_t_2).
+       ORDER BY tbl,kind,pos,key_name`,
+      [owner, JSON.stringify(tables)],
+    ) as (ErdRelationRow & {
+      declared: string;
+      required: number;
+      pk: number;
+      can_alias: number;
+    })[];
+    const result = groupErdRelations(rows);
+    const fkNames = new Map<string, Set<string>>();
+    for (const [table, entry] of result) {
+      fkNames.set(
+        table,
+        new Set(entry.foreignKeys.map((f) => sqliteAsciiLower(f.column))),
+      );
+    }
+    for (const row of rows) {
+      if (row.kind !== "C") continue;
+      const entry = result.get(row.tbl);
+      if (!entry) continue;
+      entry.columns ??= [];
+      entry.columns.push({
+        name: row.col,
+        nativeType: row.declared.toLowerCase() || "text",
+        sqliteUntyped: row.declared.trim() === "" ? true : undefined,
+        nullable: row.required === 0,
+        isPrimaryKey: row.pk > 0,
+        sqliteRowidAlias:
+          row.can_alias === 1 &&
+          row.pk > 0 &&
+          sqliteAsciiLower(row.declared) === "integer"
+            ? true
+            : undefined,
+        isForeignKey:
+          fkNames.get(row.tbl)?.has(sqliteAsciiLower(row.col)) ?? false,
+      });
+    }
+    return result;
+  }
   async getIndexes(
     database: string,
     schema: string,
@@ -2231,9 +2310,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     database: string,
     schema: string,
     table: string,
+    inputs?: import("./types").ConstraintInputs,
   ): Promise<import("./types").TableConstraintMeta[]> {
     const constraints = (
-      await super.getConstraints(database, schema, table)
+      await super.getConstraints(database, schema, table, inputs)
     ).map((constraint) =>
       constraint.name.startsWith("sqlite_autoindex_")
         ? { ...constraint, generatedName: true }

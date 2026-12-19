@@ -59,6 +59,7 @@ import {
   types as pgTypes,
 } from "./clients/pg";
 import { createTimeoutRecycler } from "./driverCleanup";
+import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -988,6 +989,10 @@ function formatPostgresIntervalLikeValue(value: object): string | null {
 
   return iso === "P" ? "P0D" : iso;
 }
+function catalogText(value: string) {
+  return `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(value, "utf8").toString("hex")}', 'hex'), 'UTF8')`;
+}
+
 function isPgTrue(value: unknown): boolean {
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return value === 1;
@@ -1870,7 +1875,11 @@ export class PostgresDriver extends BaseDBDriver {
     );
     return res.rows.map((r) => ({ name: r.schema_name }));
   }
-  async listObjects(database: string, schema: string): Promise<TableInfo[]> {
+  async listObjects(
+    database: string,
+    schema: string,
+    { exactName }: { exactName?: string } = {},
+  ): Promise<TableInfo[]> {
     return this.withDatabasePool(database, async (pool) => {
       try {
         // Match information_schema.tables/sequences visibility (including column
@@ -1913,8 +1922,8 @@ export class PostgresDriver extends BaseDBDriver {
              FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
              LEFT JOIN pg_catalog.pg_class c ON c.oid=t.typrelid
              WHERE n.nspname=$1 AND (t.typtype IN ('e','d','r','m') OR (t.typtype='c' AND c.relkind='c'))
-           ) objects ORDER BY category, name, ordinal`,
-          [schema],
+           ) objects ${exactName === undefined ? "" : "WHERE name=$2"} ORDER BY category, name, ordinal`,
+          exactName === undefined ? [schema] : [schema, exactName],
         );
         return result.rows.map(({ name, type, routine_id }) => ({
           schema,
@@ -2144,9 +2153,6 @@ export class PostgresDriver extends BaseDBDriver {
       is_fk: boolean | number | string;
     };
     const batch = typeof table !== "string";
-    // Hex keeps names out of the SQL text without relying on quote escaping.
-    const textValue = (value: string) =>
-      `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(value, "utf8").toString("hex")}', 'hex'), 'UTF8')`;
     const sql = `SELECT
          c.relname AS table_name,
          c.relkind                                AS relation_kind,
@@ -2284,8 +2290,8 @@ export class PostgresDriver extends BaseDBDriver {
           WHERE base_type.typtype <> 'd'
           LIMIT 1
         ) column_base ON TRUE
-         WHERE n.nspname = ${batch ? `${textValue(schema)}::name` : "$1"}
-          AND c.relname ${batch ? `IN (SELECT value::name FROM pg_catalog.json_array_elements_text(${textValue(JSON.stringify(table))}::json))` : "= $2"}
+         WHERE n.nspname = ${batch ? `${catalogText(schema)}::name` : "$1"}
+          AND c.relname ${batch ? `IN (SELECT value::name FROM pg_catalog.json_array_elements_text(${catalogText(JSON.stringify(table))}::json))` : "= $2"}
        ORDER BY a.attnum`;
     const pool = this.requirePool(database);
     // The lateral type lookups are estimated far above jit_above_cost for any
@@ -3026,6 +3032,40 @@ export class PostgresDriver extends BaseDBDriver {
   buildRowValueOrderExpression(tableReference: string): string {
     return `(ROW(${tableReference}.*))::pg_catalog.text COLLATE pg_catalog."C"`;
   }
+  async getErdRelations(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    const sql = `SELECT pg_catalog.set_config('jit', 'off', true) FROM pg_catalog.pg_settings WHERE name = 'jit';
+      WITH targets AS (
+        SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=${catalogText(schema)}::name AND c.relname IN
+          (SELECT value::name FROM pg_catalog.json_array_elements_text(${catalogText(JSON.stringify(tables))}::json))
+      )
+      SELECT relname AS tbl, 'T' AS kind, NULL AS key_name, NULL AS col,
+             NULL AS ref_schema, NULL AS ref_table, NULL AS ref_col, 0 AS pos FROM targets
+      UNION ALL
+      SELECT t.relname, 'I', i.relname, COALESCE(a.attname::text, pg_get_indexdef(i.oid,k.pos::int,true)),
+             NULL,NULL,NULL,k.pos
+      FROM targets t JOIN pg_index ix ON ix.indrelid=t.oid JOIN pg_class i ON i.oid=ix.indexrelid
+      CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY k(num,pos)
+      LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.num AND k.num>0
+      WHERE (ix.indisunique OR ix.indisprimary) AND ix.indpred IS NULL
+        AND k.pos <= COALESCE((to_jsonb(ix)->>'indnkeyatts')::int,ix.indnatts)
+      UNION ALL
+      SELECT t.relname,'F',f.conname,a.attname,n.nspname,r.relname,b.attname,k.pos
+      FROM targets t JOIN pg_constraint f ON f.conrelid=t.oid
+      JOIN pg_class r ON r.oid=f.confrelid JOIN pg_namespace n ON n.oid=r.relnamespace
+      CROSS JOIN LATERAL unnest(f.conkey,f.confkey) WITH ORDINALITY k(src,dst,pos)
+      JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.src
+      JOIN pg_attribute b ON b.attrelid=r.oid AND b.attnum=k.dst
+      WHERE f.contype='f' ORDER BY tbl,kind,key_name,pos`;
+    const results = (await this.requirePool(database).query(
+      sql,
+    )) as unknown as PgQueryResult<ErdRelationRow>[];
+    return groupErdRelations(results[1].rows);
+  }
   async getIndexes(
     database: string,
     schema: string,
@@ -3125,8 +3165,14 @@ export class PostgresDriver extends BaseDBDriver {
     database: string,
     schema: string,
     table: string,
+    inputs?: import("./types").ConstraintInputs,
   ): Promise<import("./types").TableConstraintMeta[]> {
-    const constraints = await super.getConstraints(database, schema, table);
+    const constraints = await super.getConstraints(
+      database,
+      schema,
+      table,
+      inputs,
+    );
     const res = await this.requirePool(database).query<{
       constraint_name: string;
       check_expression: string;

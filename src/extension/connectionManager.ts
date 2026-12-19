@@ -124,6 +124,7 @@ import {
   loadSchemaScope,
   loadTableDetail,
   PartialSchemaLoadError,
+  snapshotErdColumns,
 } from "./schema/schemaLoaders";
 import { ConnectionValidationService } from "./services/connectionValidationService";
 import { resolvePostgresPort } from "./services/postgresPort";
@@ -411,16 +412,16 @@ function getTableDetailCacheKey(
 function cloneSchemaSnapshotObjectEntry(
   object: SchemaSnapshotObjectEntry,
 ): SchemaSnapshotObjectEntry {
+  const columns = object.columns.map(({ name, type }) => ({ name, type }));
+  const erd = snapshotErdColumns.get(object.columns);
+  if (erd) snapshotErdColumns.set(columns, erd);
   return {
     name: object.name,
     type: object.type,
     ...(object.routineIdentity
       ? { routineIdentity: object.routineIdentity }
       : {}),
-    columns: object.columns.map((column) => ({
-      name: column.name,
-      type: column.type,
-    })),
+    columns,
   };
 }
 

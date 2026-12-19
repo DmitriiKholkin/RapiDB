@@ -118,6 +118,7 @@ const DB_OPERATION_METHODS = new Set([
   "listObjects",
   "describeTable",
   "describeTables",
+  "getErdRelations",
   "describeColumns",
   "describeColumnsWithoutSamples",
   "describeFilterColumns",

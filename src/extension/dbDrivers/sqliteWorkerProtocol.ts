@@ -14,6 +14,7 @@ export const SQLITE_WORKER_METHODS = [
   "getSQLiteAttachmentTarget",
   "describeTable",
   "describeTables",
+  "getErdRelations",
   "describeColumns",
   "describeSQLiteAttachmentColumns",
   "getIndexes",

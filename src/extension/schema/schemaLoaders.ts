@@ -9,6 +9,7 @@ import type {
 import {
   type ColumnMeta,
   type DriverEntityAvailability,
+  type ErdColumn,
   type IDBDriver,
   resolveDriverTableSectionAvailability,
 } from "../dbDrivers/types";
@@ -18,6 +19,9 @@ import {
   getConfiguredDefaultDatabaseName,
   resolveDriverEntityManifest,
 } from "./schemaHelpers";
+
+// Host-only projection: don't serialize key flags or driver metadata to completion.
+export const snapshotErdColumns = new WeakMap<object, ErdColumn[]>();
 
 export interface DatabaseScopeLoadResult {
   database: {
@@ -43,11 +47,15 @@ export class PartialSchemaLoadError extends Error {
       ...this.schema,
       objects: this.schema.objects.map((object) => ({
         ...object,
+        // Keep completion names but detach the failed table's ERD projection.
         columns: this.failedObjects.has(object.name)
-          ? (cached?.objects.find(
-              (previous) =>
-                previous.name === object.name && previous.type === object.type,
-            )?.columns ?? object.columns)
+          ? (
+              cached?.objects.find(
+                (previous) =>
+                  previous.name === object.name &&
+                  previous.type === object.type,
+              )?.columns ?? object.columns
+            ).slice()
           : object.columns,
       })),
     };
@@ -208,6 +216,23 @@ export async function loadSchemaScope(
           bulk?.get(object.name) ??
           (await driver.describeTable(databaseName, schemaName, object.name));
         object.columns = columns.map(({ name, type }) => ({ name, type }));
+        if (
+          driver.getErdRelations &&
+          object.type === "table" &&
+          columns.length
+        ) {
+          snapshotErdColumns.set(
+            object.columns,
+            columns.map((column) => ({
+              name: column.name,
+              nativeType: driver.columnNativeType?.(column) ?? column.type,
+              nullable: column.nullable,
+              isPrimaryKey: column.isPrimaryKey,
+              primaryKeyRole: column.primaryKeyRole,
+              isForeignKey: column.isForeignKey,
+            })),
+          );
+        }
       } catch (error) {
         failedObjects.add(object.name);
         errors.push(`${object.name}: ${normalizeUnknownError(error).message}`);
@@ -271,16 +296,31 @@ export async function loadTableDetail(
       section,
     );
   const { database, schema, table } = request;
+  const columnRead = loadSection(availability("columns"), async () =>
+    driver.describeColumns(database, schema, table),
+  );
+  const indexRead = loadSection(availability("indexes"), async () =>
+    driver.getIndexes(database, schema, table),
+  );
   const [columns, constraints, indexes, triggers] = await Promise.all([
-    loadSection(availability("columns"), async () =>
-      driver.describeColumns(database, schema, table),
-    ),
-    loadSection(availability("constraints"), async () =>
-      driver.getConstraints(database, schema, table),
-    ),
-    loadSection(availability("indexes"), async () =>
-      driver.getIndexes(database, schema, table),
-    ),
+    columnRead,
+    loadSection(availability("constraints"), async () => {
+      // Pending reads, so a driver that does not use them does not wait.
+      const reuse = <T>(
+        read: Promise<{ status: string; items: T[] }>,
+        section: TableDetailSectionKind,
+      ) =>
+        read.then(({ status, items }) =>
+          status === "loaded" && availability(section) !== "not_applicable"
+            ? items
+            : undefined,
+        );
+      return driver.getConstraints(database, schema, table, {
+        columns: reuse(columnRead, "columns"),
+        indexes: reuse(indexRead, "indexes"),
+      });
+    }),
+    indexRead,
     loadSection(availability("triggers"), async () =>
       driver.getTriggers(database, schema, table),
     ),

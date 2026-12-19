@@ -1770,7 +1770,7 @@ export class McpToolService {
           this.connectionManager.getDriverEntityManifest(connectionId);
         const applicable = (section: DriverTableSectionKind) =>
           manifest.tableSections[section] !== "not_applicable";
-        const sectionErrors: string[] = [];
+        const failures = new Map<string, string>();
         const readSection = async <T>(
           label: string,
           enabled: boolean,
@@ -1787,23 +1787,32 @@ export class McpToolService {
                 `MCP describe_table could not read ${label} on "${session.connection.name}": ${this.logDetail(error, this.secretContext(session))}`,
               );
             }
-            sectionErrors.push(
+            failures.set(
+              label,
               `${label}: ${reported?.message ?? SECTION_UNAVAILABLE}`,
             );
             return undefined;
           }
         };
+        const indexRead = readSection("indexes", applicable("indexes"), () =>
+          driver.getIndexes(database, schema, table),
+        );
+        const foreignKeyRead = readSection(
+          "foreignKeys",
+          applicable("constraints"),
+          () => driver.getForeignKeys(database, schema, table),
+        );
         const [indexes, constraints, foreignKeys, ddl, triggers] =
           await Promise.all([
-            readSection("indexes", applicable("indexes"), () =>
-              driver.getIndexes(database, schema, table),
-            ),
+            indexRead,
             readSection("constraints", applicable("constraints"), () =>
-              driver.getConstraints(database, schema, table),
+              driver.getConstraints(database, schema, table, {
+                columns,
+                indexes: indexRead,
+                foreignKeys: foreignKeyRead,
+              }),
             ),
-            readSection("foreignKeys", applicable("constraints"), () =>
-              driver.getForeignKeys(database, schema, table),
-            ),
+            foreignKeyRead,
             readSection(
               "ddl",
               input.includeDdl === true && session.connection.type !== "redis",
@@ -1837,6 +1846,13 @@ export class McpToolService {
           reasons.push(...this.listTruncationReasons(fitted.dropped, label));
           return fitted.items;
         };
+        const sectionErrors = [
+          "indexes",
+          "constraints",
+          "foreignKeys",
+          "ddl",
+          "triggers",
+        ].flatMap((label) => failures.get(label) ?? []);
         const shapedErrors = keepWithinBudget(
           sectionErrors.map((error) => boundErrorText(error)),
           "section errors",
@@ -4266,10 +4282,14 @@ export class McpToolService {
   ): Promise<void> {
     if (session.connection.type === "redis") return;
     const { driver } = session;
+    let listed: import("../dbDrivers/types").TableInfoList | undefined;
+    const lookup = () =>
+      driver.listObjects(database, schema, { exactName: table });
     const exists = await call.metadata(async () => {
       if (driver.tableExists)
         return driver.tableExists(database, schema, table);
-      const objects = await driver.listObjects(database, schema);
+      const objects = await lookup();
+      listed = objects;
       return (
         objects.truncated === true ||
         objects.some(
@@ -4284,19 +4304,15 @@ export class McpToolService {
     this.assertCurrent(session);
     if (!exists) {
       await this.assertRealSchemaListed(session, { database, schema }, call);
-      const other = await call
-        .metadata(() => driver.listObjects(database, schema))
-        .then(
-          (objects) =>
-            objects.find(
-              ({ name, type }) =>
-                name === table &&
-                type !== "table" &&
-                type !== "view" &&
-                type !== "materializedView",
-            )?.type,
-          () => undefined,
-        );
+      const objects =
+        listed ?? (await call.metadata(lookup).catch(() => undefined));
+      const other = objects?.find(
+        ({ name, type }) =>
+          name === table &&
+          type !== "table" &&
+          type !== "view" &&
+          type !== "materializedView",
+      )?.type;
       this.assertCurrent(session);
       if (other !== undefined) {
         throw new McpToolError(

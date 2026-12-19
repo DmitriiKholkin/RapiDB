@@ -39,6 +39,7 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { BoundedQueryRows, queryCollectionLimit } from "./boundedQueryRows";
+import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -2201,7 +2202,12 @@ export class OracleDriver extends BaseDBDriver {
       await conn.close();
     }
   }
-  async listObjects(_database: string, schema: string): Promise<TableInfo[]> {
+  async listObjects(
+    _database: string,
+    schema: string,
+    { exactName }: { exactName?: string } = {},
+  ): Promise<TableInfo[]> {
+    const binds = exactName === undefined ? [schema] : [schema, exactName];
     return this.withConnection(async (conn) => {
       const objects: TableInfo[] = [];
       const materializedViewRes = await conn.execute<{
@@ -2210,8 +2216,8 @@ export class OracleDriver extends BaseDBDriver {
       }>(
         `SELECT mview_name, compile_state
          FROM all_mviews
-         WHERE owner = :1`,
-        [schema],
+         WHERE owner = :1 ${exactName === undefined ? "" : "AND mview_name=:2"}`,
+        binds,
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
       const materializedViews = materializedViewRes.rows ?? [];
@@ -2226,8 +2232,9 @@ export class OracleDriver extends BaseDBDriver {
          FROM all_objects
          WHERE owner = :1
            AND object_type IN ('TABLE','VIEW','MATERIALIZED VIEW','FUNCTION','PROCEDURE','PACKAGE','SEQUENCE','TYPE')
+           ${exactName === undefined ? "" : "AND object_name=:2"}
          ORDER BY object_type, object_name`,
-        [schema],
+        binds,
         { outFormat: oracledb.OUT_FORMAT_OBJECT },
       );
       for (const r of tableRes.rows ?? []) {
@@ -2629,6 +2636,50 @@ export class OracleDriver extends BaseDBDriver {
       return Number(res.rows?.[0]?.CNT ?? 0) > 0 ? ["ROWID"] : [];
     });
   }
+  async getErdRelations(
+    _database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    return this.withConnection(async (conn) => {
+      const result = await conn.execute<ErdRelationRow>(
+        `WITH targets AS (SELECT column_value AS tbl FROM TABLE(:1))
+         SELECT table_name AS "tbl",'T' AS "kind",NULL AS "key_name",NULL AS "col",
+                NULL AS "ref_schema",NULL AS "ref_table",NULL AS "ref_col",0 AS pos
+         FROM all_tables WHERE owner=:2 AND table_name IN (SELECT tbl FROM targets)
+         UNION ALL
+         SELECT i.table_name,'I',LENGTH(i.owner)||':'||i.owner||i.index_name,c.column_name,
+                NULL,NULL,NULL,c.column_position
+         FROM all_indexes i JOIN all_ind_columns c
+           ON c.index_owner=i.owner AND c.index_name=i.index_name
+         WHERE i.table_owner=:3 AND i.table_name IN (SELECT tbl FROM targets)
+           AND (i.uniqueness='UNIQUE' OR EXISTS (
+             SELECT 1 FROM all_constraints pk WHERE pk.owner=i.table_owner AND pk.table_name=i.table_name
+               AND pk.constraint_type='P' AND pk.index_name=i.index_name
+               AND (pk.index_owner IS NULL OR pk.index_owner=i.owner)))
+         UNION ALL
+         SELECT f.table_name,'F',f.constraint_name,a.column_name,p.owner,p.table_name,b.column_name,a.position
+         FROM all_constraints f
+         JOIN all_cons_columns a ON a.owner=f.owner AND a.constraint_name=f.constraint_name
+         JOIN all_constraints p ON p.owner=f.r_owner AND p.constraint_name=f.r_constraint_name
+         JOIN all_cons_columns b ON b.owner=p.owner AND b.constraint_name=p.constraint_name AND b.position=a.position
+         WHERE f.constraint_type='R' AND f.owner=:4 AND f.table_name IN (SELECT tbl FROM targets)
+         ORDER BY 1,2,3,8`,
+        [
+          { type: "SYS.ODCIVARCHAR2LIST", val: [...tables] },
+          schema,
+          schema,
+          schema,
+        ],
+        {
+          outFormat: oracledb.OUT_FORMAT_OBJECT,
+          fetchArraySize: 512,
+          prefetchRows: 512,
+        },
+      );
+      return groupErdRelations(result.rows ?? []);
+    });
+  }
   async getIndexes(
     _database: string,
     schema: string,
@@ -2778,7 +2829,10 @@ export class OracleDriver extends BaseDBDriver {
     _database: string,
     schema: string,
     table: string,
+    inputs?: import("./types").ConstraintInputs,
   ): Promise<import("./types").TableConstraintMeta[]> {
+    // Await outside the pool: the pending read may need a session itself.
+    const knownForeignKeys = await inputs?.foreignKeys;
     return this.withConnection(async (conn) => {
       const keyRes = await conn.execute<{
         CONSTRAINT_NAME: string;
@@ -2816,7 +2870,8 @@ export class OracleDriver extends BaseDBDriver {
         });
       }
 
-      const foreignKeys = await this._readForeignKeys(conn, schema, table);
+      const foreignKeys =
+        knownForeignKeys ?? (await this._readForeignKeys(conn, schema, table));
       for (const foreignKey of foreignKeys) {
         const existing = constraints.get(foreignKey.constraintName);
         if (existing) {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runWithMetadataCancellation } from "../../src/extension/dbDrivers/metadataCancellation";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { loadTableDetail } from "../../src/extension/schema/schemaLoaders";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 
@@ -158,6 +159,21 @@ describe("PostgreSQL metadata fixes", () => {
 
     const constraints = await driver.getConstraints("main", "public", "t");
     expect(constraints.map((constraint) => constraint.name)).toEqual(["u_inc"]);
+    pool.query.mockClear();
+    const detail = await loadTableDetail(driver, {
+      connectionId: "pg",
+      database: "main",
+      schema: "public",
+      table: "t",
+      objectKind: "table",
+    });
+    expect(detail.snapshot.constraints.items).toEqual(constraints);
+    expect(detail.snapshot.indexes.items).toEqual(indexes);
+    expect(
+      pool.query.mock.calls.filter(([input]) =>
+        sqlOf(input).includes("pg_get_indexdef(i.oid"),
+      ),
+    ).toHaveLength(1);
   });
 
   it("does not reference pg_index.indnkeyatts directly so PostgreSQL < 11 still works", async () => {
@@ -640,6 +656,33 @@ describe("MySQL/MariaDB check constraints", () => {
     expect(queryObjectRows.mock.calls[0]?.[0]).not.toContain(
       "CHECK_CONSTRAINTS",
     );
+  });
+
+  it("reads table-detail constraints without waiting for the columns section", async () => {
+    const queryObjectRows = vi.fn(async () => constraintRows);
+    const driver = mysqlDriver(queryObjectRows);
+    let releaseColumns = () => {};
+    vi.spyOn(driver, "describeColumns").mockReturnValue(
+      new Promise((resolve) => {
+        releaseColumns = () => resolve([]);
+      }),
+    );
+    vi.spyOn(driver, "getIndexes").mockResolvedValue([]);
+    vi.spyOn(driver, "getTriggers").mockResolvedValue([]);
+    const detail = loadTableDetail(driver, {
+      connectionId: "mysql",
+      database: "db",
+      schema: "",
+      table: "items",
+      objectKind: "table",
+    });
+    await Promise.resolve();
+    expect(queryObjectRows).toHaveBeenCalledWith(
+      expect.stringContaining("TABLE_CONSTRAINTS"),
+      expect.anything(),
+    );
+    releaseColumns();
+    expect((await detail).snapshot.constraints.status).toBe("loaded");
   });
 
   it("drops ambiguous check clauses when the catalog has no table name", async () => {

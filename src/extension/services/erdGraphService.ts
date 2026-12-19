@@ -13,7 +13,13 @@ import type {
   ConnectionManager,
   ExplorerSchemaScope,
 } from "../connectionManager";
-import type { ForeignKeyMeta, IDBDriver } from "../dbDrivers/types";
+import type {
+  ErdColumn,
+  ErdRelations,
+  ForeignKeyMeta,
+  IDBDriver,
+} from "../dbDrivers/types";
+import { snapshotErdColumns } from "../schema/schemaLoaders";
 import { pMapWithLimit } from "../utils/concurrency";
 
 export interface ErdGraphRequest {
@@ -33,6 +39,8 @@ type SchemaSnapshotResult = Awaited<
 >;
 
 interface GraphSourceObject {
+  columns?: ErdColumn[];
+  relations?: ErdRelations;
   database: string;
   schema: string;
   table: string;
@@ -45,7 +53,7 @@ interface GraphSourceDetail {
     Pick<ColumnTypeMeta, "name" | "nullable" | "sqliteRowidAlias">
   >;
   foreignKeys: ForeignKeyMeta[];
-  indexes: IndexMeta[];
+  uniqueColumnSets: string[][];
 }
 
 const ERD_SCOPE_WARMUP_TIMEOUT_MS = 4000;
@@ -381,20 +389,64 @@ export class ErdGraphService {
     }
 
     signal?.throwIfAborted();
+    if (driver.getErdRelations) {
+      const groups = new Map<string, GraphSourceObject[]>();
+      for (const object of objects) {
+        const key = JSON.stringify([object.database, object.schema]);
+        const group = groups.get(key) ?? [];
+        group.push(object);
+        groups.set(key, group);
+      }
+      const fetch = driver.getErdRelations.bind(driver);
+      await pMapWithLimit(
+        [...groups.values()],
+        3,
+        async (group) => {
+          const { database, schema } = group[0];
+          for (let offset = 0; offset < group.length; offset += 1000) {
+            signal?.throwIfAborted();
+            const batch = group.slice(offset, offset + 1000);
+            try {
+              const relations = await fetch(
+                database,
+                schema,
+                batch.map((o) => o.table),
+              );
+              for (const object of batch)
+                object.relations = relations.get(object.table);
+            } catch (error) {
+              if (isAbortError(error) || signal?.aborted) throw error;
+              // Retry individually below, preserving partial diagrams and diagnostics.
+            }
+          }
+        },
+        signal,
+      );
+    }
     const failures: Array<{ object: GraphSourceObject; error: unknown }> = [];
     const loaded = await pMapWithLimit(
       objects,
       3,
       async (object) => {
         try {
-          const [columns, foreignKeys, indexes] = await Promise.all([
-            driver.describeColumns(
-              object.database,
-              object.schema,
-              object.table,
-            ),
-            driver.getForeignKeys(object.database, object.schema, object.table),
-            driver.getIndexes(object.database, object.schema, object.table),
+          const [columns, foreignKeys, uniqueColumnSets] = await Promise.all([
+            object.relations?.columns ??
+              this.currentSnapshotColumns(object, connectionType) ??
+              driver.describeColumns(
+                object.database,
+                object.schema,
+                object.table,
+              ),
+            object.relations?.foreignKeys ??
+              driver.getForeignKeys(
+                object.database,
+                object.schema,
+                object.table,
+              ),
+            object.relations?.uniqueColumnSets ??
+              driver
+                .getIndexes(object.database, object.schema, object.table)
+                .then((indexes) => this.collectUniqueColumnSets(indexes)),
           ]);
 
           return {
@@ -403,7 +455,7 @@ export class ErdGraphService {
               column.sqliteRowidAlias ? { ...column, nullable: false } : column,
             ),
             foreignKeys,
-            indexes,
+            uniqueColumnSets,
           };
         } catch (error) {
           if (
@@ -485,6 +537,21 @@ export class ErdGraphService {
     };
   }
 
+  /** Snapshot columns only next to relations read now: a table missing from
+   * the batch (dropped, hidden, batch failed) or an FK on a column the snapshot
+   * lacks (DDL since the load) takes the live per-table path. */
+  private currentSnapshotColumns(
+    object: GraphSourceObject,
+    connectionType: string | undefined,
+  ): ErdColumn[] | undefined {
+    const { columns, relations } = object;
+    if (!columns || !relations || connectionType === "sqlite") return;
+    const names = new Set(columns.map((column) => column.name));
+    return relations.foreignKeys.every((key) => names.has(key.column))
+      ? columns
+      : undefined;
+  }
+
   private collectObjects(
     snapshot: SchemaSnapshotResult,
     request: ErdGraphRequest,
@@ -516,6 +583,7 @@ export class ErdGraphService {
             database: databaseEntry.name,
             schema: schemaEntry.name,
             table: objectEntry.name,
+            columns: snapshotErdColumns.get(objectEntry.columns),
             isView: false,
           });
         }
@@ -951,7 +1019,7 @@ export class ErdGraphService {
       const nullableByColumn = new Map(
         detail.columns.map((column) => [column.name, column.nullable]),
       );
-      const uniqueColumnSets = this.collectUniqueColumnSets(detail.indexes);
+      const uniqueColumnSets = [...detail.uniqueColumnSets];
       for (const column of detail.columns) {
         if (column.sqliteRowidAlias) uniqueColumnSets.push([column.name]);
       }

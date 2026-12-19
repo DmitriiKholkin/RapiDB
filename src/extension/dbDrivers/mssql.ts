@@ -37,6 +37,7 @@ import {
 } from "./BaseDBDriver";
 import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
+import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
 import {
   interruptedAfterCommitFields,
@@ -2523,14 +2524,24 @@ export class MSSQLDriver extends BaseDBDriver {
         ORDER BY name`);
     return res.recordset.map((row) => ({ name: row.name }));
   }
-  async listObjects(database: string, schema: string): Promise<TableInfo[]> {
+  async listObjects(
+    database: string,
+    schema: string,
+    { exactName }: { exactName?: string } = {},
+  ): Promise<TableInfo[]> {
     const objects: TableInfo[] = [];
-    const tableRes = await this.requirePool()
-      .request()
-      .input("schema", mssql.NVarChar, schema)
-      .query<ObjectRow>(`SELECT TABLE_NAME AS name, TABLE_TYPE AS type
+    const request = () => {
+      const req = this.requirePool()
+        .request()
+        .input("schema", mssql.NVarChar, schema);
+      return exactName === undefined
+        ? req
+        : req.input("exactName", mssql.NVarChar, exactName);
+    };
+    const tableRes =
+      await request().query<ObjectRow>(`SELECT TABLE_NAME AS name, TABLE_TYPE AS type
          FROM [${escapeMssqlId(database)}].INFORMATION_SCHEMA.TABLES
-         WHERE TABLE_SCHEMA = @schema ORDER BY TABLE_NAME`);
+         WHERE TABLE_SCHEMA = @schema ${exactName === undefined ? "" : "AND TABLE_NAME=@exactName"} ORDER BY TABLE_NAME`);
     for (const row of tableRes.recordset) {
       objects.push({
         schema,
@@ -2541,10 +2552,7 @@ export class MSSQLDriver extends BaseDBDriver {
       });
     }
     try {
-      const routineRes = await this.requirePool()
-        .request()
-        .input("schema", mssql.NVarChar, schema)
-        .query<ObjectRow>(`SELECT o.name,
+      const routineRes = await request().query<ObjectRow>(`SELECT o.name,
                   CASE o.type WHEN 'P' THEN 'procedure' WHEN 'PC' THEN 'procedure'
                               WHEN 'FN' THEN 'function'  WHEN 'IF' THEN 'function'
                               WHEN 'TF' THEN 'function'  WHEN 'AF' THEN 'function'
@@ -2552,6 +2560,7 @@ export class MSSQLDriver extends BaseDBDriver {
            FROM [${escapeMssqlId(database)}].sys.objects o
            JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = o.schema_id
            WHERE s.name = @schema AND o.type IN ('P','PC','FN','IF','TF','AF')
+           ${exactName === undefined ? "" : "AND o.name=@exactName"}
            ORDER BY o.name`);
       for (const row of routineRes.recordset) {
         objects.push({
@@ -2562,13 +2571,11 @@ export class MSSQLDriver extends BaseDBDriver {
       }
     } catch {}
     try {
-      const sequenceRes = await this.requirePool()
-        .request()
-        .input("schema", mssql.NVarChar, schema)
-        .query<NamedRow>(`SELECT seq.name
+      const sequenceRes = await request().query<NamedRow>(`SELECT seq.name
            FROM [${escapeMssqlId(database)}].sys.sequences seq
            JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = seq.schema_id
            WHERE s.name = @schema
+           ${exactName === undefined ? "" : "AND seq.name=@exactName"}
            ORDER BY seq.name`);
       for (const row of sequenceRes.recordset) {
         objects.push({
@@ -2579,14 +2586,12 @@ export class MSSQLDriver extends BaseDBDriver {
       }
     } catch {}
     try {
-      const typeRes = await this.requirePool()
-        .request()
-        .input("schema", mssql.NVarChar, schema)
-        .query<NamedRow>(`SELECT t.name
+      const typeRes = await request().query<NamedRow>(`SELECT t.name
            FROM [${escapeMssqlId(database)}].sys.types t
            JOIN [${escapeMssqlId(database)}].sys.schemas s ON s.schema_id = t.schema_id
            WHERE s.name = @schema
              AND t.is_user_defined = 1
+             ${exactName === undefined ? "" : "AND t.name=@exactName"}
            ORDER BY t.name`);
       for (const row of typeRes.recordset) {
         objects.push({
@@ -3686,6 +3691,40 @@ export class MSSQLDriver extends BaseDBDriver {
       }
     });
   }
+  async getErdRelations(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    const sys = `[${escapeMssqlId(database)}].sys`;
+    const result = await this.requirePool()
+      .request()
+      .input("schema", mssql.NVarChar, schema)
+      .input("tables", mssql.NVarChar(mssql.MAX), JSON.stringify(tables))
+      .query<ErdRelationRow>(`WITH targets AS (
+        SELECT o.object_id,o.name FROM ${sys}.objects o JOIN ${sys}.schemas s ON s.schema_id=o.schema_id
+        WHERE s.name=@schema AND o.name IN (SELECT name FROM OPENJSON(@tables) WITH (name nvarchar(128) '$'))
+      )
+      SELECT name AS tbl,'T' AS kind,NULL AS key_name,NULL AS col,NULL AS ref_schema,
+             NULL AS ref_table,NULL AS ref_col,0 AS pos FROM targets
+      UNION ALL
+      SELECT t.name,'I',i.name,c.name,NULL,NULL,NULL,ic.key_ordinal
+      FROM targets t JOIN ${sys}.indexes i ON i.object_id=t.object_id
+      JOIN ${sys}.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
+      JOIN ${sys}.columns c ON c.object_id=t.object_id AND c.column_id=ic.column_id
+      WHERE (i.is_unique=1 OR i.is_primary_key=1) AND i.has_filter=0
+        AND (ic.key_ordinal>0 OR i.type IN (3,4,5,6))
+      UNION ALL
+      SELECT t.name,'F',f.name,c.name,s.name,r.name,b.name,k.constraint_column_id
+      FROM targets t JOIN ${sys}.foreign_key_columns k ON k.parent_object_id=t.object_id
+      JOIN ${sys}.foreign_keys f ON f.object_id=k.constraint_object_id
+      JOIN ${sys}.columns c ON c.object_id=t.object_id AND c.column_id=k.parent_column_id
+      JOIN ${sys}.objects r ON r.object_id=k.referenced_object_id
+      JOIN ${sys}.schemas s ON s.schema_id=r.schema_id
+      JOIN ${sys}.columns b ON b.object_id=r.object_id AND b.column_id=k.referenced_column_id
+      ORDER BY tbl,kind,key_name,pos`);
+    return groupErdRelations(result.recordset);
+  }
   async getIndexes(
     database: string,
     schema: string,
@@ -4021,8 +4060,14 @@ export class MSSQLDriver extends BaseDBDriver {
     database: string,
     schema: string,
     table: string,
+    inputs?: import("./types").ConstraintInputs,
   ): Promise<import("./types").TableConstraintMeta[]> {
-    const constraints = await super.getConstraints(database, schema, table);
+    const constraints = await super.getConstraints(
+      database,
+      schema,
+      table,
+      inputs,
+    );
     const checks = await this.queryCheckConstraintRows(database, schema, table);
     constraints.push(
       ...checks.map((row) => ({
@@ -5090,14 +5135,16 @@ export class MSSQLDriver extends BaseDBDriver {
     if (ct.includes("char") || ct.includes("varchar")) return "text";
     return "other";
   }
+  override columnNativeType(column: ColumnMeta): string {
+    return (
+      column.baseType ??
+      (column.type.toLowerCase() === "sysname" ? "nvarchar(128)" : column.type)
+    );
+  }
   protected override enrichColumn(column: ColumnMeta): ColumnTypeMeta {
     const enriched = super.enrichColumn({
       ...column,
-      type:
-        column.baseType ??
-        (column.type.toLowerCase() === "sysname"
-          ? "nvarchar(128)"
-          : column.type),
+      type: this.columnNativeType(column),
     });
     if (enriched.valueSemantics === "bit") {
       return {

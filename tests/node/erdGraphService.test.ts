@@ -1,12 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SchemaSnapshot } from "../../src/extension/connectionManager";
+import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
 import type {
   IDBDriver,
   TableInfoList,
 } from "../../src/extension/dbDrivers/types";
-import { loadSchemaScope } from "../../src/extension/schema/schemaLoaders";
+import {
+  loadSchemaScope,
+  PartialSchemaLoadError,
+  snapshotErdColumns,
+} from "../../src/extension/schema/schemaLoaders";
 import { ErdGraphService } from "../../src/extension/services/erdGraphService";
+import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 function createEventSource<T>() {
@@ -67,6 +73,142 @@ function redisConnectionManager(
 }
 
 describe("ErdGraphService", () => {
+  it("uses snapshot columns only next to current relations and retries tables missing from the batch", async () => {
+    const driver = {
+      ...redisMetadataDriver(),
+      listObjects: async () => redisDiscovery(["users", "orders", "items"]),
+      describeTable: async () => [
+        {
+          name: "id",
+          type: "int",
+          nullable: false,
+          isPrimaryKey: true,
+          isForeignKey: false,
+        },
+      ],
+      describeColumns: vi.fn(async () => [
+        {
+          name: "fresh",
+          nativeType: "text",
+          nullable: true,
+          isPrimaryKey: false,
+          isForeignKey: false,
+        },
+      ]),
+      getErdRelations: async () =>
+        new Map([
+          ["users", { uniqueColumnSets: [], foreignKeys: [] }],
+          [
+            "items",
+            {
+              uniqueColumnSets: [],
+              // Added after the snapshot was loaded.
+              foreignKeys: [
+                {
+                  constraintName: "fk",
+                  column: "user_id",
+                  referencedSchema: "public",
+                  referencedTable: "users",
+                  referencedColumn: "id",
+                },
+              ],
+            },
+          ],
+        ]),
+    };
+    let schema = await loadSchemaScope(
+      driver as unknown as IDBDriver,
+      "app",
+      "public",
+    );
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: () => ({ type: "postgres" }),
+        getDriver: () => driver,
+        getSchemaSnapshotAsync: async () => ({
+          databases: [{ name: "app", schemas: [schema] }],
+        }),
+        onDidDisconnect: createEventSource<string>().event,
+        onDidRefreshSchemas: createEventSource<void>().event,
+      }),
+    );
+    try {
+      const { graph } = await service.getGraph({
+        connectionId: "db",
+        database: "app",
+      });
+      expect(graph.nodes.map((node) => node.columns[0]?.name)).toEqual([
+        "fresh",
+        "fresh",
+        "id",
+      ]);
+      expect(driver.describeColumns).toHaveBeenCalledWith(
+        "app",
+        "public",
+        "items",
+      );
+      expect(driver.describeColumns).toHaveBeenCalledWith(
+        "app",
+        "public",
+        "orders",
+      );
+      expect(driver.describeColumns).toHaveBeenCalledTimes(2);
+      expect(driver.getIndexes).toHaveBeenCalledTimes(1);
+      expect(driver.getForeignKeys).toHaveBeenCalledExactlyOnceWith(
+        "app",
+        "public",
+        "orders",
+      );
+      schema = new PartialSchemaLoadError(schema, new Set(["users"]), [
+        "offline",
+      ]).withCachedColumns(schema);
+      const refreshed = await service.getGraph(
+        { connectionId: "db", database: "app" },
+        true,
+      );
+      expect(
+        refreshed.graph.nodes.find((n) => n.table === "users")?.columns[0]
+          ?.name,
+      ).toBe("fresh");
+    } finally {
+      service.dispose();
+    }
+  });
+  it("keeps the native types describeColumns reports in the snapshot projection", async () => {
+    const driver = new MSSQLDriver({
+      id: "m",
+      name: "m",
+      type: "mssql",
+      host: "localhost",
+    } as ConnectionConfig);
+    vi.spyOn(driver, "listObjects").mockResolvedValue([
+      { schema: "dbo", name: "t", type: "table" },
+    ]);
+    vi.spyOn(driver, "describeTable").mockResolvedValue(
+      [
+        { name: "phone", type: "phone", baseType: "varchar(20)" },
+        { name: "owner", type: "sysname" },
+        { name: "id", type: "int" },
+      ].map((column) => ({
+        ...column,
+        nullable: false,
+        isPrimaryKey: false,
+        isForeignKey: false,
+      })),
+    );
+    const schema = await loadSchemaScope(driver, "app", "dbo");
+    const described = await driver.describeColumns("app", "dbo", "t");
+    expect(
+      snapshotErdColumns
+        .get(schema.objects[0].columns)
+        ?.map((column) => column.nativeType),
+    ).toEqual(described.map((column) => column.nativeType));
+    expect(described.map((column) => column.nativeType)).toEqual([
+      "varchar(20)",
+      "nvarchar(128)",
+      "int",
+    ]);
+  });
   it.each([
     false,
     undefined,
