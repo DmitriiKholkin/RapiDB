@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createPanelWebviewOptions } from "../../src/extension/panels/panelRetentionPolicy";
 import { createWebviewShell } from "../../src/extension/panels/webviewShell";
+import type { WebviewInitialState } from "../../src/shared/webviewContracts";
 
 const vscodeMock = vi.hoisted(() => ({
   module: {
@@ -14,17 +15,23 @@ const vscodeMock = vi.hoisted(() => ({
 
 vi.mock("vscode", () => vscodeMock.module);
 
-function buildShell(extraCspDirectives: string[] = []): string {
+function buildShell(
+  extraCspDirectives: string[] = [],
+  view: WebviewInitialState["view"] = "table",
+): string {
   const webview = {
     cspSource: "vscode-webview-resource:",
-    asWebviewUri: vi.fn(() => "vscode-webview-resource:/asset"),
+    asWebviewUri: vi.fn(
+      ({ segments }: { segments: string[] }) =>
+        `vscode-webview-resource:/${segments.join("/")}`,
+    ),
   };
 
   return createWebviewShell({
     context: { extensionUri: {} } as never,
     webview: webview as never,
     title: "CSP test",
-    initialState: { view: "table" } as never,
+    initialState: { view } as never,
     extraCspDirectives,
   });
 }
@@ -58,7 +65,21 @@ describe("webview CSP", () => {
     expect(tableCsp).not.toContain("'unsafe-eval'");
     expect(tableHtml).toContain(`<script nonce="${nonce}">`);
     expect(tableHtml).toContain(
-      `<script nonce="${nonce}" src="vscode-webview-resource:/asset">`,
+      `<script type="module" nonce="${nonce}" src="vscode-webview-resource:/dist/webview/main.js">`,
+    );
+  });
+
+  it.each([
+    ["table", ["MonacoEditor.css", "main.css"]],
+    ["erd", ["main.css"]],
+  ] as const)("links the stylesheets the %s view needs", (view, files) => {
+    const links = [
+      ...buildShell([], view).matchAll(
+        /<link rel="stylesheet" href="([^"]+)"/g,
+      ),
+    ].map(([, href]) => href);
+    expect(links).toEqual(
+      files.map((file) => `vscode-webview-resource:/dist/webview/${file}`),
     );
   });
 });

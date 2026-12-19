@@ -7,8 +7,11 @@
 !CHANGELOG.md
 !dist/extension.js
 !dist/sqliteWorker.js
-!dist/webview.js
-!dist/webview.css
+# dist/webview holds only generated webview chunks; the build empties it first.
+# Only the stylesheets that createWebviewShell links are packaged.
+!dist/webview/*.js
+!dist/webview/main.css
+!dist/webview/MonacoEditor.css
 !media/icon-app.png
 !media/icon-market.png
 !media/rapidb-icons.woff

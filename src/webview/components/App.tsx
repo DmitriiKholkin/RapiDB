@@ -4,12 +4,40 @@ import type {
   WebviewInitialState,
 } from "../../shared/webviewContracts";
 import { parseWebviewInitialState } from "../../shared/webviewContracts";
-import { ConnectionFormView } from "./ConnectionFormView";
-import { ErdView } from "./ErdView";
+import { lazyChunk, lazyComponent } from "../utils/lazyChunk";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { McpWriteReviewView } from "./McpWriteReviewView";
-import { QueryView } from "./QueryView";
-import { TableView } from "./TableView";
+import { monacoEditorChunk } from "./monacoEditorChunk";
+
+// Each view is a separate chunk, so a panel evaluates only its own view. The
+// query and MCP review views show an editor at once: they load the editor
+// chunk in parallel and render when both are ready, as with a single bundle.
+function withEditor<T>(importView: () => Promise<T>): () => Promise<T> {
+  return () => {
+    const view = importView();
+    return monacoEditorChunk.load().then(() => view);
+  };
+}
+
+const ConnectionFormView = lazyComponent(
+  lazyChunk(() => import("./ConnectionFormView")),
+  (m) => m.ConnectionFormView,
+);
+const ErdView = lazyComponent(
+  lazyChunk(() => import("./ErdView")),
+  (m) => m.ErdView,
+);
+const McpWriteReviewView = lazyComponent(
+  lazyChunk(withEditor(() => import("./McpWriteReviewView"))),
+  (m) => m.McpWriteReviewView,
+);
+const QueryView = lazyComponent(
+  lazyChunk(withEditor(() => import("./QueryView"))),
+  (m) => m.QueryView,
+);
+const TableView = lazyComponent(
+  lazyChunk(() => import("./TableView")),
+  (m) => m.TableView,
+);
 
 const fallbackState: QueryInitialState = {
   view: "query",

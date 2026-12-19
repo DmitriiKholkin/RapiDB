@@ -7,8 +7,13 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
+import { useChunk } from "../utils/lazyChunk";
 import { Icon } from "./Icon";
-import { MonacoEditor, type MonacoEditorHandle } from "./MonacoEditor";
+import type {
+  MonacoEditor as MonacoEditorComponent,
+  MonacoEditorHandle,
+} from "./MonacoEditor";
+import { monacoEditorChunk } from "./monacoEditorChunk";
 import { useDialogFocusTrap } from "./useDialogFocusTrap";
 
 interface LargeMonacoDialogProps {
@@ -44,7 +49,17 @@ export const dialogCloseButtonStyle: CSSProperties = {
   opacity: 0.8,
 };
 
-export function LargeMonacoDialog({
+// The dialog mounts once the editor chunk has loaded (at once after the first
+// time), so its focus handling runs with the editor in place.
+export function LargeMonacoDialog(props: LargeMonacoDialogProps) {
+  const editor = useChunk(monacoEditorChunk);
+  return editor ? (
+    <LargeMonacoDialogContent {...props} MonacoEditor={editor.MonacoEditor} />
+  ) : null;
+}
+
+function LargeMonacoDialogContent({
+  MonacoEditor,
   title,
   description,
   value,
@@ -66,7 +81,7 @@ export function LargeMonacoDialog({
   fullWindow = false,
   fillPanel = false,
   unavailableMessage,
-}: LargeMonacoDialogProps) {
+}: LargeMonacoDialogProps & { MonacoEditor: typeof MonacoEditorComponent }) {
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);

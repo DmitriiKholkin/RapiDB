@@ -124,11 +124,95 @@ describe("esbuild config", () => {
   it("keeps the webview bundle isolated and the build script side-effect free on import", () => {
     const source = readEsbuildConfigSource();
 
-    expect(source).toContain('entryPoints: ["src/webview/main.tsx"]');
     expect(source).toContain('target: ["chrome120"]');
-    expect(source).toContain('format: "iife"');
+    expect(source).toContain('format: "esm"');
     expect(source).toContain("const isDirectRun =");
     expect(source).toContain("if (isDirectRun) {");
+  });
+
+  // Only a real build shows what each panel loads (see the metafile).
+  it("loads Monaco only with the editor chunk and each view's libraries only with that view", async () => {
+    const result = await build({
+      ...webviewConfig,
+      sourcemap: false,
+      write: false,
+      metafile: true,
+      logLevel: "silent",
+    });
+    const outputs = result.metafile.outputs;
+    const named = (file: string) =>
+      Object.keys(outputs).find((path) => path.endsWith(`/${file}`)) ?? file;
+    const chunkOf = (source: string) =>
+      Object.keys(outputs).find((path) =>
+        outputs[path].entryPoint?.endsWith(source),
+      ) ?? source;
+    const staticClosure = (start: string) => {
+      const seen = new Set<string>();
+      const visit = (path: string) => {
+        if (seen.has(path) || !outputs[path]) return;
+        seen.add(path);
+        for (const edge of outputs[path].imports) {
+          if (edge.kind === "import-statement") visit(edge.path);
+        }
+      };
+      visit(start);
+      return [...seen].flatMap((path) => Object.keys(outputs[path].inputs));
+    };
+    const loads = (chunk: string, pkg: string) =>
+      staticClosure(chunk).some((input) =>
+        input.includes(`node_modules/${pkg}/`),
+      );
+    expect(outputs[named("MonacoEditor.js")].entryPoint).toBe(
+      "src/webview/components/MonacoEditor.tsx",
+    );
+    expect(
+      Object.values(outputs).flatMap((output) =>
+        output.imports.filter((edge) => edge.path === "./MonacoEditor.js"),
+      ),
+    ).toEqual([
+      { path: "./MonacoEditor.js", kind: "dynamic-import", external: true },
+    ]);
+    for (const view of [
+      named("main.js"),
+      chunkOf("QueryView.tsx"),
+      chunkOf("TableView.tsx"),
+      chunkOf("ErdView.tsx"),
+      chunkOf("ConnectionFormView.tsx"),
+      chunkOf("McpWriteReviewView.tsx"),
+    ]) {
+      expect(loads(view, "monaco-editor"), view).toBe(false);
+    }
+    expect(loads(named("main.js"), "react-dom")).toBe(true);
+    for (const [pkg, owner] of [
+      ["@xyflow/react", "ErdView.tsx"],
+      ["mongodb-connection-string-url", "ConnectionFormView.tsx"],
+      ["@tanstack/table-core", "QueryView.tsx"],
+    ] as const) {
+      expect(loads(named("main.js"), pkg), pkg).toBe(false);
+      expect(loads(chunkOf(owner), pkg), pkg).toBe(true);
+    }
+    expect(loads(chunkOf("TableView.tsx"), "sql-formatter")).toBe(false);
+    expect(loads(named("MonacoEditor.js"), "monaco-editor")).toBe(true);
+    // Only the languages RapiDB editors use, loaded when a model needs them.
+    const languages = Object.keys(outputs)
+      .map((path) => outputs[path].entryPoint)
+      .filter((entry) => entry?.includes("/basic-languages/"))
+      .map((entry) => entry?.split("/").at(-2))
+      .sort();
+    expect(languages).toEqual(["javascript", "sql", "xml"]);
+
+    const css = (file: string) => Object.keys(outputs[named(file)].inputs);
+    expect(css("main.css").some((input) => input.includes("monaco"))).toBe(
+      false,
+    );
+    expect(css("main.css")).toContain(
+      "node_modules/@vscode/codicons/dist/codicon.css",
+    );
+    expect(
+      result.outputFiles?.find((file) =>
+        file.path.endsWith("/MonacoEditor.css"),
+      )?.text,
+    ).not.toContain("@font-face");
   });
 
   it.each([
@@ -139,8 +223,8 @@ describe("esbuild config", () => {
       ...webviewConfig,
       entryPoints: ["src/webview/components/TableView.tsx"],
       format: "cjs",
+      splitting: false,
       external: ["react", "react/*", "react-dom", "react-dom/*"],
-      alias: { "monaco-editor": "./tests/mocks/monaco-editor.ts" },
       minify,
       define: {
         "process.env.NODE_ENV": minify ? '"production"' : '"development"',

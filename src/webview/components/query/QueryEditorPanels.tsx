@@ -2,8 +2,10 @@ import type React from "react";
 import type { RefObject } from "react";
 import type { QueryEditorSqlDialect } from "../../../shared/webviewContracts";
 import type { QueryResult, QueryStatus, SchemaObject } from "../../store";
+import { useChunk } from "../../utils/lazyChunk";
 import { ErrorBoundary } from "../ErrorBoundary";
-import { MonacoEditor, type MonacoEditorHandle } from "../MonacoEditor";
+import type { MonacoEditorHandle } from "../MonacoEditor";
+import { monacoEditorChunk } from "../monacoEditorChunk";
 import { TableGrid } from "../table/TableGrid";
 import { DIVIDER_H, QUERY_EDITOR_RESERVED_HEIGHT } from "./queryViewHelpers";
 
@@ -48,6 +50,8 @@ export function QueryEditorPanels({
   onExecute,
   onStartResizing,
 }: QueryEditorPanelsProps): React.ReactElement {
+  // Loaded before the query view renders (see App).
+  const MonacoEditor = useChunk(monacoEditorChunk)?.MonacoEditor;
   return (
     <>
       <div
@@ -58,20 +62,22 @@ export function QueryEditorPanels({
           overflow: "hidden",
         }}
       >
-        <MonacoEditor
-          ref={editorRef}
-          initialValue={initialQueryText || ""}
-          schema={schema as SchemaObject[]}
-          dialect={sqlDialect}
-          language={language}
-          ariaLabel={editorLabel}
-          readOnly={status === "running"}
-          allowFormatting={allowFormatting}
-          onExecute={onExecute}
-          onChange={onEditorChange}
-          onSelectionChange={onEditorSelectionChange}
-          height="100%"
-        />
+        {MonacoEditor && (
+          <MonacoEditor
+            ref={editorRef}
+            initialValue={initialQueryText || ""}
+            schema={schema as SchemaObject[]}
+            dialect={sqlDialect}
+            language={language}
+            ariaLabel={editorLabel}
+            readOnly={status === "running"}
+            allowFormatting={allowFormatting}
+            onExecute={onExecute}
+            onChange={onEditorChange}
+            onSelectionChange={onEditorSelectionChange}
+            height="100%"
+          />
+        )}
       </div>
 
       <button

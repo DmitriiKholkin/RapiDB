@@ -41,6 +41,20 @@ export const MONACO_SCROLLBAR_STYLES = `
   .monaco-editor .scrollbar .slider:hover { background: var(--vscode-scrollbarSlider-hoverBackground) !important; }
 `;
 
+// Stylesheets of the split webview build (see webviewConfig in
+// esbuild.config.mjs). main.css holds the codicons and React Flow; views that
+// show an editor or an editor dialog also need Monaco's, linked first as in the
+// former single webview.css.
+const VIEW_STYLESHEETS: Readonly<
+  Record<WebviewInitialState["view"], readonly string[]>
+> = {
+  query: ["MonacoEditor.css", "main.css"],
+  table: ["MonacoEditor.css", "main.css"],
+  mcpWriteReview: ["MonacoEditor.css", "main.css"],
+  erd: ["main.css"],
+  connection: ["main.css"],
+};
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -77,12 +91,13 @@ export function createWebviewShell({
     extraLocalResourceRoots,
   });
 
-  const webviewJs = webview.asWebviewUri(
-    vscode.Uri.joinPath(context.extensionUri, "dist", "webview.js"),
-  );
-  const webviewCss = webview.asWebviewUri(
-    vscode.Uri.joinPath(context.extensionUri, "dist", "webview.css"),
-  );
+  const webviewAsset = (file: string) =>
+    webview.asWebviewUri(
+      vscode.Uri.joinPath(context.extensionUri, "dist", "webview", file),
+    );
+  const stylesheets = VIEW_STYLESHEETS[initialState.view]
+    .map((file) => `<link rel="stylesheet" href="${webviewAsset(file)}" />`)
+    .join("\n  ");
   const nonce = randomUUID();
   const csp = [
     "default-src 'none'",
@@ -100,7 +115,7 @@ export function createWebviewShell({
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <title>${escapeHtml(title)}</title>
-  <link rel="stylesheet" href="${webviewCss}" />
+  ${stylesheets}
   <style nonce="${nonce}">
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     html { ${htmlStyles} }
@@ -120,7 +135,7 @@ export function createWebviewShell({
   <script nonce="${nonce}">
     window.__RAPIDB_INITIAL_STATE__ = ${serializeInitialState(initialState)};
   </script>
-  <script nonce="${nonce}" src="${webviewJs}"></script>
+  <script type="module" nonce="${nonce}" src="${webviewAsset("main.js")}"></script>
 </body>
 </html>`;
 }

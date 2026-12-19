@@ -40,6 +40,33 @@ export function createVitestProject({
           return `${imports.join("\n")}\n${body}`;
         },
       },
+      {
+        // Webview views and the editor load with import() (separate chunks in
+        // the build). Tests import them statically and resolve the import()
+        // with a synchronous thenable, so lazyChunk has the module on the
+        // first render, as before the split. esbuildConfig.test checks the split.
+        name: "rapidb-test-webview-chunks",
+        transform(code, id) {
+          if (!/\/src\/webview\/.+\.tsx?$/.test(id)) return;
+          const imports: string[] = [];
+          const body = code.replace(
+            /(?<!typeof )\bimport\(("[^"]+")\)/g,
+            (_, path: string) => {
+              const name = `webviewChunk${imports.length}`;
+              imports.push(`import * as ${name} from ${path};`);
+              return `loadedWebviewChunk(${name})`;
+            },
+          );
+          if (imports.length === 0) return;
+          const loaded = `const loadedWebviewChunk = (value) => ({
+  then(onFulfilled) {
+    const next = onFulfilled ? onFulfilled(value) : value;
+    return typeof next?.then === "function" ? next : loadedWebviewChunk(next);
+  },
+});`;
+          return `${imports.join("\n")}\n${loaded}\n${body}`;
+        },
+      },
     ],
     resolve: resolveAlias
       ? {
