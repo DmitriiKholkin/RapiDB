@@ -1553,32 +1553,37 @@ describe("TablePanel", () => {
   it.each([
     "mongodb",
     "dynamodb",
+    "pg",
   ])("fails a %s export on a field the table view has never shown instead of dropping it", async (kind) => {
     const { panel, connectionManager } = await openSchemaRefreshPath();
     connectionManager.getConnection.mockReturnValue({
       name: "Main",
       type: kind,
     });
-    const driver =
-      kind === "mongodb"
-        ? new MongoDBDriver({ id: "qa", name: "QA", type: "mongodb" })
-        : new DynamoDBDriver({ id: "qa", name: "QA", type: "dynamodb" });
-    const formatRow = Reflect.get(
-      driver,
-      kind === "mongodb" ? "toRow" : "formatDynamoRowForDisplay",
-    );
     const source = { id: "1", name: "one", rare: "RARE-ATTR" };
-    const nativeSource =
-      kind === "mongodb"
-        ? BSON.deserialize(BSON.serialize(source), { promoteValues: false })
-        : source;
-    connectionManager.getDriver.mockReturnValue(driver as never);
+    let row: Record<string, unknown> = source;
+    if (kind !== "pg") {
+      const driver =
+        kind === "mongodb"
+          ? new MongoDBDriver({ id: "qa", name: "QA", type: "mongodb" })
+          : new DynamoDBDriver({ id: "qa", name: "QA", type: "dynamodb" });
+      const formatRow = Reflect.get(
+        driver,
+        kind === "mongodb" ? "toRow" : "formatDynamoRowForDisplay",
+      );
+      const nativeSource =
+        kind === "mongodb"
+          ? BSON.deserialize(BSON.serialize(source), { promoteValues: false })
+          : source;
+      connectionManager.getDriver.mockReturnValue(driver as never);
+      row = formatRow.call(driver, nativeSource);
+    }
     getPageMock.mockResolvedValueOnce({
       columns: [
         { name: "id", nativeType: "string", category: "text" },
         { name: "name", nativeType: "string", category: "text" },
       ],
-      rows: [formatRow.call(driver, nativeSource)],
+      rows: [row],
       totalCount: 1,
     } as never);
     let exportError: unknown;
@@ -1596,7 +1601,13 @@ describe("TablePanel", () => {
         columnOrder: ["id", "name"],
       },
     });
-    expect((exportError as Error | undefined)?.message).toMatch(/"rare"/);
+    expect((exportError as Error | undefined)?.message).toBe(
+      `Export stopped: column "rare" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. ${
+        kind === "pg"
+          ? "If the column was added after the table was opened, Refresh the table and retry; otherwise use a query or a database-native export to include it."
+          : "The Table Viewer knows only the fields in its sample and in the pages it loaded, so Refresh may not add it. Use a query or a database-native export to include it."
+      }`,
+    );
   });
 
   it.each([

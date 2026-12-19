@@ -2325,6 +2325,11 @@ export class TablePanel {
       ...this.noSqlExportColumns.keys(),
       ...columnOrder,
     ]);
+    const connectionType = this.connectionType();
+    const unshownColumnAdvice =
+      connectionType === "mongodb" || connectionType === "dynamodb"
+        ? "The Table Viewer knows only the fields in its sample and in the pages it loaded, so Refresh may not add it. Use a query or a database-native export to include it."
+        : "If the column was added after the table was opened, Refresh the table and retry; otherwise use a query or a database-native export to include it.";
 
     for await (const chunk of chunks) {
       for (const column of chunk.columns) {
@@ -2351,7 +2356,7 @@ export class TablePanel {
         for (const name of Object.keys(row)) {
           if (!shownColumnNames.has(name)) {
             throw new Error(
-              `Export stopped: column "${name}" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. Refresh the table and retry, or use a query or a database-native export to include it.`,
+              `Export stopped: column "${name}" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. ${unshownColumnAdvice}`,
             );
           }
         }
