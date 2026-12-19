@@ -258,9 +258,23 @@ END;`,
           expect(Number(logged.rows[0]?.__col_0)).toBe(1);
           const stored = await driver.query(`SELECT ${q("v")} FROM ${target}`);
           expect(Number(stored.rows[0]?.__col_0)).toBe(1);
-          const missingWithTrigger = await apply(2);
-          expect(missingWithTrigger.outcomeUnknown).toBe(true);
-          expect(missingWithTrigger.error).toMatch(/Row not found.*trigger/s);
+          // A row trigger does not fire when the UPDATE matches no row.
+          const missingWithRowTrigger = await apply(2);
+          expect(missingWithRowTrigger.outcomeUnknown).toBe(false);
+          expect(missingWithRowTrigger.error).toMatch(
+            /^Transaction was not executed; no changes were made\. Row not found/,
+          );
+          await driver.query(
+            `CREATE TRIGGER ${q(schema)}.${q(`${trigger}_S`)} BEFORE UPDATE ON ${target}
+BEGIN
+  NULL;
+END;`,
+          );
+          const missingWithStatementTrigger = await apply(2);
+          expect(missingWithStatementTrigger.outcomeUnknown).toBe(true);
+          expect(missingWithStatementTrigger.error).toMatch(
+            /Row not found.*trigger/s,
+          );
         } finally {
           for (const statement of cleanup) {
             await driver.query(statement);

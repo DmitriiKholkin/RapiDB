@@ -715,6 +715,7 @@ function hasOraclePlsqlErrorStack(error: unknown): boolean {
 async function oracleTransactionTriggerRisk(
   conn: oracledb.Connection,
   targets: readonly import("./types").TableMutationTarget[] | undefined,
+  rowTriggersMayHaveFired: boolean,
 ): Promise<string | null> {
   const possibleWork =
     "may have run before the error and committed work in an autonomous transaction, which the rollback does not undo.";
@@ -727,7 +728,11 @@ async function oracleTransactionTriggerRisk(
       const result = await conn.execute(
         `SELECT 1 FROM all_triggers
          WHERE table_owner = :1 AND table_name = :2 AND status = 'ENABLED'
-           AND INSTR(triggering_event, :3) > 0 AND ROWNUM = 1`,
+           AND INSTR(triggering_event, :3) > 0${
+             rowTriggersMayHaveFired
+               ? ""
+               : " AND trigger_type NOT LIKE '%EACH ROW'"
+} AND ROWNUM = 1`,
         [schema, table, event],
         { maxRows: 1 },
       );
@@ -4331,8 +4336,10 @@ END;`,
     };
     let commitAttempted = false;
     let affectedRowsError: unknown;
-    // A trigger can only have fired once a DML statement was sent.
+    // A trigger can only have fired once a DML statement was sent, and a row
+    // trigger only once a statement failed or touched a row.
     let dmlSent = false;
+    let rowTriggersMayHaveFired = false;
     context?.signal.addEventListener("abort", cancel, { once: true });
     try {
       if (operations.some((op) => op.oracleDeleteRowLock)) {
@@ -4373,14 +4380,16 @@ END;`,
           ];
         }
         dmlSent = true;
-        const res = await conn.execute(
-          finalSql,
-          binds as oracledb.BindParameters,
-          {
+        const res = await conn
+          .execute(finalSql, binds as oracledb.BindParameters, {
             outFormat: oracledb.OUT_FORMAT_OBJECT,
             autoCommit: false,
-          },
-        );
+          })
+          .catch((error: unknown) => {
+            rowTriggersMayHaveFired = true;
+            throw error;
+          });
+        if ((res.rowsAffected ?? 0) > 0) rowTriggersMayHaveFired = true;
         try {
           assertTransactionAffectedRows(op, res.rowsAffected ?? 0);
         } catch (error) {
@@ -4458,7 +4467,11 @@ END;`,
           !hasOraclePlsqlErrorStack(e))
       ) {
         const triggerRisk = dmlSent
-          ? await oracleTransactionTriggerRisk(conn, scope?.mutationTargets)
+          ? await oracleTransactionTriggerRisk(
+              conn,
+              scope?.mutationTargets,
+              rowTriggersMayHaveFired,
+            )
           : null;
         if (triggerRisk) {
           throw Object.assign(

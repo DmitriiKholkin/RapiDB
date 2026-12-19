@@ -154,6 +154,39 @@ it("keeps a delete conflict found before any DML as not executed on a table with
   }
 });
 
+it("keeps a guarded delete that matched no row as not executed when only row triggers exist", async () => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  const triggerQueries: string[] = [];
+  connection.execute.mockImplementation(async (sql: string) => {
+    if (sql.startsWith("DELETE")) return { rowsAffected: 0 };
+    if (sql.includes("all_triggers")) {
+      triggerQueries.push(sql);
+      // The table has only a BEFORE EACH ROW trigger.
+      return { rows: sql.includes("EACH ROW") ? [] : [[1]] };
+    }
+    return {};
+  });
+  await driver.connect();
+  try {
+    const error = await driver
+      .runTransaction(
+        [{ sql: "DELETE FROM APP.T WHERE ID = 1", guardedDelete: true }],
+        undefined,
+        {
+          mutationTargets: [
+            { database: "", schema: "APP", table: "T", event: "DELETE" },
+          ],
+        },
+      )
+      .catch((reason: unknown) => reason);
+    expect(isMutationNotExecutedError(error)).toBe(true);
+    expect(triggerQueries).toHaveLength(1);
+  } finally {
+    await driver.disconnect();
+  }
+});
+
 describe("Oracle pending connection lifecycle", () => {
   it("disconnect before pool creation prevents a late connect", async () => {
     const driver = createDriver();
