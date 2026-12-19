@@ -39,6 +39,7 @@ import {
   REDIS_EMPTY_PREFIX_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
 } from "../../src/extension/dbDrivers/redisKeyspace";
+import { requestRefusalMessage } from "../../src/extension/dbDrivers/requestRefusal";
 import { createTimeoutAwareDriver } from "../../src/extension/dbDrivers/timeout";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import type { DriverConnectionConfig } from "../../src/extension/driverRuntimeConfig";
@@ -499,6 +500,40 @@ describe("B09 Redis reserved default prefix", () => {
     expect(harness.clients.length).toBeGreaterThan(0);
     for (const client of harness.clients)
       expect(client.scan).not.toHaveBeenCalled();
+  });
+
+  it("names Equals and In list on the key to the Table Viewer and eq or in to MCP when a read is refused", async () => {
+    const store = new Map<string, Value>();
+    for (let index = 0; index < 5001; index++) {
+      store.set(`users:${index}`, { type: "string", value: "x", ttl: -1 });
+    }
+    harness.databases.set(0, store);
+    const driver = driverWith();
+    await driver.connect();
+    const refusal = (request: DriverTablePageRequest) =>
+      driver.readTablePage(request).then(
+        () => expect.unreachable(),
+        (error: Error) => [error.message, requestRefusalMessage(error)],
+      );
+    const viewer =
+      "filter the key with Equals or In list (up to 2000 values): those keys are read directly, without this limit.";
+    const mcp =
+      "eq or in on key (up to 2000 values) reads those keys directly, without this limit.";
+
+    const [pagingViewer, pagingMcp] = await refusal(page("db0"));
+    expect(pagingViewer).toBe(
+      `Redis key paging reads at most 5000 keys (the 5000-key safety limit), and this keyspace has more. To page or export, ${viewer}`,
+    );
+    expect(pagingMcp).toContain(`before continuing or exporting. ${mcp}`);
+    const [filterViewer, filterMcp] = await refusal({
+      ...page("db0"),
+      filters: [{ column: "key", operator: "like", value: "9" }],
+    });
+    expect(filterViewer).toContain(
+      `Clear filters and non-key sorting to page through all keys, or ${viewer}`,
+    );
+    expect(filterViewer).not.toContain("narrower key prefix");
+    expect(filterMcp).toContain(`to page through all keys. ${mcp}`);
   });
 
   it("describes the key, TTL and type columns without reading the keyspace", async () => {

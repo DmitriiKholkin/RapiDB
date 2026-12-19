@@ -5062,12 +5062,23 @@ export class RedisDriver implements IDBDriver {
       (failOnTruncation ? keys.size <= limit : keys.size < limit)
     );
     if (failOnTruncation && keys.size > limit) {
+      const values = REDIS_READ_BUDGET.maxValueReads;
+      const filtering = failOnTruncation === "filtering";
+      const reason = filtering
+        ? `Redis filtering and non-key sorting read at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more.`
+        : `Redis key paging reads at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more.`;
+      // The tree offers no narrower prefix than the first ":" segment, and
+      // the Table Viewer names operators by their labels; MCP keeps eq/in.
+      const keyFilter = `filter the key with Equals or In list (up to ${values} values): those keys are read directly, without this limit.`;
       throw markRequestRefusal(
         new Error(
-          failOnTruncation === "filtering"
-            ? `Redis filtering and non-key sorting read at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix, or clear filters and non-key sorting to page through all keys. eq or in on key (up to ${REDIS_READ_BUDGET.maxValueReads} values) reads those keys directly, without this limit.`
-            : `Redis key paging reads at most ${limit} keys (the ${limit}-key safety limit), and this keyspace has more. Open a narrower key prefix before continuing or exporting. eq or in on key (up to ${REDIS_READ_BUDGET.maxValueReads} values) reads those keys directly, without this limit.`,
+          filtering
+            ? `${reason} Clear filters and non-key sorting to page through all keys, or ${keyFilter}`
+            : `${reason} To page or export, ${keyFilter}`,
         ),
+        filtering
+          ? `${reason} Open a narrower key prefix, or clear filters and non-key sorting to page through all keys. eq or in on key (up to ${values} values) reads those keys directly, without this limit.`
+          : `${reason} Open a narrower key prefix before continuing or exporting. eq or in on key (up to ${values} values) reads those keys directly, without this limit.`,
       );
     }
     if (
