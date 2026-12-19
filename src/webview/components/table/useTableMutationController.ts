@@ -1842,7 +1842,7 @@ export function useTableMutationController({
         column: cellColumn,
         title: `Cell data: ${column.name}`,
         description: readOnly
-          ? `${dataDescription} in ${column.name}. ${rowBlockReason ?? keyChangeBlockReason ?? "Apply closes this dialog without sending a mutation."}`
+          ? `${dataDescription} in ${column.name}. ${rowBlockReason ?? keyChangeBlockReason ?? "This cell is read-only."}`
           : rowKind === "draft"
             ? `${dataDescription} in ${column.name}. Apply updates the pending inserted row only.`
             : `${dataDescription} in ${column.name}. Apply updates the local pending cell edit only.`,

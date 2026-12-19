@@ -795,7 +795,7 @@ describe("TableView", () => {
     expect(
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
     ).toBe(true);
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
     const cell = getBodyCell("name", 1);
     fireEvent.mouseDown(cell, { button: 0 });
     fireEvent.mouseUp(cell);
@@ -870,7 +870,7 @@ describe("TableView", () => {
     expect(
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
     ).toBe(true);
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
     await user.click(screen.getByRole("button", { name: "Add Row" }));
     expect(screen.getByRole("button", { name: "Apply Changes" })).toBeTruthy();
     expect(postedMessagesOfType("deleteRows")).toHaveLength(0);
@@ -900,7 +900,7 @@ describe("TableView", () => {
     expect(
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
     ).toBe(true);
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Add Row" }));
     await user.dblClick(getBodyCell("_id"));
@@ -950,7 +950,7 @@ describe("TableView", () => {
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
     ).toBe(true);
     expect(screen.getByText(/complete stored _source/)).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
     expect(getPostedMessages()).toEqual([]);
     await user.dblClick(getBodyCell("_source", 1));
     expect(
@@ -1011,7 +1011,7 @@ describe("TableView", () => {
     expect(
       screen.getByText(/primary key tenant_id is NULL or missing/),
     ).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
     expect(getPostedMessages()).toEqual([]);
     await user.click(screen.getByRole("checkbox", { name: "Select all rows" }));
     await user.click(screen.getByRole("button", { name: /Delete/ }));

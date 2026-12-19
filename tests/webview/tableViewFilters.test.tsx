@@ -1232,7 +1232,7 @@ describe("TableView", () => {
     expect(
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).value,
     ).toBe("alice");
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
 
     await user.click(screen.getByRole("button", { name: "Add Row" }));
     expect(getBodyCell("name_lower", 0).textContent).toContain("DEFAULT");

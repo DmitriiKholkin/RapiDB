@@ -204,8 +204,15 @@ describe("TableView", () => {
           ).toBeNull();
           expect(screen.queryByLabelText("Cell value")).toBeNull();
           fireEvent.change(editor, { target: { value: "forbidden mutation" } });
+          expect(
+            within(dialog).queryByRole("button", { name: "Apply" }),
+          ).toBeNull();
+          expect(
+            within(dialog).queryByRole("button", { name: "Cancel" }),
+          ).toBeNull();
+          expect(dialog.textContent).not.toContain("Apply");
           await user.click(
-            within(dialog).getByRole("button", { name: "Apply" }),
+            within(dialog).getByRole("button", { name: "Close" }),
           );
           expect(screen.queryByRole("dialog")).toBeNull();
           expect(
@@ -259,7 +266,7 @@ describe("TableView", () => {
         dataRows,
       });
       await user.dblClick(getBodyCell(column));
-      await user.click(screen.getByRole("button", { name: "Apply" }));
+      await user.click(screen.getByRole("button", { name: "Close" }));
       await user.click(screen.getByRole("button", { name: "Add Row" }));
       const cell = getBodyCell(column);
       expect(Number(cell.dataset.row)).toBeLessThan(0);
@@ -716,8 +723,9 @@ describe("TableView", () => {
       (screen.getByLabelText("Cell data") as HTMLTextAreaElement).readOnly,
     ).toBe(true);
     expect(screen.queryByRole("button", { name: "Null" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "Apply" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
 
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).toBeNull();

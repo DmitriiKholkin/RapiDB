@@ -276,11 +276,12 @@ function StructuredCellDialog({
       language={dialog.language}
       ariaLabel="Cell data"
       readOnly={dialog.readOnly}
-      confirmLabel="Apply"
+      confirmLabel={dialog.readOnly ? "Close" : "Apply"}
       closeAriaLabel="Close cell data"
+      hideCancelAction={dialog.readOnly}
       onChange={onChange}
       onCancel={onCancel}
-      onConfirm={onConfirm}
+      onConfirm={dialog.readOnly ? onCancel : onConfirm}
       validationMessage={validationMessage}
       confirmDisabled={validationMessage !== null}
       focusEditorOnOpen
