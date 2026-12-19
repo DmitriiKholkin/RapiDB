@@ -8,6 +8,7 @@ import type {
 
 export interface TransactionVerificationFailure {
   rowIndex: number;
+  batchRows?: number[];
   columns: string[];
   message: string;
   mutation?: "insert" | "update";
@@ -92,52 +93,80 @@ export async function verifyTransaction(
   for (const verification of verifications ?? []) {
     throwIfTransactionCancelled(context);
     let rows: Record<string, unknown>[];
+    const byPosition = verification.batch?.map(
+      () => [] as Record<string, unknown>[],
+    );
     try {
       rows = await read(verification);
+      if (byPosition) {
+        for (const row of rows) {
+          const tag = row[`__col_${verification.values.length}`];
+          const member = byPosition[Number(tag)];
+          if (!member || String(Number(tag)) !== String(tag))
+            throw new Error("Invalid verification row position.");
+          member.push(row);
+        }
+      }
     } catch (error) {
       throwIfTransactionCancelled(context);
       throw new TransactionVerificationError({
         rowIndex: verification.rowIndex,
+        ...(verification.batch
+          ? { batchRows: verification.batch.map((v) => v.rowIndex) }
+          : {}),
         mutation: verification.mutation,
         columns: verification.values.map(({ column }) => column.name),
         message: `Verification query failed: ${error instanceof Error ? error.message : String(error)}`,
       });
     }
     throwIfTransactionCancelled(context);
-    if (rows.length !== 1) {
-      throw new TransactionVerificationError({
-        rowIndex: verification.rowIndex,
-        mutation: verification.mutation,
-        columns: verification.values.map(({ column }) => column.name),
-        message:
-          "The persisted row could not be read back uniquely for verification.",
-      });
-    }
-    const columns: string[] = [];
-    const messages: string[] = [];
-    verification.values.forEach(
-      ({ column, expectedValue, originalValue }, index) => {
-        const check = driver.checkPersistedEdit(column, expectedValue, {
-          persistedValue: rows[0][`__col_${index}`],
-          ...(originalValue !== undefined ? { originalValue } : {}),
-        });
-        if (!check?.ok) {
-          columns.push(column.name);
-          messages.push(
-            check?.message ??
-              `${column.name} could not be confirmed against the persisted value.`,
-          );
-        }
-      },
-    );
-    if (columns.length) {
-      throw new TransactionVerificationError({
-        rowIndex: verification.rowIndex,
-        mutation: verification.mutation,
-        columns,
-        message: messages.join("; "),
-      });
-    }
+    if (verification.batch && byPosition) {
+      for (const [index, member] of verification.batch.entries()) {
+        throwIfTransactionCancelled(context);
+        checkRow(driver, member, byPosition[index]);
+      }
+    } else checkRow(driver, verification, rows);
     throwIfTransactionCancelled(context);
+  }
+}
+
+function checkRow(
+  driver: Pick<IDBDriver, "checkPersistedEdit">,
+  verification: TransactionVerification,
+  rows: Record<string, unknown>[],
+) {
+  if (rows.length !== 1) {
+    throw new TransactionVerificationError({
+      rowIndex: verification.rowIndex,
+      mutation: verification.mutation,
+      columns: verification.values.map(({ column }) => column.name),
+      message:
+        "The persisted row could not be read back uniquely for verification.",
+    });
+  }
+  const columns: string[] = [];
+  const messages: string[] = [];
+  verification.values.forEach(
+    ({ column, expectedValue, originalValue }, index) => {
+      const check = driver.checkPersistedEdit(column, expectedValue, {
+        persistedValue: rows[0][`__col_${index}`],
+        ...(originalValue !== undefined ? { originalValue } : {}),
+      });
+      if (!check?.ok) {
+        columns.push(column.name);
+        messages.push(
+          check?.message ??
+            `${column.name} could not be confirmed against the persisted value.`,
+        );
+      }
+    },
+  );
+  if (columns.length) {
+    throw new TransactionVerificationError({
+      rowIndex: verification.rowIndex,
+      mutation: verification.mutation,
+      columns,
+      message: messages.join("; "),
+    });
   }
 }

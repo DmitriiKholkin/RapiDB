@@ -108,6 +108,24 @@ export function coercePrimaryKeyValues(
   return coerced;
 }
 
+// Bounds a generated verification batch, including MySQL COM_QUERY text with
+// expanded binds. 64 KiB is far below any server's max_allowed_packet default
+// (1 MiB or more since MySQL 5.5) and below statements RapiDB already sends.
+export const VERIFICATION_BATCH_BYTES = 65536;
+
+// Upper bound for a text-protocol parameter including quotes and escaping.
+// Keep large or structured keys on their original single-row path.
+export function verificationBindBytes(params: readonly unknown[]): number {
+  let bytes = 0;
+  for (const value of params) {
+    if (typeof value === "string") bytes += 2 * Buffer.byteLength(value) + 2;
+    else if (typeof value === "number" || typeof value === "boolean")
+      bytes += 32;
+    else return Infinity;
+  }
+  return bytes;
+}
+
 export function appendPrimaryKeyComparison(
   driver: SqlDriver,
   column: ColumnTypeMeta | string,

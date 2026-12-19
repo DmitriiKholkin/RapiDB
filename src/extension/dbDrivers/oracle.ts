@@ -4618,7 +4618,7 @@ END;`,
             verification.sql,
             verification.params,
             Date.now(),
-            2,
+            (verification.batch?.length ?? 1) + 1,
             {
               get cancelled() {
                 return (

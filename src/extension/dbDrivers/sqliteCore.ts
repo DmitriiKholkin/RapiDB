@@ -2384,8 +2384,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       }
       return execute();
     };
-    const readStatement = (sql: string, params: unknown[]) =>
-      runStatement(sql, () => this._executeSingle(sql, params, Date.now(), 2));
+    const readStatement = (sql: string, params: unknown[], limit = 2) =>
+      runStatement(sql, () =>
+        this._executeSingle(sql, params, Date.now(), limit),
+      );
     try {
       const identities = new TransactionIdentityStore();
       const nullableKeyUpdates = new Map<
@@ -2467,7 +2469,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
             verification.identity?.operationIndex ?? -1,
           )?.alias;
           const read = this.buildVerificationRead(verification, alias);
-          return readStatement(read.sql, read.params).rows;
+          return readStatement(
+            read.sql,
+            read.params,
+            (verification.batch?.length ?? 1) + 1,
+          ).rows;
         },
         context,
       );

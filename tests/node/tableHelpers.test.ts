@@ -8,6 +8,7 @@ import type {
   ColumnTypeMeta,
   IDBDriver,
   SqlDriver,
+  TransactionVerification,
 } from "../../src/extension/dbDrivers/types";
 import { assertTransactionAffectedRows } from "../../src/extension/dbDrivers/types";
 import { DriverUpdateRowsError } from "../../src/extension/dbDrivers/updateRowOutcomes";
@@ -597,6 +598,111 @@ describe("table helpers", () => {
         ],
       },
     );
+  });
+
+  it.each([
+    {
+      scenario: "mismatch",
+      second: ["mismatch"],
+      message: "Persisted mismatch",
+    },
+    { scenario: "missing", second: [], message: "read back uniquely" },
+    {
+      scenario: "duplicate",
+      second: ["20.25", "20.25"],
+      message: "read back uniquely",
+    },
+  ])("checks edits in one read and attributes a $scenario by input position, not result order", async ({
+    second,
+    message,
+  }) => {
+    const read = vi.fn(async () => [
+      ...second.map((value) => ({ __col_0: value, __col_1: 1 })),
+      { __col_0: "10.25", __col_1: 0 },
+    ]);
+    const manager = postgresManager({
+      ...fakeDriver,
+      runTransaction: async (_, context, options) =>
+        verifyTransaction(fakeDriver, options?.verifications, read, context),
+    });
+    const result = await applyChangesTransactional(
+      manager,
+      "conn-1",
+      "main",
+      "public",
+      "fixture_rows",
+      [
+        { primaryKeys: { id: 1 }, changes: { amount: "10.25" } },
+        { primaryKeys: { id: 2 }, changes: {} },
+        { primaryKeys: { id: 3 }, changes: { amount: "20.25" } },
+      ],
+      columns,
+    );
+    expect(read).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      success: false,
+      failedRows: [2],
+      error: expect.stringContaining(message),
+    });
+  });
+
+  it("merges at most 32 numeric checks per read, keeps text checks per row and fails every member of a failed merged read", async () => {
+    let verifications: TransactionVerification[] = [];
+    const manager = postgresManager({
+      ...fakeDriver,
+      checkPersistedEdit: (column, value, options) =>
+        column.name === "display_name"
+          ? { ok: true, shouldVerify: true }
+          : fakeDriver.checkPersistedEdit(column, value, options),
+      runTransaction: async (_, context, options) => {
+        verifications = options?.verifications ?? [];
+        await verifyTransaction(
+          fakeDriver,
+          verifications,
+          async () => {
+            throw new Error("boom");
+          },
+          context,
+        ).catch((error: unknown) => {
+          if (error instanceof TransactionVerificationError)
+            error.rollbackConfirmed = true;
+          throw error;
+        });
+      },
+    });
+    const result = await applyChangesTransactional(
+      manager,
+      "conn-1",
+      "main",
+      "public",
+      "fixture_rows",
+      [
+        ...Array.from({ length: 34 }, (_, index) => ({
+          primaryKeys: { id: index + 1 },
+          changes: { amount: "1.25" },
+        })),
+        { primaryKeys: { id: 35 }, changes: { display_name: "text" } },
+        { primaryKeys: { id: 36 }, changes: { display_name: "text" } },
+      ],
+      columns,
+    );
+    expect(verifications.map((v) => v.batch?.length ?? 1)).toEqual([
+      32, 2, 1, 1,
+    ]);
+    expect(verifications[0].params).toHaveLength(32);
+    expect(verifications[0].sql).toMatch(/ ORDER BY 2$/);
+    expect(verifications[2].sql).not.toContain("UNION");
+    const batch = Array.from({ length: 32 }, (_, index) => index);
+    expect(result).toMatchObject({
+      success: false,
+      failedRows: batch,
+      error: expect.stringContaining("Verification query failed: boom"),
+    });
+    expect(
+      result.rowOutcomes
+        ?.filter((outcome) => outcome.status === "verification_failed")
+        .map((outcome) => outcome.rowIndex),
+    ).toEqual(batch);
   });
 
   it.each([
@@ -1506,26 +1612,25 @@ describe("table helpers", () => {
     });
   });
 
-  it("verifies deleted rows with bounded concurrent existence checks", async () => {
-    const pendingExistenceResolvers: Array<() => void> = [];
+  it("verifies every deleted key in bounded concurrent batches", async () => {
+    const checked: unknown[] = [];
+    let checks = 0;
     let inFlightExistenceChecks = 0;
     let maxInFlightExistenceChecks = 0;
 
     const driver: IDBDriver = {
       ...fakeDriver,
-      query: async (sql: string) => {
+      query: async (sql: string, params = []) => {
         if (sql.startsWith("SELECT 1 FROM")) {
+          checked.push(...params);
           inFlightExistenceChecks += 1;
           maxInFlightExistenceChecks = Math.max(
             maxInFlightExistenceChecks,
             inFlightExistenceChecks,
           );
-          await new Promise<void>((resolve) => {
-            pendingExistenceResolvers.push(() => {
-              inFlightExistenceChecks -= 1;
-              resolve();
-            });
-          });
+          checks++;
+          await Promise.resolve();
+          inFlightExistenceChecks--;
         }
 
         return {
@@ -1556,37 +1661,16 @@ describe("table helpers", () => {
       "main",
       "public",
       "fixture_rows",
-      Array.from({ length: 16 }, (_, index) => ({ id: index + 1 })),
+      Array.from({ length: 513 }, (_, index) => ({ id: index + 1 })),
     );
 
     if (!deletePlan) {
       throw new Error("Expected delete plan");
     }
 
-    const pendingExecution =
-      mutationService.executePreparedDeletePlan(deletePlan);
-    for (let index = 0; index < 20; index += 1) {
-      if (pendingExistenceResolvers.length > 0) {
-        break;
-      }
-      await Promise.resolve();
-    }
-
-    expect(pendingExistenceResolvers.length).toBeGreaterThan(1);
-
-    let releasedChecks = 0;
-    while (releasedChecks < 16) {
-      const release = pendingExistenceResolvers.shift();
-      if (!release) {
-        await Promise.resolve();
-        continue;
-      }
-
-      release();
-      releasedChecks += 1;
-    }
-
-    await pendingExecution;
+    await mutationService.executePreparedDeletePlan(deletePlan);
+    expect(checks).toBe(9);
+    expect(checked).toEqual(Array.from({ length: 513 }, (_, i) => i + 1));
     expect(maxInFlightExistenceChecks).toBeGreaterThan(1);
     expect(maxInFlightExistenceChecks).toBeLessThanOrEqual(8);
   });

@@ -735,6 +735,8 @@ export interface TransactionContext extends DriverOperationContext {}
 
 export interface TransactionVerification {
   rowIndex: number;
+  /** UNION ALL read; the last projected column identifies the member. */
+  batch?: TransactionVerification[];
   mutation?: "insert" | "update";
   sql: string;
   params: unknown[];

@@ -641,14 +641,15 @@ describe("B12 service and preview results", () => {
       },
     });
     expect(runTransaction).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledTimes(identities.length);
-    const existenceSql = `SELECT 1 FROM ONLY ${driver.qualifiedTableName("db", "", "items")} WHERE "id" = $1`;
-    for (const { id } of identities) {
-      expect(query).toHaveBeenCalledWith(existenceSql, [id], {
+    expect(query).toHaveBeenCalledOnce();
+    expect(query).toHaveBeenCalledWith(
+      `SELECT 1 FROM ONLY ${driver.qualifiedTableName("db", "", "items")} WHERE ("id" = $1) OR ("id" = $2)`,
+      identities.map(({ id }) => id),
+      {
         [TABLE_PROJECTION]: "number",
         database: "db",
-      });
-    }
+      },
+    );
   });
 
   it("preserves SQL expected-count guards and treats a transaction error as unknown", async () => {
@@ -760,10 +761,10 @@ describe("B12 service and preview results", () => {
 
     expect(runTransaction).toHaveBeenCalledOnce();
     expect(getColumns).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledTimes(failedRead === "verification" ? 2 : 0);
+    expect(query).toHaveBeenCalledTimes(failedRead === "verification" ? 1 : 0);
     expect(events).toEqual(
       failedRead === "verification"
-        ? ["committed", "metadata", "verification", "verification"]
+        ? ["committed", "metadata", "verification"]
         : ["committed", "metadata"],
     );
     expect(error).toBeInstanceOf(DeleteExecutionError);

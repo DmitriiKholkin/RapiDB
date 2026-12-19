@@ -49,6 +49,8 @@ import {
   coercePrimaryKeyValues,
   coerceRecord,
   filterWritableRecord,
+  VERIFICATION_BATCH_BYTES,
+  verificationBindBytes,
 } from "./updateSql";
 
 const ATOMIC_APPLY_REFUSAL =
@@ -951,12 +953,14 @@ function verificationFailedResult(
     changesPossible: !error.rollbackConfirmed,
     outcomeUnknown: !error.rollbackConfirmed,
     ...(failure.mutation !== "insert"
-      ? { failedRows: [failure.rowIndex] }
+      ? { failedRows: failure.batchRows ?? [failure.rowIndex] }
       : {}),
     rowOutcomes: plan.updates.map((_, rowIndex) =>
       !skippedRows.has(rowIndex) && !error.rollbackConfirmed
         ? buildDriverFailureOutcome(rowIndex, false, error.message)
-        : failure.mutation !== "insert" && rowIndex === failure.rowIndex
+        : failure.mutation !== "insert" &&
+            (failure.batchRows?.includes(rowIndex) ??
+              rowIndex === failure.rowIndex)
           ? {
               rowIndex,
               success: false,
@@ -1014,6 +1018,25 @@ function buildTransactionOptions(
     columns.map((column) => [column.name, column]),
   );
   const verifications: TransactionVerification[] = [];
+  let group: TransactionVerification[] = [];
+  let selects: string[] = [];
+  let binds: unknown[] = [];
+  let bytes = 0;
+  function flush() {
+    if (group.length > 1) {
+      verifications.push({
+        ...group[0],
+        batch: group,
+        // Keep the first duplicate visible even to drivers with a row cap.
+        sql: `${selects.join(" UNION ALL ")} ORDER BY ${group[0].values.length + 1}`,
+        params: binds,
+      });
+    } else if (group.length) verifications.push(group[0]);
+    group = [];
+    selects = [];
+    binds = [];
+    bytes = 0;
+  }
   for (const target of targets) {
     const captured = target.capturedIdentity;
     const sqliteNullKeyColumns = captured?.sqliteNullKeyColumns;
@@ -1059,7 +1082,7 @@ function buildTransactionOptions(
     const parameterIndexes = sqliteNullKeyColumns
       ? [0]
       : (captured?.columns.map((_, index) => index) ?? []);
-    verifications.push({
+    const verification: TransactionVerification = {
       rowIndex: target.rowIndex,
       ...(captured?.sqlite ? { mutation: "update" as const } : {}),
       sql,
@@ -1088,8 +1111,48 @@ function buildTransactionOptions(
             },
           }
         : {}),
-    });
+    };
+    // Same projection and native numeric types only: no UNION coercion of
+    // LOBs, temporal values or driver-specific representations. Preserve each
+    // original predicate, including comparison semantics and duplicate keys.
+    const size =
+      Buffer.byteLength(sql) + 64 + verificationBindBytes(parameters);
+    if (
+      group.length &&
+      (group[0].sql !== sql ||
+        group.length >= 32 ||
+        binds.length + parameters.length > 900 ||
+        bytes + size > VERIFICATION_BATCH_BYTES)
+    )
+      flush();
+    if (
+      captured ||
+      target.writtenKeyComparisons ||
+      size > VERIFICATION_BATCH_BYTES ||
+      target.values.length > 128 ||
+      !target.values.every(
+        ({ column }) =>
+          column.category === "integer" || column.category === "decimal",
+      )
+    ) {
+      flush();
+      verifications.push(verification);
+      continue;
+    }
+    const where = buildVerificationKeyWhereParts(
+      driver,
+      columnMetaByName,
+      target.primaryKeys,
+      binds,
+    );
+    const ordinal = driver.quoteIdentifier(`__col_${target.values.length}`);
+    selects.push(
+      `SELECT ${projection}, ${group.length} AS ${ordinal} FROM ${from} WHERE ${where.join(" AND ")}`,
+    );
+    bytes += size;
+    group.push(verification);
   }
+  flush();
   return {
     database,
     ...(plan.sqliteAttachmentTarget

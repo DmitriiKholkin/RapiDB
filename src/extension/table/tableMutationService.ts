@@ -64,9 +64,12 @@ import {
   coercePrimaryKeyValues,
   coerceRecord,
   filterWritableRecord,
+  VERIFICATION_BATCH_BYTES,
+  verificationBindBytes,
 } from "./updateSql";
 
 const DELETE_VERIFICATION_CONCURRENCY_LIMIT = 8;
+const DELETE_VERIFICATION_BATCH_SIZE = 64;
 
 function notExecuted(error: unknown): MutationNotExecutedError {
   return new MutationNotExecutedError(errorMessage(error), error);
@@ -864,61 +867,80 @@ export class TableMutationService {
     const from =
       sqlTableReference ??
       tableDataReference(driver, database, schema, table, columns);
+    // The outcome only depends on whether *any* key survived. Keep each
+    // driver's exact comparison (including composite keys and type guards).
+    const columnMap = new Map(columns.map((column) => [column.name, column]));
+    const batches: { predicates: string[]; params: unknown[] }[] = [];
+    let batch = { predicates: [] as string[], params: [] as unknown[] };
+    const budget =
+      VERIFICATION_BATCH_BYTES -
+      Buffer.byteLength(`SELECT 1 FROM ${from} WHERE `);
+    let bytes = 0;
+    for (const criteria of criteriaList) {
+      const entries = Object.entries(criteria);
+      if (!entries.length) continue;
+      const predicate = (params: unknown[]) =>
+        entries
+          .map(([name, value]) =>
+            appendPrimaryKeyComparison(
+              driver,
+              columnMap.get(name) ?? name,
+              value,
+              params,
+            ),
+          )
+          .join(" AND ");
+      const offset = batch.params.length;
+      let sql = predicate(batch.params);
+      // Bound both the bind count and the expanded MySQL text protocol
+      // payload. Leave unusually large/structured keys on their own.
+      const size =
+        Buffer.byteLength(sql) +
+        6 +
+        verificationBindBytes(batch.params.slice(offset));
+      if (
+        batch.predicates.length &&
+        (batch.predicates.length >= DELETE_VERIFICATION_BATCH_SIZE ||
+          batch.params.length > 900 ||
+          bytes + size > budget)
+      ) {
+        batch.params.length = offset;
+        batches.push(batch);
+        batch = { predicates: [], params: [] };
+        bytes = 0;
+        sql = predicate(batch.params);
+      }
+      batch.predicates.push(sql);
+      bytes += size;
+    }
+    if (batch.predicates.length) batches.push(batch);
     const existenceChecks = await pMapWithLimit(
-      criteriaList,
+      batches,
       DELETE_VERIFICATION_CONCURRENCY_LIMIT,
-      async (criteria) =>
-        await this.rowExistsByCriteria(
-          driver,
-          database,
-          from,
-          columns,
-          criteria,
-          sqliteAttachmentTarget,
-        ),
+      async ({ predicates, params }) => {
+        const where =
+          predicates.length === 1
+            ? predicates[0]
+            : `(${predicates.join(") OR (")})`;
+        const result = await driver.query(
+          `SELECT 1 FROM ${from} WHERE ${where}`,
+          params,
+          {
+            [TABLE_PROJECTION]: "number",
+            ...generatedTableReadOptions(columns),
+            database,
+            ...(sqliteAttachmentTarget ? { sqliteAttachmentTarget } : {}),
+          },
+        );
+        if (result.error) throw new Error(result.error);
+        return result.rows.length > 0;
+      },
     );
     if (existenceChecks.some((exists) => exists)) {
       throw new Error(
         "Delete verification failed: at least one row is still visible after delete.",
       );
     }
-  }
-  private async rowExistsByCriteria(
-    driver: SqlDriver,
-    database: string,
-    from: string,
-    columns: ColumnTypeMeta[],
-    criteria: Record<string, unknown>,
-    sqliteAttachmentTarget?: SQLiteAttachmentTarget,
-  ): Promise<boolean> {
-    const criteriaEntries = Object.entries(criteria);
-    if (criteriaEntries.length === 0) {
-      return false;
-    }
-    const columnMetaByName = new Map(
-      columns.map((column) => [column.name, column]),
-    );
-    const parameters: unknown[] = [];
-    const whereParts = criteriaEntries.map(([columnName, value]) =>
-      appendPrimaryKeyComparison(
-        driver,
-        columnMetaByName.get(columnName) ?? columnName,
-        value,
-        parameters,
-      ),
-    );
-    const result = await driver.query(
-      `SELECT 1 FROM ${from} WHERE ${whereParts.join(" AND ")}`,
-      parameters,
-      {
-        [TABLE_PROJECTION]: "number",
-        ...generatedTableReadOptions(columns),
-        database,
-        ...(sqliteAttachmentTarget ? { sqliteAttachmentTarget } : {}),
-      },
-    );
-    if (result.error) throw new Error(result.error);
-    return result.rows.length > 0;
   }
   private buildDeleteUniqueKeyBatchOperations(
     driver: SqlDriver,

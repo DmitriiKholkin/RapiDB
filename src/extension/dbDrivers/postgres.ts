@@ -3766,10 +3766,9 @@ export class PostgresDriver extends BaseDBDriver {
           );
           return result.rows.map((row) =>
             Object.fromEntries(
-              verification.values.map((_, index) => {
-                const value = row[`__col_${index}`];
+              Object.entries(row).map(([name, value]) => {
                 return [
-                  `__col_${index}`,
+                  name,
                   value !== null &&
                   typeof value === "object" &&
                   !(value instanceof Date) &&
