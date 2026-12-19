@@ -24,15 +24,8 @@ import type {
 } from "../../shared/tableTypes";
 import type { QueryEditorSqlDialect } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
-import { DynamoDBDriver } from "../dbDrivers/dynamodb";
-import { ELASTICSEARCH_SORT_VALUES_TYPE } from "../dbDrivers/elasticsearch";
 import { runWithMetadataCancellation } from "../dbDrivers/metadataCancellation";
-import { MongoDBDriver, parseMongoQueryOperations } from "../dbDrivers/mongodb";
-import { toMongoTypedJson } from "../dbDrivers/mongodbTypedJson";
-import { parseMssqlBatches } from "../dbDrivers/mssql";
 import { isMutationNotExecutedError } from "../dbDrivers/mutationExecutionState";
-import { splitOracleStatements } from "../dbDrivers/oracle";
-import { POSTGRES_ROLLBACK_NOTE } from "../dbDrivers/postgres";
 import {
   isQueryBatchRolledBack,
   isQueryNotSent,
@@ -41,14 +34,7 @@ import {
   queryNoEffectReason,
   reportedQueryErrorOf,
 } from "../dbDrivers/queryErrorOutcome";
-import {
-  REDIS_PAGED_COLLECTION_BYTES,
-  REDIS_PAGED_PREFLIGHT_BYTES,
-  REDIS_QUICKLIST_PREFLIGHT_BYTES,
-  RedisDriver,
-  type RedisStatementReply,
-  redisStatementRepliesOf,
-} from "../dbDrivers/redis";
+import type { RedisStatementReply } from "../dbDrivers/redis";
 import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_EMPTY_PREFIX_TABLE,
@@ -59,7 +45,6 @@ import {
   requestRefusalMessage,
 } from "../dbDrivers/requestRefusal";
 import { splitSqlFilterList } from "../dbDrivers/sqlFilterPrelude";
-import { SQLiteDriver } from "../dbDrivers/sqlite";
 import { isSqliteStoredTextTemporalOperand } from "../dbDrivers/sqliteCore";
 import { sqliteFileIdentity } from "../dbDrivers/sqliteFileIdentity";
 import { DriverTimeoutError } from "../dbDrivers/timeout";
@@ -72,6 +57,7 @@ import {
   type QueryWriteReport,
   statementResultSetsOf,
 } from "../dbDrivers/types";
+import { lazy } from "../lazyModules";
 import { loadConnectionRootCatalog } from "../schema/schemaLoaders";
 import { validateFilterExpressions } from "../table/filterSql";
 import { TableReadService } from "../table/tableReadService";
@@ -527,7 +513,7 @@ function settleRedisScanCursors(
 }
 function mongoTypedCell(stored: unknown, shown: unknown): unknown {
   try {
-    return toMongoTypedJson(stored);
+    return lazy.mongodbTypedJson.toMongoTypedJson(stored);
   } catch {
     return shown;
   }
@@ -645,7 +631,8 @@ const WRITE_NOT_SENT =
   "The statement was not sent: RapiDB could not prepare the execution session or request.";
 const WRITE_FAILED_NOTE =
   "The database reported this error. Some of the write may have taken effect: statements before the failing one, or work the failing statement committed on its own, as a procedure or block can.";
-const WRITE_ROLLED_BACK_NOTE = `The database reported this error. ${POSTGRES_ROLLBACK_NOTE}`;
+const writeRolledBackNote = () =>
+  `The database reported this error. ${lazy.postgres.POSTGRES_ROLLBACK_NOTE}`;
 const SQLITE_ROLLED_BACK =
   "SQLite rolled the statement back, with the statements before it in the same script.";
 const writeNothingTookEffect = (reason: string) =>
@@ -678,7 +665,8 @@ function withSortValuesAsJson<
   },
 >(source: T): T {
   const indexes = source.columns.flatMap((_, index) =>
-    source.columnMeta?.[index]?.nativeType === ELASTICSEARCH_SORT_VALUES_TYPE
+    source.columnMeta?.[index]?.nativeType ===
+    lazy.elasticsearch.ELASTICSEARCH_SORT_VALUES_TYPE
       ? [index]
       : [],
   );
@@ -722,7 +710,7 @@ function separateSelectCount(
   try {
     const batches =
       type === "mssql"
-        ? parseMssqlBatches(query).map(({ sql }) => sql)
+        ? lazy.mssql.parseMssqlBatches(query).map(({ sql }) => sql)
         : [query];
     const parts = batches
       .flatMap((batch) => {
@@ -956,9 +944,9 @@ function hasExecutableSql(
         engine === "mysql"
           ? splitMySQLScript(statement)
           : engine === "mssql"
-            ? parseMssqlBatches(statement).map(({ sql }) => sql)
+            ? lazy.mssql.parseMssqlBatches(statement).map(({ sql }) => sql)
             : engine === "oracle"
-              ? splitOracleStatements(statement.trim())
+              ? lazy.oracle.splitOracleStatements(statement.trim())
               : [statement];
       return parts.some((part) => {
         let tokens: ReturnType<typeof scanSqlForCap>;
@@ -1029,7 +1017,7 @@ function longValueAdvice(
     return `${readTable}, or a string field with $substrCP in an aggregate $project, for example db.<collection>.aggregate([{ "$project": { "part": { "$substrCP": ["$<field>", 0, ${cellChars}] } } }]). $substrCP counts code points, but the cut counts UTF-16 units, in which an emoji or another character outside the Basic Multilingual Plane counts as two: in text with such characters, offset ${cellChars} lies past the cut. A part of at most ${Math.floor(cellChars / 2)} code points is never cut. An object or array is not a string: project the fields inside it.`;
   }
   if (connection.type === "redis") {
-    return `${readTable} (table __rapidb:all-keys, eq on key) when read_table returns it: a string up to ${REDIS_READ_BUDGET.maxValueBytes / (1024 * 1024)} MiB, a hash, set, sorted set or list of up to ${REDIS_READ_BUDGET.maxValueEntries.toLocaleString("en-US")} entries and ${formatBytes(REDIS_PAGED_COLLECTION_BYTES)} (paged reads also need MEMORY USAGE at most ${REDIS_PAGED_PREFLIGHT_BYTES / (1024 * 1024)} MiB; quicklists instead use a ${formatBytes(REDIS_QUICKLIST_PREFLIGHT_BYTES)} pre-check and a bounded script with EVAL_RO, or EVAL if EVAL_RO is unavailable or denied). For any other value, and always for a stream or a module value, read_table returns a RedisValueTooLarge or RedisValueUnavailable marker. Where the Redis ACL permits, try the bounded reads below; module values have no generic windowed read. A RedisValueNotLoaded marker means that page's read budget ran out: retry that row alone (eq on its key) or with a smaller pageSize. A string key with GETRANGE <key> <start> <end>: the offsets count bytes and the end is included, so on ASCII text the next part is GETRANGE <key> ${cellChars} ${2 * cellChars - 1}; a range that splits a character of several bytes comes back as binary (RedisBinary(0x…)). A list with LRANGE <key> <start> <stop>, a hash, set or sorted set with HSCAN, SSCAN or ZSCAN and COUNT, a stream with XRANGE <key> <start> <end> COUNT <n>.`;
+    return `${readTable} (table __rapidb:all-keys, eq on key) when read_table returns it: a string up to ${REDIS_READ_BUDGET.maxValueBytes / (1024 * 1024)} MiB, a hash, set, sorted set or list of up to ${REDIS_READ_BUDGET.maxValueEntries.toLocaleString("en-US")} entries and ${formatBytes(lazy.redis.REDIS_PAGED_COLLECTION_BYTES)} (paged reads also need MEMORY USAGE at most ${lazy.redis.REDIS_PAGED_PREFLIGHT_BYTES / (1024 * 1024)} MiB; quicklists instead use a ${formatBytes(lazy.redis.REDIS_QUICKLIST_PREFLIGHT_BYTES)} pre-check and a bounded script with EVAL_RO, or EVAL if EVAL_RO is unavailable or denied). For any other value, and always for a stream or a module value, read_table returns a RedisValueTooLarge or RedisValueUnavailable marker. Where the Redis ACL permits, try the bounded reads below; module values have no generic windowed read. A RedisValueNotLoaded marker means that page's read budget ran out: retry that row alone (eq on its key) or with a smaller pageSize. A string key with GETRANGE <key> <start> <end>: the offsets count bytes and the end is included, so on ASCII text the next part is GETRANGE <key> ${cellChars} ${2 * cellChars - 1}; a range that splits a character of several bytes comes back as binary (RedisBinary(0x…)). A list with LRANGE <key> <start> <stop>, a hash, set or sorted set with HSCAN, SSCAN or ZSCAN and COUNT, a stream with XRANGE <key> <start> <end> COUNT <n>.`;
   }
   return `${readTable}; a value the statement computes cannot be read past the cut through MCP.`;
 }
@@ -2280,9 +2268,14 @@ export class McpToolService {
           ? names.map((name) => oracleNumberKind(typeOf.get(name)))
           : undefined;
       const mongoDriver =
-        session.driver instanceof MongoDBDriver ? session.driver : undefined;
+        session.connection.type === "mongodb" &&
+        session.driver instanceof lazy.mongodb.MongoDBDriver
+          ? session.driver
+          : undefined;
       const redisDriver =
-        session.driver instanceof RedisDriver ? session.driver : undefined;
+        isRedis && session.driver instanceof lazy.redis.RedisDriver
+          ? session.driver
+          : undefined;
       const rawCells = available.map((row) => {
         const stored = mongoDriver?.tableRowDocument(row);
         const labelled = redisDriver?.tableRowLabelledValue(row);
@@ -2492,7 +2485,9 @@ export class McpToolService {
           (metadata) => metadata.hits !== undefined,
         );
       const redisReplies =
-        current.type === "redis" ? redisStatementRepliesOf(result) : undefined;
+        current.type === "redis"
+          ? lazy.redis.redisStatementRepliesOf(result)
+          : undefined;
       const countedRequests = new Set(
         (result.responseMetadata ?? []).flatMap((metadata) =>
           metadata.hits !== undefined && typeof metadata.request === "number"
@@ -3172,7 +3167,7 @@ export class McpToolService {
       }
       const failedNote = (noEffect: string | undefined) =>
         isQueryBatchRolledBack(error)
-          ? WRITE_ROLLED_BACK_NOTE
+          ? writeRolledBackNote()
           : noEffect !== undefined
             ? writeNothingTookEffect(noEffect)
             : WRITE_FAILED_NOTE;
@@ -3234,7 +3229,7 @@ export class McpToolService {
         return this.encodeWriteResult({
           payload: {
             outcome: "failed",
-            error: `${writeStoppedMessage(result.failedStatement, databaseError !== undefined)} ${POSTGRES_ROLLBACK_NOTE}`,
+            error: `${writeStoppedMessage(result.failedStatement, databaseError !== undefined)} ${lazy.postgres.POSTGRES_ROLLBACK_NOTE}`,
             ...shownDatabaseError,
             ...schema,
             executionTimeMs: result.executionTimeMs,
@@ -3494,8 +3489,9 @@ export class McpToolService {
     if (
       connection.type === "dynamodb" &&
       !DYNAMODB_READ_OPERATIONS.has(
-        DynamoDBDriver.describeQueryRequests(statement, { writeIntent: true })
-          .operation,
+        lazy.dynamodb.DynamoDBDriver.describeQueryRequests(statement, {
+          writeIntent: true,
+        }).operation,
       )
     ) {
       return undefined;
@@ -3660,7 +3656,7 @@ export class McpToolService {
       const settings = () => manager.getDriverTimeoutSettings();
       const driver =
         this.createSqliteDriver?.(config, settings) ??
-        new SQLiteDriver(config, settings);
+        new lazy.sqlite.SQLiteDriver(config, settings);
       const own: { driver: IDBDriver; file?: string; revoked?: boolean } = {
         driver,
         file: write.file,
@@ -4192,12 +4188,14 @@ export class McpToolService {
     try {
       names = [
         ...new Set(
-          parseMongoQueryOperations(queryText).flatMap((operation) =>
-            operation.collName !== undefined &&
-            (operation.dbName === undefined || operation.dbName === database)
-              ? [operation.collName]
-              : [],
-          ),
+          lazy.mongodb
+            .parseMongoQueryOperations(queryText)
+            .flatMap((operation) =>
+              operation.collName !== undefined &&
+              (operation.dbName === undefined || operation.dbName === database)
+                ? [operation.collName]
+                : [],
+            ),
         ),
       ];
     } catch {

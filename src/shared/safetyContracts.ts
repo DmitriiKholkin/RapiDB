@@ -50,6 +50,8 @@ export interface RedisReadBudget {
   maxTotalValueBytes: number;
 }
 
+export const REDIS_PAGED_COLLECTION_BYTES = 256 * 1024;
+
 export const REDIS_READ_BUDGET: RedisReadBudget = Object.freeze({
   maxScanKeys: 5000,
   maxScanIterations: 5000,

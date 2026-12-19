@@ -2,32 +2,6 @@ import { isIP, isIPv6 } from "node:net";
 import { checkServerIdentity } from "node:tls";
 import vm from "node:vm";
 import {
-  Binary,
-  BSON,
-  BSONRegExp,
-  BSONSymbol,
-  Code,
-  DBRef,
-  Decimal128,
-  type Document,
-  Double,
-  type FindOptions,
-  Int32,
-  Long,
-  MaxKey,
-  MinKey,
-  MongoBulkWriteError,
-  MongoClient,
-  MongoNetworkError,
-  MongoOperationTimeoutError,
-  MongoServerError,
-  MongoServerSelectionError,
-  MongoWriteConcernError,
-  ObjectId,
-  Timestamp,
-  UUID,
-} from "mongodb";
-import {
   assertMongoUriOptionNameEncoding,
   buildMongoFieldsUri,
   decodeMongoUriDatabasePath,
@@ -64,6 +38,32 @@ import {
   isHexLike,
   parseHexToBuffer,
 } from "./BaseDBDriver";
+import {
+  Binary,
+  BSON,
+  BSONRegExp,
+  BSONSymbol,
+  Code,
+  DBRef,
+  Decimal128,
+  type Document,
+  Double,
+  type FindOptions,
+  Int32,
+  Long,
+  MaxKey,
+  MinKey,
+  MongoBulkWriteError,
+  MongoClient,
+  MongoNetworkError,
+  MongoOperationTimeoutError,
+  MongoServerError,
+  MongoServerSelectionError,
+  MongoWriteConcernError,
+  ObjectId,
+  Timestamp,
+  UUID,
+} from "./clients/mongodb";
 import { ConnectionLossSignal } from "./connectionLossSignal";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
@@ -192,6 +192,8 @@ const MONGODB_ENTITY_MANIFEST: DriverEntityManifest = {
 };
 
 type MongoSchemaType = MongoValueTypeHint;
+
+export { BSON, Timestamp };
 
 export type MongoshChainOperation = {
   op: string;

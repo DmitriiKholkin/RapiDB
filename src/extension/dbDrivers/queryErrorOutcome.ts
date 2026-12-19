@@ -1,8 +1,9 @@
-import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
-import { errors } from "@elastic/elasticsearch";
-import { Int32, MongoServerError, MongoWriteConcernError } from "mongodb";
-import { DatabaseError } from "pg";
-import { ErrorReply } from "redis";
+import type { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
+import type { errors } from "@elastic/elasticsearch";
+import type { MongoServerError } from "mongodb";
+import type { DatabaseError } from "pg";
+import { clients, isDynamoDBError, isInstance } from "./clientModules";
+
 import { isQueryNotSent, withReportedQueryError } from "./queryOutcomeMarks";
 import { isSqliteInterrupt } from "./sqliteQueryError";
 import type { QueryResult } from "./types";
@@ -123,12 +124,12 @@ function oracleOutcomeKnown(error: {
 
 export function mongoErrorCode(error: MongoServerError): number | undefined {
   const code: unknown = error.code;
-  if (code instanceof Int32) return code.value;
+  if (isInstance(code, clients.mongo?.Int32)) return code.value;
   return typeof code === "number" ? code : undefined;
 }
 
 function mongoOutcomeKnown(error: MongoServerError): boolean {
-  if (error instanceof MongoWriteConcernError) return false;
+  if (isInstance(error, clients.mongo?.MongoWriteConcernError)) return false;
   if (
     error.hasErrorLabel?.("RetryableWriteError") ||
     error.hasErrorLabel?.("TransientTransactionError") ||
@@ -246,16 +247,19 @@ function knownOutcome(error: unknown): boolean | undefined {
   if (candidate.executionState === "unknown") return false;
   if (isQueryNotSent(error)) return true;
   if (error instanceof AggregateError) return false;
-  if (error instanceof errors.ResponseError) {
+  if (isInstance(error, clients.elastic?.errors.ResponseError)) {
     return elasticsearchOutcomeKnown(error);
   }
-  if (error instanceof errors.ElasticsearchClientError) return false;
-  if (error instanceof DynamoDBServiceException) {
+  if (isInstance(error, clients.elastic?.errors.ElasticsearchClientError))
+    return false;
+  if (isDynamoDBError(error)) {
     return dynamoOutcomeKnown(error);
   }
-  if (error instanceof DatabaseError) return pgOutcomeKnown(error);
-  if (error instanceof MongoServerError) return mongoOutcomeKnown(error);
-  if (error instanceof ErrorReply) return true;
+  if (isInstance(error, clients.pg?.DatabaseError))
+    return pgOutcomeKnown(error);
+  if (isInstance(error, clients.mongo?.MongoServerError))
+    return mongoOutcomeKnown(error);
+  if (isInstance(error, clients.redisClient?.ErrorReply)) return true;
   if (candidate.name === "RequestError" && "number" in candidate) {
     return mssqlOutcomeKnown(candidate);
   }

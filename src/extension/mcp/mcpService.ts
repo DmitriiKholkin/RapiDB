@@ -4,16 +4,18 @@ import type { ConnectionManager } from "../connectionManager";
 import { writeClipboardText } from "../utils/clipboard";
 import { logger } from "../utils/logger";
 import { mcpEndpointUrl } from "./mcpEndpoint";
-import {
-  MCP_PORT_PROBLEM_REASONS,
-  McpHttpServer,
-  McpPortError,
-  type McpPortProblem,
-} from "./mcpHttpServer";
+import type { McpHttpServer, McpPortProblem } from "./mcpHttpServer";
 import { isRapiDbMcpServerOn } from "./mcpIdentity";
 import { MCP_LIMITS } from "./mcpLimits";
-import { createRapiDbMcpServer, MCP_SERVER_NAME } from "./mcpServer";
 import { McpToolService } from "./mcpTools";
+
+function httpServer(): typeof import("./mcpHttpServer") {
+  return require("./mcpHttpServer");
+}
+
+function mcpServer(): typeof import("./mcpServer") {
+  return require("./mcpServer");
+}
 
 export const MCP_DEFINITION_PROVIDER_ID = "rapidb.mcpServer";
 export const MCP_TOKEN_SECRET_KEY = "rapidb.mcp.token";
@@ -207,7 +209,7 @@ export class McpService {
       `${JSON.stringify(
         {
           mcpServers: {
-            [MCP_SERVER_NAME]: {
+            [mcpServer().MCP_SERVER_NAME]: {
               type: "http",
               url: status.url,
               headers: { Authorization: `Bearer ${this.token}` },
@@ -319,11 +321,11 @@ export class McpService {
     await this.loadToken();
     let server: McpHttpServer;
     try {
-      server = await McpHttpServer.start({
+      server = await httpServer().McpHttpServer.start({
         port: settings.port,
         getToken: () => this.token,
         createMcpServer: (request) =>
-          createRapiDbMcpServer(
+          mcpServer().createRapiDbMcpServer(
             this.tools,
             this.version,
             {
@@ -337,7 +339,7 @@ export class McpService {
         onError: (error) => logger.warn(`RapiDB MCP server: ${error.message}`),
       });
     } catch (error) {
-      if (!(error instanceof McpPortError)) throw error;
+      if (!(error instanceof httpServer().McpPortError)) throw error;
       const { problem } = error;
       this.holdOff(
         problem.state === "portInUse" &&
@@ -380,7 +382,7 @@ export class McpService {
     } else {
       if (changed) {
         logger.warn(
-          `RapiDB MCP server not started: port ${outcome.port} (rapidb.mcp.port) ${MCP_PORT_PROBLEM_REASONS[outcome.state]}${retry}.`,
+          `RapiDB MCP server not started: port ${outcome.port} (rapidb.mcp.port) ${httpServer().MCP_PORT_PROBLEM_REASONS[outcome.state]}${retry}.`,
         );
       }
       this.warnAboutPortProblem(outcome);

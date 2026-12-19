@@ -1,4 +1,4 @@
-import { DatabaseError } from "pg";
+import { clients, isInstance } from "./clientModules";
 
 export class PostgresStatementRejectedAndRolledBackError extends Error {
   readonly executionState = "not-executed" as const;
@@ -16,7 +16,7 @@ export function isPostgresStatementRejectedAndRolledBack(
 }
 
 export function isPostgresStatementRejection(error: unknown): boolean {
-  if (!(error instanceof DatabaseError)) return false;
+  if (!isInstance(error, clients.pg?.DatabaseError)) return false;
   const code = error.code;
   if (typeof code !== "string" || !/^[0-9A-Z]{5}$/i.test(code)) return false;
 

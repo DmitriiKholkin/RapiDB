@@ -1,23 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { BSON, Timestamp } from "mongodb";
+import type { Timestamp } from "mongodb";
 import type { ConnectionType } from "../../shared/connectionTypes";
-import { DynamoDBDriver } from "../dbDrivers/dynamodb";
-import { ElasticsearchDriver } from "../dbDrivers/elasticsearch";
-import {
-  MONGO_CODE_SCOPE_ERROR,
-  type MongoshOperation,
-  mongoshExecutionTimeKind,
-  parseMongoQueryOperations,
-} from "../dbDrivers/mongodb";
-import {
-  MONGO_TYPED_VALUE_KEYS,
-  toMongoTypedJson,
-} from "../dbDrivers/mongodbTypedJson";
-import {
-  redisCommandMayWrite,
-  splitRedisStatements,
-  tokenizeRedisCommand,
-} from "../dbDrivers/redis";
+import type { MongoshOperation } from "../dbDrivers/mongodb";
+import { lazy } from "../lazyModules";
+
 import type { McpWriteOperations } from "./mcpWriteConfirmation";
 
 const MONGO_SCHEMA_OPERATIONS = new Set([
@@ -37,9 +23,9 @@ export function parseNonSqlWrite(
 ): McpParsedWrite | undefined {
   switch (engine) {
     case "redis": {
-      const commands = splitRedisStatements(statement.trim()).map(
-        tokenizeRedisCommand,
-      );
+      const commands = lazy.redis
+        .splitRedisStatements(statement.trim())
+        .map(lazy.redis.tokenizeRedisCommand);
       for (const [name] of commands) {
         if (!/^[\x21-\x7e]+$/.test(String(name ?? ""))) {
           throw new Error(
@@ -54,11 +40,11 @@ export function parseNonSqlWrite(
             command.map(formatRedisArgument).join(" "),
           ),
         },
-        mayChangeSchema: commands.some(redisCommandMayWrite),
+        mayChangeSchema: commands.some(lazy.redis.redisCommandMayWrite),
       };
     }
     case "mongodb": {
-      const operations = parseMongoQueryOperations(statement);
+      const operations = lazy.mongodb.parseMongoQueryOperations(statement);
       operations.forEach(assertMongoTextAsReviewed);
       operations.forEach(assertMongoSerializable);
       return {
@@ -71,7 +57,7 @@ export function parseNonSqlWrite(
     }
     case "elasticsearch": {
       const { items, mayChangeSchema, bodies } =
-        ElasticsearchDriver.describeQueryRequests(statement);
+        lazy.elasticsearch.ElasticsearchDriver.describeQueryRequests(statement);
       assertNoEscapedLoneSurrogate(bodies);
       return {
         operations: {
@@ -82,10 +68,10 @@ export function parseNonSqlWrite(
       };
     }
     case "dynamodb": {
-      const { operation, inputs } = DynamoDBDriver.describeQueryRequests(
-        statement,
-        { writeIntent: true },
-      );
+      const { operation, inputs } =
+        lazy.dynamodb.DynamoDBDriver.describeQueryRequests(statement, {
+          writeIntent: true,
+        });
       assertNoEscapedLoneSurrogate(inputs);
       return {
         operations: {
@@ -162,17 +148,20 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     value !== null &&
     typeof value === "object" &&
     Object.prototype.toString.call(value) === "[object Object]" &&
-    !(value instanceof BSON.BSONValue)
+    !(value instanceof lazy.mongodb.BSON.BSONValue)
   );
 }
 
 function assertMongoSerializable({ args, chainOps }: MongoshOperation): void {
   try {
-    BSON.serialize({ args, chain: chainOps.map((chain) => chain.args) });
+    lazy.mongodb.BSON.serialize({
+      args,
+      chain: chainOps.map((chain) => chain.args),
+    });
   } catch (error) {
-    if (!BSON.BSONError.isBSONError(error)) return;
+    if (!lazy.mongodb.BSON.BSONError.isBSONError(error)) return;
     throw new Error(
-      error instanceof BSON.BSONVersionError ||
+      error instanceof lazy.mongodb.BSON.BSONVersionError ||
         error.message.includes("_bsontype")
         ? "MongoDB cannot send this statement: a document in it has a field named _bsontype, which MongoDB's BSON library takes for the type tag of a BSON value and refuses to write. Nothing was sent."
         : `MongoDB cannot send this statement: MongoDB's BSON library refuses a value in it (${error.message}). Nothing was sent.`,
@@ -186,22 +175,22 @@ function mongoTextAndValues(value: unknown): {
 } {
   if (typeof value === "string") return { texts: [value], values: [] };
   if (Array.isArray(value)) return { texts: [], values: value };
-  if (value instanceof BSON.Code) {
+  if (value instanceof lazy.mongodb.BSON.Code) {
     if (value.scope != null && !isPlainRecord(value.scope)) {
-      throw new Error(MONGO_CODE_SCOPE_ERROR);
+      throw new Error(lazy.mongodb.MONGO_CODE_SCOPE_ERROR);
     }
     return { texts: [value.code], values: [value.scope] };
   }
-  if (value instanceof BSON.BSONSymbol) {
+  if (value instanceof lazy.mongodb.BSON.BSONSymbol) {
     return { texts: [value.valueOf()], values: [] };
   }
-  if (value instanceof BSON.BSONRegExp) {
+  if (value instanceof lazy.mongodb.BSON.BSONRegExp) {
     return { texts: [value.pattern, value.options], values: [] };
   }
   if (value instanceof RegExp) {
     return { texts: [value.source, value.flags], values: [] };
   }
-  if (value instanceof BSON.DBRef) {
+  if (value instanceof lazy.mongodb.BSON.DBRef) {
     return {
       texts: [value.collection, value.db],
       values: [value.oid, value.fields],
@@ -236,7 +225,9 @@ function isReplacement(value: unknown): value is Record<string, unknown> {
 }
 
 function isEmptyTimestamp(value: unknown): value is Timestamp {
-  return value instanceof Timestamp && value.t === 0 && value.i === 0;
+  return (
+    value instanceof lazy.mongodb.Timestamp && value.t === 0 && value.i === 0
+  );
 }
 
 function collectEmptyTimestamps(value: unknown, into: Set<unknown>): void {
@@ -420,19 +411,20 @@ function formatMongoValue(
   ): unknown =>
     Object.keys(document).some(
       (key) =>
-        MONGO_TYPED_VALUE_KEYS.has(key) &&
+        lazy.mongodbTypedJson.MONGO_TYPED_VALUE_KEYS.has(key) &&
         (!MONGO_OPERATOR_KEYS.has(key) || data.has(source)),
     )
       ? [`${token}-open`, document, `${token}-close`]
       : document;
   try {
     return JSON.stringify(
-      toMongoTypedJson(
+      lazy.mongodbTypedJson.toMongoTypedJson(
         value,
         (entry) => {
           if (entry === undefined) return null;
           const kind =
-            mongoshExecutionTimeKind(entry) ?? serverTimestamps.get(entry);
+            lazy.mongodb.mongoshExecutionTimeKind(entry) ??
+            serverTimestamps.get(entry);
           return kind ? `${token}-${kind}` : undefined;
         },
         markDocument,

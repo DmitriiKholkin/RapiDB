@@ -1,4 +1,3 @@
-import { format as formatSql } from "sql-formatter";
 import type { QueryEditorPresentation } from "../../shared/webviewContracts";
 
 const FORMATTER_OPTIONS = {
@@ -30,7 +29,9 @@ function formatSqlSafely(
   language: NonNullable<QueryEditorPresentation["sqlDialect"]> | "sql",
 ): string {
   try {
-    return formatSql(statement, { language, ...FORMATTER_OPTIONS }).trim();
+    const { format } =
+      require("sql-formatter") as typeof import("sql-formatter");
+    return format(statement, { language, ...FORMATTER_OPTIONS }).trim();
   } catch {
     return statement.trim();
   }

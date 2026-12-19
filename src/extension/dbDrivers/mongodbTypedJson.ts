@@ -14,7 +14,7 @@ import {
   MinKey,
   ObjectId,
   Timestamp,
-} from "mongodb";
+} from "./clients/mongodb";
 import {
   mongoOutOfRangeDateMs,
   mongoWireDbRefLayout,

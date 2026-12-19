@@ -1,9 +1,4 @@
-import {
-  createTable,
-  getCoreRowModel,
-  getSortedRowModel,
-  type SortingFn,
-} from "@tanstack/react-table";
+import type { SortingFn } from "@tanstack/react-table";
 import * as vscode from "vscode";
 import type { ConnectionType } from "../../shared/connectionTypes";
 import { compareExactNumericValues } from "../../shared/exactNumericComparison";
@@ -37,7 +32,6 @@ import {
 import type { ConnectionManager } from "../connectionManager";
 import type { SchemaObjectEntry } from "../connectionManagerModels";
 import { connectionSessionKey } from "../connectionManagerStore";
-import { ElasticsearchDriver } from "../dbDrivers/elasticsearch";
 import {
   isQueryNotSent,
   isServerReportedQueryError,
@@ -49,6 +43,7 @@ import {
   type QueryJsonExportOverrides,
   type QueryResult,
 } from "../dbDrivers/types";
+import { lazy } from "../lazyModules";
 import { getConfiguredDefaultDatabaseName } from "../schema/schemaHelpers";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
 import { ConnectionLossError } from "../utils/connectionLoss";
@@ -149,7 +144,7 @@ export function cancelledQueryOnlyReads(
         forceReadOnly: true,
       }) === undefined &&
       (type !== "elasticsearch" ||
-        !ElasticsearchDriver.describeQueryRequests(queryText)
+        !lazy.elasticsearch.ElasticsearchDriver.describeQueryRequests(queryText)
           .changesSearchContext)
     );
   } catch {
@@ -1800,6 +1795,8 @@ export class QueryPanelController {
   ): QueryPanelCachedResult {
     const numericSort: SortingFn<Record<string, unknown>> = (a, b, id) =>
       compareExactNumericValues(a.getValue(id), b.getValue(id));
+    const { createTable, getCoreRowModel, getSortedRowModel } =
+      require("@tanstack/react-table") as typeof import("@tanstack/react-table");
     const table = createTable({
       data: result.rows,
       columns: result.columns.map((_name, index) => {

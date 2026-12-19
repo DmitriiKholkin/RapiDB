@@ -1,5 +1,39 @@
 import * as https from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
+import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
+import { NormalizedSchema } from "@smithy/core/schema";
+import { NodeHttpHandler } from "@smithy/node-http-handler";
+import {
+  DYNAMODB_NATIVE_CELL_VALUE_PREFIX,
+  getDynamoDbNativeCellValidationError,
+  parseDynamoDbBinarySetEntries,
+  parseDynamoDbBinarySetInput,
+  parseDynamoDbNumberSetEntries,
+  parseDynamoDbNumberSetInput,
+  parseDynamoDbStringSetInput,
+  validateDynamoDbNumberPrecision,
+} from "../../shared/dynamodbCellInput";
+import {
+  type DynamoDbNativeOperationName,
+  inferDynamoDbNativeOperationName,
+  parseDynamoDbNativeQueryInputs,
+} from "../../shared/dynamodbNative";
+import { compareNumericTokens } from "../../shared/numericNormalization";
+import type { PrimaryKeyRole } from "../../shared/tableTypes";
+import { isRecord } from "../../shared/webviewContracts/shared";
+import type { ConnectionConfig } from "../connectionManager";
+import {
+  getRuntimeOverrides,
+  getSshHttpAgentTransport,
+  getSshTcpForwardTransport,
+  getTlsServername,
+} from "../driverRuntimeConfig";
+import { errorMessage } from "../utils/errorHandling";
+import {
+  isRawNumberToken,
+  parseJsonPreservingRawNumbers,
+} from "../utils/jsonCanonical";
+import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
 import {
   type AttributeValue,
   BatchGetItemCommand,
@@ -44,41 +78,7 @@ import {
   type UpdateItemCommandInput,
   type UpdateItemCommandOutput,
   UpdateItemInput$,
-} from "@aws-sdk/client-dynamodb";
-import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
-import { NormalizedSchema } from "@smithy/core/schema";
-import { NodeHttpHandler } from "@smithy/node-http-handler";
-import {
-  DYNAMODB_NATIVE_CELL_VALUE_PREFIX,
-  getDynamoDbNativeCellValidationError,
-  parseDynamoDbBinarySetEntries,
-  parseDynamoDbBinarySetInput,
-  parseDynamoDbNumberSetEntries,
-  parseDynamoDbNumberSetInput,
-  parseDynamoDbStringSetInput,
-  validateDynamoDbNumberPrecision,
-} from "../../shared/dynamodbCellInput";
-import {
-  type DynamoDbNativeOperationName,
-  inferDynamoDbNativeOperationName,
-  parseDynamoDbNativeQueryInputs,
-} from "../../shared/dynamodbNative";
-import { compareNumericTokens } from "../../shared/numericNormalization";
-import type { PrimaryKeyRole } from "../../shared/tableTypes";
-import { isRecord } from "../../shared/webviewContracts/shared";
-import type { ConnectionConfig } from "../connectionManager";
-import {
-  getRuntimeOverrides,
-  getSshHttpAgentTransport,
-  getSshTcpForwardTransport,
-  getTlsServername,
-} from "../driverRuntimeConfig";
-import { errorMessage } from "../utils/errorHandling";
-import {
-  isRawNumberToken,
-  parseJsonPreservingRawNumbers,
-} from "../utils/jsonCanonical";
-import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
+} from "./clients/dynamodb";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
   DynamoDBSshRequestHandler,

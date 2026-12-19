@@ -1,11 +1,7 @@
 import type { ConnectionType } from "../../shared/connectionTypes";
 import type { QueryEditorSqlDialect } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
-import {
-  hasPostgresCopyFromStdin,
-  POSTGRES_COPY_FROM_STDIN_MESSAGE,
-} from "../dbDrivers/postgres";
-import { splitRedisStatements, tokenizeRedisCommand } from "../dbDrivers/redis";
+import { lazy } from "../lazyModules";
 import {
   decideReadOnlyQueryExecution,
   findServerFileAccess,
@@ -95,8 +91,11 @@ export function getQueryExecutionBlockReason(
   if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
     return MYSQL_EXECUTABLE_COMMENT_MESSAGE;
   }
-  if (connection?.type === "pg" && hasPostgresCopyFromStdin(queryText)) {
-    return POSTGRES_COPY_FROM_STDIN_MESSAGE;
+  if (
+    connection?.type === "pg" &&
+    lazy.postgres.hasPostgresCopyFromStdin(queryText)
+  ) {
+    return lazy.postgres.POSTGRES_COPY_FROM_STDIN_MESSAGE;
   }
   const readOnlyDecision = decideReadOnlyQueryExecution(
     connectionManager,
@@ -109,8 +108,8 @@ export function getQueryExecutionBlockReason(
   }
   if (options.refuseRedisKeys && connection?.type === "redis") {
     try {
-      for (const statement of splitRedisStatements(queryText)) {
-        const command = tokenizeRedisCommand(statement)[0];
+      for (const statement of lazy.redis.splitRedisStatements(queryText)) {
+        const command = lazy.redis.tokenizeRedisCommand(statement)[0];
         if (typeof command === "string" && command.toUpperCase() === "KEYS") {
           return "Redis KEYS is refused in run_query because it can block the server. Use SCAN <cursor> MATCH <pattern> COUNT <n> instead, if the Redis ACL allows it.";
         }

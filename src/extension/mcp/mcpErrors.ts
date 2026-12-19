@@ -1,15 +1,9 @@
-import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
-import { errors } from "@elastic/elasticsearch";
-import {
-  MongoNetworkTimeoutError,
-  MongoOperationTimeoutError,
-  MongoParseError,
-  MongoServerError,
-  MongoServerSelectionError,
-} from "mongodb";
-import { DatabaseError } from "pg";
-import { ConnectionTimeoutError, ErrorReply } from "redis";
 import type { ConnectionType } from "../../shared/connectionTypes";
+import {
+  clients,
+  isDynamoDBError,
+  isInstance,
+} from "../dbDrivers/clientModules";
 import {
   findServerReportedQueryError,
   isMssqlTriggerEndedTransaction,
@@ -126,15 +120,15 @@ function inRanges(
 
 function errorCode(error: object): string | undefined {
   const candidate = error as Record<string, unknown>;
-  if (error instanceof MongoServerError) {
+  if (isInstance(error, clients.mongo?.MongoServerError)) {
     const code = mongoErrorCode(error);
     return code === undefined ? undefined : String(code);
   }
-  if (error instanceof errors.ResponseError) {
+  if (isInstance(error, clients.elastic?.errors.ResponseError)) {
     return `HTTP ${error.statusCode}`;
   }
-  if (error instanceof DynamoDBServiceException) return error.name;
-  if (error instanceof ErrorReply) {
+  if (isDynamoDBError(error)) return error.name;
+  if (isInstance(error, clients.redisClient?.ErrorReply)) {
     return /^[A-Z]+/.exec(error.message)?.[0] ?? "ERR";
   }
   if (
@@ -301,9 +295,10 @@ export function describeConnectionFailure(
       (type === "pg" &&
         current.message ===
           "Connection terminated due to connection timeout") ||
-      current instanceof MongoNetworkTimeoutError ||
-      current instanceof ConnectionTimeoutError ||
-      current instanceof errors.TimeoutError ||
+      isInstance(current, clients.mongo?.MongoNetworkTimeoutError) ||
+      (clients.redisClient &&
+        current instanceof clients.redisClient.ConnectionTimeoutError) ||
+      isInstance(current, clients.elastic?.errors.TimeoutError) ||
       (type === "dynamodb" && current.name === "TimeoutError")
     ) {
       return `${CONNECTION_TIMED_OUT}${guidance}`;
@@ -312,7 +307,8 @@ export function describeConnectionFailure(
     const code = errorCode(current);
     const networkCode =
       (type === "oracle" && code === "NJS-503") ||
-      (code === undefined && current instanceof errors.ConnectionError)
+      (code === undefined &&
+        isInstance(current, clients.elastic?.errors.ConnectionError))
         ? (SOCKET_CODE.exec(current.message)?.[1] ?? code)
         : code;
     const networkFailure =
@@ -335,12 +331,15 @@ export function describeConnectionFailure(
     const key = type === "dynamodb" ? current.name : (code ?? current.name);
     if (Object.hasOwn(errorsByCode, key)) return errorsByCode[key];
 
-    if (type === "mongodb" && current instanceof MongoParseError) {
+    if (
+      type === "mongodb" &&
+      isInstance(current, clients.mongo?.MongoParseError)
+    ) {
       return "The MongoDB connection URI or options are invalid. Check the connection settings in RapiDB.";
     }
     if (
       type === "elasticsearch" &&
-      (current instanceof errors.ProductNotSupportedError ||
+      (isInstance(current, clients.elastic?.errors.ProductNotSupportedError) ||
         current.message ===
           "Elasticsearch ping failed: the endpoint did not respond as an Elasticsearch cluster.")
     ) {
@@ -350,11 +349,11 @@ export function describeConnectionFailure(
       return "The SQLite runtime could not be loaded. Open this connection in RapiDB to check the runtime installation.";
     }
 
-    if (current instanceof MongoServerSelectionError) {
+    if (isInstance(current, clients.mongo?.MongoServerSelectionError)) {
       fallback ??= `MongoDB could not find a reachable server matching the connection settings. ${NETWORK_GUIDANCE}`;
     } else if (
-      current instanceof errors.ConnectionError ||
-      current instanceof errors.NoLivingConnectionsError ||
+      isInstance(current, clients.elastic?.errors.ConnectionError) ||
+      isInstance(current, clients.elastic?.errors.NoLivingConnectionsError) ||
       (type === "mssql" && code === "ESOCKET")
     ) {
       fallback ??= CHECK_NETWORK;
@@ -366,14 +365,14 @@ export function describeConnectionFailure(
 function describesRequest(error: object): boolean {
   const candidate = error as Record<string, unknown>;
   if (isQueryNotSent(error) && isRequestRefusal(error)) return true;
-  if (error instanceof DatabaseError) {
+  if (isInstance(error, clients.pg?.DatabaseError)) {
     const code = typeof error.code === "string" ? error.code.toUpperCase() : "";
     return (
       POSTGRES_REQUEST_CLASSES.has(code.slice(0, 2)) &&
       !POSTGRES_SESSION_SEVERITIES.has(String(error.severity).toUpperCase())
     );
   }
-  if (error instanceof MongoServerError) {
+  if (isInstance(error, clients.mongo?.MongoServerError)) {
     const code = mongoErrorCode(error);
     return (
       code !== undefined &&
@@ -382,10 +381,10 @@ function describesRequest(error: object): boolean {
           MONGO_UNNAMED_CODE.test(error.codeName)))
     );
   }
-  if (error instanceof ErrorReply) {
+  if (isInstance(error, clients.redisClient?.ErrorReply)) {
     return REDIS_REQUEST_REPLY.test(error.message);
   }
-  if (error instanceof errors.ResponseError) {
+  if (isInstance(error, clients.elastic?.errors.ResponseError)) {
     const document = (error.body as { error?: { type?: unknown } } | undefined)
       ?.error;
     return (
@@ -393,7 +392,7 @@ function describesRequest(error: object): boolean {
       typeof document?.type === "string"
     );
   }
-  if (error instanceof DynamoDBServiceException) {
+  if (isDynamoDBError(error)) {
     return DYNAMODB_REQUEST_ERRORS.has(error.name);
   }
   if (candidate.name === "RequestError" && "number" in candidate) {
@@ -448,12 +447,11 @@ export function describeDatabaseReportedError(
   const message = (reported as { message?: unknown }).message;
   if (typeof message !== "string" || message.trim() === "") return undefined;
   return {
-    message:
-      reported instanceof MongoServerError
-        ? withoutMongoCommandEcho(message)
-        : isRequestRefusal(reported)
-          ? requestRefusalMessage(reported)
-          : message,
+    message: isInstance(reported, clients.mongo?.MongoServerError)
+      ? withoutMongoCommandEcho(message)
+      : isRequestRefusal(reported)
+        ? requestRefusalMessage(reported)
+        : message,
     code: errorCode(reported) ?? "no code",
   };
 }
@@ -504,8 +502,9 @@ export function isDatabaseTimeLimit(error: unknown): boolean {
     current = current.cause, depth += 1
   ) {
     if (
-      current instanceof MongoOperationTimeoutError ||
-      (current instanceof MongoServerError && mongoErrorCode(current) === 50)
+      isInstance(current, clients.mongo?.MongoOperationTimeoutError) ||
+      (isInstance(current, clients.mongo?.MongoServerError) &&
+        mongoErrorCode(current) === 50)
     ) {
       return true;
     }

@@ -1,9 +1,11 @@
 import { McpServer, type RequestId } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { DB_OBJECT_KINDS } from "../../shared/dbObjectKinds";
-import { REDIS_READ_BUDGET } from "../../shared/safetyContracts";
+import {
+  REDIS_PAGED_COLLECTION_BYTES,
+  REDIS_READ_BUDGET,
+} from "../../shared/safetyContracts";
 import type { FilterOperator } from "../../shared/tableTypes";
-import { REDIS_PAGED_COLLECTION_BYTES } from "../dbDrivers/redis";
 import { logger } from "../utils/logger";
 import { WRITE_CONFIRMATION_BUSY } from "./mcpErrors";
 import { MCP_LIMITS, maxReadOffset } from "./mcpLimits";

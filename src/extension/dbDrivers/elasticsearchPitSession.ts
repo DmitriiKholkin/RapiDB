@@ -1,4 +1,4 @@
-import { type Client, errors } from "@elastic/elasticsearch";
+import { type Client, errors } from "./clients/elasticsearch";
 import { DriverTimeoutError } from "./timeout";
 
 const BROWSING_IDLE_MS = 45_000;

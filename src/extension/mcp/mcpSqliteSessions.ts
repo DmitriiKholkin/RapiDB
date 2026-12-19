@@ -1,5 +1,4 @@
 import type { ConnectionConfig } from "../../shared/connectionConfig";
-import { SQLiteDriver } from "../dbDrivers/sqlite";
 import { sqliteFileIdentity } from "../dbDrivers/sqliteFileIdentity";
 import type { SQLiteWorkerConfig } from "../dbDrivers/sqliteWorkerProtocol";
 import {
@@ -8,6 +7,7 @@ import {
   type DriverTimeoutSettingsSnapshot,
 } from "../dbDrivers/timeout";
 import type { IDBDriver } from "../dbDrivers/types";
+import { lazy } from "../lazyModules";
 import type { McpLimits } from "./mcpLimits";
 
 export interface McpDriverLease {
@@ -105,7 +105,7 @@ export class McpSqliteSessions {
     this.idleMs = limits.sqliteSessionIdleMs;
     this.createDriver =
       options.createDriver ??
-      ((config, settings) => new SQLiteDriver(config, settings));
+      ((config, settings) => new lazy.sqlite.SQLiteDriver(config, settings));
   }
 
   get size(): number {

@@ -1,6 +1,5 @@
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { createClient, ErrorReply, RESP_TYPES } from "redis";
 import { noSqlDeleteObservationError } from "../../shared/noSqlDeleteObservation";
 import {
   isRedisBinaryCollectionValueSnapshot,
@@ -16,6 +15,7 @@ import {
 } from "../../shared/redisValueSnapshot";
 import {
   type OperationCancellationContext,
+  REDIS_PAGED_COLLECTION_BYTES,
   REDIS_READ_BUDGET,
 } from "../../shared/safetyContracts";
 import type { ConnectionConfig } from "../connectionManager";
@@ -35,6 +35,7 @@ import {
 } from "../utils/jsonWriteSafety";
 import { logger } from "../utils/logger";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
+import { createClient, ErrorReply, RESP_TYPES } from "./clients/redis";
 import { ConnectionLossSignal } from "./connectionLossSignal";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
@@ -151,7 +152,8 @@ const REDIS_MAX_TTL_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
 const REDIS_SCAN_COUNT = 1000;
 
 const REDIS_LIST_SCRIPT_BATCH = 16;
-export const REDIS_PAGED_COLLECTION_BYTES = 256 * 1024;
+
+export { REDIS_PAGED_COLLECTION_BYTES };
 
 const REDIS_EDIT_NOT_APPLIED_REPLY = /^(?:ERR )?RAPIDB_NOT_APPLIED (.*)$/s;
 

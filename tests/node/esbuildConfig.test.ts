@@ -15,6 +15,97 @@ function readEsbuildConfigSource(): string {
 }
 
 describe("esbuild config", () => {
+  it("loads clients only for the requested driver and reuses their modules", async () => {
+    const result = await build({
+      ...extensionConfig,
+      stdin: {
+        contents: `
+          import "./src/extension/extension";
+          export { ConnectionManager } from "./src/extension/connectionManager";
+          export { isServerReportedQueryError } from "./src/extension/dbDrivers/queryErrorOutcome";
+          export { isPostgresStatementRejection } from "./src/extension/dbDrivers/postgresStatementRejection";
+          export { describeDatabaseReportedError, describeConnectionFailure, isDatabaseTimeLimit } from "./src/extension/mcp/mcpErrors";
+        `,
+        resolveDir: process.cwd(),
+      },
+      entryPoints: [],
+      packages: "external",
+      sourcemap: false,
+      write: false,
+      logLevel: "silent",
+    });
+    const loaded: string[] = [];
+    const load = createRequire(import.meta.url);
+    const target = { exports: {} };
+    runInNewContext(result.outputFiles[0].text, {
+      module: target,
+      Error,
+      Buffer,
+      URL,
+      TextEncoder,
+      TextDecoder,
+      process,
+      AbortController,
+      require: (name: string) => {
+        loaded.push(name);
+        return name === "vscode"
+          ? Object.create(new Proxy({}, { get: () => class {} }))
+          : load(name);
+      },
+    });
+    const host =
+      target.exports as typeof import("../../src/extension/connectionManager") &
+        typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
+        typeof import("../../src/extension/dbDrivers/postgresStatementRejection") &
+        typeof import("../../src/extension/mcp/mcpErrors");
+    const { ConnectionManager } = host;
+    const manager = Object.create(ConnectionManager.prototype);
+    const heavy =
+      /^(?:pg|mysql2|mssql|oracledb|mongodb|mongodb-connection-string-url|redis|typescript|sql-formatter|zod|@elastic|@aws-sdk|@modelcontextprotocol|@tanstack)(?:\/|$)/;
+    expect(loaded.filter((name) => heavy.test(name))).toEqual([]);
+    const plain = new Error("x");
+    const mysql = Object.assign(new Error("syntax"), {
+      errno: 1064,
+      sqlState: "42000",
+      code: "ER_PARSE_ERROR",
+    });
+    expect(host.isServerReportedQueryError(plain)).toBe(false);
+    expect(host.isServerReportedQueryError(mysql)).toBe(true);
+    expect(host.describeDatabaseReportedError(plain)).toBeUndefined();
+    expect(host.describeDatabaseReportedError(mysql)?.message).toBe("syntax");
+    for (const error of [plain, mysql]) {
+      host.describeConnectionFailure("mysql", error);
+      expect(host.isDatabaseTimeLimit(error)).toBe(false);
+      expect(host.isPostgresStatementRejection(error)).toBe(false);
+    }
+    expect(loaded.filter((name) => heavy.test(name))).toEqual([]);
+    manager.createDriver({ type: "pg" });
+    expect(loaded).toContain("pg");
+    const { DatabaseError } = load("pg") as typeof import("pg");
+    const rejected = Object.assign(new DatabaseError("syntax", 6, "error"), {
+      code: "42601",
+      severity: "ERROR",
+    });
+    expect(host.isServerReportedQueryError(rejected)).toBe(true);
+    expect(host.isPostgresStatementRejection(rejected)).toBe(true);
+    expect(host.describeDatabaseReportedError(rejected)?.code).toBe("42601");
+    expect(
+      loaded.filter((name) => heavy.test(name) && !name.startsWith("pg")),
+    ).toEqual([]);
+    const firstLoad = loaded.length;
+    manager.createDriver({ type: "pg" });
+    expect(loaded).toHaveLength(firstLoad);
+    expect(loaded).not.toContain("oracledb");
+    // Smithy accepts compatible service exceptions from another SDK copy.
+    expect(
+      host.isServerReportedQueryError({
+        name: "DynamoDBServiceException",
+        $fault: "client",
+        $metadata: { httpStatusCode: 400 },
+      }),
+    ).toBe(true);
+  });
+
   it("keeps the extension bundle configured for the VS Code host runtime", () => {
     const source = readEsbuildConfigSource();
 

@@ -1,6 +1,5 @@
 import { isIP } from "node:net";
 import type { ClientConfig, PoolClient } from "pg";
-import { Connection, DatabaseError, Pool, types as pgTypes } from "pg";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { isPostgresArrayPrimaryKeyValue } from "../../shared/postgresArrayRowIdentity";
 import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresIntervalRowIdentity";
@@ -48,6 +47,12 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
+import {
+  Connection,
+  DatabaseError,
+  Pool,
+  types as pgTypes,
+} from "./clients/pg";
 import { createTimeoutRecycler } from "./driverCleanup";
 import {
   interruptedAfterCommitFields,

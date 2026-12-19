@@ -1,6 +1,10 @@
-import { Query, type QueryArrayConfig, type QueryArrayResult } from "pg";
 import pgPackage from "pg/package.json";
 import { BoundedQueryRows } from "./boundedQueryRows";
+import {
+  Query,
+  type QueryArrayConfig,
+  type QueryArrayResult,
+} from "./clients/pg";
 import type { PostgresCommitsInside } from "./postgres";
 import { PostgresQueryResultBudget } from "./postgresQueryResultBudget";
 

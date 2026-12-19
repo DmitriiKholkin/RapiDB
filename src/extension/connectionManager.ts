@@ -96,20 +96,6 @@ import {
 } from "./connectionSecretsData";
 import { StaleConnectionSettingsError } from "./connectionSettingsCoordinator";
 import { watchConnectionLoss } from "./dbDrivers/connectionLossWatch";
-import { DynamoDBDriver } from "./dbDrivers/dynamodb";
-import {
-  buildDynamoDBClientConfig,
-  resolveDynamoDBSshEndpoint,
-} from "./dbDrivers/dynamodbConnection";
-import { DynamoDBTargetChangedError } from "./dbDrivers/dynamodbTarget";
-import { ElasticsearchDriver } from "./dbDrivers/elasticsearch";
-import { MongoDBDriver } from "./dbDrivers/mongodb";
-import { MSSQLDriver } from "./dbDrivers/mssql";
-import { MySQLDriver } from "./dbDrivers/mysql";
-import { OracleDriver } from "./dbDrivers/oracle";
-import { PostgresDriver } from "./dbDrivers/postgres";
-import { RedisDriver } from "./dbDrivers/redis";
-import { SQLiteDriver } from "./dbDrivers/sqlite";
 import { sqliteFileIdentity } from "./dbDrivers/sqliteFileIdentity";
 import {
   createDriverTimeoutSettingsSnapshot,
@@ -126,6 +112,7 @@ import {
   type IDBDriver,
 } from "./dbDrivers/types";
 import type { DriverConnectionConfig } from "./driverRuntimeConfig";
+import { lazy } from "./lazyModules";
 import {
   getConfiguredDefaultDatabaseName,
   resolveDriverEntityManifest,
@@ -1644,7 +1631,7 @@ export class ConnectionManager
       } else if (canonicalConfig.awsSessionToken?.trim()) {
         canonicalConfig.awsSessionTokenRequired = true;
       }
-      buildDynamoDBClientConfig(canonicalConfig);
+      lazy.dynamodbConnection.buildDynamoDBClientConfig(canonicalConfig);
     }
 
     const validation = this.validationService.validate(canonicalConfig);
@@ -2183,23 +2170,32 @@ export class ConnectionManager
     const driver = (() => {
       switch (config.type) {
         case "mysql":
-          return new MySQLDriver(config, timeoutSettingsProvider);
+          return new lazy.mysql.MySQLDriver(config, timeoutSettingsProvider);
         case "pg":
-          return new PostgresDriver(config, timeoutSettingsProvider);
+          return new lazy.postgres.PostgresDriver(
+            config,
+            timeoutSettingsProvider,
+          );
         case "sqlite":
-          return new SQLiteDriver(config, timeoutSettingsProvider);
+          return new lazy.sqlite.SQLiteDriver(config, timeoutSettingsProvider);
         case "mssql":
-          return new MSSQLDriver(config, timeoutSettingsProvider);
+          return new lazy.mssql.MSSQLDriver(config, timeoutSettingsProvider);
         case "oracle":
-          return new OracleDriver(config, timeoutSettingsProvider);
+          return new lazy.oracle.OracleDriver(config, timeoutSettingsProvider);
         case "mongodb":
-          return new MongoDBDriver(config, timeoutSettingsProvider);
+          return new lazy.mongodb.MongoDBDriver(
+            config,
+            timeoutSettingsProvider,
+          );
         case "redis":
-          return new RedisDriver(config, timeoutSettingsProvider);
+          return new lazy.redis.RedisDriver(config, timeoutSettingsProvider);
         case "elasticsearch":
-          return new ElasticsearchDriver(config, timeoutSettingsProvider);
+          return new lazy.elasticsearch.ElasticsearchDriver(
+            config,
+            timeoutSettingsProvider,
+          );
         case "dynamodb":
-          return new DynamoDBDriver(config);
+          return new lazy.dynamodb.DynamoDBDriver(config);
         default: {
           const unknownType: never = config.type;
           throw new Error(`[RapiDB] Unknown driver type: ${unknownType}`);
@@ -2618,7 +2614,10 @@ export class ConnectionManager
 
     const dynamoDBSshEndpoint =
       config.type === "dynamodb"
-        ? await resolveDynamoDBSshEndpoint(config, signal)
+        ? await lazy.dynamodbConnection.resolveDynamoDBSshEndpoint(
+            config,
+            signal,
+          )
         : undefined;
     signal?.throwIfAborted();
     const request =
@@ -3259,10 +3258,10 @@ export class ConnectionManager
       if (pinned && resolveAwsCredentialMode(pinned) === "static") {
         const current = this.getConnection(id);
         if (current?.type !== "dynamodb")
-          throw new DynamoDBTargetChangedError();
+          throw new lazy.dynamodbTarget.DynamoDBTargetChangedError();
         const hydrated = await this._hydratePassword(current).catch((error) => {
           if (error instanceof ConnectionSecretBindingError) {
-            throw new DynamoDBTargetChangedError();
+            throw new lazy.dynamodbTarget.DynamoDBTargetChangedError();
           }
           throw error;
         });
@@ -3273,17 +3272,17 @@ export class ConnectionManager
             pinned.awsSecretAccessKey?.trim() ||
           hydrated.awsSessionToken?.trim() !== pinned.awsSessionToken?.trim()
         )
-          throw new DynamoDBTargetChangedError();
+          throw new lazy.dynamodbTarget.DynamoDBTargetChangedError();
       }
       if (
         this.getDriver(id) !== driver ||
         !this.getConnectedDriverSessionKey(id, driver)
       )
-        throw new DynamoDBTargetChangedError();
+        throw new lazy.dynamodbTarget.DynamoDBTargetChangedError();
       await driver.verifyDynamoDBTarget();
     } catch (error) {
       if (
-        error instanceof DynamoDBTargetChangedError &&
+        error instanceof lazy.dynamodbTarget.DynamoDBTargetChangedError &&
         this.getDriver(id) === driver
       ) {
         const settingsKey = connectionSessionKey(

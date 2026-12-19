@@ -9,7 +9,7 @@ import {
   Long,
   ObjectId,
   Timestamp,
-} from "mongodb";
+} from "./clients/mongodb";
 
 type ExactBson =
   | { type: "object"; fields: Array<[string, ExactBson]> }

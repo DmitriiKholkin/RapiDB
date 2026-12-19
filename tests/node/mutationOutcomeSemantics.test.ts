@@ -1,5 +1,5 @@
-import { DatabaseError } from "pg";
 import { describe, expect, it, vi } from "vitest";
+import { DatabaseError } from "../../src/extension/dbDrivers/clients/pg";
 import {
   isMutationNotExecutedError,
   MutationNotExecutedError,

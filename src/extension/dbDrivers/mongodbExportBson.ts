@@ -6,7 +6,7 @@ import {
   DBRef,
   type Document,
   ObjectId,
-} from "mongodb";
+} from "./clients/mongodb";
 
 const wireDbRefTypes = new WeakMap<DBRef, string | false>();
 

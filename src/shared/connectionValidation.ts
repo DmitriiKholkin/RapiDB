@@ -1,4 +1,4 @@
-import { ConnectionString } from "mongodb-connection-string-url";
+import type { ConnectionString } from "mongodb-connection-string-url";
 import {
   type ConnectionConfig,
   getConnectionTlsSupport,
@@ -17,6 +17,11 @@ import {
   normalizeMongoConnectionConfig,
   resolveMongoConnectionMode,
 } from "./mongoConnection";
+
+// esbuild bundles this literal require in both the webview and extension.
+declare function require(
+  id: "mongodb-connection-string-url",
+): typeof import("mongodb-connection-string-url");
 
 export interface ConnectionValidationIssue {
   code: "required" | "anyOf" | "invalid";
@@ -801,6 +806,7 @@ export function buildMongoConnectionValidationIssues(
     const isSrvUri = /^mongodb\+srv:\/\//i.test(uri);
     let parsedUri: ConnectionString | undefined;
     try {
+      const { ConnectionString } = require("mongodb-connection-string-url");
       parsedUri = new ConnectionString(uri);
     } catch {
       invalid(

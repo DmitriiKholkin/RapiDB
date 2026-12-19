@@ -1,4 +1,4 @@
-import ts from "typescript";
+import type ts from "typescript";
 
 const DB_METHODS = new Set([
   "getSiblingDB",
@@ -27,25 +27,29 @@ const BSON_CONSTRUCTORS = new Set([
   "MaxKey",
   "Double",
 ]);
-const ARITHMETIC_OPERATORS = new Set([
-  ts.SyntaxKind.PlusToken,
-  ts.SyntaxKind.MinusToken,
-  ts.SyntaxKind.AsteriskToken,
-  ts.SyntaxKind.AsteriskAsteriskToken,
-  ts.SyntaxKind.SlashToken,
-  ts.SyntaxKind.PercentToken,
-  ts.SyntaxKind.LessThanLessThanToken,
-  ts.SyntaxKind.GreaterThanGreaterThanToken,
-  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
-  ts.SyntaxKind.AmpersandToken,
-  ts.SyntaxKind.BarToken,
-  ts.SyntaxKind.CaretToken,
-]);
+let arithmeticOperators: ReadonlySet<ts.SyntaxKind> | undefined;
+function createArithmeticOperators(ts: typeof import("typescript")) {
+  return new Set([
+    ts.SyntaxKind.PlusToken,
+    ts.SyntaxKind.MinusToken,
+    ts.SyntaxKind.AsteriskToken,
+    ts.SyntaxKind.AsteriskAsteriskToken,
+    ts.SyntaxKind.SlashToken,
+    ts.SyntaxKind.PercentToken,
+    ts.SyntaxKind.LessThanLessThanToken,
+    ts.SyntaxKind.GreaterThanGreaterThanToken,
+    ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+    ts.SyntaxKind.AmpersandToken,
+    ts.SyntaxKind.BarToken,
+    ts.SyntaxKind.CaretToken,
+  ]);
+}
 
 type HandleKind = "database" | "collection" | "operation";
 type Handle = HandleKind | { owner: HandleKind; name: string };
 
 function describeSyntax(node: ts.Node): string {
+  const ts = require("typescript") as typeof import("typescript");
   if (ts.isVariableStatement(node) || ts.isVariableDeclarationList(node))
     return "a variable declaration (const, let or var)";
   if (ts.isIfStatement(node)) return "an if statement";
@@ -87,6 +91,9 @@ export function assertMongoshSupportedSyntax(text: string): void {
   if (text.length > 1_000_000)
     unsupported("query exceeds 1,000,000 characters");
   const filename = "/rapidb-mongosh.js";
+  const ts = require("typescript") as typeof import("typescript");
+  arithmeticOperators ??= createArithmeticOperators(ts);
+  const operators = arithmeticOperators;
   const source = ts.createSourceFile(
     filename,
     text,
@@ -185,10 +192,7 @@ export function assertMongoshSupportedSyntax(text: string): void {
         return;
       }
     }
-    if (
-      ts.isBinaryExpression(node) &&
-      ARITHMETIC_OPERATORS.has(node.operatorToken.kind)
-    ) {
+    if (ts.isBinaryExpression(node) && operators.has(node.operatorToken.kind)) {
       data(node.left, depth + 1);
       data(node.right, depth + 1);
       return;

@@ -1,6 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { ConnectionOptions as TlsConnectionOptions } from "node:tls";
-import { Client, errors } from "@elastic/elasticsearch";
 import { HttpConnection } from "@elastic/transport";
 import {
   getElasticsearchTlsEndpointError,
@@ -27,6 +26,7 @@ import {
   formatDatetimeForDisplay,
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
+import { Client, errors } from "./clients/elasticsearch";
 import { deleteRowsSequentially } from "./deleteOutcomes";
 import {
   drainElasticsearchCleanup,

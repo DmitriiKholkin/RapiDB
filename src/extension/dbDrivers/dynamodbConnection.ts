@@ -1,10 +1,5 @@
 import { addAbortListener } from "node:events";
 import * as https from "node:https";
-import {
-  DynamoDBClient,
-  type DynamoDBClientConfig,
-  ListTablesCommand,
-} from "@aws-sdk/client-dynamodb";
 import { fromIni, fromNodeProviderChain } from "@aws-sdk/credential-providers";
 import {
   type EndpointParameterInstructionsSupplier,
@@ -21,6 +16,11 @@ import type {
   SshRuntimeRequest,
   SshRuntimeTransport,
 } from "../services/sshRuntime";
+import {
+  DynamoDBClient,
+  type DynamoDBClientConfig,
+  ListTablesCommand,
+} from "./clients/dynamodb";
 import {
   type DynamoCredentials,
   DynamoDBTarget,

@@ -1,9 +1,13 @@
-import { DynamoDBServiceException } from "@aws-sdk/client-dynamodb";
-import { errors } from "@elastic/elasticsearch";
-import { Int32, MongoNetworkError, MongoServerError } from "mongodb";
-import { DatabaseError } from "pg";
-import { ErrorReply } from "redis";
 import { describe, expect, it } from "vitest";
+import { DynamoDBServiceException } from "../../src/extension/dbDrivers/clients/dynamodb";
+import { errors } from "../../src/extension/dbDrivers/clients/elasticsearch";
+import {
+  Int32,
+  MongoNetworkError,
+  MongoServerError,
+} from "../../src/extension/dbDrivers/clients/mongodb";
+import { DatabaseError } from "../../src/extension/dbDrivers/clients/pg";
+import { ErrorReply } from "../../src/extension/dbDrivers/clients/redis";
 import { markQueryNotSent } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import { markRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import {
