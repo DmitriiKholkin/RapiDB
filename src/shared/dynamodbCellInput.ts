@@ -212,16 +212,26 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
   );
 }
 
+function assertUniqueDynamoDbStrings(values: readonly string[]): void {
+  if (new Set(values).size !== values.length)
+    throw new DynamoDbSetInputError(
+      "DynamoDB string set values must be unique.",
+    );
+}
+
 export function parseDynamoDbStringSetInput(text: string): string[] | null {
   const trimmed = text.trim();
   if (trimmed.startsWith("<<"))
     return parseDynamoDbSetLiteral(trimmed, "string");
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    return isNonEmptyStringArray(parsed) ? parsed : null;
+    parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }
+  if (!isNonEmptyStringArray(parsed)) return null;
+  assertUniqueDynamoDbStrings(parsed);
+  return parsed;
 }
 
 export function parseDynamoDbSetLiteral(
@@ -289,6 +299,7 @@ export function parseDynamoDbSetLiteral(
   if (subtype === "number") return parseDynamoDbNumberSetEntries(entries);
   if (subtype === "binary")
     return parseDynamoDbBinarySetEntries(entries, "cell");
+  assertUniqueDynamoDbStrings(entries);
   return entries;
 }
 
@@ -312,7 +323,9 @@ function isAttributeValue(value: unknown): boolean {
     case "NULL":
       return content === true;
     case "SS":
-      return isNonEmptyStringArray(content);
+      if (!isNonEmptyStringArray(content)) return false;
+      assertUniqueDynamoDbStrings(content);
+      return true;
     case "NS":
       parseDynamoDbNumberSetEntries(content);
       return true;

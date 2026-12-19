@@ -252,9 +252,27 @@ describe("DynamoDB structured display/edit contract", () => {
   });
 
   it.each([
+    "<<'a', 'a'>>",
+    '["a", "a"]',
+    `${DYNAMODB_NATIVE_CELL_VALUE_PREFIX}{"SS":["", ""]}`,
+  ])("refuses duplicate string set values %s instead of merging them", async (input) => {
+    expect(getDynamoDbNativeCellValidationError(input, "string set")).toBe(
+      "DynamoDB string set values must be unique.",
+    );
+    const { service, send } = createWriteFixture("string set");
+    await expect(
+      insertTableRow(service, "qa", "qa", "", "items", {
+        pk: "two",
+        value: input,
+      }),
+    ).rejects.toThrow("DynamoDB string set values must be unique.");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
     [
       "string set",
-      ' ["  spaced  ", "", "9007199254740993", "true", "null", "a,b", "a\\\\b", "true"] ',
+      ' ["  spaced  ", "", "9007199254740993", "true", "null", "a,b", "a\\\\b"] ',
       {
         SS: [
           "  spaced  ",
@@ -269,12 +287,12 @@ describe("DynamoDB structured display/edit contract", () => {
     ],
     [
       "string set",
-      "<<'O''Brien', \"a,b\", '', 'O''Brien'>>",
+      "<<'O''Brien', \"a,b\", ''>>",
       { SS: ["O'Brien", "a,b", ""] },
     ],
     [
       "string set",
-      `${DYNAMODB_NATIVE_CELL_VALUE_PREFIX}{"SS":["", "  spaced  ", ""]}`,
+      `${DYNAMODB_NATIVE_CELL_VALUE_PREFIX}{"SS":["", "  spaced  "]}`,
       { SS: ["", "  spaced  "] },
     ],
     ["binary set", '["", " 0xAB ", "AQI="]', { BS: ["", "qw==", "AQI="] }],
