@@ -2019,5 +2019,10 @@ describe("execute_write", () => {
     );
     expect(data.outcome).toBe("unknown");
     expect(JSON.stringify(data)).not.toMatch(/Nothing took effect/);
+    expect(data.error).toMatch(/compilation errors \(ORA-24344\).*DDL/);
+    expect(data.error).not.toMatch(/did not report for the statement itself/);
+    expect(data.databaseError).toMatch(
+      /QA_FIX_P; the object was saved in an invalid state\. NJS-700.*PLS-00103/s,
+    );
   });
 });

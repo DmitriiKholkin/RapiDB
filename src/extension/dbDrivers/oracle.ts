@@ -1539,6 +1539,19 @@ function oracleCompiledObject(
 }
 /** Errors for objects Oracle saved in an invalid state (ORA-24344). */
 const oracleCompilationFailures = new WeakSet<object>();
+/** Whether a CREATE in the error's chain saved its object invalid (ORA-24344). */
+export function isOracleCompilationFailure(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (
+    let current = error;
+    current !== null && typeof current === "object" && !seen.has(current);
+    current = (current as { cause?: unknown }).cause
+  ) {
+    seen.add(current);
+    if (oracleCompilationFailures.has(current)) return true;
+  }
+  return false;
+}
 function isOracleCompilationWarning(warning: unknown): boolean {
   if (!warning || typeof warning !== "object") return false;
   const { code, errorNum, message } = warning as {

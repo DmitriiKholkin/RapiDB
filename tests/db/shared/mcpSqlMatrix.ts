@@ -2013,6 +2013,7 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
       it("classifies Oracle's errors and a PL/SQL block that committed before failing", async () => {
         answer = async () => true;
         const ddl = profile.qualified("mcp_write_probe_ora");
+        const proc = profile.qualified("mcp_write_probe_proc");
         const before = await probeRows();
         try {
           const tooLong = await execute(
@@ -2079,7 +2080,20 @@ export function registerMcpSqlWriteMatrix(engine: SqlEngineId): void {
           expect(await probeRows()).toEqual(
             [...before, "172:block", "174:before ddl"].sort(),
           );
+          const invalid = await execute(
+            `CREATE OR REPLACE PROCEDURE ${proc} AS BEGIN mcp_no_such_proc; END;`,
+          );
+          expect(invalid.data).toMatchObject({
+            outcome: "unknown",
+            error: expect.stringMatching(
+              /saved the object with compilation errors \(ORA-24344\)/,
+            ),
+            databaseError: expect.stringMatching(/PLS-00201/),
+          });
         } finally {
+          await native.exec(
+            `BEGIN EXECUTE IMMEDIATE 'DROP PROCEDURE ${proc.replace(/'/g, "''")}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -4043 THEN RAISE; END IF; END;`,
+          );
           await native.exec(tables.drop(ddl));
           await native.exec(
             `DELETE FROM ${probe()} WHERE ID BETWEEN 170 AND 174`,

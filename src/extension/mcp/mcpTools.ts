@@ -3198,6 +3198,22 @@ export class McpToolService {
           `database error, text withheld (${hidden.code})`,
         );
       }
+      if (
+        connection.type === "oracle" &&
+        lazy.oracle.isOracleCompilationFailure(error)
+      ) {
+        return failed(
+          {
+            error: `Outcome unknown: check the database. Oracle saved the object with compilation errors (ORA-24344): the CREATE ran and, as DDL, committed, so the invalid object stays, with any work the script did before it. ${WRITE_CHECK_BEFORE_RETRY}`,
+            outcome: "unknown",
+            databaseError: boundErrorText(
+              error instanceof Error ? error.message : String(error),
+              WRITE_DATABASE_ERROR_CHARS,
+            ),
+          },
+          "outcome unknown (Oracle object saved with compilation errors)",
+        );
+      }
       return unknown(errorKind(error), error);
     }
     const { result } = execution;
