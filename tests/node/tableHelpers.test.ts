@@ -1336,6 +1336,40 @@ describe("table helpers", () => {
     });
   });
 
+  it("leaves the no-write sentence of a write conflict to the webview's conflict warning", async () => {
+    const driver: IDBDriver = {
+      ...fakeDriver,
+      updateRows: async () => {
+        throw new DriverUpdateRowsError("version_conflict_engine_exception", {
+          affectedRows: 0,
+          updateRowOutcomes: [
+            { rowIndex: 0, status: "not_applied", conflict: true },
+          ],
+        });
+      },
+    };
+
+    expect(
+      await applyChangesTransactional(
+        createFakeConnectionManager({
+          getConnection: () => ({ id: "conn-1" }),
+          getDriver: () => driver,
+        }),
+        "conn-1",
+        "main",
+        "public",
+        "fixture_rows",
+        [{ primaryKeys: { id: 1 }, changes: { display_name: "Late" } }],
+        columns,
+      ),
+    ).toMatchObject({
+      success: false,
+      error: "version_conflict_engine_exception",
+      conflictRows: [0],
+      changesPossible: false,
+    });
+  });
+
   it("blocks readonly connections in prepare-time mutation paths", async () => {
     const readonlyManager = createFakeConnectionManager({
       getConnection: () => ({

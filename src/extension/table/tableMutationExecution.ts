@@ -835,11 +835,12 @@ function buildDriverApplyResult(
               : [],
         )
       : [];
+  // A conflict reply already gets the webview's warning that no changes were written.
   const message =
     failedRows.length === 0
       ? `The update was applied to ${appliedCount} row(s), but the driver reported an error. Refresh the table and verify the data. ${error}`
       : error !== undefined
-        ? appliedCount === 0 && unknownCount === 0
+        ? appliedCount === 0 && unknownCount === 0 && conflictRows.length === 0
           ? `No changes were written. ${error}`
           : error
         : unknownCount > 0
