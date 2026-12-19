@@ -4465,7 +4465,16 @@ END;`,
       try {
         await conn.rollback();
         if (e instanceof TransactionVerificationError) {
-          e.rollbackConfirmed = true;
+          // A row trigger fired before verification failed; it may have
+          // committed work in an autonomous transaction.
+          const { risk, readFailed } = await oracleTransactionTriggerRisk(
+            conn,
+            scope?.mutationTargets,
+            true,
+          );
+          dropConnection ||= readFailed;
+          if (risk) e.message = `${e.message} ${risk}`;
+          else e.rollbackConfirmed = true;
         }
       } catch (rollbackError) {
         throw new AggregateError(

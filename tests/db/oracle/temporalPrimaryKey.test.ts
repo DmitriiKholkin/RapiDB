@@ -191,12 +191,15 @@ describe("Oracle exact temporal primary keys (live)", () => {
           `CREATE TRIGGER ${trigger} BEFORE UPDATE OF ID ON ${table} FOR EACH ROW
            BEGIN :NEW.ID := ${dateValue("BC", next)}; END;`,
         );
+        // The trigger might have committed work of its own, so the failed
+        // verification leaves the outcome unknown although the row rolled back.
         expect(
           await apply(page, key, { ID: next, AMOUNT: 7 }, page.rows[0]),
         ).toMatchObject({
           success: false,
-          changesPossible: false,
-          rowOutcomes: [expect.objectContaining({ columns: ["ID"] })],
+          changesPossible: true,
+          outcomeUnknown: true,
+          error: expect.stringMatching(/verification failed.*UPDATE trigger/s),
         });
         expect((await service.getPage(...scope, 1, 10, [])).rows).toEqual(
           page.rows,

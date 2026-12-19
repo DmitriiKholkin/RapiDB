@@ -275,6 +275,32 @@ END;`,
           expect(missingWithStatementTrigger.error).toMatch(
             /Row not found.*trigger/s,
           );
+
+          // A trigger that rewrites the value fails verification after the
+          // autonomous log trigger already committed its row.
+          await driver.query(
+            `CREATE TRIGGER ${q(schema)}.${q(`${trigger}_N`)} BEFORE UPDATE ON ${target} FOR EACH ROW
+BEGIN
+  :NEW.${q("v")} := :NEW.${q("v")} + 1;
+END;`,
+          );
+          const rewritten = await applyChangesTransactional(
+            connectionManager,
+            connectionId,
+            database,
+            schema,
+            table,
+            [{ primaryKeys: { id: 1 }, changes: { v: 5 } }],
+            columns,
+          );
+          expect(rewritten.outcomeUnknown).toBe(true);
+          expect(rewritten.error).toMatch(
+            /verification failed.*trigger.*autonomous transaction/s,
+          );
+          const loggedAgain = await driver.query(
+            `SELECT COUNT(*) FROM ${logTarget}`,
+          );
+          expect(Number(loggedAgain.rows[0]?.__col_0)).toBe(2);
         } finally {
           for (const statement of cleanup) {
             await driver.query(statement);

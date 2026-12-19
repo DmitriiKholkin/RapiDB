@@ -32,6 +32,9 @@ const column: ColumnTypeMeta = {
   valueSemantics: "plain",
 };
 const options: TransactionOptions = {
+  mutationTargets: [
+    { database: "", schema: "APP", table: "EDITS", event: "UPDATE" },
+  ],
   verifications: [
     {
       rowIndex: 1,
@@ -84,6 +87,8 @@ function harness(
         throw new Error("SQL on a released PostgreSQL client");
       const sql = typeof input === "string" ? input : input.sql;
       if (sql.startsWith("ALTER SESSION")) return {};
+      // Oracle reads the table's triggers after a failed verification.
+      if (sql.includes("all_triggers")) return { rows: [] };
       if (sql === "BEGIN") {
         events.push("BEGIN");
         return { rowCount: 0 };
