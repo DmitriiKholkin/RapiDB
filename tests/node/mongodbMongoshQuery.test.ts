@@ -1336,6 +1336,11 @@ describe("MongoDBDriver — buildMutationPreviewStatement()", () => {
         /UUID.*16 bytes/,
       );
     }
+    expect(() =>
+      driver.coerceTableEditValue("0xdeadbeef", binData4Column),
+    ).toThrow(
+      'MongoDB field t_binary_uuid holds UUIDs (BinData subtype 4), which must be exactly 16 bytes; 0xdeadbeef has 4 bytes. Enter 32 hex digits, or BinData(0, "<base64>") for other binary data.',
+    );
     expect(
       driver.formatOutputValue(
         driver.coerceInputValue("2024-07-04T12:00:00.000Z", dateColumn),

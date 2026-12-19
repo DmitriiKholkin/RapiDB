@@ -375,7 +375,7 @@ describe("DynamoDB structured display/edit contract", () => {
     [
       "string set",
       "<<'a', abc>>",
-      "Quote the DynamoDB string set value abc, such as 'abc'.",
+      "Quote the DynamoDB string set value abc, as 'abc'.",
     ],
   ])("names what is wrong with %s input %s", (nativeType, input, message) => {
     expect(getDynamoDbNativeCellValidationError(input, nativeType)).toBe(

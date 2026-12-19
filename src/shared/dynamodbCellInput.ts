@@ -276,7 +276,7 @@ export function parseDynamoDbSetLiteral(
       if (subtype === "string") {
         const shown = entry.length > 80 ? `${entry.slice(0, 80)}…` : entry;
         throw new DynamoDbSetInputError(
-          `Quote the DynamoDB string set value ${shown}, such as '${shown.replaceAll("'", "''")}'.`,
+          `Quote the DynamoDB string set value ${shown}, as '${shown.replaceAll("'", "''")}'.`,
         );
       }
     }
