@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableReadService } from "../../src/extension/table/tableReadService";
@@ -9,6 +10,43 @@ import {
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 describe("TableReadService query errors", () => {
+  it("shares MySQL page metadata with schema reads until invalidation", async () => {
+    const driver = new MySQLDriver({
+      id: "mysql",
+      type: "mysql",
+      name: "db",
+      host: "localhost",
+    });
+    const describe = vi.spyOn(driver, "describeTable").mockResolvedValue([
+      {
+        name: "id",
+        type: "int",
+        nullable: false,
+        isForeignKey: false,
+        isPrimaryKey: true,
+      },
+    ]);
+    vi.spyOn(driver, "query").mockResolvedValue({
+      rows: [],
+      columns: [],
+      rowCount: 0,
+      executionTimeMs: 1,
+    });
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "mysql", type: "mysql" }),
+        getDriver: () => driver,
+      }),
+    );
+    const page = () => service.getPage("mysql", "db", "db", "items", 1, 25, []);
+    await service.getColumns("mysql", "db", "db", "items");
+    await page();
+    expect(describe).toHaveBeenCalledTimes(1);
+    service.clearForConnection("mysql");
+    await page();
+    await page();
+    expect(describe).toHaveBeenCalledTimes(2);
+  });
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
     const password = "synthetic-fallback-password-11";
     const query = vi

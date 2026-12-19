@@ -124,7 +124,24 @@ export interface DatabaseExecutionScope {
   database?: string;
   sqliteAttachmentTarget?: SQLiteAttachmentTarget;
 }
+// Only for SELECTs built by the table readers/verifier. Symbols cannot be
+// supplied by the webview or MCP. Unknown relation metadata fails closed.
+export const REUSABLE_TABLE_COLUMN = Symbol("rapidb.reusableTableColumn");
+export const GENERATED_TABLE_READ = Symbol("rapidb.generatedTableRead");
+export function generatedTableReadOptions(
+  columns: readonly ColumnTypeMeta[],
+): QueryExecutionOptions {
+  return columns.length &&
+    columns.every(
+      (column) =>
+        REUSABLE_TABLE_COLUMN in column &&
+        column[REUSABLE_TABLE_COLUMN] === true,
+    )
+    ? { [GENERATED_TABLE_READ]: true }
+    : {};
+}
 export interface QueryExecutionOptions extends DatabaseExecutionScope {
+  [GENERATED_TABLE_READ]?: true;
   omitRawWriteDiagnostics?: boolean;
   requestToken?: number;
   readOnly?: boolean;

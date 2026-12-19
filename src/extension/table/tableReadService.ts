@@ -23,7 +23,7 @@ import type {
   QueryResult,
   SqlDriver,
 } from "../dbDrivers/types";
-import { isSqlDriver } from "../dbDrivers/types";
+import { generatedTableReadOptions, isSqlDriver } from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
@@ -291,7 +291,14 @@ export class TableReadService {
         !connection?.readOnly &&
         driver.prepareObservedDelete &&
         observedNoSqlDeleteBackend(connection?.type);
-      return driver.readTablePage({
+      const mysqlKey =
+        connection?.type === "mysql"
+          ? this.columnCacheKey(connectionId, database, schema, table)
+          : undefined;
+      const generation = this.columnCacheGenerations.get(connectionId);
+      const pageColumns =
+        columns ?? (mysqlKey ? this.columnCache.get(mysqlKey) : undefined);
+      const result = await driver.readTablePage({
         database,
         schema,
         table,
@@ -305,10 +312,20 @@ export class TableReadService {
         ...(observeNoSqlDelete ? { observeNoSqlDelete: true } : {}),
         ...(conflictRefresh ? { conflictRefresh: true } : {}),
         ...(browsingSnapshot ? { browsingSnapshot } : {}),
-        ...(columns ? { filterColumns: columns } : {}),
+        ...(pageColumns ? { filterColumns: pageColumns } : {}),
         ...this.readOnlyScope(),
         ...(signal ? { signal } : {}),
       });
+      // On a cold, unfiltered read keep discovery inside the driver's
+      // cancellable page deadline, then share it with subsequent reads.
+      if (
+        mysqlKey &&
+        !pageColumns &&
+        this.columnCacheGenerations.get(connectionId) === generation
+      ) {
+        this.columnCache.set(mysqlKey, result.columns);
+      }
+      return result;
     }
 
     return this.readFallbackPage(
@@ -475,6 +492,7 @@ export class TableReadService {
       whereClause,
       whereParams,
       skipCount,
+      columns,
       signal,
     );
     assertExportSession?.();
@@ -934,6 +952,7 @@ export class TableReadService {
     whereClause: string,
     whereParams: unknown[],
     skipCount: boolean,
+    columns: ColumnTypeMeta[],
     signal?: AbortSignal,
   ): Promise<{ totalCount: number; countFailed: boolean }> {
     if (skipCount) {
@@ -943,6 +962,7 @@ export class TableReadService {
     try {
       const countSql = `SELECT COUNT(*) AS cnt FROM ${from} ${whereClause}`;
       const countResult = await driver.query(countSql, whereParams, {
+        ...generatedTableReadOptions(columns),
         database,
         ...this.getSQLiteAttachmentScope(),
         ...this.readOnlyScope(),
@@ -1002,6 +1022,7 @@ export class TableReadService {
       assertExportSession?.();
       signal?.throwIfAborted();
       const result = await driver.query(dataSql, params, {
+        ...generatedTableReadOptions(columns),
         database,
         ...this.getSQLiteAttachmentScope(),
         ...this.readOnlyScope(),
@@ -1026,6 +1047,7 @@ export class TableReadService {
             projectionFallbackSql,
             params,
             {
+              ...generatedTableReadOptions(columns),
               database,
               ...this.getSQLiteAttachmentScope(),
               ...this.readOnlyScope(),

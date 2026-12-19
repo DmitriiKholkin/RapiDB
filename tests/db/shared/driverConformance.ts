@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createTimeoutAwareDriver } from "../../../src/extension/dbDrivers/timeout";
 import type { ColumnTypeMeta } from "../../../src/extension/dbDrivers/types";
+import { generatedTableReadOptions } from "../../../src/extension/dbDrivers/types";
 import type { DbEngineId } from "../../contracts/testingContracts";
+import { resolveFixtureNamespace } from "../../fixtures/canonicalDataset";
+import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import {
+  createDriver,
   createLiveDriverHarness,
   disposeLiveDriverHarness,
   fixtureRoutineName,
@@ -9,6 +14,7 @@ import {
   fixtureTableName,
   type LiveDriverHarnessOptions,
   rowsFromQuery,
+  shortLiveTimeouts,
   truthyBoolean,
 } from "../../support/liveDbHarness";
 
@@ -173,6 +179,101 @@ export function registerLiveDriverConformanceTests(
 ): void {
   const transport = options.transport ?? "direct";
 
+  if (
+    transport === "direct" &&
+    (engineId === "postgres" || engineId === "mysql")
+  ) {
+    it(`${engineId} reuses clean table reads but isolates user sessions and discards cancelled reads`, async () => {
+      const config = await resolveConnectionSeed(engineId);
+      const driver = createTimeoutAwareDriver(
+        createDriver(engineId, config, shortLiveTimeouts),
+        shortLiveTimeouts,
+      );
+      const pg = engineId === "postgres";
+      const ns = resolveFixtureNamespace(engineId);
+      const database = ns.physicalDatabaseName ?? config.database;
+      if (!database) throw new Error("Expected a fixture database");
+      const pid = pg ? "pg_backend_pid()" : "CONNECTION_ID()";
+      const variable = pg
+        ? "NULLIF(current_setting('rapidb.test_marker', true), '')"
+        : "@test_marker";
+      await driver.connect();
+      try {
+        const columns = await driver.describeColumns(
+          database,
+          ns.physicalSchemaName,
+          fixtureTableName(engineId, "fixtureRows"),
+        );
+        const internal = { database, ...generatedTableReadOptions(columns) };
+        const probe = async (options: { database: string }) => {
+          const result = await driver.query(
+            `SELECT ${pid}, ${variable}`,
+            [],
+            options,
+          );
+          expect(result.rows[0].__col_1).toBeNull();
+          return Number(result.rows[0].__col_0);
+        };
+        const dirty = () =>
+          driver.query(
+            pg
+              ? "SET rapidb.test_marker = 'dirty'"
+              : "SET @test_marker = 'dirty'",
+            [],
+            { database },
+          );
+        await dirty();
+        await probe({ database });
+        await dirty();
+        let id = await probe(internal);
+        expect(await probe(internal)).toBe(id);
+        const observer = createDriver(engineId, config, shortLiveTimeouts);
+        await observer.connect();
+        try {
+          const active = async () =>
+            (
+              await observer.query(
+                pg
+                  ? `SELECT 1 FROM pg_stat_activity WHERE pid = ${id} AND state = 'active'`
+                  : `SELECT 1 FROM information_schema.processlist WHERE ID = ${id} AND COMMAND = 'Query'`,
+              )
+            ).rows.length;
+          for (const reason of ["cancel", "timeout"]) {
+            const abort = new AbortController();
+            const running = driver.query(
+              pg ? "SELECT pg_sleep(4)" : "SELECT SLEEP(4)",
+              [],
+              {
+                ...internal,
+                signal: abort.signal,
+                ...(reason === "timeout" ? { deadline: Date.now() + 160 } : {}),
+              },
+            );
+            const rejected = expect(running).rejects.toThrow(
+              reason === "timeout" ? /timed out/ : undefined,
+            );
+            await vi.waitFor(async () => expect(await active()).toBe(1), {
+              interval: 5,
+              timeout: 250,
+            });
+            if (reason === "cancel") abort.abort();
+            await rejected;
+            await vi.waitFor(async () => expect(await active()).toBe(0), {
+              interval: 5,
+              timeout: 350,
+            });
+            const next = await probe(internal);
+            expect(next).not.toBe(id);
+            id = next;
+          }
+        } finally {
+          await observer.disconnect();
+        }
+      } finally {
+        await driver.disconnect();
+      }
+    });
+  }
   describe(`${engineId} live driver conformance${transport === "ssh" ? " over SSH" : ""}`, () => {
     let harness: Awaited<ReturnType<typeof createLiveDriverHarness>>;
 

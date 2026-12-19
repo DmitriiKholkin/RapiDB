@@ -120,7 +120,10 @@ import type {
 import {
   assertTransactionAffectedRows,
   DATETIME_SQL_RE,
+  GENERATED_TABLE_READ,
+  generatedTableReadOptions,
   ISO_DATETIME_RE,
+  REUSABLE_TABLE_COLUMN,
 } from "./types";
 
 const MYSQL_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -2418,6 +2421,7 @@ export class MySQLDriver extends BaseDBDriver {
   private killQueryConnectionOptions?: ConnectionOptions;
   private readonly killTargets = new WeakMap<object, MysqlKillTarget>();
   private readonly sessionReady = new WeakMap<object, Promise<void>>();
+  private readonly autocommitSessions = new WeakSet<object>();
   private readonly previewBackslashEscapes = new WeakMap<object, boolean>();
   private forceSessionAutocommit = false;
   private readonly tableIndexCache = new Map<
@@ -2571,6 +2575,14 @@ export class MySQLDriver extends BaseDBDriver {
                 this.forceSessionAutocommit = true;
               }
               const identity = error ? null : readMysqlServerIdentity(rows);
+              if (
+                !error &&
+                row &&
+                typeof row === "object" &&
+                Number(Reflect.get(row, "autocommit")) === 1
+              ) {
+                this.autocommitSessions.add(native);
+              }
               if (identity && identity.connectionId === native.threadId) {
                 this.killTargets.set(native, {
                   threadId: identity.connectionId,
@@ -3099,6 +3111,7 @@ export class MySQLDriver extends BaseDBDriver {
     const rows = await this.queryObjectRows<
       RowDataPacket & {
         COLUMN_NAME: string;
+        TABLE_TYPE: string | null;
         COLUMN_TYPE: string;
         CHARACTER_SET_NAME: string | null;
         COLLATION_NAME: string | null;
@@ -3112,6 +3125,7 @@ export class MySQLDriver extends BaseDBDriver {
       }
     >(
       `SELECT c.COLUMN_NAME,
+              t.TABLE_TYPE,
               c.COLUMN_TYPE,
               c.CHARACTER_SET_NAME,
               c.COLLATION_NAME,
@@ -3123,6 +3137,9 @@ export class MySQLDriver extends BaseDBDriver {
               pk.ORDINAL_POSITION AS PRIMARY_KEY_ORDINAL,
               CASE WHEN fk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS IS_FOREIGN_KEY
        FROM information_schema.COLUMNS c
+       LEFT JOIN information_schema.TABLES t
+         ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+        AND BINARY t.TABLE_SCHEMA = BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
        LEFT JOIN (
          SELECT kcu.COLUMN_NAME, kcu.ORDINAL_POSITION
          FROM information_schema.KEY_COLUMN_USAGE kcu
@@ -3198,6 +3215,7 @@ export class MySQLDriver extends BaseDBDriver {
         this.mapTypeCategory(r.COLUMN_TYPE) === "text" &&
         hasJsonValidColumnCheck(checkClauses, r.COLUMN_NAME);
       return {
+        [REUSABLE_TABLE_COLUMN]: r.TABLE_TYPE === "BASE TABLE",
         name: r.COLUMN_NAME as string,
         type: r.COLUMN_TYPE as string,
         ...(isJsonAlias ? { exportCategory: "json" as const } : {}),
@@ -4391,11 +4409,7 @@ export class MySQLDriver extends BaseDBDriver {
 
   private async withTrackedQueryConnection<T>(
     operation: (connection: PoolConnection) => Promise<T>,
-    operationContext?: {
-      requestToken?: number;
-      readOnly?: boolean;
-      signal?: AbortSignal;
-    },
+    operationContext?: MysqlQueryExecutionOptions,
   ): Promise<T> {
     const queryOperation: MysqlQueryOperation = {
       cancelled: false,
@@ -4404,6 +4418,7 @@ export class MySQLDriver extends BaseDBDriver {
     this.activeQueryOperations.add(queryOperation);
     let connection: PoolConnection | undefined;
     let slotAcquired = false;
+    let reusable = false;
     let interrupted = false;
     let rollbackLeftChanges = false;
     let batchRolledBack = false;
@@ -4430,6 +4445,16 @@ export class MySQLDriver extends BaseDBDriver {
       if (queryOperation.cancelled && !isInterruptedAfterCommit(result))
         throw new Error("SQL query cancelled.");
       if (!this.activeQueryConnections.has(connection)) return result;
+      if (
+        operationContext?.[GENERATED_TABLE_READ] &&
+        !operationContext.ownSession &&
+        this.autocommitSessions.has(connection.connection) &&
+        isQueryResult(result) &&
+        result.error === undefined
+      ) {
+        reusable = true;
+        return result;
+      }
       const activeConnection = connection;
       const cleanupQuery = (sql: string): Promise<ResultSetHeader> => {
         let timer: ReturnType<typeof setTimeout>;
@@ -4530,6 +4555,7 @@ export class MySQLDriver extends BaseDBDriver {
       this.activeQueryOperations.delete(queryOperation);
       if (connection && this.activeQueryConnections.delete(connection)) {
         if (interrupted) this.interruptAndDestroyConnection(connection);
+        else if (reusable) connection.release();
         else connection.destroy();
       }
       if (slotAcquired) {
@@ -4623,12 +4649,14 @@ export class MySQLDriver extends BaseDBDriver {
   ): Promise<DriverTablePageResult> {
     const startTime = performance.now();
     signal.throwIfAborted();
-    const columns = await runWithMetadataCancellation(
-      signal,
-      request.deadline ?? Number.POSITIVE_INFINITY,
-      () =>
-        this.describeColumns(request.database, request.schema, request.table),
-    );
+    const columns =
+      request.filterColumns?.slice() ??
+      (await runWithMetadataCancellation(
+        signal,
+        request.deadline ?? Number.POSITIVE_INFINITY,
+        () =>
+          this.describeColumns(request.database, request.schema, request.table),
+      ));
     if (columns.length === 0) {
       const tableName = this.qualifiedTableName(
         request.database,
@@ -4745,7 +4773,11 @@ export class MySQLDriver extends BaseDBDriver {
         const countResult = await this.query(
           `SELECT COUNT(*) AS cnt FROM ${qualifiedTableName} ${whereClause}`,
           whereParams,
-          { signal, ...(request.readOnly ? { readOnly: true } : {}) },
+          {
+            ...generatedTableReadOptions(columns),
+            signal,
+            ...(request.readOnly ? { readOnly: true } : {}),
+          },
         );
         if (countResult.error !== undefined) countError = countResult.error;
         const countRow = countResult.rows[0] as
@@ -4786,6 +4818,7 @@ export class MySQLDriver extends BaseDBDriver {
           signal,
           ...(request.readOnly ? { readOnly: true } : {}),
           retainedResultColumns: selectExpressions.length + extra.length,
+          ...generatedTableReadOptions(columns),
         },
       );
     const dataResult = await read(deleteSnapshot?.expressions).catch(

@@ -1420,6 +1420,80 @@ describe("TablePanel", () => {
     );
   });
 
+  it("reuses only exact totals for page navigation and recounts after sort, refresh or filter changes", async () => {
+    const { panel } = await openSchemaRefreshPath();
+    const fetch = async (fetchId: number, page: number, options = {}) => {
+      await panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId, page, pageSize: 1, ...options },
+      });
+      return getPageMock.mock.lastCall?.[8]?.skipCount;
+    };
+    const rows = [{ id: 1 }];
+    const desc = { sort: { column: "id", direction: "desc" } };
+    getPageMock.mockResolvedValue({ rows, columns: [], totalCount: 0 });
+    getPageMock.mockResolvedValueOnce({ rows, columns: [], totalCount: 8 });
+    await fetch(1, 1);
+    expect(await fetch(2, 2)).toBe(true);
+    getPageMock.mockResolvedValueOnce({ rows, columns: [], totalCount: 7 });
+    expect(await fetch(3, 1, desc)).not.toBe(true);
+    expect(await fetch(4, 2, desc)).toBe(true);
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "tableData",
+      payload: expect.objectContaining({ fetchId: 4, totalCount: 7 }),
+    });
+    getPageMock.mockResolvedValueOnce({ rows, columns: [], totalCount: 3 });
+    expect(await fetch(5, 1, { ...desc, refreshData: true })).not.toBe(true);
+    const filtered = {
+      ...desc,
+      filters: [{ column: "id", operator: "eq", value: "1" }],
+    };
+    getPageMock.mockResolvedValueOnce({
+      rows,
+      columns: [],
+      totalCount: 2,
+      totalCountIsLowerBound: true,
+    });
+    expect(await fetch(6, 2, filtered)).not.toBe(true);
+    expect(await fetch(7, 1, filtered)).not.toBe(true);
+  });
+
+  it("abandons a pending Mongo count when the filter changes", async () => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    connectionManager.getConnection.mockReturnValue({
+      name: "Main",
+      type: "mongodb",
+    });
+    const pending = deferred<{ rows: []; columns: []; totalCount: number }>();
+    const started = deferred<void>();
+    getPageMock.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const first = panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { fetchId: 1, page: 1 },
+    });
+    await started.promise;
+    const signal = getPageMock.mock.lastCall?.[8]?.signal;
+    const filters = [{ column: "id", operator: "eq", value: "5" }];
+    await panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { fetchId: 2, page: 1, filters },
+    });
+    expect(signal?.aborted).toBe(true);
+    pending.resolve({ rows: [], columns: [], totalCount: 50 });
+    await first;
+    await panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { fetchId: 3, page: 2, filters },
+    });
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "tableData",
+      payload: expect.objectContaining({ fetchId: 3, totalCount: 0 }),
+    });
+  });
+
   it("forwards Mongo page fields missing from the schema sample and cancels reads on dispose", async () => {
     const { panel, connectionManager } = await openSchemaRefreshPath();
     connectionManager.getConnection.mockReturnValue({

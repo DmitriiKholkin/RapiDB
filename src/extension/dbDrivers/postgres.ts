@@ -127,7 +127,9 @@ import type {
 import {
   assertTransactionAffectedRows,
   DATETIME_SQL_RE,
+  GENERATED_TABLE_READ,
   ISO_DATETIME_RE,
+  REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
 } from "./types";
 
@@ -2013,6 +2015,7 @@ export class PostgresDriver extends BaseDBDriver {
   ) {
     type DescribeTableRow = {
       relation_kind: string;
+      reusable: boolean;
       is_partition: boolean;
       column_name: string | null;
       data_type: string;
@@ -2037,6 +2040,8 @@ export class PostgresDriver extends BaseDBDriver {
     const res = await this.requirePool(database).query<DescribeTableRow>(
       `SELECT
          c.relkind                                AS relation_kind,
+         (c.relkind = 'r' AND NOT c.relrowsecurity
+           AND NOT c.relhasrules AND array_type.typnamespace = 'pg_catalog'::pg_catalog.regnamespace) AS reusable,
          c.relispartition                         AS is_partition,
          a.attname                                AS column_name,
          CASE
@@ -2193,6 +2198,9 @@ export class PostgresDriver extends BaseDBDriver {
         isComputed && typeof rawDefault === "string" ? rawDefault : undefined;
       const defaultValue = !isComputed ? (rawDefault ?? undefined) : undefined;
       columns.push({
+        ...(r.reusable === true && generatedKind !== "v"
+          ? { [REUSABLE_TABLE_COLUMN]: true }
+          : {}),
         name: r.column_name,
         type: r.data_type as string,
         ...(r.data_type === "name" && r.server_encoding
@@ -2726,8 +2734,9 @@ export class PostgresDriver extends BaseDBDriver {
         }
         if (
           client &&
-          (operationContext?.requestToken !== undefined ||
-            operationContext?.ownSession === true) &&
+          (operationContext?.ownSession === true ||
+            (operationContext?.requestToken !== undefined &&
+              !operationContext[GENERATED_TABLE_READ])) &&
           this.activeQueryClients.has(client)
         ) {
           let sessionReset = false;

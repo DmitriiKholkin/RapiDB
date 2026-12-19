@@ -328,6 +328,7 @@ type ElasticsearchPitMetadata = {
 
 type ElasticsearchBrowsingSnapshot = {
   key: string;
+  matchAllCount?: number;
   reader?: ElasticsearchPitSession;
   metadata?: ElasticsearchPitMetadata;
 };
@@ -2634,7 +2635,14 @@ export class ElasticsearchDriver implements IDBDriver {
       let size = this.clampSearchSize(requestedSize);
       let metadata = snapshot?.metadata;
       let cursor: number | undefined;
-      let totalCount = 0;
+      // Only an unfiltered page can reuse the count. Materialized reads
+      // still verify their exact candidate count against the safety cap.
+      const countScope =
+        trackCount && fullIndexSafetyCap === undefined && "match_all" in query
+          ? snapshot
+          : undefined;
+      const cachedCount = countScope?.matchAllCount;
+      let totalCount = cachedCount ?? 0;
       let readCount = 0;
       let first = true;
       while (true) {
@@ -2662,7 +2670,8 @@ export class ElasticsearchDriver implements IDBDriver {
                       sort: [{ _shard_doc: "asc" }],
                       size,
                       search_after: cursor === undefined ? undefined : [cursor],
-                      track_total_hits: trackCount && first,
+                      track_total_hits:
+                        trackCount && first && cachedCount === undefined,
                       allow_partial_search_results: false,
                       seq_no_primary_term: true,
                     },
@@ -2688,9 +2697,9 @@ export class ElasticsearchDriver implements IDBDriver {
         });
         reader.check();
         this.assertCompleteSearch(response);
-        if (first && trackCount) {
+        if (first && trackCount && cachedCount === undefined) {
           totalCount = this.resolveElasticsearchTotalCount(response.hits.total);
-          if (fullIndexSafetyCap !== undefined) {
+          if (fullIndexSafetyCap !== undefined || countScope) {
             const total = response.hits.total;
             if (
               total === undefined ||
@@ -2704,6 +2713,7 @@ export class ElasticsearchDriver implements IDBDriver {
                 ),
               );
             }
+            if (countScope) countScope.matchAllCount = totalCount;
           }
         }
         const hits = response.hits.hits;

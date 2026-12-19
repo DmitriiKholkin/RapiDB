@@ -34,6 +34,8 @@ If a read, a query, a table export chunk or a table existence check has had no a
 
 ### Table Viewer tabs and their connection
 
+For SQL tables and MongoDB, changing pages reuses the tab's last exact count for the same sort, filters and page size. Rows are read again. Changing the sort, the filters or the page size, **Refresh** and applying changes in the tab start a new count. If another client adds or removes rows while you only page, use **Refresh** to update the total and last page. A lower bound is never reused as an exact count.
+
 A Table Viewer tab never closes by itself: not on a lost connection, not on **Disconnect**, not when the connection's settings change or the connection is removed. It keeps the rows it last read and any unsaved edits, and a banner at the top says what happened:
 
 - **Disconnected or lost.** The banner gives the reason (for a lost connection, the explanation and `Details:`) and a **Reconnect** button. **Reconnect** and toolbar **Refresh** connect again and re-read the table; unsaved edits are kept and stay attached to their rows. Without unsaved edits, changing the page, the sort or a filter also reconnects; with them, these stay blocked as usual. Until then you can still edit cells, but **Apply Changes**, **Add Row**, **Delete** and **Export** are disabled.

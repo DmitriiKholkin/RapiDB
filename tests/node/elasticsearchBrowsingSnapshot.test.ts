@@ -31,6 +31,25 @@ function fixture() {
 }
 
 describe("Elasticsearch browsing snapshot", () => {
+  it("counts hits once per unfiltered PIT while reading fresh pages", async () => {
+    const { driver, client } = fixture();
+    const scope = new AbortController();
+    try {
+      for (const page of [1, 2]) {
+        const result = await driver.readTablePage({
+          ...request,
+          page,
+          browsingSnapshot: scope.signal,
+        });
+        expect(result.totalCount).toBe(6);
+      }
+      expect(
+        client.search.mock.calls.filter(([args]) => args.track_total_hits),
+      ).toHaveLength(1);
+    } finally {
+      await driver.disconnect();
+    }
+  });
   it.each([
     "cancel",
     "server expiry",

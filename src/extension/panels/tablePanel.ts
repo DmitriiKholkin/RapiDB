@@ -306,7 +306,11 @@ export class TablePanel {
   private connectionGeneration = 0;
   private metadataInvalidated = false;
   private pageReadAbortController = new AbortController();
-  private browsingSnapshot?: { key: string; controller: AbortController };
+  private browsingSnapshot?: {
+    key: string;
+    controller: AbortController;
+    count?: { requestKey: string; total: number };
+  };
   private readonly inFlightPageRequests = new Map<string, Promise<TablePage>>();
   private readonly noSqlDeletePages: Array<
     Map<string, NoSqlDeleteObservation>
@@ -1195,7 +1199,11 @@ export class TablePanel {
     filters: FilterExpression[],
     sort: SortConfig | null,
   ): AbortSignal | undefined {
-    if (this.connectionType() !== "elasticsearch") return undefined;
+    const type = this.connectionType();
+    // Redis counts the materialized keys; DynamoDB owns its cursor/count
+    // cache. The scope includes the sort, so a total is reused only while
+    // the user pages; a new sort, filter or page size counts again.
+    if (!type || type === "redis" || type === "dynamodb") return undefined;
     const key = this.buildPageRequestKey(0, pageSize, filters, sort);
     if (this.browsingSnapshot?.key !== key) {
       this.resetBrowsingSnapshot();
@@ -1654,12 +1662,20 @@ export class TablePanel {
       );
       const freshRead =
         raw.refreshMetadata || raw.conflictRefresh || raw.refreshData;
+      const scope =
+        this.connectionType() === "elasticsearch"
+          ? undefined
+          : this.browsingSnapshot;
+      const cached =
+        !freshRead && scope?.count?.requestKey !== requestKey
+          ? scope?.count?.total
+          : undefined;
       let inFlightRequest = freshRead
         ? undefined
         : this.inFlightPageRequests.get(requestKey);
       if (!inFlightRequest) {
-        const pageRequest = this.reads
-          .getPage(
+        const read = (skipCount: boolean) =>
+          this.reads.getPage(
             this.connectionId,
             this.database,
             this.schema,
@@ -1669,12 +1685,29 @@ export class TablePanel {
             normalizedFilters,
             normalizedSort,
             {
-              signal: this.pageReadAbortController.signal,
+              signal:
+                scope?.controller.signal ?? this.pageReadAbortController.signal,
+              ...(skipCount ? { skipCount: true } : {}),
               observeSqlDelete: this.canObserveSqlDelete(),
-              conflictRefresh: raw.conflictRefresh,
-              browsingSnapshot,
+              conflictRefresh:
+                this.connectionType() === "dynamodb"
+                  ? freshRead
+                  : raw.conflictRefresh,
+              browsingSnapshot: scope ? undefined : browsingSnapshot,
             },
-          )
+          );
+        const pageRequest = read(cached !== undefined)
+          .then((result) => {
+            if (cached === undefined) return result;
+            scope?.controller.signal.throwIfAborted();
+            const expected = Math.max(
+              0,
+              Math.min(pageSize, cached - (page - 1) * pageSize),
+            );
+            // Another client may have changed the last page since our count.
+            if (result.rows.length !== expected) return read(false);
+            return { ...result, totalCount: cached };
+          })
           .finally(() => {
             if (this.inFlightPageRequests.get(requestKey) === pageRequest) {
               this.inFlightPageRequests.delete(requestKey);
@@ -1689,6 +1722,11 @@ export class TablePanel {
       const result = await inFlightRequest;
       if (!isCurrentSession()) return;
       browsingSnapshot?.throwIfAborted();
+      if (scope) {
+        scope.count = result.totalCountIsLowerBound
+          ? undefined
+          : { requestKey, total: result.totalCount };
+      }
       const snapshotColumnNames = new Set(
         this.schemaSnapshot.columns.map((column) => column.name),
       );

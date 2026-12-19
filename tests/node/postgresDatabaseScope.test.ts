@@ -88,6 +88,7 @@ vi.mock("pg", async (importOriginal) => {
             ].map((column) => ({
               ...column,
               relation_kind: "r",
+              reusable: params[1] === "items",
               is_partition: false,
             })),
           };
@@ -266,6 +267,32 @@ afterEach(async () => {
 });
 
 describe("B01 PostgreSQL database scope (mock pools)", () => {
+  it("keeps read-only transactions but only resets user SQL and untrusted relations", async () => {
+    const wrapped = createTimeoutAwareDriver(driver, () => ({
+      connectionTimeoutSeconds: 1,
+      dbOperationTimeoutSeconds: 1,
+      connectionTimeoutMs: 1000,
+      dbOperationTimeoutMs: 1000,
+    }));
+    const read = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => config,
+        getDriver: () => wrapped,
+      }),
+      { readOnly: true },
+    );
+    const pool = poolFor("a");
+    const commands = () => pool.query.mock.calls.map(([sql]) => sql);
+    await read.getPage(config.id, "a", "public", "items", 1, 10, []);
+    expect(commands()).toContain("BEGIN READ ONLY");
+    expect(commands()).toContain("ROLLBACK");
+    expect(commands()).not.toContain("DISCARD ALL");
+    await wrapped.query("SELECT 1");
+    expect(commands()).toContain("DISCARD ALL");
+    pool.query.mockClear();
+    await read.getPage(config.id, "a", "public", "other", 1, 10, []);
+    expect(commands()).toContain("DISCARD ALL");
+  });
   it("maps PostgreSQL query field OIDs to exact numeric metadata", async () => {
     const pool = poolFor("a");
     pool.query.mockResolvedValueOnce({
