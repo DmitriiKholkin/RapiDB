@@ -303,7 +303,7 @@ END;`,
           expect(Number(loggedAgain.rows[0]?.__col_0)).toBe(2);
         } finally {
           for (const statement of cleanup) {
-            await driver.query(statement);
+            await driver.query(statement).catch(() => undefined);
           }
         }
       },

@@ -12,7 +12,10 @@ import { QueryPanelController } from "../../src/extension/panels/queryPanelContr
 import { TablePanel } from "../../src/extension/panels/tablePanel";
 import type { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ChunkedExportData } from "../../src/extension/utils/exportService";
-import { serializeJsonExportRecord } from "../../src/extension/utils/exportValueFormat";
+import {
+  formatTableCsvExportValue,
+  serializeJsonExportRecord,
+} from "../../src/extension/utils/exportValueFormat";
 import {
   installLoggerSink,
   type LogRecord,
@@ -1608,7 +1611,14 @@ describe("TablePanel", () => {
     expect(serialized).not.toHaveProperty("sparse");
     if (kind === "mongodb") {
       // MongoDB table CSV writes the values the grid shows, not Extended JSON.
-      expect(chunk.rows[0].payload).toEqual(row.payload);
+      expect(typeof row.payload).toBe("string");
+      expect(
+        formatTableCsvExportValue(
+          chunk.rows[0].payload,
+          chunk.columns[1].category,
+          chunk.columns[1].nativeType,
+        ),
+      ).toBe(row.payload);
       expect(chunk.rows[0]._id).toBe("one");
     } else {
       expect(serialized.payload.M.$rapiDB.M.type).toEqual({
