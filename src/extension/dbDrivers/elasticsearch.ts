@@ -60,7 +60,10 @@ import {
   markQueryNotSent,
   withReportedQueryError,
 } from "./queryErrorOutcome";
-import { markRequestRefusal } from "./requestRefusal";
+import {
+  markRequestRefusal,
+  markRetryableRequestRefusal,
+} from "./requestRefusal";
 import {
   DriverTimeoutError,
   type DriverTimeoutSettingsProvider,
@@ -2865,7 +2868,7 @@ export class ElasticsearchDriver implements IDBDriver {
     _shards?: { failed?: number };
   }): void {
     if (response.timed_out || (response._shards?.failed ?? 0) > 0) {
-      throw markRequestRefusal(
+      throw markRetryableRequestRefusal(
         new Error(
           "Elasticsearch search returned incomplete results (server timeout or shard failure). Retry after resolving the cluster error.",
         ),

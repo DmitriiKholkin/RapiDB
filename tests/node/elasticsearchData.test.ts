@@ -1,7 +1,10 @@
 import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
-import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
+import {
+  isRequestRefusal,
+  isRetryableRequestRefusal,
+} from "../../src/extension/dbDrivers/requestRefusal";
 import {
   type ColumnTypeMeta,
   statementResultSetsOf,
@@ -535,6 +538,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         .query("POST /products/_search\n{}")
         .catch((caught: unknown) => caught);
       expect(isRequestRefusal(error)).toBe(true);
+      expect(isRetryableRequestRefusal(error)).toBe(true);
       expect((error as Error).message).toMatch(
         /^Elasticsearch search returned incomplete results/,
       );

@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
-import { markRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
+import {
+  markRequestRefusal,
+  markRetryableRequestRefusal,
+} from "../../src/extension/dbDrivers/requestRefusal";
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
 import { QueryPanelController } from "../../src/extension/panels/queryPanelController";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
@@ -3209,7 +3212,12 @@ describe("TablePanel", () => {
       .mockRejectedValueOnce(
         markRequestRefusal(new Error("Redis key paging hit the limit.")),
       )
-      .mockRejectedValueOnce(new Error("Query timed out."));
+      .mockRejectedValueOnce(new Error("Query timed out."))
+      .mockRejectedValueOnce(
+        markRetryableRequestRefusal(
+          new Error("Elasticsearch search returned incomplete results."),
+        ),
+      );
     TablePanel.createOrShow(
       { extensionUri: {} } as never,
       createFakeConnectionManager({
@@ -3226,7 +3234,7 @@ describe("TablePanel", () => {
     const panel = createdPanel();
     if (!panel) throw new Error("Expected table panel instance");
 
-    for (const fetchId of [3, 4]) {
+    for (const fetchId of [3, 4, 5]) {
       await panel.webview.dispatchMessage({
         type: "fetchPage",
         payload: { fetchId, page: 2, pageSize: 25, filters: [], sort: null },
@@ -3252,6 +3260,14 @@ describe("TablePanel", () => {
         payload: {
           fetchId: 4,
           error: "Query timed out.",
+          isFilterError: false,
+        },
+      },
+      {
+        type: "tableError",
+        payload: {
+          fetchId: 5,
+          error: "Elasticsearch search returned incomplete results.",
           isFilterError: false,
         },
       },
