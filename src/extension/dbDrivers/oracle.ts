@@ -3747,7 +3747,7 @@ export class OracleDriver extends BaseDBDriver {
           typeof error === "object" &&
           oracleCompilationFailures.has(error);
         const outcome = savedInvalid
-          ? `Statement ${completedStatements + 1} (${failingHead}) committed the earlier work before Oracle compiled it, and Oracle saved the object in an invalid state.`
+          ? `Statement ${completedStatements + 1} (${failingHead}) ran, so Oracle committed any earlier changes in the script, and saved the object in an invalid state.`
           : !editorAnswered
             ? "The outcome of that COMMIT is unknown."
             : closingCommit &&

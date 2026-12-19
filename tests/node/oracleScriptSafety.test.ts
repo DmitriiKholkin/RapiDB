@@ -323,16 +323,21 @@ describe("Oracle PL/SQL compilation errors", () => {
     expect(connection.commit).not.toHaveBeenCalled();
   });
 
-  it("says a failed compile after earlier work committed it and saved the object", async () => {
+  it.each([
+    ["earlier work", "INSERT INTO qa_fix_t VALUES (1)", { rowsAffected: 1 }],
+    ["an earlier read", "SELECT 1 FROM dual", { rows: [] }],
+  ])("says a failed compile after %s committed any earlier changes and saved the object", async (_case, first, firstReply) => {
     const { driver } = oracleHarness((sql) => {
       if (sql.includes("all_errors")) return { rows: [] };
       return sql.startsWith("CREATE")
         ? { warning: COMPILATION_WARNING }
-        : { rowsAffected: 1 };
+        : sql === first
+          ? firstReply
+          : { rowsAffected: 1 };
     });
 
     const result = await driver.query(
-      "INSERT INTO qa_fix_t VALUES (1);\nCREATE OR REPLACE PROCEDURE qa_fix_p AS BEGIN x END;\n/\nSELECT 1 FROM dual",
+      `${first};\nCREATE OR REPLACE PROCEDURE qa_fix_p AS BEGIN x END;\n/\nSELECT 1 FROM dual`,
     );
     expect(result).toMatchObject({
       serverReportedError: true,
@@ -340,7 +345,7 @@ describe("Oracle PL/SQL compilation errors", () => {
       writeReport: {
         status: "unknown",
         summary:
-          "Oracle stopped at statement 2 of 3. Statement 2 (CREATE) committed the earlier work before Oracle compiled it, and Oracle saved the object in an invalid state. Later statements were not sent.",
+          "Oracle stopped at statement 2 of 3. Statement 2 (CREATE) ran, so Oracle committed any earlier changes in the script, and saved the object in an invalid state. Later statements were not sent.",
       },
     });
   });
