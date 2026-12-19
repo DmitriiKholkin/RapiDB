@@ -1721,6 +1721,7 @@ export class DynamoDBDriver implements IDBDriver {
     throwIfReadCancelled(request);
     this.validateNumericTableFilters(request.filters, describedColumns);
     this.validateBooleanTableFilters(request.filters, describedColumns);
+    this.validateBinaryTableFilters(request.filters, describedColumns);
     const describedByName = new Map(
       describedColumns.map((column) => [column.name, column]),
     );
@@ -4880,6 +4881,50 @@ export class DynamoDBDriver implements IDBDriver {
         throw markRequestRefusal(
           new Error(
             `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} the filters make a DynamoDB expression of ${bytes} bytes; DynamoDB accepts at most ${DYNAMODB_MAX_EXPRESSION_BYTES}. Use fewer in values or fewer filters.`,
+          ),
+        );
+      }
+    }
+  }
+
+  private validateBinaryTableFilters(
+    filters: readonly FilterExpression[],
+    columns: readonly ColumnTypeMeta[],
+  ): void {
+    const binaryColumns = new Set(
+      columns
+        .filter(
+          (column) =>
+            column.category === "binary" ||
+            column.nativeType.toLowerCase() === "binary",
+        )
+        .map((column) => column.name),
+    );
+
+    for (const filter of filters) {
+      if (
+        !binaryColumns.has(filter.column) ||
+        (filter.operator !== "eq" &&
+          filter.operator !== "neq" &&
+          filter.operator !== "in")
+      ) {
+        continue;
+      }
+      const values =
+        filter.operator === "in"
+          ? this.splitFilterList(filter.value)
+          : [filter.value];
+      const invalidValue = values.find((value) => {
+        const decoded = decodeDynamoCellInput(value.trim(), true);
+        return (
+          !this.isBinaryValue(decoded) &&
+          this.parseBinaryInput(String(decoded)) === null
+        );
+      });
+      if (invalidValue !== undefined) {
+        throw markRequestRefusal(
+          new Error(
+            `${DYNAMODB_TABLE_FILTER_ERROR_PREFIX} column ${JSON.stringify(filter.column)} requires 0x-prefixed hex or canonical base64 binary; received ${JSON.stringify(invalidValue.trim())}.`,
           ),
         );
       }

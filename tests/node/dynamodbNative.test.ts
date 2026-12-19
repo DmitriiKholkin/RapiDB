@@ -697,6 +697,40 @@ describe("DynamoDBDriver native API", () => {
     expect(commandInputs(clientSend, "QueryCommand")).toHaveLength(0);
   });
 
+  it.each([
+    { operator: "neq" as const, value: "hello", invalid: "hello" },
+    { operator: "in" as const, value: "0x01, 0xZZ", invalid: "0xZZ" },
+  ])("rejects invalid Binary table filter operands before applying them: $operator", async ({
+    invalid,
+    ...filter
+  }) => {
+    const binaryColumn: ColumnTypeMeta = {
+      ...createColumns()[2],
+      name: "blob",
+      type: "binary",
+      nativeType: "binary",
+      category: "binary",
+    };
+    const { driver } = createDriver({
+      columns: [...createColumns(), binaryColumn],
+    });
+
+    await expect(
+      driver.readTablePage({
+        database: "us-east-1",
+        schema: "us-east-1",
+        table: "users",
+        page: 1,
+        pageSize: 25,
+        sort: null,
+        skipCount: true,
+        filters: [{ column: "blob", ...filter }],
+      }),
+    ).rejects.toThrow(
+      `Invalid DynamoDB table filter: column "blob" requires 0x-prefixed hex or canonical base64 binary; received "${invalid}".`,
+    );
+  });
+
   it("keeps valid Boolean Equals and In table filters native", async () => {
     const booleanColumn: ColumnTypeMeta = {
       ...createColumns()[2],
