@@ -8,6 +8,7 @@ import {
   markRetryableRequestRefusal,
 } from "../../src/extension/dbDrivers/requestRefusal";
 import type { IDBDriver } from "../../src/extension/dbDrivers/types";
+import { TABLE_PROJECTION } from "../../src/extension/dbDrivers/types";
 import { QueryPanelController } from "../../src/extension/panels/queryPanelController";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
 import type { TableReadService } from "../../src/extension/table/tableReadService";
@@ -2228,7 +2229,7 @@ describe("TablePanel", () => {
         2,
         'SELECT 1 FROM restored_items WHERE "id" = $1',
         [1],
-        { database: "db1" },
+        { database: "db1", [TABLE_PROJECTION]: "number" },
       );
       expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
         type: "deleteResult",

@@ -310,10 +310,7 @@ describe("describeTable schema metadata", () => {
           ],
         };
       }
-      if (sql.includes("constraint_type = 'P'")) {
-        return { rows: [] };
-      }
-      if (sql.includes("constraint_type = 'R'")) {
+      if (sql.includes("constraint_type IN ('P', 'R')")) {
         return { rows: [] };
       }
       if (sql.includes("FROM all_tab_identity_cols")) {

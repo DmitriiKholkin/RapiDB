@@ -160,6 +160,7 @@ class SelectParser {
   constructor(
     private readonly tokens: readonly SqlCapToken[],
     private readonly dialect: Dialect,
+    private readonly oracleTableBindCount: number,
   ) {}
 
   parse(): SqlRange & {
@@ -495,7 +496,22 @@ class SelectParser {
   }
 
   private primary(star: boolean): void {
-    if (this.eat("(")) {
+    if (
+      this.dialect === "oracle" &&
+      this.oracleTableBindCount > 0 &&
+      this.eat(":")
+    ) {
+      // Only generated table filters and pagination supply positional binds.
+      // Preserve the original SQL offsets for Oracle column binding.
+      const position = this.tokens[this.index++];
+      if (
+        position?.kind !== "literal" ||
+        position.start !== this.tokens[this.index - 2].end ||
+        !/^[1-9]\d*$/.test(position.text) ||
+        Number(position.text) > this.oracleTableBindCount
+      )
+        throw new Error();
+    } else if (this.eat("(")) {
       if (this.queryStart()) this.nestedQuery();
       else this.expression();
       this.need(")");
@@ -637,6 +653,7 @@ class SelectParser {
 export function singleReadOnlySelect(
   sql: string,
   dialect: Dialect,
+  oracleTableBindCount = 0,
 ):
   | {
       sql: string;
@@ -652,6 +669,7 @@ export function singleReadOnlySelect(
     const { start, end, oracle, mssqlSources } = new SelectParser(
       selectTokens(sql, dialect),
       dialect,
+      oracleTableBindCount,
     ).parse();
     return {
       sql: sql.slice(start, end),

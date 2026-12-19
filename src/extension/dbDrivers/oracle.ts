@@ -18,6 +18,7 @@ import {
 import {
   bindOracleRead,
   OracleReadBindingError,
+  type OracleReadQuery,
   quoteOracleReadName,
 } from "../utils/oracleReadBinding";
 import { singleReadOnlySelect } from "../utils/singleReadOnlySelect";
@@ -103,8 +104,11 @@ import type {
 import {
   assertTransactionAffectedRows,
   DATETIME_SQL_RE,
+  GENERATED_TABLE_READ,
   GuardedDeleteConflictError,
+  REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
+  TABLE_PROJECTION,
 } from "./types";
 
 const ORACLE_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -341,6 +345,19 @@ function oracleSavepointName(tokens: SqlCapToken[]): string | undefined {
   if (token?.kind === "quoted") return token.text.slice(1, -1);
   return token?.kind === "word" ? token.text.toUpperCase() : undefined;
 }
+function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
+  // node-oracledb 6.10 ThinConnectionImpl.close ignores options.drop.
+  // Fail its pool retention check so release still accounts for the lease
+  // and schedules the physical logoff instead of recycling session state.
+  const impl = (
+    connection as unknown as {
+      _impl?: { isHealthy(): boolean };
+    }
+  )._impl;
+  if (connection.thin && impl?.isHealthy) impl.isHealthy = () => false;
+  return connection.close({ drop: true });
+}
+
 function changesOracleSessionState(sql: string): boolean {
   if (ORACLE_SESSION_STATE_SQL_RE.test(sql)) return true;
   let tokens: SqlCapToken[];
@@ -1677,6 +1694,7 @@ const ORACLE_FILTER_DENYLIST = new Set([
   "anytype",
 ]);
 interface OracleQueryOperation {
+  projection?: QueryExecutionOptions[typeof TABLE_PROJECTION];
   requestToken?: number;
   signal?: AbortSignal;
   deadline?: number;
@@ -1692,8 +1710,10 @@ function checkOracleQueryOperation(operation: OracleQueryOperation): void {
 }
 
 interface OracleTableColumnRow {
+  BASE_TABLE?: number;
   COLUMN_NAME: string;
   DATA_TYPE: string;
+  DATA_TYPE_OWNER: string | null;
   DATA_PRECISION: number | null;
   DATA_SCALE: number | null;
   DATA_LENGTH: number;
@@ -1762,6 +1782,24 @@ async function plainOracleTable(
 ): Promise<boolean> {
   const table = ORACLE_PLAIN_SCAN.exec(sql)?.[1];
   if (!table) return false;
+  return plainOracleSource(conn, table.toUpperCase());
+}
+
+async function plainOracleSource(
+  conn: oracledb.Connection,
+  table: string,
+  owner?: string,
+): Promise<boolean> {
+  // A generated read must name our own schema explicitly. USER_* gives
+  // complete policy visibility only for the owner. Keep the unqualified
+  // editor sampling query independent of these additional dictionaries.
+  const reuseChecks =
+    owner === undefined
+      ? ""
+      : `
+         AND USER = :2
+         AND NOT EXISTS (SELECT 1 FROM SYS.USER_INDEXES i WHERE i.table_name = t.table_name AND i.index_type = 'DOMAIN')
+         AND NOT EXISTS (SELECT 1 FROM SYS.USER_MVIEWS m WHERE m.mview_name = t.table_name)`;
   try {
     const result = await conn.execute(
       `SELECT 1 FROM SYS.USER_TABLES t
@@ -1770,15 +1808,36 @@ async function plainOracleTable(
          AND NOT EXISTS (SELECT 1 FROM SYS.USER_EXTERNAL_TABLES e WHERE e.table_name = t.table_name)
          AND NOT EXISTS (SELECT 1 FROM SYS.USER_POLICIES p WHERE p.object_name = t.table_name)
          AND NOT EXISTS (SELECT 1 FROM SYS.USER_TAB_COLS c WHERE c.table_name = t.table_name
-                         AND (c.virtual_column = 'YES' OR c.data_type_owner IS NOT NULL))`,
-      [table.toUpperCase()],
+                         AND (c.virtual_column = 'YES' OR c.data_type_owner IS NOT NULL))${reuseChecks}`,
+      owner === undefined ? [table] : [table, owner],
       { autoCommit: false },
     );
     return result.rows?.length === 1;
   } catch {
-    // The read goes on in full; a lost connection fails its next fetch.
+    // No proof: drain the scan or discard the read-only session.
     return false;
   }
+}
+
+// Check the actual source after the read-only transaction ends: inside it the
+// dictionary is read as of its start and misses a policy installed before the
+// read itself ran. Cached column metadata cannot see policies added later.
+async function reusableOracleRead(
+  conn: oracledb.Connection,
+  query: OracleReadQuery,
+): Promise<boolean> {
+  const [block] = query.blocks;
+  const name = block?.sources[0]?.name;
+  if (
+    query.ctes.length ||
+    query.blocks.length !== 1 ||
+    query.order.subqueries.length ||
+    block.subqueries.length ||
+    block.sources.length !== 1 ||
+    name?.length !== 2
+  )
+    return false;
+  return plainOracleSource(conn, name[1], name[0]);
 }
 
 // Literal LEVEL ranges over the system table (including Cartesian products).
@@ -2003,11 +2062,8 @@ export class OracleDriver extends BaseDBDriver {
       connection.callTimeout = this.getDbOperationTimeoutMs();
       try {
         await connection.execute(
-          "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'",
-        );
-        check();
-        await connection.execute(
-          "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
+          "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
+            "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
         );
       } catch {
         check();
@@ -2016,7 +2072,7 @@ export class OracleDriver extends BaseDBDriver {
       return connection;
     } catch (error) {
       if (operation) operation.connection = undefined;
-      await connection.close({ drop: true }).catch(() => undefined);
+      await dropOracleConnection(connection).catch(() => undefined);
       throw error;
     }
   }
@@ -2053,7 +2109,7 @@ export class OracleDriver extends BaseDBDriver {
            AND cons.constraint_type = 'C'
            AND cons.search_condition_vc IS NOT NULL`,
         [schema, table],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT, prefetchRows: 32 },
       );
 
       for (const row of res.rows ?? []) {
@@ -2227,15 +2283,18 @@ export class OracleDriver extends BaseDBDriver {
           name: string;
         }
       >();
-      try {
-        const collectionRes = await conn.execute<{
-          COLUMN_NAME: string;
-          COLL_TYPE: string;
-          ELEM_TYPE_NAME: string;
-          TYPE_OWNER: string;
-          TYPE_NAME: string;
-        }>(
-          `SELECT tab.column_name,
+      // Both joins below require a non-null DATA_TYPE_OWNER.
+      const hasNamedTypes = colRows.some((row) => row.DATA_TYPE_OWNER !== null);
+      if (hasNamedTypes)
+        try {
+          const collectionRes = await conn.execute<{
+            COLUMN_NAME: string;
+            COLL_TYPE: string;
+            ELEM_TYPE_NAME: string;
+            TYPE_OWNER: string;
+            TYPE_NAME: string;
+          }>(
+            `SELECT tab.column_name,
                   coll.coll_type,
                   coll.elem_type_name,
                   tab.data_type_owner AS type_owner,
@@ -2245,20 +2304,20 @@ export class OracleDriver extends BaseDBDriver {
              ON coll.owner = tab.data_type_owner
             AND coll.type_name = tab.data_type
            WHERE tab.owner = :1 AND tab.table_name = :2`,
-          [schema, table],
-          { outFormat: oracledb.OUT_FORMAT_OBJECT },
-        );
-        for (const row of collectionRes.rows ?? []) {
-          const kind = row.COLL_TYPE.trim().toUpperCase();
-          if (kind !== "VARYING ARRAY" && kind !== "TABLE") continue;
-          collectionByColumn.set(row.COLUMN_NAME, {
-            kind: kind === "VARYING ARRAY" ? "varray" : "nestedTable",
-            elementType: row.ELEM_TYPE_NAME.trim().toUpperCase(),
-            owner: row.TYPE_OWNER,
-            name: row.TYPE_NAME,
-          });
-        }
-      } catch {}
+            [schema, table],
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          );
+          for (const row of collectionRes.rows ?? []) {
+            const kind = row.COLL_TYPE.trim().toUpperCase();
+            if (kind !== "VARYING ARRAY" && kind !== "TABLE") continue;
+            collectionByColumn.set(row.COLUMN_NAME, {
+              kind: kind === "VARYING ARRAY" ? "varray" : "nestedTable",
+              elementType: row.ELEM_TYPE_NAME.trim().toUpperCase(),
+              owner: row.TYPE_OWNER,
+              name: row.TYPE_NAME,
+            });
+          }
+        } catch {}
       const objectByColumn = new Map<
         string,
         {
@@ -2267,16 +2326,17 @@ export class OracleDriver extends BaseDBDriver {
           attributes: Array<{ name: string; nativeType: string }>;
         }
       >();
-      try {
-        const objectRes = await conn.execute<{
-          COLUMN_NAME: string;
-          TYPE_OWNER: string;
-          TYPE_NAME: string;
-          ATTR_NAME: string;
-          ATTR_TYPE_NAME: string;
-          ATTR_NO: number;
-        }>(
-          `SELECT tab.column_name,
+      if (hasNamedTypes)
+        try {
+          const objectRes = await conn.execute<{
+            COLUMN_NAME: string;
+            TYPE_OWNER: string;
+            TYPE_NAME: string;
+            ATTR_NAME: string;
+            ATTR_TYPE_NAME: string;
+            ATTR_NO: number;
+          }>(
+            `SELECT tab.column_name,
                   tab.data_type_owner AS type_owner,
                   tab.data_type AS type_name,
                   attr.attr_name,
@@ -2288,59 +2348,49 @@ export class OracleDriver extends BaseDBDriver {
             AND attr.type_name = tab.data_type
            WHERE tab.owner = :1 AND tab.table_name = :2
            ORDER BY tab.column_id, attr.attr_no`,
-          [schema, table],
-          { outFormat: oracledb.OUT_FORMAT_OBJECT },
-        );
-        for (const row of objectRes.rows ?? []) {
-          let objectType = objectByColumn.get(row.COLUMN_NAME);
-          if (!objectType) {
-            objectType = {
-              owner: row.TYPE_OWNER,
-              name: row.TYPE_NAME,
-              attributes: [],
-            };
-            objectByColumn.set(row.COLUMN_NAME, objectType);
+            [schema, table],
+            { outFormat: oracledb.OUT_FORMAT_OBJECT },
+          );
+          for (const row of objectRes.rows ?? []) {
+            let objectType = objectByColumn.get(row.COLUMN_NAME);
+            if (!objectType) {
+              objectType = {
+                owner: row.TYPE_OWNER,
+                name: row.TYPE_NAME,
+                attributes: [],
+              };
+              objectByColumn.set(row.COLUMN_NAME, objectType);
+            }
+            objectType.attributes.push({
+              name: row.ATTR_NAME,
+              nativeType: row.ATTR_TYPE_NAME.trim().toUpperCase(),
+            });
           }
-          objectType.attributes.push({
-            name: row.ATTR_NAME,
-            nativeType: row.ATTR_TYPE_NAME.trim().toUpperCase(),
-          });
-        }
-      } catch {}
-      const pkRes = await conn.execute<{
+        } catch {}
+      const keys = await conn.execute<{
         COLUMN_NAME: string;
         POSITION: number;
+        CONSTRAINT_TYPE: "P" | "R";
       }>(
-        `SELECT cols.column_name, cols.position
+        `SELECT cols.column_name, cols.position, cons.constraint_type
          FROM all_constraints cons
          JOIN all_cons_columns cols
            ON cons.constraint_name = cols.constraint_name
            AND cons.owner = cols.owner
-         WHERE cons.constraint_type = 'P'
+         WHERE cons.constraint_type IN ('P', 'R')
            AND cons.owner = :1
            AND cons.table_name = :2
          ORDER BY cols.position`,
         [schema, table],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT, prefetchRows: 32 },
       );
-      const pkOrdinalByColumn = new Map(
-        (pkRes.rows ?? []).map((r) => [r.COLUMN_NAME, r.POSITION]),
-      );
-      const fkRes = await conn.execute<{
-        COLUMN_NAME: string;
-      }>(
-        `SELECT cols.column_name
-         FROM all_constraints cons
-         JOIN all_cons_columns cols
-           ON cons.constraint_name = cols.constraint_name
-           AND cons.owner = cols.owner
-         WHERE cons.constraint_type = 'R'
-           AND cons.owner = :1
-           AND cons.table_name = :2`,
-        [schema, table],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
-      );
-      const fkCols = new Set((fkRes.rows ?? []).map((r) => r.COLUMN_NAME));
+      const pkOrdinalByColumn = new Map<string, number>();
+      const fkCols = new Set<string>();
+      for (const key of keys.rows ?? []) {
+        if (key.CONSTRAINT_TYPE === "P")
+          pkOrdinalByColumn.set(key.COLUMN_NAME, key.POSITION);
+        else fkCols.add(key.COLUMN_NAME);
+      }
       const structuredConstraintKinds =
         await this.readStructuredConstraintKinds(conn, schema, table);
       const identityMap = new Map<
@@ -2394,6 +2444,11 @@ export class OracleDriver extends BaseDBDriver {
         const collection = collectionByColumn.get(r.COLUMN_NAME);
         const objectType = objectByColumn.get(r.COLUMN_NAME);
         return {
+          ...(r.BASE_TABLE === 1 &&
+          r.VIRTUAL_COLUMN === "NO" &&
+          r.DATA_TYPE_OWNER === null
+            ? { [REUSABLE_TABLE_COLUMN]: true }
+            : {}),
           name: r.COLUMN_NAME,
           type: displayType,
           ...(collection
@@ -3202,13 +3257,16 @@ export class OracleDriver extends BaseDBDriver {
     const tableName = table;
     try {
       const res = await conn.execute<OracleTableColumnRow>(
-        `SELECT column_name, data_type, data_precision, data_scale,
-                data_length, char_length, char_used, nullable, data_default, virtual_column, column_id
-         FROM all_tab_cols
+        `SELECT column_name, data_type, data_type_owner, data_precision, data_scale,
+                data_length, char_length, char_used, nullable, data_default, virtual_column, column_id,
+                CASE WHEN owner = USER AND EXISTS (
+                  SELECT 1 FROM SYS.USER_TABLES t WHERE t.table_name = c.table_name
+                ) THEN 1 ELSE 0 END AS base_table
+         FROM all_tab_cols c
          WHERE owner = :1 AND table_name = :2 AND hidden_column = 'NO'
          ORDER BY column_id`,
         [owner, tableName],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT, prefetchRows: 64 },
       );
       return (res.rows ?? []).map((row) => ({
         ...row,
@@ -3225,13 +3283,13 @@ export class OracleDriver extends BaseDBDriver {
       const res = await conn.execute<
         Omit<OracleTableColumnRow, "VIRTUAL_COLUMN">
       >(
-        `SELECT column_name, data_type, data_precision, data_scale,
+        `SELECT column_name, data_type, data_type_owner, data_precision, data_scale,
                 data_length, char_length, char_used, nullable, data_default, column_id
          FROM all_tab_columns
          WHERE owner = :1 AND table_name = :2
          ORDER BY column_id`,
         [owner, tableName],
-        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+        { outFormat: oracledb.OUT_FORMAT_OBJECT, prefetchRows: 64 },
       );
       return (res.rows ?? []).map((row) => ({
         ...row,
@@ -3367,7 +3425,11 @@ export class OracleDriver extends BaseDBDriver {
     operationContext?: QueryExecutionOptions,
   ): Promise<QueryResult> {
     const read = operationContext?.readOnly
-      ? singleReadOnlySelect(sql, "oracle")
+      ? singleReadOnlySelect(
+          sql,
+          "oracle",
+          operationContext[TABLE_PROJECTION] ? params?.length : 0,
+        )
       : undefined;
     if (read && "reason" in read) throw new Error(read.reason);
     const signal = operationContext?.signal;
@@ -3437,6 +3499,7 @@ export class OracleDriver extends BaseDBDriver {
     let controlsTransactions = false;
     let editorEarlierMayCommit = false;
     let editorFailingMayCommit = false;
+    let keepReadSession = false;
     try {
       conn = await this.getConnection(operation);
       checkOracleQueryOperation(operation);
@@ -3461,6 +3524,8 @@ export class OracleDriver extends BaseDBDriver {
             ? [sql]
             : splitOracleStatements(sql.trim());
       statementCount = statements.length;
+      if (statementCount === 1)
+        operation.projection = operationContext?.[TABLE_PROJECTION];
       for (const stmt of statements) {
         checkOracleQueryOperation(operation);
         let tokens: SqlCapToken[] = [];
@@ -3602,8 +3667,23 @@ export class OracleDriver extends BaseDBDriver {
         }
       }
       checkOracleQueryOperation(operation);
-      if (read) await conn.rollback();
-      else {
+      if (read) {
+        await conn.rollback();
+        checkOracleQueryOperation(operation);
+        keepReadSession =
+          operation.projection !== undefined &&
+          operationContext?.[GENERATED_TABLE_READ] === true &&
+          !operationContext.ownSession &&
+          !operationContext.allowShortRead &&
+          read.oracle !== undefined &&
+          conn.transactionInProgress === false &&
+          (await reusableOracleRead(conn, read.oracle.query)) &&
+          conn.transactionInProgress === false;
+        checkOracleQueryOperation(operation);
+      }
+      // A view/function can start work even in a generated SELECT. Only
+      // omit the final commit when Oracle explicitly reports no transaction.
+      else if (!operation.projection || conn.transactionInProgress !== false) {
         closingCommit = true;
         failingHead = undefined;
         failingDdl = false;
@@ -3954,8 +4034,9 @@ export class OracleDriver extends BaseDBDriver {
       signal?.removeEventListener("abort", abort);
       this.activeQueryOperations.delete(operation);
       const closing =
-        read || changesOracleSessionState(sql)
-          ? conn?.close({ drop: true })
+        conn &&
+        (failed || (read && !keepReadSession) || changesOracleSessionState(sql))
+          ? dropOracleConnection(conn)
           : conn?.close();
       await closing?.catch((error: unknown) => {
         if (!failed) throw error;
@@ -4207,17 +4288,21 @@ END;`,
       finalSql = replaced.sql;
       binds = replaced.binds;
     }
-    const temporalProjection = await this._buildTemporalQueryProjection(
-      conn,
-      finalSql,
-      checkCancellation,
-    );
+    const temporalProjection =
+      operation.projection === "number"
+        ? undefined
+        : await this._buildTemporalQueryProjection(
+            conn,
+            finalSql,
+            checkCancellation,
+          );
     const columnNames = new WeakMap<object, string>();
     const options: oracledb.ExecuteOptions = {
       outFormat: oracledb.OUT_FORMAT_ARRAY,
       dbObjectAsPojo: true,
       fetchArraySize: sampling?.batchSize ?? 100,
-      prefetchRows: 0,
+      prefetchRows:
+        operation.projection === "number" ? 2 : operation.projection ? 100 : 0,
       resultSet: true,
       autoCommit: false,
       fetchTypeHandler: (metadata) => {
@@ -4600,7 +4685,7 @@ END;`,
     } finally {
       context?.signal.removeEventListener("abort", cancel);
       try {
-        await (dropConnection ? conn.close({ drop: true }) : conn.close());
+        await (dropConnection ? dropOracleConnection(conn) : conn.close());
       } catch {}
     }
   }

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MssqlQuerySession } from "../../src/extension/dbDrivers/mssqlQuerySession";
 import { isServerReportedQueryError } from "../../src/extension/dbDrivers/queryErrorOutcome";
+import { GENERATED_TABLE_READ } from "../../src/extension/dbDrivers/types";
 import { mssqlCompletionTokenHarness } from "../helpers/mssqlCompletionTokenHarness";
 import {
   MockMssqlRequest,
@@ -26,6 +27,56 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 describe("MSSQL query session isolation", () => {
   const pinnedDatabase = "  Source]Δ  ";
   const profileDatabase = "profile_default";
+
+  it("uses the pool probe only on the verified lease and resets user SQL", async () => {
+    const requests = Array.from({ length: 5 }, () => new MockMssqlRequest());
+    const use = requests[2];
+    const { driver, connection } = harness(requests);
+    let current = profileDatabase;
+    const probe = vi.fn((request: import("tedious").Request) => {
+      request.emit("row", [{ value: current }]);
+      request.callback(null, 1, []);
+    });
+    Object.assign(connection, { execSql: probe });
+    const validate = () =>
+      MssqlQuerySession.validate(connection as unknown as mssql.Connection);
+    const generated = {
+      database: profileDatabase,
+      [GENERATED_TABLE_READ]: true,
+    } as const;
+    expect(await validate()).toBe(true);
+    await driver.query("SELECT 1", [], generated);
+    expect(connection.reset).not.toHaveBeenCalled();
+    expect(await validate()).toBe(true);
+    await driver.query("SET DATEFIRST 2", [], {
+      database: profileDatabase,
+      requestToken: 1,
+    });
+    expect(connection.reset).toHaveBeenCalledOnce();
+    // Another database on the lease: USE runs, so the lease is reset.
+    current = "other";
+    use.execute.mockResolvedValue({
+      recordsets: [[{ databaseName: profileDatabase }]],
+      recordset: [{ databaseName: profileDatabase }],
+      rowsAffected: [1],
+      output: {},
+    });
+    expect(await validate()).toBe(true);
+    await driver.query("SELECT 1", [], generated);
+    expect(use.batch).toHaveBeenCalledWith(
+      `USE [${profileDatabase}]; SELECT DB_NAME() AS databaseName;`,
+    );
+    expect(connection.reset).toHaveBeenCalledTimes(2);
+    // A capped read may have set ROWCOUNT on the lease.
+    current = profileDatabase;
+    expect(await validate()).toBe(true);
+    await driver.query("SELECT 1", [], {
+      ...generated,
+      hardCap: 1,
+      allowShortRead: true,
+    });
+    expect(connection.reset).toHaveBeenCalledTimes(3);
+  });
 
   it("verifies the exact pinned database on the GO lease and resets before an ordinary query", async () => {
     const [setup, first, second, ordinary] = Array.from(
@@ -584,7 +635,7 @@ describe("MSSQL query session isolation", () => {
     completeReset();
     await failed;
     expect(observed).toBe(false);
-    expect(connection.close).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledBefore(pool.release);
     expect(connection.reset).toHaveBeenCalledOnce();
   });
 
@@ -735,7 +786,7 @@ describe("MSSQL query session isolation", () => {
     }
     expect(requests[2].execute).not.toHaveBeenCalled();
     expect(connection.reset).toHaveBeenCalledOnce();
-    expect(connection.close).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledBefore(pool.release);
     expect(observedTransaction).toBe(false);
     expect(pool.release).toHaveBeenCalledTimes(2);
     expect(connection.reset).toHaveBeenCalledBefore(pool.release);
@@ -1141,7 +1192,7 @@ describe("MSSQL query session isolation", () => {
     requests[0].execute.mockRejectedValue(failure);
     await expect(driver.query("WAITFOR")).rejects.toBe(failure);
     expect(connection.reset).toHaveBeenCalledBefore(pool.release);
-    expect(connection.close).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledBefore(pool.release);
   });
 
   it("discards before release even when reset and close both throw", async () => {

@@ -1,5 +1,6 @@
 import type { EventEmitter } from "node:events";
 import type * as mssql from "mssql";
+import { Request } from "tedious";
 import { logger } from "../utils/logger";
 import {
   bridgeMssqlCompletionMetadata,
@@ -7,7 +8,7 @@ import {
   type MssqlStatementCompletionMetadata,
 } from "./mssqlCompletionMetadata";
 import { throwIfQueryCancelled } from "./timeout";
-import type { QueryExecutionOptions } from "./types";
+import { GENERATED_TABLE_READ, type QueryExecutionOptions } from "./types";
 
 interface SessionConnection {
   inTransaction: boolean;
@@ -29,8 +30,35 @@ interface SessionPool {
 }
 
 const CLEANUP_TIMEOUT_MS = 1_000;
+const validatedDatabase = new WeakMap<object, string>();
 
 export class MssqlQuerySession {
+  // Keep node-mssql's SQL-level checkout validation, but ask for the exact
+  // current database instead of SELECT 1. Never reuse a previous lease's answer.
+  static async validate(connection: mssql.Connection): Promise<boolean> {
+    validatedDatabase.delete(connection);
+    if (connection.closed || ("hasError" in connection && connection.hasError))
+      return false;
+    return new Promise((resolve) => {
+      let database: unknown;
+      const probe = new Request("SELECT DB_NAME();", (error) => {
+        if (!error && typeof database === "string")
+          validatedDatabase.set(connection, database);
+        resolve(!error);
+      });
+      probe.on("row", (columns) => {
+        database = columns[0]?.value;
+      });
+      connection.execSql(probe);
+    });
+  }
+
+  private verifiedDatabase?: string;
+
+  isInDatabase(database: string): boolean {
+    return this.verifiedDatabase === database;
+  }
+
   readonly requestToken: number | undefined;
   private readonly pool: SessionPool;
   private connection?: SessionConnection;
@@ -130,6 +158,8 @@ export class MssqlQuerySession {
             );
           }
           this.connection = connection;
+          this.verifiedDatabase = validatedDatabase.get(connection);
+          validatedDatabase.delete(connection);
           resolve();
         } catch (failure) {
           let rejected = failure;
@@ -319,11 +349,24 @@ export class MssqlQuerySession {
     }
   }
 
-  private async cleanup(connection: SessionConnection): Promise<void> {
+  private async cleanup(
+    connection: SessionConnection,
+    failed: boolean,
+  ): Promise<void> {
     if (this.stopped || connection.closed || connection.hasError) {
       this.discard(connection);
       return;
     }
+    // No USE, transaction, ROWCOUNT or user batch ran on this lease.
+    if (
+      !failed &&
+      this.context?.[GENERATED_TABLE_READ] &&
+      !this.context.readOnly &&
+      !this.context.allowShortRead &&
+      this.context.database !== undefined &&
+      this.isInDatabase(this.context.database)
+    )
+      return;
     try {
       await this.reset(connection);
     } catch (error) {
@@ -337,6 +380,7 @@ export class MssqlQuerySession {
       }
       throw error;
     }
+    if (failed) this.discard(connection);
   }
 
   async run<T>(body: (session: MssqlQuerySession) => Promise<T>): Promise<T> {
@@ -362,7 +406,7 @@ export class MssqlQuerySession {
     const connection = this.connection;
     this.connection = undefined;
     try {
-      if (connection) await this.cleanup(connection);
+      if (connection) await this.cleanup(connection, failed);
     } catch (cleanupError) {
       if (failed) {
         failure = new AggregateError(

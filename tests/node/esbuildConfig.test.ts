@@ -61,7 +61,7 @@ describe("esbuild config", () => {
     const { ConnectionManager } = host;
     const manager = Object.create(ConnectionManager.prototype);
     const heavy =
-      /^(?:pg|mysql2|mssql|oracledb|mongodb|mongodb-connection-string-url|redis|typescript|sql-formatter|zod|@elastic|@aws-sdk|@modelcontextprotocol|@tanstack)(?:\/|$)/;
+      /^(?:pg|mysql2|mssql|tedious|oracledb|mongodb|mongodb-connection-string-url|redis|typescript|sql-formatter|zod|@elastic|@aws-sdk|@modelcontextprotocol|@tanstack)(?:\/|$)/;
     expect(loaded.filter((name) => heavy.test(name))).toEqual([]);
     const plain = new Error("x");
     const mysql = Object.assign(new Error("syntax"), {

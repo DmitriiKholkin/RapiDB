@@ -342,6 +342,7 @@ import {
   DATE_ONLY_RE,
   DATETIME_SQL_RE,
   ISO_DATETIME_RE,
+  REUSABLE_TABLE_COLUMN,
 } from "./types";
 
 const MSSQL_TEDIOUS_EXACT_NUMERIC_PATCH_KEY = Symbol.for(
@@ -699,6 +700,7 @@ interface ObjectRow {
   type: string;
 }
 interface DescribeColumnRow {
+  reusable?: number;
   COLUMN_NAME: string;
   DATA_TYPE: string;
   BASE_TYPE?: string;
@@ -2199,6 +2201,11 @@ export class MSSQLDriver extends BaseDBDriver {
       server: serverHost,
       port: serverPort,
       database: this.config.database,
+      // tarn awaits async validators (including node-mssql's own SELECT 1)
+      // although its declaration only accepts synchronous predicates.
+      pool: {
+        validate: MssqlQuerySession.validate,
+      } as unknown as mssql.config["pool"],
       user: this.config.username,
       password: this.config.password,
       connectionTimeout: this.getConnectionTimeoutMs(),
@@ -2596,6 +2603,8 @@ export class MSSQLDriver extends BaseDBDriver {
   ): Promise<ColumnMeta[]> {
     const request = this.tableRequest(schema, table);
     const res = await request.query<DescribeColumnRow>(`SELECT
+           CASE WHEN o.type = 'U' AND c.is_computed = 0 AND ut.is_user_defined = 0
+                AND ut.is_assembly_type = 0 THEN 1 ELSE 0 END AS reusable,
            c.name                                                AS COLUMN_NAME,
            ut.name                                              AS DATA_TYPE,
            CASE WHEN ut.is_assembly_type = 1 THEN ut.name
@@ -2649,6 +2658,7 @@ export class MSSQLDriver extends BaseDBDriver {
           ? cleanMssqlDefault(row.COLUMN_DEFAULT)
           : undefined;
       return {
+        ...(row.reusable === 1 ? { [REUSABLE_TABLE_COLUMN]: true } : {}),
         name: row.COLUMN_NAME,
         type: mssqlFullType(
           row.DATA_TYPE,
@@ -2888,7 +2898,7 @@ export class MSSQLDriver extends BaseDBDriver {
     let dispatched = false;
     try {
       return await session.run(async () => {
-        if (database !== undefined) {
+        if (database !== undefined && !session.isInDatabase(database)) {
           const result = await session.execute(session.request(), (request) =>
             request.batch<{ databaseName: string }>(
               `USE [${escapeMssqlId(database)}]; SELECT DB_NAME() AS databaseName;`,

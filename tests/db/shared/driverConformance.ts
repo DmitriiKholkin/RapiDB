@@ -253,6 +253,51 @@ export function registerLiveDriverConformanceTests(
 
   if (
     transport === "direct" &&
+    (engineId === "mssql" || engineId === "oracle")
+  ) {
+    it(`${engineId} reuses clean table reads without inheriting editor session settings`, async () => {
+      const config = await resolveConnectionSeed(engineId);
+      const driver = createDriver(engineId, config, () => ({
+        ...shortLiveTimeouts(),
+        connectionTimeoutSeconds: 1,
+        connectionTimeoutMs: 1000,
+      }));
+      const ns = resolveFixtureNamespace(engineId);
+      const database = ns.physicalDatabaseName ?? config.database;
+      if (!database) throw new Error("Expected a fixture database");
+      const oracle = engineId === "oracle";
+      const probe = oracle
+        ? "SELECT TO_CHAR(DATE '2020-01-02'), DATE '2020-01-02', TIMESTAMP '2020-01-02 13:14:15.123456', 123.56 FROM SYS.DUAL"
+        : "SELECT DB_NAME(), @@DATEFIRST, OBJECT_ID('tempdb..#qa_rapidb')";
+      await driver.connect();
+      try {
+        const columns = await driver.describeColumns(
+          database,
+          ns.physicalSchemaName,
+          fixtureTableName(engineId, "fixtureRows"),
+        );
+        const options = { database, ...generatedTableReadOptions(columns) };
+        const before = await driver.query(probe, [], options);
+        expect(before.rows).toHaveLength(1);
+        const dirty = await driver.query(
+          oracle
+            ? "ALTER SESSION SET NLS_DATE_FORMAT='YYYY'; SELECT TO_CHAR(DATE '2020-01-02') FROM SYS.DUAL"
+            : "USE tempdb; SET DATEFIRST 4; CREATE TABLE #qa_rapidb(i int); SELECT DB_NAME()",
+          [],
+          { database },
+        );
+        expect(dirty.rows).toEqual([{ __col_0: oracle ? "2020" : "tempdb" }]);
+        expect((await driver.query(probe, [], options)).rows).toEqual(
+          before.rows,
+        );
+      } finally {
+        await driver.disconnect();
+      }
+    });
+  }
+
+  if (
+    transport === "direct" &&
     (engineId === "postgres" || engineId === "mysql")
   ) {
     it(`${engineId} reuses clean table reads but isolates user sessions and discards cancelled reads`, async () => {

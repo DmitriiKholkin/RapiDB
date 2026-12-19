@@ -18,6 +18,7 @@ import type {
   DriverDeleteRowsRequest,
   IDBDriver,
 } from "../../src/extension/dbDrivers/types";
+import { TABLE_PROJECTION } from "../../src/extension/dbDrivers/types";
 import { TableMutationPreviewController } from "../../src/extension/panels/tableMutationPreviewController";
 import type { PreparedDeletePlan } from "../../src/extension/table/tableDataContracts";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
@@ -644,6 +645,7 @@ describe("B12 service and preview results", () => {
     const existenceSql = `SELECT 1 FROM ONLY ${driver.qualifiedTableName("db", "", "items")} WHERE "id" = $1`;
     for (const { id } of identities) {
       expect(query).toHaveBeenCalledWith(existenceSql, [id], {
+        [TABLE_PROJECTION]: "number",
         database: "db",
       });
     }

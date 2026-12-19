@@ -23,7 +23,11 @@ import type {
   QueryResult,
   SqlDriver,
 } from "../dbDrivers/types";
-import { generatedTableReadOptions, isSqlDriver } from "../dbDrivers/types";
+import {
+  generatedTableReadOptions,
+  isSqlDriver,
+  TABLE_PROJECTION,
+} from "../dbDrivers/types";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
@@ -962,6 +966,7 @@ export class TableReadService {
     try {
       const countSql = `SELECT COUNT(*) AS cnt FROM ${from} ${whereClause}`;
       const countResult = await driver.query(countSql, whereParams, {
+        [TABLE_PROJECTION]: "number",
         ...generatedTableReadOptions(columns),
         database,
         ...this.getSQLiteAttachmentScope(),
@@ -1022,6 +1027,7 @@ export class TableReadService {
       assertExportSession?.();
       signal?.throwIfAborted();
       const result = await driver.query(dataSql, params, {
+        [TABLE_PROJECTION]: "page",
         ...generatedTableReadOptions(columns),
         database,
         ...this.getSQLiteAttachmentScope(),
@@ -1047,6 +1053,7 @@ export class TableReadService {
             projectionFallbackSql,
             params,
             {
+              [TABLE_PROJECTION]: "page",
               ...generatedTableReadOptions(columns),
               database,
               ...this.getSQLiteAttachmentScope(),

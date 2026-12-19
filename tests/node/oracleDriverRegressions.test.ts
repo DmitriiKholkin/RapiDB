@@ -6,6 +6,10 @@ import {
   splitOracleStatements,
 } from "../../src/extension/dbDrivers/oracle";
 import type { ColumnMeta } from "../../src/extension/dbDrivers/types";
+import {
+  generatedTableReadOptions,
+  TABLE_PROJECTION,
+} from "../../src/extension/dbDrivers/types";
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 
 class InspectableOracleDriver extends OracleDriver {
@@ -326,10 +330,124 @@ describe("Oracle NUMBER and FLOAT values", () => {
 });
 
 describe("Oracle session setup", () => {
+  it("retains only checked generated reads after a successful read-only rollback", async () => {
+    const oracle = driver();
+    let plain = true;
+    const connection = Object.assign(
+      mockPool(oracle, (sql) => ({
+        rows: sql.includes("FROM all_tab_cols")
+          ? [
+              {
+                COLUMN_NAME: "ID",
+                DATA_TYPE: "NUMBER",
+                DATA_TYPE_OWNER: null,
+                VIRTUAL_COLUMN: "NO",
+                BASE_TABLE: 1,
+              },
+            ]
+          : sql.includes("SYS.USER_POLICIES") && plain
+            ? [[1]]
+            : [],
+      })),
+      { transactionInProgress: false },
+    );
+    const columns = await oracle.describeColumns("", "APP", "T");
+    connection.close.mockClear();
+    const options = {
+      readOnly: true,
+      [TABLE_PROJECTION]: "number",
+      ...generatedTableReadOptions(columns),
+    } as const;
+    const sql = 'SELECT COUNT(*) FROM "APP"."T"';
+    await oracle.query(sql, [], options);
+    expect(connection.rollback).toHaveBeenCalledBefore(connection.close);
+    expect(connection.close).toHaveBeenLastCalledWith();
+    // The source check reads the current dictionary, after the read-only
+    // transaction: inside it Oracle answers as of the transaction start.
+    const check = connection.execute.mock.calls.findIndex(([text]) =>
+      text.includes("SYS.USER_POLICIES"),
+    );
+    expect(connection.execute.mock.invocationCallOrder[check]).toBeGreaterThan(
+      connection.rollback.mock.invocationCallOrder[0],
+    );
+    plain = false;
+    await oracle.query(sql, [], options);
+    expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
+    plain = true;
+    await oracle.query(sql, [], { readOnly: true, requestToken: 1 });
+    expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
+    await expect(
+      oracle.query(`${sql} WHERE 1 = :1`, [1], { readOnly: true }),
+    ).rejects.toThrow(/Read-only/);
+    await expect(
+      oracle.query(`${sql} WHERE 1 = :2`, [1], options),
+    ).rejects.toThrow(/Read-only/);
+    await expect(
+      oracle.query(`${sql} WHERE 1 = :1; COMMIT`, [1], options),
+    ).rejects.toThrow(/Read-only/);
+    connection.rollback.mockRejectedValueOnce(new Error("rollback failed"));
+    await expect(oracle.query(sql, [], options)).rejects.toThrow(
+      "rollback failed",
+    );
+    expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
+  });
+
+  it("skips describe for a generated count and commits only if a transaction started", async () => {
+    const oracle = driver();
+    const getStatementInfo = vi.fn(async () => ({}));
+    const connection = Object.assign(
+      mockPool(oracle, () => ({})),
+      {
+        transactionInProgress: false,
+        getStatementInfo,
+      },
+    );
+    const sql = "SELECT COUNT(*) AS cnt FROM t";
+    await oracle.query(sql, [], { [TABLE_PROJECTION]: "number" });
+    expect(getStatementInfo).not.toHaveBeenCalled();
+    expect(connection.commit).not.toHaveBeenCalled();
+    connection.transactionInProgress = true;
+    await oracle.query(sql, [], { [TABLE_PROJECTION]: "number" });
+    expect(connection.commit).toHaveBeenCalledOnce();
+    connection.transactionInProgress = false;
+    await oracle.query(sql, [], { requestToken: 1 });
+    expect(getStatementInfo).toHaveBeenCalledOnce();
+    expect(connection.commit).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads ordinary key metadata without probing object or collection dictionaries", async () => {
+    const oracle = driver();
+    const connection = mockPool(oracle, (sql) => ({
+      rows: sql.includes("FROM all_tab_cols")
+        ? [{ COLUMN_NAME: "ID", DATA_TYPE: "NUMBER", DATA_TYPE_OWNER: null }]
+        : sql.includes("cols.position")
+          ? [
+              { COLUMN_NAME: "ID", CONSTRAINT_TYPE: "P", POSITION: 1 },
+              { COLUMN_NAME: "ID", CONSTRAINT_TYPE: "R", POSITION: 2 },
+            ]
+          : [],
+    }));
+    expect(await oracle.describeTable("", "APP", "T")).toMatchObject([
+      {
+        name: "ID",
+        isPrimaryKey: true,
+        primaryKeyOrdinal: 1,
+        isForeignKey: true,
+      },
+    ]);
+    expect(connection.execute).toHaveBeenCalledTimes(5);
+  });
+
   it("forces '.' as the decimal separator for string number binds", async () => {
     const oracle = driver();
     const connection = mockPool(oracle, () => ({ rows: [] }));
     await oracle.listDatabases();
+    const setup = connection.execute.mock.calls.filter(([sql]) =>
+      sql.startsWith("ALTER SESSION"),
+    );
+    expect(setup).toHaveLength(1);
+    expect(setup[0][0]).toContain("NLS_TIMESTAMP_FORMAT");
+    expect(setup[0][0]).toContain("NLS_TIMESTAMP_TZ_FORMAT");
     expect(
       connection.execute.mock.calls.some(([sql]) =>
         /ALTER SESSION SET .*NLS_NUMERIC_CHARACTERS = '\.,'/.test(sql),
@@ -340,8 +458,13 @@ describe("Oracle session setup", () => {
   it("drops pooled sessions after user SQL that alters session state", async () => {
     const oracle = driver();
     const connection = mockPool(oracle, () => ({}));
+    // node-oracledb 6.10 Thin ignores drop; only a failed health check
+    // keeps the pool from handing the session out again.
+    const impl = { isHealthy: () => true };
+    Object.assign(connection, { thin: true, _impl: impl });
     await oracle.query("ALTER SESSION SET CURRENT_SCHEMA = OTHER");
     expect(connection.close).toHaveBeenCalledWith({ drop: true });
+    expect(impl.isHealthy()).toBe(false);
 
     const plain = driver();
     const plainConnection = mockPool(plain, () => ({ rowsAffected: 1 }));

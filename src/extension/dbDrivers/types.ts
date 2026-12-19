@@ -128,6 +128,8 @@ export interface DatabaseExecutionScope {
 // supplied by the webview or MCP. Unknown relation metadata fails closed.
 export const REUSABLE_TABLE_COLUMN = Symbol("rapidb.reusableTableColumn");
 export const GENERATED_TABLE_READ = Symbol("rapidb.generatedTableRead");
+// Describes the SELECT list, not the source. Even a count can read a view.
+export const TABLE_PROJECTION = Symbol("rapidb.tableProjection");
 export function generatedTableReadOptions(
   columns: readonly ColumnTypeMeta[],
 ): QueryExecutionOptions {
@@ -141,6 +143,7 @@ export function generatedTableReadOptions(
     : {};
 }
 export interface QueryExecutionOptions extends DatabaseExecutionScope {
+  [TABLE_PROJECTION]?: "number" | "page";
   [GENERATED_TABLE_READ]?: true;
   omitRawWriteDiagnostics?: boolean;
   requestToken?: number;

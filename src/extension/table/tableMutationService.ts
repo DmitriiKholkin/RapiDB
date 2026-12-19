@@ -32,7 +32,11 @@ import type {
   SqlDriver,
   TransactionOperation,
 } from "../dbDrivers/types";
-import { generatedTableReadOptions, isSqlDriver } from "../dbDrivers/types";
+import {
+  generatedTableReadOptions,
+  isSqlDriver,
+  TABLE_PROJECTION,
+} from "../dbDrivers/types";
 import { pMapWithLimit } from "../utils/concurrency";
 import { errorMessage } from "../utils/errorHandling";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
@@ -907,6 +911,7 @@ export class TableMutationService {
       `SELECT 1 FROM ${from} WHERE ${whereParts.join(" AND ")}`,
       parameters,
       {
+        [TABLE_PROJECTION]: "number",
         ...generatedTableReadOptions(columns),
         database,
         ...(sqliteAttachmentTarget ? { sqliteAttachmentTarget } : {}),
