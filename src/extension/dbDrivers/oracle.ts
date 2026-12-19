@@ -106,6 +106,7 @@ import {
   DATETIME_SQL_RE,
   GENERATED_TABLE_READ,
   GuardedDeleteConflictError,
+  groupCatalogRows,
   REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
   TABLE_PROJECTION,
@@ -1725,6 +1726,18 @@ interface OracleTableColumnRow {
   COLUMN_ID: number;
 }
 
+interface OracleCollection {
+  kind: "varray" | "nestedTable";
+  elementType: string;
+  owner: string;
+  name: string;
+}
+interface OracleObjectType {
+  owner: string;
+  name: string;
+  attributes: Array<{ name: string; nativeType: string }>;
+}
+
 interface OracleSelectDescription {
   statementType?: number;
   metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
@@ -2263,6 +2276,114 @@ export class OracleDriver extends BaseDBDriver {
       return objects;
     });
   }
+  async describeTables(
+    _database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    return this.withConnection(async (conn) => {
+      // One collection bind keeps each SQL text constant. An IN list of N
+      // binds is a new statement for every batch size, and hard parsing the
+      // dictionary views took 0.3-1.8 s per call (cold 26ai, 10-1000 tables).
+      const binds = [
+        schema,
+        { type: "SYS.ODCIVARCHAR2LIST", val: [...tables] },
+      ];
+      const options = {
+        outFormat: oracledb.OUT_FORMAT_OBJECT,
+        fetchArraySize: 512,
+        prefetchRows: 512,
+      };
+      const inTables = "IN (SELECT column_value FROM TABLE(:2))";
+      const columns = await conn.execute<
+        OracleTableColumnRow & { TABLE_NAME: string }
+      >(
+        `SELECT c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_precision, c.data_scale,
+                c.data_length, c.char_length, c.char_used, c.nullable, c.data_default, c.virtual_column, c.column_id,
+                CASE WHEN c.owner = USER AND EXISTS (
+                  SELECT 1 FROM SYS.USER_TABLES t WHERE t.table_name = c.table_name
+                ) THEN 1 ELSE 0 END AS base_table
+         FROM all_tab_cols c
+         WHERE c.owner = :1 AND c.hidden_column = 'NO' AND c.table_name ${inTables}
+         ORDER BY c.table_name, c.column_id`,
+        binds,
+        options,
+      );
+      const identities = await conn.execute<{
+        TABLE_NAME: string;
+        COLUMN_NAME: string;
+        GENERATION_TYPE: string | null;
+      }>(
+        `SELECT table_name, column_name, generation_type
+         FROM all_tab_identity_cols
+         WHERE owner = :1 AND table_name ${inTables}`,
+        binds,
+        options,
+      );
+      const constraints = await conn.execute<{
+        TABLE_NAME: string;
+        COLUMN_NAME: string;
+        POSITION: number;
+        CONSTRAINT_TYPE: "P" | "R" | "C";
+        SEARCH_CONDITION_VC: string | null;
+      }>(
+        `SELECT cons.table_name, cols.column_name, cols.position, cons.constraint_type, cons.search_condition_vc
+         FROM all_constraints cons
+         JOIN all_cons_columns cols
+           ON cons.constraint_name = cols.constraint_name AND cons.owner = cols.owner
+         WHERE cons.owner = :1 AND cons.constraint_type IN ('P', 'R', 'C')
+           AND cons.table_name ${inTables}`,
+        binds,
+        options,
+      );
+      const columnKey = (table: string, column: string) =>
+        `${table}\u0000${column}`;
+      const identityByColumn = new Map(
+        (identities.rows ?? []).map((row) => [
+          columnKey(row.TABLE_NAME, row.COLUMN_NAME),
+          row.GENERATION_TYPE ?? "ALWAYS",
+        ]),
+      );
+      const pkOrdinalByColumn = new Map<string, number>();
+      const fkColumns = new Set<string>();
+      const structuredKinds = new Map<string, OracleStructuredConstraintKind>();
+      for (const row of constraints.rows ?? []) {
+        const key = columnKey(row.TABLE_NAME, row.COLUMN_NAME);
+        if (row.CONSTRAINT_TYPE === "P")
+          pkOrdinalByColumn.set(key, row.POSITION);
+        else if (row.CONSTRAINT_TYPE === "R") fkColumns.add(key);
+        else {
+          const kind = parseOracleStructuredConstraintKind(
+            row.SEARCH_CONDITION_VC,
+          );
+          if (kind && structuredKinds.get(key) !== "json")
+            structuredKinds.set(key, kind);
+        }
+      }
+      const result = new Map<string, ColumnMeta[]>();
+      for (const [table, rows] of groupCatalogRows(columns.rows ?? [])) {
+        // Object, collection and XMLTYPE columns need the per-table type
+        // lookups: leave such tables out so the caller describes them alone.
+        if (rows.some((row) => row.DATA_TYPE_OWNER !== null)) continue;
+        result.set(
+          table,
+          rows.map((row) => {
+            const key = columnKey(table, row.COLUMN_NAME);
+            return this.catalogColumn(
+              row,
+              identityByColumn.get(key),
+              pkOrdinalByColumn.get(key),
+              fkColumns.has(key),
+              structuredKinds.get(key),
+              undefined,
+              undefined,
+            );
+          }),
+        );
+      }
+      return result;
+    });
+  }
   async describeTable(
     _database: string,
     schema: string,
@@ -2274,15 +2395,7 @@ export class OracleDriver extends BaseDBDriver {
         schema,
         table,
       );
-      const collectionByColumn = new Map<
-        string,
-        {
-          kind: "varray" | "nestedTable";
-          elementType: string;
-          owner: string;
-          name: string;
-        }
-      >();
+      const collectionByColumn = new Map<string, OracleCollection>();
       // Both joins below require a non-null DATA_TYPE_OWNER.
       const hasNamedTypes = colRows.some((row) => row.DATA_TYPE_OWNER !== null);
       if (hasNamedTypes)
@@ -2318,14 +2431,7 @@ export class OracleDriver extends BaseDBDriver {
             });
           }
         } catch {}
-      const objectByColumn = new Map<
-        string,
-        {
-          owner: string;
-          name: string;
-          attributes: Array<{ name: string; nativeType: string }>;
-        }
-      >();
+      const objectByColumn = new Map<string, OracleObjectType>();
       if (hasNamedTypes)
         try {
           const objectRes = await conn.execute<{
@@ -2418,73 +2524,87 @@ export class OracleDriver extends BaseDBDriver {
           );
         }
       } catch {}
-      return colRows.map((r) => {
-        const genType = identityMap.get(r.COLUMN_NAME);
-        const isComputed = r.VIRTUAL_COLUMN === "YES";
-        const rawDefault = r.DATA_DEFAULT?.trim() ?? undefined;
-        const computedExpression = isComputed ? rawDefault : undefined;
-        const primaryKeyOrdinal = pkOrdinalByColumn.get(r.COLUMN_NAME);
-        const defaultValue =
-          !isComputed && genType === undefined ? rawDefault : undefined;
-        const baseType = oracleFullType(
-          r.DATA_TYPE,
-          r.DATA_PRECISION,
-          r.DATA_SCALE,
-          r.DATA_LENGTH,
-          r.CHAR_LENGTH,
-          r.CHAR_USED,
-        );
-        const structuredKind = structuredConstraintKinds.get(r.COLUMN_NAME);
-        const displayType =
-          structuredKind === "json"
-            ? `${baseType} IS JSON`
-            : structuredKind === "xml"
-              ? `${baseType} IS XML`
-              : baseType;
-        const collection = collectionByColumn.get(r.COLUMN_NAME);
-        const objectType = objectByColumn.get(r.COLUMN_NAME);
-        return {
-          ...(r.BASE_TABLE === 1 &&
-          r.VIRTUAL_COLUMN === "NO" &&
-          r.DATA_TYPE_OWNER === null
-            ? { [REUSABLE_TABLE_COLUMN]: true }
-            : {}),
-          name: r.COLUMN_NAME,
-          type: displayType,
-          ...(collection
-            ? {
-                collectionKind: collection.kind,
-                collectionElementType: collection.elementType,
-                collectionTypeOwner: collection.owner,
-                collectionTypeName: collection.name,
-              }
-            : {}),
-          ...(objectType
-            ? {
-                objectTypeOwner: objectType.owner,
-                objectTypeName: objectType.name,
-                objectAttributes: objectType.attributes,
-              }
-            : {}),
-          nullable: r.NULLABLE === "Y",
-          defaultValue,
-          identityGeneration:
-            genType === undefined
-              ? undefined
-              : genType === "ALWAYS"
-                ? "always"
-                : "by_default",
-          ...(genType === "ALWAYS" ? { isReadOnly: true } : {}),
-          isComputed,
-          computedExpression,
-          generatedKind: isComputed ? "virtual" : undefined,
-          isPersisted: isComputed ? false : undefined,
-          isPrimaryKey: primaryKeyOrdinal !== undefined,
-          primaryKeyOrdinal,
-          isForeignKey: fkCols.has(r.COLUMN_NAME),
-        };
-      });
+      return colRows.map((r) =>
+        this.catalogColumn(
+          r,
+          identityMap.get(r.COLUMN_NAME),
+          pkOrdinalByColumn.get(r.COLUMN_NAME),
+          fkCols.has(r.COLUMN_NAME),
+          structuredConstraintKinds.get(r.COLUMN_NAME),
+          collectionByColumn.get(r.COLUMN_NAME),
+          objectByColumn.get(r.COLUMN_NAME),
+        ),
+      );
     });
+  }
+  private catalogColumn(
+    r: OracleTableColumnRow,
+    genType: string | undefined,
+    primaryKeyOrdinal: number | undefined,
+    isForeignKey: boolean,
+    structuredKind: OracleStructuredConstraintKind | undefined,
+    collection: OracleCollection | undefined,
+    objectType: OracleObjectType | undefined,
+  ): ColumnMeta {
+    const isComputed = r.VIRTUAL_COLUMN === "YES";
+    const rawDefault = r.DATA_DEFAULT?.trim() ?? undefined;
+    const computedExpression = isComputed ? rawDefault : undefined;
+    const defaultValue =
+      !isComputed && genType === undefined ? rawDefault : undefined;
+    const baseType = oracleFullType(
+      r.DATA_TYPE,
+      r.DATA_PRECISION,
+      r.DATA_SCALE,
+      r.DATA_LENGTH,
+      r.CHAR_LENGTH,
+      r.CHAR_USED,
+    );
+    const displayType =
+      structuredKind === "json"
+        ? `${baseType} IS JSON`
+        : structuredKind === "xml"
+          ? `${baseType} IS XML`
+          : baseType;
+    return {
+      ...(r.BASE_TABLE === 1 &&
+      r.VIRTUAL_COLUMN === "NO" &&
+      r.DATA_TYPE_OWNER === null
+        ? { [REUSABLE_TABLE_COLUMN]: true }
+        : {}),
+      name: r.COLUMN_NAME,
+      type: displayType,
+      ...(collection
+        ? {
+            collectionKind: collection.kind,
+            collectionElementType: collection.elementType,
+            collectionTypeOwner: collection.owner,
+            collectionTypeName: collection.name,
+          }
+        : {}),
+      ...(objectType
+        ? {
+            objectTypeOwner: objectType.owner,
+            objectTypeName: objectType.name,
+            objectAttributes: objectType.attributes,
+          }
+        : {}),
+      nullable: r.NULLABLE === "Y",
+      defaultValue,
+      identityGeneration:
+        genType === undefined
+          ? undefined
+          : genType === "ALWAYS"
+            ? "always"
+            : "by_default",
+      ...(genType === "ALWAYS" ? { isReadOnly: true } : {}),
+      isComputed,
+      computedExpression,
+      generatedKind: isComputed ? "virtual" : undefined,
+      isPersisted: isComputed ? false : undefined,
+      isPrimaryKey: primaryKeyOrdinal !== undefined,
+      primaryKeyOrdinal,
+      isForeignKey,
+    };
   }
   readonly rowIdentityOrderIsUnique = true;
   async getTableRowIdentityOrderExpressions(

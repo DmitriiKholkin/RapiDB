@@ -122,6 +122,7 @@ import {
   DATETIME_SQL_RE,
   GENERATED_TABLE_READ,
   generatedTableReadOptions,
+  groupCatalogRows,
   ISO_DATETIME_RE,
   REUSABLE_TABLE_COLUMN,
 } from "./types";
@@ -3263,8 +3264,71 @@ export class MySQLDriver extends BaseDBDriver {
     _schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
+    return (await this.readCatalogColumns(database, table)).get(table) ?? [];
+  }
+  async describeTables(
+    database: string,
+    _schema: string,
+    tables: readonly string[],
+  ) {
+    return this.readCatalogColumns(database, tables);
+  }
+  /** Enforced CHECK clauses by table; a batch is keyed by catalog name. */
+  private async readCheckClauses(
+    database: string,
+    table: string | readonly string[],
+  ): Promise<Map<string, string[]>> {
+    const single = typeof table === "string" ? table : undefined;
+    const result = new Map<string, string[]>();
+    let rows: Array<
+      RowDataPacket & {
+        CHECK_CLAUSE: string | null;
+        ENFORCED?: string | null;
+        TABLE_NAME: string;
+      }
+    > = [];
+    try {
+      rows = await this.queryObjectRows(
+        single !== undefined
+          ? `SELECT cc.CHECK_CLAUSE, tc.*
+           FROM information_schema.TABLE_CONSTRAINTS tc
+           NATURAL JOIN information_schema.CHECK_CONSTRAINTS cc
+           WHERE tc.TABLE_SCHEMA = ?
+             AND tc.TABLE_NAME = ?
+             AND tc.CONSTRAINT_TYPE = 'CHECK'`
+          : // Joining the two views directly is quadratic in MySQL 8 (3.4 s for
+            // 1000 tables). LIMIT keeps both derived tables materialized (16 ms).
+            `SELECT cc.CHECK_CLAUSE, tc.*
+           FROM (SELECT * FROM information_schema.TABLE_CONSTRAINTS
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (?) AND CONSTRAINT_TYPE = 'CHECK'
+                 LIMIT 18446744073709551615) tc
+           NATURAL JOIN (SELECT * FROM information_schema.CHECK_CONSTRAINTS
+                 WHERE CONSTRAINT_SCHEMA = ?
+                 LIMIT 18446744073709551615) cc`,
+        single !== undefined ? [database, table] : [database, table, database],
+      );
+    } catch (error) {
+      if (!isUnavailableCheckMetadataError(error)) throw error;
+    }
+    for (const row of rows) {
+      if (row.ENFORCED !== undefined && row.ENFORCED !== "YES") continue;
+      if (typeof row.CHECK_CLAUSE !== "string") continue;
+      const key = single ?? row.TABLE_NAME;
+      const clauses = result.get(key);
+      if (clauses) clauses.push(row.CHECK_CLAUSE);
+      else result.set(key, [row.CHECK_CLAUSE]);
+    }
+    return result;
+  }
+  private async readCatalogColumns(
+    database: string,
+    table: string | readonly string[],
+  ) {
+    const single = typeof table === "string" ? table : undefined;
+    const filter = single === undefined ? "IN (?)" : "= ?";
     const rows = await this.queryObjectRows<
       RowDataPacket & {
+        TABLE_NAME: string;
         COLUMN_NAME: string;
         TABLE_TYPE: string | null;
         COLUMN_TYPE: string;
@@ -3279,7 +3343,7 @@ export class MySQLDriver extends BaseDBDriver {
         IS_FOREIGN_KEY: number | string;
       }
     >(
-      `SELECT c.COLUMN_NAME,
+      `SELECT c.TABLE_NAME, c.COLUMN_NAME,
               t.TABLE_TYPE,
               c.COLUMN_TYPE,
               c.CHARACTER_SET_NAME,
@@ -3296,7 +3360,7 @@ export class MySQLDriver extends BaseDBDriver {
          ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
         AND BINARY t.TABLE_SCHEMA = BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
        LEFT JOIN (
-         SELECT kcu.COLUMN_NAME, kcu.ORDINAL_POSITION
+         SELECT kcu.TABLE_NAME,kcu.COLUMN_NAME, kcu.ORDINAL_POSITION
          FROM information_schema.KEY_COLUMN_USAGE kcu
          JOIN information_schema.TABLE_CONSTRAINTS tc
            ON tc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
@@ -3304,11 +3368,11 @@ export class MySQLDriver extends BaseDBDriver {
           AND tc.TABLE_NAME = kcu.TABLE_NAME
           AND tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
          WHERE kcu.TABLE_SCHEMA = ?
-           AND kcu.TABLE_NAME = ?
+           AND kcu.TABLE_NAME ${filter}
            AND tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
-       ) pk ON pk.COLUMN_NAME = c.COLUMN_NAME
+       ) pk ON pk.COLUMN_NAME = c.COLUMN_NAME AND pk.TABLE_NAME=c.TABLE_NAME
        LEFT JOIN (
-         SELECT DISTINCT kcu.COLUMN_NAME
+         SELECT DISTINCT kcu.TABLE_NAME,kcu.COLUMN_NAME
          FROM information_schema.KEY_COLUMN_USAGE kcu
          JOIN information_schema.TABLE_CONSTRAINTS tc
            ON tc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
@@ -3316,93 +3380,89 @@ export class MySQLDriver extends BaseDBDriver {
           AND tc.TABLE_NAME = kcu.TABLE_NAME
           AND tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
          WHERE kcu.TABLE_SCHEMA = ?
-           AND kcu.TABLE_NAME = ?
+           AND kcu.TABLE_NAME ${filter}
            AND tc.CONSTRAINT_TYPE = 'FOREIGN KEY'
            AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
-       ) fk ON fk.COLUMN_NAME = c.COLUMN_NAME
+       ) fk ON fk.COLUMN_NAME = c.COLUMN_NAME AND fk.TABLE_NAME=c.TABLE_NAME
        WHERE c.TABLE_SCHEMA = ?
-         AND c.TABLE_NAME = ?
+         AND c.TABLE_NAME ${filter}
        ORDER BY c.ORDINAL_POSITION`,
       [database, table, database, table, database, table],
     );
-    let checkClauses: string[] = [];
-    if (rows.some((row) => this.mapTypeCategory(row.COLUMN_TYPE) === "text")) {
-      try {
-        const checkRows = await this.queryObjectRows<
-          RowDataPacket & {
-            CHECK_CLAUSE: string | null;
-            ENFORCED?: string | null;
-          }
-        >(
-          `SELECT cc.CHECK_CLAUSE, tc.*
-           FROM information_schema.TABLE_CONSTRAINTS tc
-           NATURAL JOIN information_schema.CHECK_CONSTRAINTS cc
-           WHERE tc.TABLE_SCHEMA = ?
-             AND tc.TABLE_NAME = ?
-             AND tc.CONSTRAINT_TYPE = 'CHECK'`,
-          [database, table],
-        );
-        checkClauses = checkRows
-          .filter((row) => row.ENFORCED === undefined || row.ENFORCED === "YES")
-          .map((row) => row.CHECK_CLAUSE)
-          .filter((clause): clause is string => typeof clause === "string");
-      } catch (error) {
-        if (!isUnavailableCheckMetadataError(error)) throw error;
-      }
-    }
-    return rows.map((r) => {
-      const generationExpression =
-        typeof r.GENERATION_EXPRESSION === "string" &&
-        r.GENERATION_EXPRESSION.trim().length > 0
-          ? r.GENERATION_EXPRESSION.trim()
-          : undefined;
-      const extraMetadata = parseMysqlExtraMetadata(
-        r.EXTRA as string | null | undefined,
+    const groups = groupCatalogRows(rows, single);
+    // CHECK clauses matter only for the JSON alias of text columns.
+    const textTables = [...groups]
+      .filter(([, group]) =>
+        group.some((row) => this.mapTypeCategory(row.COLUMN_TYPE) === "text"),
+      )
+      .map(([name]) => name);
+    const checks =
+      textTables.length === 0
+        ? new Map<string, string[]>()
+        : await this.readCheckClauses(database, single ?? textTables);
+    const result = new Map<string, ColumnMeta[]>();
+    for (const [name, group] of groups) {
+      const checkClauses = checks.get(name) ?? [];
+      result.set(
+        name,
+        group.map((r) => {
+          const generationExpression =
+            typeof r.GENERATION_EXPRESSION === "string" &&
+            r.GENERATION_EXPRESSION.trim().length > 0
+              ? r.GENERATION_EXPRESSION.trim()
+              : undefined;
+          const extraMetadata = parseMysqlExtraMetadata(
+            r.EXTRA as string | null | undefined,
+          );
+          const isComputed =
+            generationExpression !== undefined ||
+            extraMetadata.generatedKind !== undefined;
+          const defaultValue =
+            !isComputed && r.COLUMN_DEFAULT != null
+              ? String(r.COLUMN_DEFAULT)
+              : undefined;
+          const isJsonAlias =
+            this.mapTypeCategory(r.COLUMN_TYPE) === "text" &&
+            hasJsonValidColumnCheck(checkClauses, r.COLUMN_NAME);
+          return {
+            [REUSABLE_TABLE_COLUMN]: r.TABLE_TYPE === "BASE TABLE",
+            name: r.COLUMN_NAME as string,
+            type: r.COLUMN_TYPE as string,
+            ...(isJsonAlias ? { exportCategory: "json" as const } : {}),
+            characterSet:
+              typeof r.CHARACTER_SET_NAME === "string"
+                ? r.CHARACTER_SET_NAME
+                : undefined,
+            collation:
+              typeof r.COLLATION_NAME === "string"
+                ? r.COLLATION_NAME
+                : undefined,
+            nullable: r.IS_NULLABLE === "YES",
+            defaultValue,
+            identityGeneration: extraMetadata.identityGeneration,
+            onUpdateExpression: extraMetadata.onUpdateExpression,
+            isComputed,
+            computedExpression: generationExpression,
+            generatedKind: extraMetadata.generatedKind,
+            isPersisted:
+              extraMetadata.generatedKind === undefined
+                ? undefined
+                : extraMetadata.generatedKind === "stored",
+            isPrimaryKey: Number(r.IS_PRIMARY_KEY) === 1,
+            ...(Number(r.IS_PRIMARY_KEY) === 1 &&
+            mysqlTypeName(r.COLUMN_TYPE) === "timestamp"
+              ? { mysqlTimestampPrimaryKey: true }
+              : {}),
+            primaryKeyOrdinal:
+              r.PRIMARY_KEY_ORDINAL == null
+                ? undefined
+                : Number(r.PRIMARY_KEY_ORDINAL),
+            isForeignKey: Number(r.IS_FOREIGN_KEY) === 1,
+          };
+        }),
       );
-      const isComputed =
-        generationExpression !== undefined ||
-        extraMetadata.generatedKind !== undefined;
-      const defaultValue =
-        !isComputed && r.COLUMN_DEFAULT != null
-          ? String(r.COLUMN_DEFAULT)
-          : undefined;
-      const isJsonAlias =
-        this.mapTypeCategory(r.COLUMN_TYPE) === "text" &&
-        hasJsonValidColumnCheck(checkClauses, r.COLUMN_NAME);
-      return {
-        [REUSABLE_TABLE_COLUMN]: r.TABLE_TYPE === "BASE TABLE",
-        name: r.COLUMN_NAME as string,
-        type: r.COLUMN_TYPE as string,
-        ...(isJsonAlias ? { exportCategory: "json" as const } : {}),
-        characterSet:
-          typeof r.CHARACTER_SET_NAME === "string"
-            ? r.CHARACTER_SET_NAME
-            : undefined,
-        collation:
-          typeof r.COLLATION_NAME === "string" ? r.COLLATION_NAME : undefined,
-        nullable: r.IS_NULLABLE === "YES",
-        defaultValue,
-        identityGeneration: extraMetadata.identityGeneration,
-        onUpdateExpression: extraMetadata.onUpdateExpression,
-        isComputed,
-        computedExpression: generationExpression,
-        generatedKind: extraMetadata.generatedKind,
-        isPersisted:
-          extraMetadata.generatedKind === undefined
-            ? undefined
-            : extraMetadata.generatedKind === "stored",
-        isPrimaryKey: Number(r.IS_PRIMARY_KEY) === 1,
-        ...(Number(r.IS_PRIMARY_KEY) === 1 &&
-        mysqlTypeName(r.COLUMN_TYPE) === "timestamp"
-          ? { mysqlTimestampPrimaryKey: true }
-          : {}),
-        primaryKeyOrdinal:
-          r.PRIMARY_KEY_ORDINAL == null
-            ? undefined
-            : Number(r.PRIMARY_KEY_ORDINAL),
-        isForeignKey: Number(r.IS_FOREIGN_KEY) === 1,
-      };
-    });
+    }
+    return result;
   }
   async query(
     sql: string,

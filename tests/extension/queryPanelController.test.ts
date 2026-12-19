@@ -1990,7 +1990,10 @@ describe("QueryPanelController", () => {
     ]);
     const connectionManager = createFakeConnectionManager({
       getSchema,
-      getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
+      getSchemaSnapshotState: vi
+        .fn(() => ({ status: "loaded", isPartial: false }))
+        .mockReturnValueOnce({ status: "loading", isPartial: true })
+        .mockReturnValueOnce({ status: "loaded", isPartial: true }),
     });
 
     const view = {
@@ -2011,6 +2014,9 @@ describe("QueryPanelController", () => {
       view,
     );
 
+    await controller.handleSchemaLoaded("conn-1");
+    await controller.handleSchemaLoaded("conn-1");
+    expect(view.postMessage).not.toHaveBeenCalled();
     await controller.handleSchemaLoaded("conn-1");
 
     expect(getSchema).toHaveBeenCalledWith("conn-1");

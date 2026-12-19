@@ -461,10 +461,16 @@ export class QueryPanelController {
       return;
     }
 
+    const state = this.connectionManager.getSchemaSnapshotState(connectionId);
+    if (
+      state.status === "loading" ||
+      (state.status === "loaded" && state.isPartial)
+    )
+      return;
     const schema = this.connectionManager.getSchema(connectionId);
     this.view.postMessage({
       type: "schema",
-      payload: this.buildSchemaPayload(connectionId, schema),
+      payload: this.buildSchemaPayload(connectionId, schema, state),
     });
   }
 
@@ -1520,13 +1526,13 @@ export class QueryPanelController {
   private buildSchemaPayload(
     connectionId: string,
     schema: SchemaObjectEntry[],
-  ): QuerySchemaPayload<SchemaObjectEntry> {
-    const schemaState = !this.pinnedTarget
+    schemaState = !this.pinnedTarget
       ? this.connectionManager.getSchemaSnapshotState(connectionId)
       : this.connectionManager.getSchemaSnapshotState(connectionId, {
           kind: "database",
           database: this.pinnedTarget.database,
-        });
+        }),
+  ): QuerySchemaPayload<SchemaObjectEntry> {
     return {
       connectionId,
       schema,

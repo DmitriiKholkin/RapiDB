@@ -93,6 +93,11 @@ export class SQLiteDriver extends SQLiteCoreDriver {
   ) {
     return this.call("describeTable", args);
   }
+  override describeTables(
+    ...args: Parameters<SQLiteCoreDriver["describeTables"]>
+  ) {
+    return this.call("describeTables", args);
+  }
   override describeColumns(
     ...args: Parameters<SQLiteCoreDriver["describeColumns"]>
   ) {

@@ -341,6 +341,7 @@ import {
   assertTransactionAffectedRows,
   DATE_ONLY_RE,
   DATETIME_SQL_RE,
+  groupCatalogRows,
   ISO_DATETIME_RE,
   REUSABLE_TABLE_COLUMN,
 } from "./types";
@@ -2602,8 +2603,37 @@ export class MSSQLDriver extends BaseDBDriver {
     schema: string,
     table: string,
   ): Promise<ColumnMeta[]> {
-    const request = this.tableRequest(schema, table);
-    const res = await request.query<DescribeColumnRow>(`SELECT
+    return (
+      (await this.readCatalogColumns(database, schema, table)).get(table) ?? []
+    );
+  }
+  async describeTables(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    return this.readCatalogColumns(database, schema, tables);
+  }
+  private async readCatalogColumns(
+    database: string,
+    schema: string,
+    table: string | readonly string[],
+  ) {
+    const request =
+      typeof table === "string"
+        ? this.tableRequest(schema, table)
+        : this.requirePool().request().input("schema", mssql.NVarChar, schema);
+    // A single parameter avoids compiling a different 1000-parameter plan per batch.
+    if (typeof table !== "string")
+      request.input("tables", mssql.NVarChar(mssql.MAX), JSON.stringify(table));
+    const filter =
+      typeof table === "string"
+        ? "= @table"
+        : `IN (SELECT name FROM OPENJSON(@tables) WITH (name nvarchar(128) '$'))`;
+    const res = await request.query<
+      DescribeColumnRow & { TABLE_NAME: string }
+    >(`SELECT
+           o.name AS TABLE_NAME,
            CASE WHEN o.type = 'U' AND c.is_computed = 0 AND ut.is_user_defined = 0
                 AND ut.is_assembly_type = 0 THEN 1 ELSE 0 END AS reusable,
            c.name                                                AS COLUMN_NAME,
@@ -2643,62 +2673,74 @@ export class MSSQLDriver extends BaseDBDriver {
            SELECT DISTINCT fkc.parent_object_id, fkc.parent_column_id
            FROM [${escapeMssqlId(database)}].sys.foreign_key_columns fkc
          ) fk ON fk.parent_object_id = c.object_id AND fk.parent_column_id = c.column_id
-         WHERE s.name = @schema AND o.name = @table
+         WHERE s.name = @schema AND o.name ${filter}
          ORDER BY c.column_id`);
-    return res.recordset.map((row) => {
-      const isIdentity = isSetFlag(row.is_identity);
-      const isRowVersion = [row.DATA_TYPE, row.BASE_TYPE].some(
-        (typeName) =>
-          typeName != null &&
-          ["rowversion", "timestamp"].includes(baseTypeName(typeName)),
+    const result = new Map<string, ColumnMeta[]>();
+    for (const [name, rows] of groupCatalogRows(
+      res.recordset,
+      typeof table === "string" ? table : undefined,
+    )) {
+      result.set(
+        name,
+        rows.map((row): ColumnMeta => {
+          const isIdentity = isSetFlag(row.is_identity);
+          const isRowVersion = [row.DATA_TYPE, row.BASE_TYPE].some(
+            (typeName) =>
+              typeName != null &&
+              ["rowversion", "timestamp"].includes(baseTypeName(typeName)),
+          );
+          const isComputed = isSetFlag(row.is_computed);
+          const isPersisted = isComputed
+            ? isSetFlag(row.is_persisted)
+            : undefined;
+          const defaultValue =
+            !isComputed && row.COLUMN_DEFAULT != null
+              ? cleanMssqlDefault(row.COLUMN_DEFAULT)
+              : undefined;
+          return {
+            ...(row.reusable === 1 ? { [REUSABLE_TABLE_COLUMN]: true } : {}),
+            name: row.COLUMN_NAME,
+            type: mssqlFullType(
+              row.DATA_TYPE,
+              row.max_length,
+              row.precision,
+              row.scale,
+            ),
+            ...(row.BASE_TYPE && row.BASE_TYPE !== row.DATA_TYPE
+              ? {
+                  baseType: mssqlFullType(
+                    row.BASE_TYPE,
+                    row.max_length,
+                    row.precision,
+                    row.scale,
+                  ),
+                }
+              : {}),
+            ...(row.COLLATION_NAME ? { collation: row.COLLATION_NAME } : {}),
+            nullable: isSetFlag(row.IS_NULLABLE),
+            defaultValue,
+            identityGeneration: isIdentity ? "always" : undefined,
+            isReadOnly: isIdentity || isRowVersion,
+            isComputed,
+            computedExpression: row.COMPUTED_DEFINITION ?? undefined,
+            generatedKind: isComputed
+              ? isPersisted
+                ? "stored"
+                : "virtual"
+              : undefined,
+            isPersisted,
+            isPrimaryKey: row.IS_PK === 1,
+            ...(row.IS_PK === 1 &&
+            baseTypeName(row.BASE_TYPE ?? row.DATA_TYPE) === "sql_variant"
+              ? { mssqlSqlVariantPrimaryKey: true }
+              : {}),
+            primaryKeyOrdinal: row.PK_ORDINAL ?? undefined,
+            isForeignKey: row.IS_FK === 1,
+          };
+        }),
       );
-      const isComputed = isSetFlag(row.is_computed);
-      const isPersisted = isComputed ? isSetFlag(row.is_persisted) : undefined;
-      const defaultValue =
-        !isComputed && row.COLUMN_DEFAULT != null
-          ? cleanMssqlDefault(row.COLUMN_DEFAULT)
-          : undefined;
-      return {
-        ...(row.reusable === 1 ? { [REUSABLE_TABLE_COLUMN]: true } : {}),
-        name: row.COLUMN_NAME,
-        type: mssqlFullType(
-          row.DATA_TYPE,
-          row.max_length,
-          row.precision,
-          row.scale,
-        ),
-        ...(row.BASE_TYPE && row.BASE_TYPE !== row.DATA_TYPE
-          ? {
-              baseType: mssqlFullType(
-                row.BASE_TYPE,
-                row.max_length,
-                row.precision,
-                row.scale,
-              ),
-            }
-          : {}),
-        ...(row.COLLATION_NAME ? { collation: row.COLLATION_NAME } : {}),
-        nullable: isSetFlag(row.IS_NULLABLE),
-        defaultValue,
-        identityGeneration: isIdentity ? "always" : undefined,
-        isReadOnly: isIdentity || isRowVersion,
-        isComputed,
-        computedExpression: row.COMPUTED_DEFINITION ?? undefined,
-        generatedKind: isComputed
-          ? isPersisted
-            ? "stored"
-            : "virtual"
-          : undefined,
-        isPersisted,
-        isPrimaryKey: row.IS_PK === 1,
-        ...(row.IS_PK === 1 &&
-        baseTypeName(row.BASE_TYPE ?? row.DATA_TYPE) === "sql_variant"
-          ? { mssqlSqlVariantPrimaryKey: true }
-          : {}),
-        primaryKeyOrdinal: row.PK_ORDINAL ?? undefined,
-        isForeignKey: row.IS_FK === 1,
-      };
-    });
+    }
+    return result;
   }
   private async pinReadOnlySources(
     session: MssqlQuerySession,

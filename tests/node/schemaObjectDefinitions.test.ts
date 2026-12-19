@@ -98,6 +98,8 @@ describe("schema object definitions", () => {
   it("lists Postgres materialized views, sequences, and types", async () => {
     const driver = new PostgresDriver(postgresConfig as ConnectionConfig);
     const query = vi.fn(async (sql: string) => {
+      if (sql.includes("has_any_column_privilege"))
+        throw Object.assign(new Error("restricted catalog"), { code: "42501" });
       if (sql.includes("information_schema.tables")) {
         return {
           rows: [

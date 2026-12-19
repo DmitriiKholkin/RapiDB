@@ -3259,11 +3259,11 @@ describe("ConnectionManager", () => {
     );
     expect(schema).toHaveLength(7);
 
-    expect(driverInstances[0]?.describeTableCalls).toEqual([
-      "app_db.public.users",
+    expect(driverInstances[0]?.describeTableCalls.slice().sort()).toEqual([
+      "app_db.audit.event_feed",
       "app_db.public.active_users",
       "app_db.public.daily_users",
-      "app_db.audit.event_feed",
+      "app_db.public.users",
     ]);
   });
 
@@ -3364,6 +3364,7 @@ describe("ConnectionManager", () => {
     async function createManager(
       behavior: DriverBehavior,
       config?: ConnectionConfig,
+      preload = true,
     ) {
       const { ConnectionManager } = await import(
         "../../src/extension/connectionManager"
@@ -3385,7 +3386,7 @@ describe("ConnectionManager", () => {
         store,
       );
       await manager.connectTo("discovery");
-      await manager.getSchemaSnapshotAsync("discovery");
+      if (preload) await manager.getSchemaSnapshotAsync("discovery");
       return manager;
     }
 
@@ -3414,6 +3415,81 @@ describe("ConnectionManager", () => {
         }),
       };
     }
+
+    it("publishes names to the tree while completion waits for shared column discovery", async () => {
+      const behavior = discoveryBehavior(() => false);
+      const started = createDeferred<void>();
+      const columns = createDeferred<ColumnMeta[]>();
+      behavior.describeTableImpl = vi.fn(() => {
+        started.resolve();
+        return columns.promise;
+      });
+      const manager = await createManager(behavior, undefined, false);
+      manager.ensureSchemaSnapshotLoading("discovery");
+      await waitForSchemaCondition(
+        manager,
+        "discovery",
+        () =>
+          manager.getSchemaSnapshotState("discovery", databaseScope).status ===
+          "loaded",
+      );
+      expect(behavior.listObjectsImpl).not.toHaveBeenCalled();
+      manager.ensureSchemaScopeLoading("discovery", schemaScope);
+      await started.promise;
+      const completion = manager.getSchemaAsync("discovery");
+      expect(
+        manager.getSchemaSnapshotState("discovery", schemaScope),
+      ).toMatchObject({
+        status: "loading",
+        isPartial: true,
+        snapshot: {
+          databases: [{ schemas: [{ objects: [{ name: "users" }] }] }],
+        },
+      });
+      expect(manager.getSchema("discovery")).toEqual([]);
+      columns.resolve([column]);
+      expect(await completion).toMatchObject([
+        { object: "users", columns: [{ name: "id" }] },
+      ]);
+      expect(behavior.describeTableImpl).toHaveBeenCalledTimes(1);
+      await manager.dispose();
+    });
+
+    it("keeps the previous columns through refresh and ignores a late preview from a superseded generation", async () => {
+      const behavior = discoveryBehavior(() => false);
+      const manager = await createManager(behavior);
+      const stale = createDeferred<TableInfo[]>();
+      const started = createDeferred<void>();
+      behavior.listObjectsImpl = () => {
+        started.resolve();
+        return stale.promise;
+      };
+      manager.refreshSchemaCache("discovery");
+      const old = manager.getSchemaAsync("discovery");
+      await started.promise;
+      const describe = createDeferred<ColumnMeta[]>();
+      const describing = createDeferred<void>();
+      behavior.listObjectsImpl = () => [
+        { name: "accounts", type: "table", schema: "public" },
+      ];
+      behavior.describeTableImpl = () => {
+        describing.resolve();
+        return describe.promise;
+      };
+      manager.refreshSchemaCache("discovery");
+      const current = manager.getSchemaAsync("discovery");
+      await describing.promise;
+      stale.resolve([{ name: "stale", type: "view", schema: "public" }]);
+      describe.resolve([{ ...column, name: "account_id" }]);
+      expect(manager.getSchema("discovery")).toMatchObject([
+        { object: "users", columns: [{ name: "id" }] },
+      ]);
+      await old;
+      expect(await current).toMatchObject([
+        { object: "accounts", columns: [{ name: "account_id" }] },
+      ]);
+      await manager.dispose();
+    });
 
     it.each([
       "listDatabases",

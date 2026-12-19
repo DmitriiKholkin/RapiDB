@@ -7,6 +7,7 @@ import type {
   TableDetailState,
 } from "../connectionManagerModels";
 import {
+  type ColumnMeta,
   type DriverEntityAvailability,
   type IDBDriver,
   resolveDriverTableSectionAvailability,
@@ -23,7 +24,6 @@ export interface DatabaseScopeLoadResult {
     name: string;
     schemas: SchemaSnapshotSchemaEntry[];
   };
-  loadedSchemas: SchemaSnapshotSchemaEntry[];
   failedSchemas?: Array<{ name: string; error: unknown }>;
 }
 
@@ -54,7 +54,7 @@ export class PartialSchemaLoadError extends Error {
   }
 }
 
-export type DatabaseLoadMode = "baseline" | "expanded";
+export type DatabaseLoadMode = "baseline" | "expanded" | "catalog";
 
 export async function loadConnectionRootCatalog(
   driver: IDBDriver,
@@ -90,8 +90,11 @@ export async function loadDatabaseScope(
   driver: IDBDriver,
   databaseName: string,
   loadMode: DatabaseLoadMode,
+  loadSchema: (name: string) => Promise<SchemaSnapshotSchemaEntry>,
+  cachedSchemas?: readonly { name: string }[],
+  publishCatalog?: (schemas: SchemaSnapshotSchemaEntry[]) => void,
 ): Promise<DatabaseScopeLoadResult> {
-  const schemas = await driver.listSchemas(databaseName);
+  const schemas = cachedSchemas ?? (await driver.listSchemas(databaseName));
   const scopes =
     schemas.length === 0 &&
     driver.getCapabilities?.().schemaNamespaces === "none"
@@ -107,32 +110,30 @@ export async function loadDatabaseScope(
     ),
   ];
 
-  if (loadMode === "expanded" && schemaNames.length > 1) {
+  const catalog = schemaNames.map((name) => ({ name, objects: [] }));
+  if (
+    loadMode === "catalog" ||
+    (loadMode === "expanded" && schemaNames.length > 1)
+  ) {
     return {
       database: {
         name: databaseName,
-        schemas: schemaNames.map((schemaName) => ({
-          name: schemaName,
-          objects: [],
-        })),
+        schemas: catalog,
       },
-      loadedSchemas: [],
     };
   }
+  publishCatalog?.(catalog);
 
   const results = await pMapWithLimit(schemaNames, 4, async (name) => {
     try {
       return {
         name,
-        schema: await loadSchemaScope(driver, databaseName, name),
+        schema: await loadSchema(name),
       };
     } catch (error) {
       return { name, error };
     }
   });
-  const loadedSchemas = results.flatMap((result) =>
-    result.schema ? [result.schema] : [],
-  );
   const failedSchemas = results.flatMap((result) =>
     result.schema ? [] : [{ name: result.name, error: result.error }],
   );
@@ -141,14 +142,9 @@ export async function loadDatabaseScope(
     database: {
       name: databaseName,
       schemas: results.map(
-        (result) =>
-          result.schema ??
-          (result.error instanceof PartialSchemaLoadError
-            ? result.error.schema
-            : { name: result.name, objects: [] }),
+        (result) => result.schema ?? { name: result.name, objects: [] },
       ),
     },
-    loadedSchemas,
     failedSchemas,
   };
 }
@@ -157,6 +153,7 @@ export async function loadSchemaScope(
   driver: IDBDriver,
   databaseName: string,
   schemaName: string,
+  publishNames?: (schema: SchemaSnapshotSchemaEntry) => void,
 ): Promise<SchemaSnapshotSchemaEntry> {
   const manifest = resolveDriverEntityManifest(driver);
   const supportedKinds = new Set(manifest.dbObjectKinds);
@@ -164,56 +161,59 @@ export async function loadSchemaScope(
   const objectsForSchema = objects.filter((object) =>
     supportedKinds.has(object.type),
   );
-  const failedObjects = new Set<string>();
-  const errors: string[] = [];
-  const describedColumns = await pMapWithLimit(
-    objectsForSchema,
-    10,
-    async (object) => {
-      if (!isDataDbObjectKind(object.type)) {
-        return [];
-      }
-      if (
-        resolveDriverTableSectionAvailability(
-          manifest,
-          object.type,
-          "columns",
-        ) === "not_applicable"
-      ) {
-        return [];
-      }
-
-      try {
-        return await driver.describeTable(
-          databaseName,
-          schemaName,
-          object.name,
-        );
-      } catch (error) {
-        failedObjects.add(object.name);
-        errors.push(`${object.name}: ${normalizeUnknownError(error).message}`);
-        return [];
-      }
-    },
-  );
-
   const schema: SchemaSnapshotSchemaEntry = {
     name: schemaName,
-    objects: objectsForSchema.map((object, index) => ({
+    objects: objectsForSchema.map((object) => ({
       name: object.name,
       type: object.type,
       ...(object.routineIdentity
         ? { routineIdentity: object.routineIdentity }
         : {}),
-      columns: isDataDbObjectKind(object.type)
-        ? describedColumns[index].map((column) => ({
-            name: column.name,
-            type: column.type,
-          }))
-        : [],
+      columns: [],
     })),
     ...(objects.truncated ? { objectsTruncated: true } : {}),
   };
+  publishNames?.(schema);
+  const failedObjects = new Set<string>();
+  const errors: string[] = [];
+  const tables = schema.objects.filter(
+    (object) =>
+      isDataDbObjectKind(object.type) &&
+      resolveDriverTableSectionAvailability(
+        manifest,
+        object.type,
+        "columns",
+      ) !== "not_applicable",
+  );
+  // Bound result memory, bind counts and worker messages even for very large schemas.
+  const batchSize = 1000;
+  for (let offset = 0; offset < tables.length; offset += batchSize) {
+    const batch = tables.slice(offset, offset + batchSize);
+    let bulk: Map<string, ColumnMeta[]> | undefined;
+    if (driver.describeTables && batch.length > 1) {
+      try {
+        bulk = await driver.describeTables(
+          databaseName,
+          schemaName,
+          batch.map((t) => t.name),
+        );
+      } catch {
+        // Older or restricted catalogs may lack a join. Retry individually
+        // so one inaccessible object still yields the usual partial error.
+      }
+    }
+    await pMapWithLimit(batch, 10, async (object) => {
+      try {
+        const columns =
+          bulk?.get(object.name) ??
+          (await driver.describeTable(databaseName, schemaName, object.name));
+        object.columns = columns.map(({ name, type }) => ({ name, type }));
+      } catch (error) {
+        failedObjects.add(object.name);
+        errors.push(`${object.name}: ${normalizeUnknownError(error).message}`);
+      }
+    });
+  }
   if (errors.length > 0) {
     throw new PartialSchemaLoadError(schema, failedObjects, errors);
   }

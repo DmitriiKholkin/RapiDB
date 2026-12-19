@@ -411,6 +411,20 @@ export interface DriverSubscription {
   dispose(): void;
 }
 
+export function groupCatalogRows<T extends { TABLE_NAME: string }>(
+  rows: readonly T[],
+  singleTable?: string,
+) {
+  const grouped = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = singleTable ?? row.TABLE_NAME;
+    const group = grouped.get(key);
+    if (group) group.push(row);
+    else grouped.set(key, [row]);
+  }
+  return grouped;
+}
+
 export interface IDBDriver {
   getDynamoDBTargetFingerprint?(): string | undefined;
   verifyDynamoDBTarget?(): Promise<void>;
@@ -445,6 +459,12 @@ export interface IDBDriver {
     target: SQLiteAttachmentTarget,
     table: string,
   ): Promise<ColumnTypeMeta[]>;
+  /** Same metadata as describeTable, keyed by exact catalog name. Missing keys retry individually. */
+  describeTables?(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ): Promise<Map<string, ColumnMeta[]>>;
   describeTable(
     database: string,
     schema: string,

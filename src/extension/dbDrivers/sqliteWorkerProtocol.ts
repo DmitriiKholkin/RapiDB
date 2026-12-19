@@ -13,6 +13,7 @@ export const SQLITE_WORKER_METHODS = [
   "listObjects",
   "getSQLiteAttachmentTarget",
   "describeTable",
+  "describeTables",
   "describeColumns",
   "describeSQLiteAttachmentColumns",
   "getIndexes",

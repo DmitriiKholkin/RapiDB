@@ -1,5 +1,9 @@
 import { isIP } from "node:net";
-import type { ClientConfig, PoolClient } from "pg";
+import type {
+  ClientConfig,
+  QueryResult as PgQueryResult,
+  PoolClient,
+} from "pg";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { isPostgresArrayPrimaryKeyValue } from "../../shared/postgresArrayRowIdentity";
 import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresIntervalRowIdentity";
@@ -1868,6 +1872,65 @@ export class PostgresDriver extends BaseDBDriver {
   }
   async listObjects(database: string, schema: string): Promise<TableInfo[]> {
     return this.withDatabasePool(database, async (pool) => {
+      try {
+        // Match information_schema.tables/sequences visibility (including column
+        // grants and identity-owned sequences). The other three catalogs did
+        // not filter by grants. Keep name collation and overloaded routine order.
+        const result = await pool.query<{
+          name: string;
+          type: TableInfo["type"];
+          routine_id: string | null;
+        }>(
+          `SELECT name, type, routine_id FROM (
+             SELECT 1 AS category, c.relname AS name,
+                    CASE WHEN c.relkind='v' AND n.oid<>pg_my_temp_schema() THEN 'view' ELSE 'table' END AS type,
+                    NULL::text AS routine_id, 0::bigint AS ordinal
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=$1 AND c.relkind IN ('r','v','f','p')
+               AND NOT pg_is_other_temp_schema(n.oid)
+               AND (pg_has_role(c.relowner,'USAGE')
+                 OR has_table_privilege(c.oid,'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                 OR has_any_column_privilege(c.oid,'SELECT, INSERT, UPDATE, REFERENCES'))
+             UNION ALL
+             SELECT 2, c.relname, 'materializedView', NULL, 0
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=$1 AND c.relkind='m'
+             UNION ALL
+             SELECT 3, p.proname, CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END,
+                    p.oid::text, row_number() OVER (ORDER BY p.proname)
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname=$1 AND p.prokind IN ('f','p','w')
+             UNION ALL
+             SELECT 4, c.relname, 'sequence', NULL, 0
+             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             JOIN pg_catalog.pg_sequence s ON s.seqrelid=c.oid
+             WHERE n.nspname=$1 AND c.relkind='S' AND NOT pg_is_other_temp_schema(n.oid)
+               AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                               WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid AND d.deptype='i')
+               AND (pg_has_role(c.relowner,'USAGE') OR has_sequence_privilege(c.oid,'SELECT, UPDATE, USAGE'))
+             UNION ALL
+             SELECT 5, t.typname, 'type', NULL, 0
+             FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace
+             LEFT JOIN pg_catalog.pg_class c ON c.oid=t.typrelid
+             WHERE n.nspname=$1 AND (t.typtype IN ('e','d','r','m') OR (t.typtype='c' AND c.relkind='c'))
+           ) objects ORDER BY category, name, ordinal`,
+          [schema],
+        );
+        return result.rows.map(({ name, type, routine_id }) => ({
+          schema,
+          name,
+          type,
+          ...(routine_id ? { routineIdentity: `oid:${routine_id}` } : {}),
+        }));
+      } catch (error) {
+        // Older servers and restricted catalogs need the independent optional probes.
+        if (
+          !["42703", "42P01", "42501", "42883"].includes(
+            (error as { code?: string })?.code ?? "",
+          )
+        )
+          throw error;
+      }
       const objects: TableInfo[] = [];
       const tableRes = await pool.query(
         `SELECT table_name AS name, table_type AS type
@@ -1998,6 +2061,14 @@ export class PostgresDriver extends BaseDBDriver {
     return (await this.describeTableRelation(database, schema, table)).columns;
   }
 
+  async describeTables(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    return (await this.describeTableRelation(database, schema, tables)).byTable;
+  }
+
   override async describeColumns(
     database: string,
     schema: string,
@@ -2045,9 +2116,10 @@ export class PostgresDriver extends BaseDBDriver {
   private async describeTableRelation(
     database: string,
     schema: string,
-    table: string,
+    table: string | readonly string[],
   ) {
     type DescribeTableRow = {
+      table_name: string;
       relation_kind: string;
       reusable: boolean;
       is_partition: boolean;
@@ -2071,8 +2143,12 @@ export class PostgresDriver extends BaseDBDriver {
       pk_ordinal: number | string | null;
       is_fk: boolean | number | string;
     };
-    const res = await this.requirePool(database).query<DescribeTableRow>(
-      `SELECT
+    const batch = typeof table !== "string";
+    // Hex keeps names out of the SQL text without relying on quote escaping.
+    const textValue = (value: string) =>
+      `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(value, "utf8").toString("hex")}', 'hex'), 'UTF8')`;
+    const sql = `SELECT
+         c.relname AS table_name,
          c.relkind                                AS relation_kind,
          (c.relkind = 'r' AND NOT c.relrowsecurity
            AND NOT c.relhasrules AND array_type.typnamespace = 'pg_catalog'::pg_catalog.regnamespace) AS reusable,
@@ -2208,13 +2284,29 @@ export class PostgresDriver extends BaseDBDriver {
           WHERE base_type.typtype <> 'd'
           LIMIT 1
         ) column_base ON TRUE
-         WHERE n.nspname = $1
-          AND c.relname = $2
-       ORDER BY a.attnum`,
-      [schema, table],
-    );
-    const columns: ColumnMeta[] = [];
+         WHERE n.nspname = ${batch ? `${textValue(schema)}::name` : "$1"}
+          AND c.relname ${batch ? `IN (SELECT value::name FROM pg_catalog.json_array_elements_text(${textValue(JSON.stringify(table))}::json))` : "= $2"}
+       ORDER BY a.attnum`;
+    const pool = this.requirePool(database);
+    // The lateral type lookups are estimated far above jit_above_cost for any
+    // batch (and for no table at all), so JIT compiled ~0.5 s per call for a
+    // query that runs in milliseconds. One simple-protocol message is one
+    // implicit transaction: the local setting ends with this SELECT.
+    const res = batch
+      ? (
+          (await pool.query(
+            `SELECT pg_catalog.set_config('jit', 'off', true) FROM pg_catalog.pg_settings WHERE name = 'jit';\n${sql}`,
+          )) as unknown as PgQueryResult<DescribeTableRow>[]
+        )[1]
+      : await pool.query<DescribeTableRow>(sql, [schema, table]);
+    const byTable = new Map<string, ColumnMeta[]>();
     for (const r of res.rows) {
+      const key = typeof table === "string" ? table : r.table_name;
+      let columns = byTable.get(key);
+      if (!columns) {
+        columns = [];
+        byTable.set(key, columns);
+      }
       if (r.column_name === null) continue;
       const rawDefault = r.column_default as string | null | undefined;
       const generatedKind = r.generated_kind as string | null | undefined;
@@ -2288,7 +2380,8 @@ export class PostgresDriver extends BaseDBDriver {
       });
     }
     return {
-      columns,
+      byTable,
+      columns: typeof table === "string" ? (byTable.get(table) ?? []) : [],
       kind: res.rows[0]?.relation_kind,
       isPartition: res.rows[0]?.is_partition,
     };

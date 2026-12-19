@@ -125,8 +125,8 @@ vi.mock("pg", async (importOriginal) => {
           return { rows: [{ enumlabel: database }] };
         if (sql.includes("information_schema.schemata"))
           return { rows: [{ schema_name: database }] };
-        if (sql.includes("information_schema.tables"))
-          return { rows: [{ name: database, type: "BASE TABLE" }] };
+        if (sql.includes("has_any_column_privilege"))
+          return { rows: [{ name: database, type: "table" }] };
         if (typeof input === "string" && /^INSERT .* RETURNING/.test(sql))
           return { rows: [{ __col_0: params[0] }], rowCount: 1 };
         if (typeof input === "string" && /^SELECT "id" AS "__col_0"/.test(sql))

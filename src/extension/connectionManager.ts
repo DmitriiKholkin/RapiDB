@@ -172,6 +172,7 @@ interface InternalTableDetailCacheEntry extends TableDetailState {
 }
 
 interface ConnectionSchemaCacheEntry extends SchemaSnapshotState {
+  completionRequested?: boolean;
   loading: Promise<void> | null;
   generation: number;
   defaultDatabaseName: string;
@@ -565,7 +566,8 @@ function mergeSchemaIntoDatabase(
   database: SchemaSnapshotDatabaseEntry,
   schema: SchemaSnapshotSchemaEntry,
 ): SchemaSnapshotDatabaseEntry {
-  const nextDatabase = cloneSchemaSnapshotDatabaseEntry(database);
+  // The aggregate owns this database (cloned once before merging child scopes).
+  const nextDatabase = database;
   const schemaIndex = nextDatabase.schemas.findIndex(
     (entry) => entry.name === schema.name,
   );
@@ -697,7 +699,7 @@ function deriveAggregateSchemaState(
   );
   return failedScope
     ? { status: "error", isPartial, error: failedScope.error }
-    : { status: "loaded", isPartial: false };
+    : { status: "loaded", isPartial: baselineEntry?.fullyLoaded === false };
 }
 
 function flattenSchemaSnapshot(snapshot: SchemaSnapshot): SchemaObjectEntry[] {
@@ -3691,16 +3693,16 @@ export class ConnectionManager
         return;
       case "database": {
         this._startRootSchemaLoad(connectionId, false);
-        const loadMode: DatabaseLoadMode =
-          configuredDefaultDatabase === scope.database
-            ? "baseline"
-            : "expanded";
+        const isDefault = configuredDefaultDatabase === scope.database;
         this._startDatabaseScopeLoad(
           connectionId,
           scope.database,
           false,
-          loadMode === "baseline",
-          loadMode,
+          isDefault,
+          isDefault &&
+            this._schemaCacheMap.get(connectionId)?.completionRequested
+            ? "baseline"
+            : "expanded",
         );
         return;
       }
@@ -3848,10 +3850,32 @@ export class ConnectionManager
   async getSchemaSnapshotAsync(connectionId: string): Promise<SchemaSnapshot> {
     this._startRootSchemaLoad(connectionId, true);
     const entry = this._schemaCacheMap.get(connectionId);
+    if (entry) entry.completionRequested = true;
     if (entry?.loading) {
       try {
         await entry.loading;
       } catch {}
+    }
+    if (
+      entry &&
+      this._isLiveConnectionEntry(connectionId, entry) &&
+      entry.defaultDatabaseName
+    ) {
+      const database = entry.defaultDatabaseName;
+      const scope = entry.scopes.get(
+        getExplorerSchemaScopeKey({ kind: "database", database }),
+      );
+      if (scope?.loading) await scope.loading;
+      if (scope?.status === "loaded" && !scope.fullyLoaded) {
+        this._startDatabaseScopeLoad(
+          connectionId,
+          database,
+          true,
+          true,
+          "baseline",
+        );
+      }
+      await scope?.loading;
     }
     return this.getSchemaSnapshot(connectionId);
   }
@@ -3906,6 +3930,7 @@ export class ConnectionManager
         );
       }
       next.snapshot = cloneSchemaSnapshot(previous.snapshot);
+      next.completionRequested = previous.completionRequested;
       this._schemaCacheMap.set(connectionId, next);
     }
     this._onDidChangeSchemaState.fire(connectionId);
@@ -4064,7 +4089,32 @@ export class ConnectionManager
     scopeEntry.status = "loading";
     scopeEntry.isPartial = scopeEntry.snapshot.databases.length > 0;
     delete scopeEntry.error;
-    this._commitAggregateSchemaState(connectionId, entry);
+    this._publishScopeChange(connectionId, entry, scopeEntry);
+  }
+
+  private _publishScopeChange(
+    connectionId: string,
+    entry: ConnectionSchemaCacheEntry,
+    child: InternalScopedSchemaCacheEntry,
+    loaded = false,
+  ): void {
+    // A database load commits its children together. A tree subscriber can
+    // already read each scope; avoid cloning and publishing the whole database
+    // for every child, especially while refreshing a previous snapshot.
+    const scope = child.scope;
+    if (
+      scope.kind === "schema" &&
+      entry.scopes.get(
+        getExplorerSchemaScopeKey({
+          kind: "database",
+          database: scope.database,
+        }),
+      )?.status === "loading"
+    ) {
+      this._onDidChangeSchemaState.fire(connectionId);
+      return;
+    }
+    this._commitAggregateSchemaState(connectionId, entry, loaded);
   }
 
   private _markScopeLoadError(
@@ -4094,7 +4144,7 @@ export class ConnectionManager
     scopeEntry.isPartial = scopeEntry.snapshot.databases.length > 0;
     scopeEntry.error = error.message;
     if (commit) {
-      this._commitAggregateSchemaState(connectionId, entry);
+      this._publishScopeChange(connectionId, entry, scopeEntry);
     }
   }
 
@@ -4163,7 +4213,9 @@ export class ConnectionManager
 
     if (
       rootEntry.status === "loaded" &&
-      (!entry.defaultDatabaseName || baselineEntry?.status === "loaded")
+      (!entry.defaultDatabaseName ||
+        baselineEntry?.status === "loaded" ||
+        baselineEntry?.loading)
     ) {
       return;
     }
@@ -4239,7 +4291,10 @@ export class ConnectionManager
           defaultDatabaseName,
           true,
           true,
-          "baseline",
+          !entry.completionRequested &&
+            ["pg", "mysql", "mssql", "oracle", "sqlite"].includes(config.type)
+            ? "catalog"
+            : "baseline",
         );
 
         const liveBaselineEntry = entry.scopes.get(
@@ -4300,7 +4355,12 @@ export class ConnectionManager
       retainOnCollapse: boolean;
       reloadPartial?: boolean;
     },
-    load: (driver: IDBDriver) => Promise<T>,
+    load: (
+      driver: IDBDriver,
+      entry: ConnectionSchemaCacheEntry,
+      scope: InternalScopedSchemaCacheEntry,
+      wasLoaded: boolean,
+    ) => Promise<T>,
     commit: (
       entry: ConnectionSchemaCacheEntry,
       scopeEntry: InternalScopedSchemaCacheEntry,
@@ -4330,17 +4390,18 @@ export class ConnectionManager
       return;
     }
 
+    const wasLoaded = scopeEntry.status === "loaded";
     this._enterScopeLoadingState(connectionId, entry, scopeEntry);
 
     let loadPromise: Promise<void> | null = null;
     loadPromise = (async () => {
       try {
-        const result = await load(driver);
+        const result = await load(driver, entry, scopeEntry, wasLoaded);
         if (!this._isLiveScopeEntry(connectionId, entry, scopeEntry)) {
           return;
         }
         commit(entry, scopeEntry, result, loadPromise);
-        this._commitAggregateSchemaState(connectionId, entry, true);
+        this._publishScopeChange(connectionId, entry, scopeEntry, true);
       } catch (err: unknown) {
         if (!this._isLiveScopeEntry(connectionId, entry, scopeEntry)) {
           return;
@@ -4375,18 +4436,60 @@ export class ConnectionManager
         retainOnCollapse,
         reloadPartial: loadMode === "baseline",
       },
-      (driver) => loadDatabaseScope(driver, databaseName, loadMode),
+      (driver, entry, parent, wasLoaded) =>
+        loadDatabaseScope(
+          driver,
+          databaseName,
+          loadMode,
+          async (name) => {
+            if (!this._isLiveScopeEntry(connectionId, entry, parent))
+              throw new Error("Stale schema load");
+            this._startSchemaScopeLoad(
+              connectionId,
+              databaseName,
+              name,
+              allowRetry,
+              retainOnCollapse,
+            );
+            const child = entry.scopes.get(
+              getExplorerSchemaScopeKey({
+                kind: "schema",
+                database: databaseName,
+                schema: name,
+              }),
+            );
+            await child?.loading;
+            if (!child?.fragment.schema || child.status === "error")
+              throw new Error(child?.error ?? "Schema loading failed");
+            return child.fragment.schema;
+          },
+          wasLoaded ? parent.fragment.database?.schemas : undefined,
+          (schemas) => {
+            if (
+              !this._isLiveScopeEntry(connectionId, entry, parent) ||
+              parent.snapshot.databases.length
+            )
+              return;
+            parent.snapshot = createScopeSnapshotForDatabase({
+              name: databaseName,
+              schemas,
+            });
+            parent.isPartial = true;
+            this._onDidChangeSchemaState.fire(connectionId);
+          },
+        ),
       (entry, databaseEntry, result) => {
         databaseEntry.snapshot = createScopeSnapshotForDatabase(
           result.database,
         );
         databaseEntry.status = "loaded";
-        databaseEntry.isPartial = false;
         databaseEntry.fragment = {
           database: cloneSchemaSnapshotDatabaseEntry(result.database),
         };
         databaseEntry.fullyLoaded =
-          loadMode === "baseline" || result.database.schemas.length <= 1;
+          loadMode === "baseline" ||
+          (loadMode === "expanded" && result.database.schemas.length <= 1);
+        databaseEntry.isPartial = !databaseEntry.fullyLoaded;
         delete databaseEntry.error;
         const schemaNames = new Set(
           result.database.schemas.map((schema) => schema.name),
@@ -4401,29 +4504,6 @@ export class ConnectionManager
           }
         }
 
-        for (const schema of result.loadedSchemas) {
-          this._upsertLoadedSchemaScope(
-            entry,
-            databaseName,
-            schema,
-            retainOnCollapse,
-          );
-        }
-
-        for (const failed of result.failedSchemas ?? []) {
-          const schemaEntry = this._getOrCreateScopeEntry(
-            entry,
-            { kind: "schema", database: databaseName, schema: failed.name },
-            retainOnCollapse,
-          );
-          this._markScopeLoadError(
-            connectionId,
-            entry,
-            schemaEntry,
-            failed.error,
-            false,
-          );
-        }
         if (result.failedSchemas?.length) {
           const database = buildAggregateSchemaSnapshot(entry).databases.find(
             (database) => database.name === databaseName,
@@ -4462,7 +4542,21 @@ export class ConnectionManager
       connectionId,
       { kind: "schema", database: databaseName, schema: schemaName },
       { allowRetry, retainOnCollapse },
-      (driver) => loadSchemaScope(driver, databaseName, schemaName),
+      (driver, entry, child) =>
+        loadSchemaScope(driver, databaseName, schemaName, (schema) => {
+          // Tree-only preview. Only completed fragments enter the aggregate used by completion.
+          if (
+            !this._isLiveScopeEntry(connectionId, entry, child) ||
+            child.snapshot.databases.length
+          )
+            return;
+          child.snapshot = createScopeSnapshotForSchema(
+            databaseName,
+            cloneSchemaSnapshotSchemaEntry(schema),
+          );
+          child.isPartial = true;
+          this._onDidChangeSchemaState.fire(connectionId);
+        }),
       (_entry, schemaEntry, schema, loadPromise) => {
         schemaEntry.snapshot = createScopeSnapshotForSchema(
           databaseName,
@@ -4475,33 +4569,6 @@ export class ConnectionManager
         delete schemaEntry.error;
       },
     );
-  }
-
-  private _upsertLoadedSchemaScope(
-    entry: ConnectionSchemaCacheEntry,
-    databaseName: string,
-    schema: SchemaSnapshotSchemaEntry,
-    retainOnCollapse: boolean,
-  ): void {
-    const schemaEntry = this._getOrCreateScopeEntry(
-      entry,
-      {
-        kind: "schema",
-        database: databaseName,
-        schema: schema.name,
-      },
-      retainOnCollapse,
-    );
-
-    schemaEntry.snapshot = createScopeSnapshotForSchema(databaseName, schema);
-    schemaEntry.status = "loaded";
-    schemaEntry.isPartial = false;
-    this._replaceSchemaScopeFragment(schemaEntry, schema);
-    schemaEntry.retainOnCollapse =
-      schemaEntry.retainOnCollapse || retainOnCollapse;
-    schemaEntry.fullyLoaded = true;
-    schemaEntry.loading = null;
-    delete schemaEntry.error;
   }
 
   private _replaceSchemaScopeFragment(

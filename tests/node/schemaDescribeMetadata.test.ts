@@ -3,6 +3,10 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteCoreDriver as SQLiteDriver } from "../../src/extension/dbDrivers/sqliteCore";
+import {
+  loadSchemaScope,
+  PartialSchemaLoadError,
+} from "../../src/extension/schema/schemaLoaders";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
 const mysqlConfig = {
@@ -46,6 +50,207 @@ const sqliteConfig = {
 } as const satisfies Partial<ConnectionConfig>;
 
 describe("describeTable schema metadata", () => {
+  it("retries missing bulk rows individually and reports partial failures by object", async () => {
+    const driver = new PostgresDriver(postgresConfig as ConnectionConfig);
+    vi.spyOn(driver, "listObjects").mockResolvedValue([
+      { schema: "public", name: "ok", type: "table" },
+      { schema: "public", name: "broken", type: "view" },
+      { schema: "public", name: "seq", type: "sequence" },
+    ]);
+    const col = {
+      name: "id",
+      type: "int",
+      nullable: false,
+      isPrimaryKey: true,
+      isForeignKey: false,
+    };
+    const bulk = vi
+      .spyOn(driver, "describeTables")
+      .mockResolvedValue(new Map([["ok", [col]]]));
+    const single = vi
+      .spyOn(driver, "describeTable")
+      .mockRejectedValue(new Error("not visible"));
+    const result = await loadSchemaScope(driver, "rapidb", "public").catch(
+      (error) => error,
+    );
+    expect(result).toBeInstanceOf(PartialSchemaLoadError);
+    expect(result.failedObjects).toEqual(new Set(["broken"]));
+    expect(result.schema.objects[0].columns).toEqual([
+      { name: "id", type: "int" },
+    ]);
+    expect(bulk).toHaveBeenCalledWith("rapidb", "public", ["ok", "broken"]);
+    expect(single).toHaveBeenCalledTimes(1);
+    bulk.mockRejectedValue(new Error("old server"));
+    single.mockResolvedValue([col]);
+    const recovered = await loadSchemaScope(driver, "rapidb", "public");
+    expect(recovered.objects[1].columns).toEqual([{ name: "id", type: "int" }]);
+  });
+  it("keeps interleaved columns and empty relations separate in a PostgreSQL batch", async () => {
+    const driver = new PostgresDriver(postgresConfig as ConnectionConfig);
+    const query = vi.fn(async (_sql: string) => [
+      { rows: [{ set_config: "off" }] },
+      {
+        rows: [
+          {
+            table_name: "a",
+            column_name: "id",
+            data_type: "integer",
+            is_pk: true,
+          },
+          {
+            table_name: "b",
+            column_name: "id",
+            data_type: "uuid",
+            is_pk: false,
+          },
+          { table_name: "empty", column_name: null },
+          { table_name: "a", column_name: "x", data_type: "text" },
+        ],
+      },
+    ]);
+    Object.assign(driver, { pool: { query } });
+    const result = await driver.describeTables("rapidb", "public", [
+      "a",
+      "b",
+      "empty",
+    ]);
+    // The batch plan is costed far above jit_above_cost: JIT must be off
+    // inside the same message, and names never appear as SQL text.
+    const sql = query.mock.calls[0][0];
+    expect(sql).toMatch(/^SELECT pg_catalog\.set_config\('jit', 'off', true\)/);
+    expect(sql).not.toContain('"empty"');
+    expect(result.get("a")).toMatchObject([
+      { name: "id", isPrimaryKey: true },
+      { name: "x" },
+    ]);
+    expect(result.get("b")).toMatchObject([
+      { name: "id", type: "uuid", isPrimaryKey: false },
+    ]);
+    expect(result.get("empty")).toEqual([]);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+  it("reads MySQL batch CHECK clauses in one materialized query, only for text tables", async () => {
+    const driver = new MySQLDriver(mysqlConfig as ConnectionConfig);
+    const column = (TABLE_NAME: string, COLUMN_NAME: string, type: string) => ({
+      TABLE_NAME,
+      COLUMN_NAME,
+      COLUMN_TYPE: type,
+      IS_NULLABLE: "YES",
+      IS_PRIMARY_KEY: 0,
+      IS_FOREIGN_KEY: 0,
+    });
+    const query = vi.fn(async ({ sql }: { sql: string }) => [
+      sql.includes("CHECK_CONSTRAINTS")
+        ? [
+            { TABLE_NAME: "docs", CHECK_CLAUSE: "json_valid(`body`)" },
+            {
+              TABLE_NAME: "docs",
+              CHECK_CLAUSE: "json_valid(`note`)",
+              ENFORCED: "NO",
+            },
+          ]
+        : [
+            column("docs", "body", "longtext"),
+            column("docs", "note", "text"),
+            column("nums", "id", "int"),
+          ],
+      [],
+    ]);
+    Object.assign(driver, { pool: { query } });
+
+    const result = await driver.describeTables("rapidb", "rapidb", [
+      "docs",
+      "nums",
+    ]);
+
+    expect(result.get("docs")?.map((c) => c.exportCategory)).toEqual([
+      "json",
+      undefined,
+    ]);
+    expect(result.get("nums")).toMatchObject([{ name: "id" }]);
+    expect(query).toHaveBeenCalledTimes(2);
+    // Joining the two views directly took 3.4 s for 1000 tables on MySQL 8.
+    const [checks] = query.mock.calls[1] as unknown as [
+      { sql: string; values: unknown[] },
+    ];
+    expect(checks.sql).toContain("LIMIT 18446744073709551615");
+    expect(checks.values).toEqual(["rapidb", ["docs"], "rapidb"]);
+  });
+  it("describes an Oracle batch with constant SQL and leaves named-type tables to describeTable", async () => {
+    const driver = new OracleDriver(oracleConfig as ConnectionConfig);
+    const column = (
+      table: string,
+      name: string,
+      type: string,
+      owner = null,
+    ) => ({
+      TABLE_NAME: table,
+      COLUMN_NAME: name,
+      DATA_TYPE: type,
+      DATA_TYPE_OWNER: owner,
+      DATA_LENGTH: 22,
+      NULLABLE: "N",
+      DATA_DEFAULT: null,
+      VIRTUAL_COLUMN: "NO",
+      BASE_TABLE: 1,
+    });
+    const execute = vi.fn(async (sql: string, _binds: unknown[]) => ({
+      rows: sql.includes("all_tab_identity_cols")
+        ? [{ TABLE_NAME: "A", COLUMN_NAME: "ID", GENERATION_TYPE: "ALWAYS" }]
+        : sql.includes("all_constraints")
+          ? [
+              {
+                TABLE_NAME: "A",
+                COLUMN_NAME: "ID",
+                POSITION: 1,
+                CONSTRAINT_TYPE: "P",
+              },
+              {
+                TABLE_NAME: "A",
+                COLUMN_NAME: "DOC",
+                CONSTRAINT_TYPE: "C",
+                SEARCH_CONDITION_VC: "DOC IS JSON",
+              },
+            ]
+          : [
+              column("A", "ID", "NUMBER"),
+              column("A", "DOC", "CLOB"),
+              column("B", "O", "ADDRESS_T", "APP" as never),
+            ],
+    }));
+    Object.assign(driver, {
+      getConnection: async () => ({ execute, close: async () => undefined }),
+    });
+
+    const first = await driver.describeTables("rapidb", "APP", ["A", "B"]);
+    await driver.describeTables("rapidb", "APP", ["A", "B", "C"]);
+
+    expect(first.has("B")).toBe(false);
+    expect(first.get("A")).toMatchObject([
+      { name: "ID", isPrimaryKey: true, identityGeneration: "always" },
+      { name: "DOC", type: "CLOB IS JSON", isPrimaryKey: false },
+    ]);
+    // A new IN list per batch size was a hard parse of 0.3-1.8 s each time.
+    expect(new Set(execute.mock.calls.map(([sql]) => sql)).size).toBe(3);
+    expect(execute.mock.calls[3][1]).toEqual([
+      "APP",
+      { type: "SYS.ODCIVARCHAR2LIST", val: ["A", "B", "C"] },
+    ]);
+  });
+  it("leaves a broken SQLite object out of a batch so only it is retried", async () => {
+    const driver = new SQLiteDriver(sqliteConfig as ConnectionConfig);
+    vi.spyOn(driver, "describeTable").mockImplementation(
+      async (_database, _schema, table) => {
+        if (table === "broken_view") throw new Error("no such table: gone");
+        return [];
+      },
+    );
+    const result = await driver.describeTables("main", "main", [
+      "ok",
+      "broken_view",
+    ]);
+    expect([...result.keys()]).toEqual(["ok"]);
+  });
   it("separates MySQL defaults, on-update clauses, and generated metadata", async () => {
     const driver = new MySQLDriver(mysqlConfig as ConnectionConfig);
     const rows = [

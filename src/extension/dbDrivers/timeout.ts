@@ -117,6 +117,7 @@ const DB_OPERATION_METHODS = new Set([
   "listSchemas",
   "listObjects",
   "describeTable",
+  "describeTables",
   "describeColumns",
   "describeColumnsWithoutSamples",
   "describeFilterColumns",

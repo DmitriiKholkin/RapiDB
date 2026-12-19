@@ -436,7 +436,8 @@ export class ConnectionProvider
         this._refreshAllPending = true;
       }
       if (this._refreshTimer !== null) {
-        clearTimeout(this._refreshTimer);
+        // Do not postpone the names preview while more scopes finish loading.
+        return;
       }
       this._refreshTimer = setTimeout(() => {
         this._refreshTimer = null;

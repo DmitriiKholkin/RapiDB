@@ -1456,6 +1456,23 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     const metadata = this.readTableMetadata(database, schema, table);
     return metadata.rows.map((row) => this.toColumnMeta(row, metadata));
   }
+  async describeTables(
+    database: string,
+    schema: string,
+    tables: readonly string[],
+  ) {
+    // Keep PRAGMA semantics local to the worker and pay for IPC once.
+    const result = new Map<string, ColumnMeta[]>();
+    for (const table of tables) {
+      try {
+        result.set(table, await this.describeTable(database, schema, table));
+      } catch {
+        // A broken view is left out: the caller retries it alone and reports
+        // its error, instead of describing the whole batch one by one.
+      }
+    }
+    return result;
+  }
   override async describeColumns(
     database: string,
     schema: string,
