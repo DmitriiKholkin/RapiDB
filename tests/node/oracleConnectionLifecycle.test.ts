@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import {
   createDriverTimeoutSettingsSnapshot,
@@ -67,6 +68,87 @@ it("preserves an Oracle trigger error after rollback so its write remains unknow
   try {
     await expect(driver.runTransaction([{ sql: insert }])).rejects.toBe(error);
     expect(connection.rollback).toHaveBeenCalledOnce();
+  } finally {
+    await driver.disconnect();
+  }
+});
+
+it.each([
+  ["no trigger", async () => ({ rows: [] }), true],
+  [
+    "an unreadable trigger list",
+    async () => {
+      throw new Error("ORA-00942: table or view does not exist");
+    },
+    false,
+  ],
+] as const)("reports a rejected Oracle UPDATE on a table with %s as not executed only when no trigger can have written", async (_label, readTriggers, notExecuted) => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  const update = "UPDATE APP.T SET V = 500";
+  connection.execute.mockImplementation(async (sql: string) => {
+    if (sql === update) {
+      throw Object.assign(
+        new Error("ORA-02290: check constraint (APP.T_CK) violated"),
+        { errorNum: 2290, code: "ORA-02290" },
+      );
+    }
+    if (sql.includes("all_triggers")) return readTriggers();
+    return {};
+  });
+  await driver.connect();
+  try {
+    const error = await driver
+      .runTransaction([{ sql: update }], undefined, {
+        mutationTargets: [
+          { database: "", schema: "APP", table: "T", event: "UPDATE" },
+        ],
+      })
+      .catch((reason: unknown) => reason);
+    expect(isMutationNotExecutedError(error)).toBe(notExecuted);
+    expect(String(error)).toContain("ORA-02290");
+    expect(connection.rollback).toHaveBeenCalledOnce();
+  } finally {
+    await driver.disconnect();
+  }
+});
+
+it("keeps a delete conflict found before any DML as not executed on a table with a trigger", async () => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  connection.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes("FOR UPDATE")) return { rows: [] };
+    if (sql.includes("all_triggers")) return { rows: [[1]] };
+    return {};
+  });
+  await driver.connect();
+  try {
+    const error = await driver
+      .runTransaction(
+        [
+          {
+            sql: "DELETE FROM APP.T WHERE ID = 1",
+            guardedDelete: true,
+            oracleDeleteRowLock: {
+              sql: "SELECT 1 FROM APP.T WHERE ID = 1 FOR UPDATE",
+              params: [],
+            },
+          },
+        ],
+        undefined,
+        {
+          mutationTargets: [
+            { database: "", schema: "APP", table: "T", event: "DELETE" },
+          ],
+        },
+      )
+      .catch((reason: unknown) => reason);
+    expect(isMutationNotExecutedError(error)).toBe(true);
+    expect(
+      connection.execute.mock.calls.some(([sql]) =>
+        String(sql).startsWith("DELETE"),
+      ),
+    ).toBe(false);
   } finally {
     await driver.disconnect();
   }

@@ -753,6 +753,8 @@ export interface TransactionVerification {
 
 export interface TransactionOptions extends DatabaseExecutionScope {
   verifications?: TransactionVerification[];
+  /** The tables a Table Viewer transaction writes, with the kind of write. */
+  mutationTargets?: readonly TableMutationTarget[];
   lockedTableMutation?: {
     targets: readonly TableMutationTarget[];
     assertWritable: () => void;

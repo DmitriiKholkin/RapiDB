@@ -670,7 +670,10 @@ describe("B12 service and preview results", () => {
     expect(runTransaction).toHaveBeenCalledWith(
       prepared.operations,
       undefined,
-      { database: "db" },
+      {
+        database: "db",
+        mutationTargets: [expect.objectContaining({ event: "DELETE" })],
+      },
     );
     expect(prepared.operations[0].expectedAffectedRows).toBe(2);
   });

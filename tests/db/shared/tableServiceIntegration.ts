@@ -189,6 +189,78 @@ export function registerTableServiceIntegrationTests(
       }
     });
 
+    it.runIf(engineId === "oracle")(
+      "reports a rejected UPDATE as not executed only while no trigger on the table could have committed work",
+      async () => {
+        const { driver } = harness;
+        const database = harness.databaseName;
+        const schema = harness.schemaName;
+        const suffix = Date.now().toString(36).toUpperCase();
+        const table = `RAPIDB_ORATRG_${suffix}`;
+        const log = `RAPIDB_ORATRG_LOG_${suffix}`;
+        const trigger = `RAPIDB_ORATRG_TRG_${suffix}`;
+        const target = driver.qualifiedTableName(database, schema, table);
+        const logTarget = driver.qualifiedTableName(database, schema, log);
+        const q = (name: string) => driver.quoteIdentifier(name);
+        const cleanup: string[] = [];
+        try {
+          await driver.query(
+            `CREATE TABLE ${target} (${q("id")} INT PRIMARY KEY, ${q("v")} INT CHECK (${q("v")} < 100))`,
+          );
+          cleanup.unshift(`DROP TABLE ${target}`);
+          await driver.query(`CREATE TABLE ${logTarget} (${q("msg")} INT)`);
+          cleanup.unshift(`DROP TABLE ${logTarget}`);
+          await driver.query(`INSERT INTO ${target} VALUES (1, 1)`);
+          const columns = await readService.getColumns(
+            connectionId,
+            database,
+            schema,
+            table,
+          );
+          const apply = (id: number) =>
+            applyChangesTransactional(
+              connectionManager,
+              connectionId,
+              database,
+              schema,
+              table,
+              [{ primaryKeys: { id }, changes: { v: 500 } }],
+              columns,
+            );
+
+          const rejected = await apply(1);
+          expect(rejected.outcomeUnknown).toBe(false);
+          expect(rejected.error).toMatch(
+            /^Transaction was not executed; no changes were made\. ORA-02290/,
+          );
+
+          await driver.query(
+            `CREATE TRIGGER ${q(schema)}.${q(trigger)} BEFORE UPDATE ON ${target} FOR EACH ROW
+DECLARE PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+  INSERT INTO ${logTarget} VALUES (:NEW.${q("v")});
+  COMMIT;
+END;`,
+          );
+          const triggered = await apply(1);
+          expect(triggered.outcomeUnknown).toBe(true);
+          expect(triggered.error).toMatch(
+            /^Transaction failed; its outcome may be unknown\..*ORA-02290.*trigger.*autonomous transaction/s,
+          );
+          const logged = await driver.query(
+            `SELECT COUNT(*) FROM ${logTarget}`,
+          );
+          expect(Number(logged.rows[0]?.__col_0)).toBe(1);
+          const stored = await driver.query(`SELECT ${q("v")} FROM ${target}`);
+          expect(Number(stored.rows[0]?.__col_0)).toBe(1);
+        } finally {
+          for (const statement of cleanup) {
+            await driver.query(statement);
+          }
+        }
+      },
+    );
+
     it("preserves prototype-named columns in pages and multi-chunk exports", async () => {
       const table = `RAPIDB_PROTO_${Date.now().toString(36).toUpperCase()}`;
       const target = harness.driver.qualifiedTableName(

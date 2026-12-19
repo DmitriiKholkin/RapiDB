@@ -589,7 +589,13 @@ describe("table helpers", () => {
         { sql: "UPDATE fixture_rows SET display_name = ?", params: ["new"] },
       ],
       undefined,
-      { database: "main" },
+      {
+        database: "main",
+        mutationTargets: [
+          expect.objectContaining({ event: "UPDATE" }),
+          expect.objectContaining({ event: "INSERT" }),
+        ],
+      },
     );
   });
 

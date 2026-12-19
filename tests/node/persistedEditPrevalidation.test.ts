@@ -253,6 +253,7 @@ describe("B01 raw persisted-edit prevalidation", () => {
       undefined,
       {
         database: "db",
+        mutationTargets: [expect.objectContaining({ event: "UPDATE" })],
         verifications: [
           expect.objectContaining({
             rowIndex: 0,

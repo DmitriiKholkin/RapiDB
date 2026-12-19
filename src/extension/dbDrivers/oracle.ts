@@ -709,6 +709,37 @@ function oracleErrorMessage(error: unknown): string {
 function hasOraclePlsqlErrorStack(error: unknown): boolean {
   return /^ORA-(?:04088|06512):/m.test(oracleErrorMessage(error));
 }
+// A trigger that completed before the error leaves no frame in the error
+// stack, yet it may have committed an autonomous transaction. Read after the
+// rollback, in the transaction's own session.
+async function oracleTransactionTriggerRisk(
+  conn: oracledb.Connection,
+  targets: readonly import("./types").TableMutationTarget[] | undefined,
+): Promise<string | null> {
+  const possibleWork =
+    "may have run before the error and committed work in an autonomous transaction, which the rollback does not undo.";
+  if (!targets?.length) {
+    return `RapiDB cannot tell which tables this transaction wrote, so a trigger ${possibleWork}`;
+  }
+  for (const { schema, table, event } of targets) {
+    const name = `${schema}.${table}`;
+    try {
+      const result = await conn.execute(
+        `SELECT 1 FROM all_triggers
+         WHERE table_owner = :1 AND table_name = :2 AND status = 'ENABLED'
+           AND INSTR(triggering_event, :3) > 0 AND ROWNUM = 1`,
+        [schema, table, event],
+        { maxRows: 1 },
+      );
+      if (result.rows?.length) {
+        return `Table ${name} has an enabled ${event} trigger, which ${possibleWork}`;
+      }
+    } catch (error) {
+      return `RapiDB could not list the triggers of ${name} (${oracleErrorMessage(error)}); a trigger ${possibleWork}`;
+    }
+  }
+  return null;
+}
 
 type OracleStructuredConstraintKind = "json" | "xml";
 
@@ -4286,6 +4317,8 @@ END;`,
       void conn.break().catch(() => undefined);
     };
     let commitAttempted = false;
+    // A trigger can only have fired once a DML statement was sent.
+    let dmlSent = false;
     context?.signal.addEventListener("abort", cancel, { once: true });
     try {
       if (operations.some((op) => op.oracleDeleteRowLock)) {
@@ -4325,6 +4358,7 @@ END;`,
             })),
           ];
         }
+        dmlSent = true;
         const res = await conn.execute(
           finalSql,
           binds as oracledb.BindParameters,
@@ -4403,6 +4437,15 @@ END;`,
           isServerReportedQueryError(e) &&
           !hasOraclePlsqlErrorStack(e))
       ) {
+        const triggerRisk = dmlSent
+          ? await oracleTransactionTriggerRisk(conn, scope?.mutationTargets)
+          : null;
+        if (triggerRisk) {
+          throw Object.assign(
+            new Error(`${oracleErrorMessage(e)} ${triggerRisk}`, { cause: e }),
+            { executionState: "unknown" },
+          );
+        }
         throw new MutationNotExecutedError(oracleErrorMessage(e), e);
       }
       throw e;

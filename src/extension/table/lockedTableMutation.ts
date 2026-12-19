@@ -22,9 +22,12 @@ export function setUnverifiedTriggerVisibilityConfirmation(
 }
 
 export async function runLockedTableTransaction<TResult>(
-  options: Pick<TransactionOptions, "lockedTableMutation">,
+  options: Pick<TransactionOptions, "lockedTableMutation" | "mutationTargets">,
   run: (
-    options: Pick<TransactionOptions, "lockedTableMutation">,
+    options: Pick<
+      TransactionOptions,
+      "lockedTableMutation" | "mutationTargets"
+    >,
   ) => Promise<TResult>,
 ): Promise<TResult> {
   try {
@@ -36,6 +39,7 @@ export async function runLockedTableTransaction<TResult>(
     if (!locked || !confirm || !unverified) throw error;
     if (!(await confirm(unverified.tables))) throw error;
     return run({
+      ...options,
       lockedTableMutation: {
         ...locked,
         acceptUnverifiedTriggerVisibility: [...unverified.tables],
@@ -64,9 +68,11 @@ export function lockedTableMutationOptions(
   connectionId: string,
   action: string,
   targets: readonly TableMutationTarget[],
-): Pick<TransactionOptions, "lockedTableMutation"> {
-  if (!driver.usesLockedTableMutationChecks) return {};
+): Pick<TransactionOptions, "lockedTableMutation" | "mutationTargets"> {
+  if (!driver.usesLockedTableMutationChecks)
+    return { mutationTargets: targets };
   return {
+    mutationTargets: targets,
     lockedTableMutation: {
       targets,
       assertWritable: () =>
