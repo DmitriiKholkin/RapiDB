@@ -236,6 +236,8 @@ describe("PostgreSQL Query Editor byte limits", () => {
     "😀я文",
     "\ud800",
     "\udfff",
+    "plain text".repeat(100),
+    `${"a".repeat(1024)}"\\\n😀`,
   ])("counts UTF-8 JSON string bytes, including nested escaping", (value) => {
     const json = JSON.stringify(value);
     for (const [embedded, text] of [

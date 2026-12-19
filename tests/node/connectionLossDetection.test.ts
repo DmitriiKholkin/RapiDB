@@ -593,6 +593,24 @@ describe("connection loss detection", () => {
     await expect(pending).resolves.toBeUndefined();
   });
 
+  it("shares checks across staggered queries and stops both on a later outage", async () => {
+    const { driver } = await connectedManager();
+    vi.useFakeTimers();
+    queryBehavior = never;
+    const run = () =>
+      driver.query("SELECT 1").catch((error: Error) => error.message);
+    const first = run();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const second = run();
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(drivers.slice(1)).toHaveLength(2);
+    connectBehaviors.push(never);
+    await vi.advanceTimersByTimeAsync(10_001);
+    const message = `${NOT_RESPONDING} ${OUTCOME_UNKNOWN}`;
+    expect(await Promise.all([first, second])).toEqual([message, message]);
+    expect(drivers.slice(1)).toHaveLength(3);
+  });
+
   it("keeps checking on a fixed cadence after a passing check", async () => {
     const { manager, driver } = await connectedManager();
     vi.useFakeTimers();

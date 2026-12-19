@@ -15,6 +15,7 @@ import {
   type LiveDriverHarnessOptions,
   rowsFromQuery,
   shortLiveTimeouts,
+  steadyLiveTimeouts,
   truthyBoolean,
 } from "../../support/liveDbHarness";
 
@@ -181,12 +182,7 @@ export function registerLiveDriverConformanceTests(
   if (transport === "direct") {
     it(`${engineId} samples a pure scan and drains the same scan in a script`, async () => {
       const config = await resolveConnectionSeed(engineId);
-      // node-oracledb accepts only whole seconds for connectTimeout.
-      const driver = createDriver(engineId, config, () => ({
-        ...shortLiveTimeouts(),
-        connectionTimeoutSeconds: 1,
-        connectionTimeoutMs: 1000,
-      }));
+      const driver = createDriver(engineId, config, steadyLiveTimeouts);
       const range =
         "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 9) SELECT n FROM seq";
       const scan = {
@@ -257,11 +253,7 @@ export function registerLiveDriverConformanceTests(
   ) {
     it(`${engineId} reuses clean table reads without inheriting editor session settings`, async () => {
       const config = await resolveConnectionSeed(engineId);
-      const driver = createDriver(engineId, config, () => ({
-        ...shortLiveTimeouts(),
-        connectionTimeoutSeconds: 1,
-        connectionTimeoutMs: 1000,
-      }));
+      const driver = createDriver(engineId, config, steadyLiveTimeouts);
       const ns = resolveFixtureNamespace(engineId);
       const database = ns.physicalDatabaseName ?? config.database;
       if (!database) throw new Error("Expected a fixture database");

@@ -29,6 +29,16 @@ import {
 } from "../runtime/liveDbOrchestration";
 import { resolveConnectionSeed } from "../runtime/testRuntimeConfig";
 
+// For live scenarios where no step should time out: 500 ms failed reads (and
+// made Oracle drop sessions it could not prove clean) on a busy database.
+// node-oracledb accepts only whole seconds for connectTimeout.
+export const steadyLiveTimeouts: DriverTimeoutSettingsProvider = () => ({
+  connectionTimeoutSeconds: 5,
+  dbOperationTimeoutSeconds: 5,
+  connectionTimeoutMs: 5000,
+  dbOperationTimeoutMs: 5000,
+});
+
 export interface LiveDriverHarnessOptions {
   transport?: "direct" | "ssh";
 }

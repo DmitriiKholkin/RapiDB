@@ -927,7 +927,10 @@ describe("QueryPanelController", () => {
     expect(showWarningMessage).toHaveBeenCalledTimes(2);
   });
 
-  it("exports only aggregate-capped rows from the same formatted result posted to the grid", async () => {
+  it.each([
+    "pg",
+    "mysql",
+  ])("%s posts each script row once and exports only aggregate-capped rows", async (type) => {
     const actual = await vi.importActual<
       typeof import("../../src/extension/utils/queryResultFormatting")
     >("../../src/extension/utils/queryResultFormatting");
@@ -946,7 +949,7 @@ describe("QueryPanelController", () => {
     };
     const query = vi.fn(async () => raw);
     const manager = createFakeConnectionManager({
-      getConnection: () => ({ id: "qa", type: "pg" }),
+      getConnection: () => ({ id: "qa", type }),
       getDriver: () => ({ query }),
       getDriverCapabilities: () => ({ boundedQueryResults: true }),
       isConnected: () => true,

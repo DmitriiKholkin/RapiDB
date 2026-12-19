@@ -415,6 +415,25 @@ describe("B01 PostgreSQL pending connection lifecycle", () => {
     ]).toEqual([1, 1]);
   });
 
+  it.each([
+    ["an idle-session expiry", { code: "57P05" }, true, false],
+    ["a proxy closing an idle socket", { code: "ECONNRESET" }, true, true],
+    ["an unreachable network", { code: "EHOSTUNREACH" }, false, true],
+  ])("closes the pool after %s on an idle client only if confirmed", async (_case, fields, keeps, reports) => {
+    const { pool } = createPool();
+    const driver = createDriver();
+    await driver.connect();
+    const lost = vi.fn();
+    driver.onDidLoseConnection(lost);
+    pool.on.mock.calls[0][1](Object.assign(new Error("idle socket"), fields));
+    expect([driver.isConnected(), lost.mock.calls.length]).toEqual([
+      keeps,
+      reports ? 1 : 0,
+    ]);
+    await driver.disconnect();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
   it("disconnect invalidates a reconnect waiting for old-pool cleanup, before a new pool is created", async () => {
     const old = createPool();
     const driver = createDriver();

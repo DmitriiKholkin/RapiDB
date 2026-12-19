@@ -978,7 +978,7 @@ export class QueryPanelController {
         delete displayResultSet.jsonExportCellOverrides;
         return displayResultSet;
       });
-      if (connectionType === "pg" && webviewResult.resultSets?.length) {
+      if (webviewResult.resultSets?.length) {
         webviewResult.columns = [];
         webviewResult.columnMeta = [];
         webviewResult.rows = [];

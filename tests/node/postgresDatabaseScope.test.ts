@@ -1218,7 +1218,9 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
       driver.describeColumns("denied", "public", "items"),
     ).rejects.toThrow("access denied");
     await driver.query("SELECT * FROM items", [], { database: "b" });
+    expect(poolFor("a").options).toMatchObject({ idleTimeoutMillis: 120_000 });
     expect(poolFor("b").options).toMatchObject({
+      idleTimeoutMillis: 30_000,
       query_timeout: 180000,
       statement_timeout: 180000,
       connectionTimeoutMillis: 15000,

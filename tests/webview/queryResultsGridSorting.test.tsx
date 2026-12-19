@@ -3,6 +3,7 @@ import { fireEvent, render } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { compareExactNumericValues } from "../../src/shared/exactNumericComparison";
+import { QueryModeTableGrid } from "../../src/webview/components/table/grid/QueryModeTableGrid";
 import { QueryResultsGrid } from "../../src/webview/components/table/grid/QueryResultsGrid";
 import type { QueryResult } from "../../src/webview/store";
 
@@ -56,6 +57,33 @@ function readRowValues(container: HTMLElement): string[] {
     (row) => row.textContent?.trim() ?? "",
   );
 }
+
+it("renders and switches script tabs with no duplicate top-level rows", () => {
+  const { container, getByRole } = render(
+    <QueryModeTableGrid
+      status="success"
+      result={{
+        columns: [],
+        columnMeta: [],
+        rows: [],
+        rowCount: 3,
+        executionTimeMs: 1,
+        resultSets: [
+          { ...decimalResult, id: "first" },
+          {
+            id: "second",
+            columns: ["name"],
+            rows: [{ __col_0: "Ada" }],
+            rowCount: 1,
+          },
+        ],
+      }}
+    />,
+  );
+  expect(readRowValues(container)).toEqual(["10", "2"]);
+  fireEvent.click(getByRole("tab", { name: /Result 2/ }));
+  expect(readRowValues(container)).toEqual(["Ada"]);
+});
 
 describe("Query Results exact numeric sorting", () => {
   it("sorts text case-insensitively and naturally when the grid detects alphanumeric values", () => {

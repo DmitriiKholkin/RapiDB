@@ -2204,6 +2204,7 @@ export class MSSQLDriver extends BaseDBDriver {
       // tarn awaits async validators (including node-mssql's own SELECT 1)
       // although its declaration only accepts synchronous predicates.
       pool: {
+        idleTimeoutMillis: 120_000,
         validate: MssqlQuerySession.validate,
       } as unknown as mssql.config["pool"],
       user: this.config.username,

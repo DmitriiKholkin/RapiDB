@@ -5,6 +5,11 @@ export function jsonStringByteSize(
 ): number {
   if (value.length + 2 > limit) return Infinity;
   let bytes = embedded ? 6 : 2;
+  // Printable ASCII without JSON escapes costs exactly one byte per character.
+  if (value.length >= 128 && !/["\\]|[^\x20-\x7f]/.test(value)) {
+    bytes += value.length;
+    return bytes <= limit ? bytes : Infinity;
+  }
   for (let i = 0; i < value.length; i++) {
     const ch = value.charCodeAt(i);
     if (ch === 0x22 || ch === 0x5c) bytes += embedded ? 4 : 2;

@@ -1936,6 +1936,48 @@ describe("exportService", () => {
     },
   );
 
+  it.each([
+    false,
+    true,
+  ])("publishes asynchronously without hard links (competing file: %s)", async (race) => {
+    const copyFile = vi.fn<typeof fs.promises.copyFile>(
+      async (source, target, flags) => {
+        if (race)
+          fs.writeFileSync(outputPath, "competing file", { flag: "wx" });
+        await fs.promises.copyFile(source, target, flags);
+      },
+    );
+    vi.doMock("node:fs", () => ({
+      ...fs,
+      promises: { ...fs.promises, copyFile },
+      linkSync() {
+        throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+      },
+    }));
+    try {
+      const { exportTableDataAsCsv } = await import(
+        "../../src/extension/utils/exportService"
+      );
+      await exportTableDataAsCsv({
+        fileName: "fallback",
+        loadChunks: async function* () {
+          yield {
+            columns: [{ name: "id", category: "integer", nativeType: "int" }],
+            rows: [{ id: 1 }],
+          };
+        },
+      });
+    } finally {
+      vi.doUnmock("node:fs");
+    }
+    expect(copyFile).toHaveBeenCalledOnce();
+    expect(fs.readdirSync(tempDir)).toEqual(["export.out"]);
+    expect(fs.readFileSync(outputPath, "utf8").trim()).toBe(
+      race ? "competing file" : "id\n1",
+    );
+    expect(vscodeMock.showErrorMessage).toHaveBeenCalledTimes(race ? 1 : 0);
+  });
+
   it("does not overwrite a file created just before publishing a new export", async () => {
     vi.doMock("node:fs", async () => {
       const actual = await vi.importActual<typeof import("node:fs")>("node:fs");

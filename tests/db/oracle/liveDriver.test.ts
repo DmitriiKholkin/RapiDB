@@ -10,7 +10,7 @@ import { resolveConnectionSeed } from "../../runtime/testRuntimeConfig";
 import {
   createDriver,
   fixtureTableName,
-  shortLiveTimeouts,
+  steadyLiveTimeouts,
 } from "../../support/liveDbHarness";
 import { registerLiveDriverConformanceTests } from "../shared/driverConformance";
 import { registerTableServiceIntegrationTests } from "../shared/tableServiceIntegration";
@@ -20,15 +20,13 @@ registerTableServiceIntegrationTests("oracle");
 
 it("oracle reuses clean table reads after rollback but drops a user read", async () => {
   const config = { ...(await resolveConnectionSeed("oracle")), readOnly: true };
-  const driver = createDriver("oracle", config, () => ({
-    ...shortLiveTimeouts(),
-    connectionTimeoutSeconds: 1,
-    connectionTimeoutMs: 1000,
-  }));
+  // A timed-out dictionary check rightly drops the session.
+  const driver = createDriver("oracle", config, steadyLiveTimeouts);
   const reader = new TableReadService(
     {
       getConnection: () => config,
       getDriver: () => driver,
+      getConnectionDiagnosticContext: () => config,
     } as unknown as ConnectionManager,
     { readOnly: true },
   );

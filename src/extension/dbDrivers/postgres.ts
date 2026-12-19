@@ -14,6 +14,7 @@ import {
 import { resolvePostgresPort } from "../services/postgresPort";
 import { SqlTlsSocket } from "../services/sqlTlsSocket";
 import { serializeArrayPreservingRawTokens } from "../utils/arraySerialization";
+import { classifyConnectionLoss } from "../utils/connectionLoss";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import {
   canonicalizeJsonNumericValues,
@@ -1502,11 +1503,15 @@ export class PostgresDriver extends BaseDBDriver {
       max,
       ...(applicationName ? { application_name: applicationName } : {}),
       keepAlive: true,
-      keepAliveInitialDelayMillis: 60000,
+      // Idle clients now outlive 30 s: probe by then so a NAT or firewall
+      // does not silently drop a pooled socket that a later query reuses.
+      keepAliveInitialDelayMillis: 30_000,
       connectionTimeoutMillis: this.getConnectionTimeoutMs(),
       query_timeout: dbOperationTimeoutMs,
       statement_timeout: dbOperationTimeoutMs,
-      idleTimeoutMillis: 30000,
+      // Keep only the default database warm across short browsing pauses.
+      idleTimeoutMillis:
+        database === (this.config.database ?? "") ? 120_000 : 30_000,
       onConnect: async (client) => {
         await client
           .query(POSTGRES_SESSION_FLOAT_DIGITS_SQL)
@@ -1637,9 +1642,14 @@ export class PostgresDriver extends BaseDBDriver {
     const pool = this.createPool(this.config.database ?? "");
     this.pendingPools.add(pool);
     pool.on("error", (err) => {
+      // pg-pool emits this only for an idle client and has already evicted
+      // it; the next checkout opens a new one. Honour idle_session_timeout.
+      if ((err as NodeJS.ErrnoException).code === "57P05") return;
       logger.error("PostgreSQL pool error", err);
       if (epoch === this.connectionEpoch && this.pool === pool) {
-        this._connected = false;
+        // A proxy or server closing an idle socket is not an outage: only a
+        // confirmed loss closes the pool, the manager re-checks the rest.
+        if (classifyConnectionLoss(err)?.confirmed) this._connected = false;
         this.connectionLoss.reportIfLost(err);
       }
     });

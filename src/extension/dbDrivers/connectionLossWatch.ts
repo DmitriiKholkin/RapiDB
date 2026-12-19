@@ -42,6 +42,16 @@ export function watchConnectionLoss<T extends object>(
     }
   };
   const checkReachable = () => options.checkReachable().catch(() => undefined);
+  const checks = new Map<NodeJS.Timeout, (loss: ConnectionLossError) => void>();
+  const checkPending = () => {
+    // The first operation due checks this driver for all current waiters.
+    // Restart their deadlines together; later arrivals need their own check.
+    const waiting = [...checks.values()];
+    for (const timer of checks.keys()) timer.refresh();
+    void checkReachable().then((loss) => {
+      if (loss) for (const stop of waiting) stop(loss);
+    });
+  };
 
   const watch = (
     property: string,
@@ -50,19 +60,15 @@ export function watchConnectionLoss<T extends object>(
   ): Promise<unknown> =>
     new Promise((resolve, reject) => {
       let settled = false;
-      let timer: ReturnType<typeof setInterval> | undefined;
+      let timer: NodeJS.Timeout | undefined;
       const settle = () => {
         if (settled) return false;
         settled = true;
-        clearInterval(timer);
+        if (timer) {
+          clearTimeout(timer);
+          checks.delete(timer);
+        }
         return true;
-      };
-      const check = () => {
-        void checkReachable().then((unreachable) => {
-          if (!unreachable || !settle()) return;
-          reject(stoppedByCheck(property, unreachable));
-          reportLost(unreachable);
-        });
       };
 
       let pending: unknown;
@@ -73,8 +79,12 @@ export function watchConnectionLoss<T extends object>(
         return;
       }
       if (stoppable) {
-        timer = setInterval(check, options.checkEveryMs);
-        timer.unref?.();
+        timer = setTimeout(checkPending, options.checkEveryMs).unref();
+        checks.set(timer, (unreachable) => {
+          if (!settle()) return;
+          reject(stoppedByCheck(property, unreachable));
+          reportLost(unreachable);
+        });
       }
       Promise.resolve(pending).then(
         (result) => {

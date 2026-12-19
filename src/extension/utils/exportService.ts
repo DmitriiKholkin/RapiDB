@@ -816,7 +816,7 @@ async function withWriteStream(
     await closeWriteStream(writeStream);
     throwIfAborted(signal);
     state.replacementStarted = true;
-    publishExportFile(temporaryPath, destination, hardLinksSupported);
+    await publishExportFile(temporaryPath, destination, hardLinksSupported);
   } catch (error) {
     await destroyAndWaitForClose(writeStream);
     if (temporaryFileCreated) {
@@ -837,11 +837,11 @@ function waitForWriteStreamOpen(writeStream: fs.WriteStream): Promise<void> {
   });
 }
 
-function publishExportFile(
+async function publishExportFile(
   temporaryPath: string,
   destination: ExportDestination,
   hardLinksSupported: boolean,
-): void {
+): Promise<void> {
   const { filePath, existing } = destination;
   if (!existing) {
     let linked = false;
@@ -853,7 +853,7 @@ function publishExportFile(
         if (!isHardLinkUnsupportedError(error)) throw hardLinkError(error);
       }
     }
-    if (!linked) copyNewExportFile(temporaryPath, filePath);
+    if (!linked) await copyNewExportFile(temporaryPath, filePath);
     try {
       fs.unlinkSync(temporaryPath);
     } catch (error) {
@@ -893,9 +893,18 @@ function isHardLinkUnsupportedError(error: unknown): boolean {
   return typeof code === "string" && HARD_LINK_UNSUPPORTED_CODES.has(code);
 }
 
-function copyNewExportFile(temporaryPath: string, filePath: string): void {
+async function copyNewExportFile(
+  temporaryPath: string,
+  filePath: string,
+): Promise<void> {
   try {
-    fs.copyFileSync(temporaryPath, filePath, fs.constants.COPYFILE_EXCL);
+    // Node has no portable no-replace rename. Preserve exclusive creation even
+    // though, unlike link(), the destination can be visible during the copy.
+    await fs.promises.copyFile(
+      temporaryPath,
+      filePath,
+      fs.constants.COPYFILE_EXCL,
+    );
   } catch (error) {
     throw new Error(
       `Cannot publish a new export: ${normalizeUnknownError(error).message}. The destination may already exist. Choose a new name and retry.`,
