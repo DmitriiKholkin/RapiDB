@@ -772,7 +772,10 @@ export class ConnectionManager
     string,
     AbortController
   >();
-  private readonly _onDidChangeConnections = new vscode.EventEmitter<void>();
+  // An attempt changes only one connection's presentation, not the saved list.
+  private readonly _onDidChangeConnections = new vscode.EventEmitter<
+    string | undefined
+  >();
   readonly onDidChangeConnections = this._onDidChangeConnections.event;
   private readonly _onDidChangeHistory = new vscode.EventEmitter<void>();
   readonly onDidChangeHistory = this._onDidChangeHistory.event;
@@ -912,7 +915,7 @@ export class ConnectionManager
             });
           }
         }
-        this._onDidChangeConnections.fire();
+        this._onDidChangeConnections.fire(undefined);
       }
       if (e.affectsConfiguration("rapidb.queryHistoryLimit")) {
         await this._trimHistoryToLimit();
@@ -1477,7 +1480,7 @@ export class ConnectionManager
     );
     this._connectionsCache = null;
     if (changed) {
-      this._onDidChangeConnections.fire();
+      this._onDidChangeConnections.fire(undefined);
     }
   }
 
@@ -1877,7 +1880,7 @@ export class ConnectionManager
           error,
         );
       }
-      this._onDidChangeConnections.fire();
+      this._onDidChangeConnections.fire(undefined);
       throw credentialCommitError;
     }
     if (credentialCommit !== undefined) {
@@ -1890,7 +1893,7 @@ export class ConnectionManager
           await this.refreshConnectionCredentialRevision(id);
         }
       }
-      this._onDidChangeConnections.fire();
+      this._onDidChangeConnections.fire(undefined);
       return sanitizeConnectionConfigForResponse(persistedConfig);
     }
     if (sessionChanged) {
@@ -1911,7 +1914,7 @@ export class ConnectionManager
     ) {
       await this.disconnectFrom(canonicalConfig.id);
     }
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
     return sanitizeConnectionConfigForResponse(persistedConfig);
   }
   async removeConnection(id: string): Promise<boolean> {
@@ -1942,7 +1945,7 @@ export class ConnectionManager
     await this._updateEntries(this._bookmarks, (all) =>
       withoutEntries(all, ofConnection),
     );
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
     return true;
   }
 
@@ -1969,7 +1972,7 @@ export class ConnectionManager
     });
     if (renamedCount === 0) return 0;
     this._connectionsCache = null;
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
     return renamedCount;
   }
 
@@ -2000,7 +2003,7 @@ export class ConnectionManager
     });
     if (updatedCount === 0) return 0;
     this._connectionsCache = null;
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
     return updatedCount;
   }
 
@@ -2023,7 +2026,7 @@ export class ConnectionManager
     });
     if (updatedCount === 0) return 0;
     this._connectionsCache = null;
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
     return updatedCount;
   }
 
@@ -2177,7 +2180,7 @@ export class ConnectionManager
   private disconnectAfterLoss(id: string, reason: string): void {
     void this.disconnectFrom(id)
       .then(() => {
-        if (!this._disposed) this._onDidChangeConnections.fire();
+        if (!this._disposed) this._onDidChangeConnections.fire(id);
       })
       .catch((error) => {
         logger.error(`Failed to disconnect after ${reason}`, error);
@@ -2660,7 +2663,7 @@ export class ConnectionManager
     this._connectionsCache = null;
     this.getConnections();
     this.invalidateDriverStaticMetadata(connectionId);
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(undefined);
   }
 
   private async resolveValidatedConnectionConfig(
@@ -2885,7 +2888,7 @@ export class ConnectionManager
     if (pendingAttempt?.epoch === connectEpoch) {
       this._connectingMap.delete(id);
     }
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(id);
   }
 
   registerConnectionReleaseParticipant(
@@ -3022,7 +3025,7 @@ export class ConnectionManager
       epoch: connectEpoch,
     });
     this._onDidInvalidateConnectionMetadata.fire(id);
-    this._onDidChangeConnections.fire();
+    this._onDidChangeConnections.fire(id);
     void (async () => {
       this._secretReadFailures.delete(id);
       try {

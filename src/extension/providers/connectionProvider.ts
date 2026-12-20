@@ -276,9 +276,11 @@ type ConnectionProviderManager = ScopeAwareConnectionManagerApi & {
   isConnected(connectionId: string): boolean;
   isConnecting(connectionId: string): boolean;
   getAutomaticReconnectBlockReason(connectionId: string): string | undefined;
-  onDidConnect(listener: () => void): vscode.Disposable;
+  onDidConnect(listener: (connectionId: string) => void): vscode.Disposable;
   onDidDisconnect(listener: (connectionId: string) => void): vscode.Disposable;
-  onDidChangeConnections(listener: () => void): vscode.Disposable;
+  onDidChangeConnections(
+    listener: (connectionId?: string) => void,
+  ): vscode.Disposable;
   onDidChangeSchemaState(
     listener: (connectionId: string) => void,
   ): vscode.Disposable;
@@ -337,6 +339,17 @@ const TABLE_DETAIL_SECTIONS: TableDetailSectionKind[] = [
 
 function isDataObjectNodeKind(kind: NodeKind): kind is DataDbObjectKind {
   return kind === "table" || kind === "view" || kind === "materializedView";
+}
+
+// Only database, schema and data-object nodes own tracked subtrees.
+function coversBranch(parent: RapiDBNode, child: RapiDBNode): boolean {
+  if (parent.database !== child.database) return false;
+  if (parent.kind === "database") return child.kind !== "database";
+  return (
+    parent.kind === "schema" &&
+    parent.schema === child.schema &&
+    isDataObjectNodeKind(child.kind)
+  );
 }
 
 const CATEGORY_TYPES: Record<CategoryKind, DbObjectKind[]> = {
@@ -399,6 +412,28 @@ function findSnapshotSchema(
   );
 }
 
+// A nonempty names preview already has the complete category presentation.
+// Column metadata belongs to the separate table-detail load.
+function sameObjectList(
+  before: SchemaSnapshotSchemaEntry | undefined,
+  after: SchemaSnapshotSchemaEntry | undefined,
+): boolean {
+  return (
+    !!before?.objects.length &&
+    !!after &&
+    before.objectsTruncated === after.objectsTruncated &&
+    before.objects.length === after.objects.length &&
+    before.objects.every((object, index) => {
+      const next = after.objects[index];
+      return (
+        object.name === next.name &&
+        object.type === next.type &&
+        object.routineIdentity === next.routineIdentity
+      );
+    })
+  );
+}
+
 export class ConnectionProvider
   implements
     vscode.TreeDataProvider<RapiDBNode>,
@@ -419,59 +454,103 @@ export class ConnectionProvider
     Map<string, RapiDBNode>
   >();
   private readonly _pendingConnectionRefreshIds = new Set<string>();
+  private readonly _pendingSchemaIds = new Set<string>();
+  // A flattened database can render both its catalog and a schema. Record
+  // exactly the states read by getChildren, never start loads during a diff.
+  private readonly _renderedScopes = new WeakMap<
+    RapiDBNode,
+    Array<{
+      scope?: ExplorerSchemaScope;
+      state: SchemaSnapshotState;
+    }>
+  >();
+  private readonly _loadingTables = new WeakMap<
+    RapiDBNode,
+    TableDetailRequest
+  >();
+  private readonly _objectNodes = new WeakMap<
+    SchemaSnapshotSchemaEntry,
+    Map<
+      string,
+      {
+        type: ConnectionConfig["type"] | undefined;
+        manifest: DriverEntityManifest;
+        nodes: RapiDBNode[];
+      }
+    >
+  >();
   private readonly _connectionNodeGenerations = new Map<string, number>();
   private _refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _refreshAllPending = false;
-  private _dragActive = false;
   private _connectedOnlyMode = false;
 
   constructor(
     private readonly connectionManager: ConnectionProviderManager,
     private readonly iconStorageDir?: string,
   ) {
-    const scheduleRefresh = (connectionId?: string) => {
-      if (connectionId) {
-        this._pendingConnectionRefreshIds.add(connectionId);
-      } else {
-        this._refreshAllPending = true;
-      }
-      if (this._refreshTimer !== null) {
-        // Do not postpone the names preview while more scopes finish loading.
-        return;
-      }
-      this._refreshTimer = setTimeout(() => {
-        this._refreshTimer = null;
-        const pendingConnectionIds = [...this._pendingConnectionRefreshIds];
-        const refreshAll =
-          this._refreshAllPending || pendingConnectionIds.length === 0;
-
-        this._pendingConnectionRefreshIds.clear();
-        this._refreshAllPending = false;
-
-        if (refreshAll) {
-          this.refresh();
-        }
-
-        for (const pendingConnectionId of pendingConnectionIds) {
-          this.refreshConnectionTree(pendingConnectionId);
-        }
-      }, 50);
-    };
+    const scheduleRefresh = (connectionId?: string) =>
+      this.refreshConnectionTree(connectionId);
     this._subscriptions.push(
-      connectionManager.onDidConnect(() => {
-        scheduleRefresh();
-      }),
+      connectionManager.onDidConnect(scheduleRefresh),
       connectionManager.onDidDisconnect((connectionId) => {
         this.markConnectionRootExpanded(connectionId, false);
-        scheduleRefresh();
+        this._expandedDescendantNodes.delete(connectionId);
+        scheduleRefresh(connectionId);
       }),
-      connectionManager.onDidChangeConnections(() => scheduleRefresh()),
-      connectionManager.onDidChangeSchemaState((connectionId) =>
-        scheduleRefresh(connectionId),
-      ),
-      connectionManager.onDidRefreshSchemas(() => scheduleRefresh()),
+      connectionManager.onDidChangeConnections(scheduleRefresh),
+      connectionManager.onDidChangeSchemaState((id) => {
+        this._pendingSchemaIds.add(id);
+        this.scheduleRefresh();
+      }),
+      connectionManager.onDidRefreshSchemas(scheduleRefresh),
       this._onDidChangeTreeData,
     );
+  }
+
+  refreshConnectionTree(connectionId?: string): void {
+    if (connectionId) {
+      this._pendingConnectionRefreshIds.add(connectionId);
+    } else {
+      this._refreshAllPending = true;
+    }
+    this.scheduleRefresh();
+  }
+
+  private scheduleRefresh(): void {
+    if (!this._subscriptions.length) return;
+    if (this._refreshTimer !== null) {
+      // Do not postpone the names preview while more scopes finish loading.
+      return;
+    }
+    this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = null;
+      const pendingConnectionIds = [...this._pendingConnectionRefreshIds];
+      const schemaIds = [...this._pendingSchemaIds].filter(
+        (id) => !this._pendingConnectionRefreshIds.has(id),
+      );
+      const refreshAll =
+        this._refreshAllPending ||
+        (this._connectedOnlyMode &&
+          pendingConnectionIds.some(
+            (id) =>
+              this.connectionManager.isConnected(id) !==
+              this._connectionNodes.has(id),
+          ));
+
+      this._pendingConnectionRefreshIds.clear();
+      this._pendingSchemaIds.clear();
+      this._refreshAllPending = false;
+
+      if (refreshAll) {
+        this._onDidChangeTreeData.fire(undefined);
+        return;
+      }
+
+      for (const pendingConnectionId of pendingConnectionIds) {
+        this.refreshConnectionSubtree(pendingConnectionId);
+      }
+      for (const id of schemaIds) this.refreshChangedScopes(id);
+    }, 50);
   }
 
   get disposable(): vscode.Disposable {
@@ -489,8 +568,8 @@ export class ConnectionProvider
     };
   }
 
-  refresh(node?: RapiDBNode): void {
-    this._onDidChangeTreeData.fire(node ?? undefined);
+  refresh(connectionId?: string): void {
+    this.refreshConnectionTree(connectionId);
   }
 
   async toggleConnectedOnly(): Promise<void> {
@@ -512,30 +591,19 @@ export class ConnectionProvider
     return this._connectedOnlyMode;
   }
 
-  refreshConnectionTree(connectionId?: string): void {
-    if (!connectionId) {
-      this.refresh();
-      const connectionIds = new Set([
-        ...this._connectionNodes.keys(),
-        ...this._expandedDescendantNodes.keys(),
-      ]);
-      if (connectionIds.size === 0) {
-        return;
-      }
-      for (const expandedConnectionId of connectionIds) {
-        this.refreshConnectionSubtree(expandedConnectionId);
-      }
-      return;
-    }
-
-    this.refreshConnectionSubtree(connectionId);
-  }
-
   markExplorerNodeExpanded(node: RapiDBNode): void {
-    if (node.kind === "folder" || this.isConnectionNode(node) || !node.id) {
-      return;
+    // An expansion can reuse cached children after a load finished hidden.
+    if (this.scopeChanged(node)) {
+      this._pendingSchemaIds.add(node.connectionId);
+      this.scheduleRefresh();
     }
-
+    if (
+      !node.id ||
+      (node.kind !== "database" &&
+        node.kind !== "schema" &&
+        !isDataObjectNodeKind(node.kind))
+    )
+      return;
     let expandedNodes = this._expandedDescendantNodes.get(node.connectionId);
     if (!expandedNodes) {
       expandedNodes = new Map<string, RapiDBNode>();
@@ -565,25 +633,90 @@ export class ConnectionProvider
       return;
     }
 
+    // Keep the expanded branches: VS Code can re-expand the root from cached
+    // children without calling getChildren, and they must still be refreshed.
     this._expandedConnectionRoots.delete(connectionId);
-    this._expandedDescendantNodes.delete(connectionId);
   }
 
   private refreshConnectionSubtree(connectionId: string): void {
     const connectionNode = this._connectionNodes.get(connectionId);
-    if (
-      connectionNode &&
-      connectionNode.kind !== this.connectionNodeKind(connectionId)
-    ) {
-      this.refresh();
+    if (!connectionNode) return;
+    const config = this.connectionManager.getConnection(connectionId);
+    // The id carries the state and the failure generation. VS Code moves an
+    // element whose id changed in place and keeps its old expansion state, so
+    // a slow connect stayed collapsed: a new id must arrive as a new element.
+    if (config && this.buildConnectionNode(config).id !== connectionNode.id) {
+      this._onDidChangeTreeData.fire(undefined);
       return;
     }
-    this.refresh(connectionNode);
-    for (const node of this._expandedDescendantNodes
-      .get(connectionId)
-      ?.values() ?? []) {
-      this.refresh(node);
+    this._onDidChangeTreeData.fire(connectionNode);
+  }
+
+  private refreshChangedScopes(id: string): void {
+    const root = this._connectionNodes.get(id);
+    if (!root) return;
+    if (
+      root.kind !== this.connectionNodeKind(id) ||
+      !this._renderedScopes.has(root)
+    ) {
+      this.refreshConnectionSubtree(id);
+      return;
     }
+    if (this.scopeChanged(root)) {
+      this._onDidChangeTreeData.fire(root);
+      return;
+    }
+    const changed = [
+      ...(this._expandedDescendantNodes.get(id)?.values() ?? []),
+    ].filter((node) => this.scopeChanged(node));
+    for (const node of changed) {
+      if (!changed.some((parent) => coversBranch(parent, node))) {
+        this._onDidChangeTreeData.fire(node);
+      }
+    }
+  }
+
+  private scopeChanged(node: RapiDBNode): boolean {
+    const request = this._loadingTables.get(node);
+    if (request)
+      return (
+        this.connectionManager.getTableDetailState(request).status !== "loading"
+      );
+    return (
+      this._renderedScopes.get(node)?.some((rendered) => {
+        const { scope, state } = rendered;
+        const next = this.connectionManager.getSchemaSnapshotState(
+          node.connectionId,
+          scope,
+        );
+        if (
+          node.kind === "schema" &&
+          scope?.kind === "schema" &&
+          state.status === "loading" &&
+          state.isPartial &&
+          next.status === "loaded" &&
+          !next.isPartial &&
+          sameObjectList(
+            findSnapshotSchema(state, scope.database, scope.schema),
+            findSnapshotSchema(next, scope.database, scope.schema),
+          ) &&
+          ![
+            ...(this._expandedDescendantNodes
+              .get(node.connectionId)
+              ?.values() ?? []),
+          ].some((child) => coversBranch(node, child))
+        ) {
+          rendered.state = next;
+          return false;
+        }
+        return (
+          next.snapshot !== state.snapshot ||
+          next.status !== state.status ||
+          next.error !== state.error ||
+          next.isPartial !== state.isPartial
+        );
+      }) ?? false
+    );
   }
 
   collapseAllConnectionRoots(): void {
@@ -598,15 +731,8 @@ export class ConnectionProvider
   async handleDrag(
     source: readonly RapiDBNode[],
     dataTransfer: vscode.DataTransfer,
-    token: vscode.CancellationToken,
+    _token: vscode.CancellationToken,
   ): Promise<void> {
-    this._dragActive = true;
-    token.onCancellationRequested(() => {
-      this._dragActive = false;
-      this.refresh();
-    });
-    this.refresh();
-
     const connectionIds = [
       ...new Set(
         source
@@ -630,26 +756,14 @@ export class ConnectionProvider
     dataTransfer: vscode.DataTransfer,
     _token: vscode.CancellationToken,
   ): Promise<void> {
-    try {
-      if (target && target.kind !== "folder") {
-        return;
-      }
-
-      const connectionIds = await this.getDraggedConnectionIds(dataTransfer);
-      if (connectionIds.length === 0) {
-        return;
-      }
-
-      await this.connectionManager.moveConnectionsToFolder(
-        connectionIds,
-        target?.objectName,
-      );
-    } finally {
-      if (this._dragActive) {
-        this._dragActive = false;
-        this.refresh();
-      }
-    }
+    if (target && target.kind !== "folder") return;
+    const connectionIds = await this.getDraggedConnectionIds(dataTransfer);
+    if (!connectionIds.length) return;
+    // A successful move publishes onDidChangeConnections.
+    await this.connectionManager.moveConnectionsToFolder(
+      connectionIds,
+      target?.objectName,
+    );
   }
 
   async getChildren(element?: RapiDBNode): Promise<RapiDBNode[]> {
@@ -659,6 +773,24 @@ export class ConnectionProvider
 
     if (element.kind === "folder") {
       return this.getFolderChildren(element);
+    }
+
+    // Restoring an expanded branch can replace its elements without another
+    // onDidExpandElement. Target the instance VS Code actually asked for.
+    this._renderedScopes.delete(element);
+    this._loadingTables.delete(element);
+    if (this.isConnectionNode(element)) {
+      this._expandedDescendantNodes.delete(element.connectionId);
+    } else {
+      if (element.kind === "database" || element.kind === "schema") {
+        const branches = this._expandedDescendantNodes.get(
+          element.connectionId,
+        );
+        branches?.forEach((branch, key) => {
+          if (coversBranch(element, branch)) branches.delete(key);
+        });
+      }
+      this.markExplorerNodeExpanded(element);
     }
 
     if (
@@ -693,6 +825,8 @@ export class ConnectionProvider
 
   private getRootChildren(): RapiDBNode[] {
     const connections = this.connectionManager.getConnections();
+    this._connectionNodes.clear();
+    this._expandedDescendantNodes.clear();
     this.syncConnectionNodeCache(connections);
 
     if (this._connectedOnlyMode) {
@@ -820,7 +954,7 @@ export class ConnectionProvider
         if (!this.connectionManager.isConnecting(element.connectionId)) {
           this.markConnectionRootExpanded(element.connectionId, false);
         }
-        this.refresh();
+        this.refreshConnectionTree(element.connectionId);
         return [];
       }
 
@@ -831,7 +965,7 @@ export class ConnectionProvider
           (this._connectionNodeGenerations.get(element.connectionId) ?? 0) + 1,
         );
         this.markConnectionRootExpanded(element.connectionId, false);
-        this.refresh();
+        this.refreshConnectionTree(element.connectionId);
       };
       void attempt.promise.then(
         () => {
@@ -850,11 +984,7 @@ export class ConnectionProvider
         },
       );
 
-      if (attempt.isNew) {
-        queueMicrotask(() => {
-          this.refreshConnectionTree(element.connectionId);
-        });
-      }
+      if (attempt.isNew) this.refreshConnectionTree(element.connectionId);
 
       this.markConnectionRootExpanded(element.connectionId, true);
       return [];
@@ -863,12 +993,12 @@ export class ConnectionProvider
     this.markConnectionRootExpanded(element.connectionId, true);
 
     const connectionType = this.getConnectionType(element.connectionId);
-    const rootState = this.getSchemaState(element.connectionId, {
+    const rootState = this.getSchemaState(element, {
       kind: "connectionRoot",
     });
     const state =
       connectionType === "elasticsearch"
-        ? this.connectionManager.getSchemaSnapshotState(element.connectionId)
+        ? this.getSchemaState(element)
         : rootState;
     if (connectionType === "dynamodb") {
       const databaseName = state.snapshot.databases[0]?.name;
@@ -876,7 +1006,7 @@ export class ConnectionProvider
         return this.appendStateNodes(element, [], state, "Loading tables…");
       }
 
-      const databaseState = this.getSchemaState(element.connectionId, {
+      const databaseState = this.getSchemaState(element, {
         kind: "database",
         database: databaseName,
       });
@@ -924,7 +1054,7 @@ export class ConnectionProvider
       return [];
     }
 
-    const state = this.getSchemaState(element.connectionId, {
+    const state = this.getSchemaState(element, {
       kind: "database",
       database: databaseName,
     });
@@ -937,7 +1067,7 @@ export class ConnectionProvider
     if (
       this.shouldFlattenSchemaLevel(element.connectionId, databaseName, schemas)
     ) {
-      const schemaState = this.getSchemaState(element.connectionId, {
+      const schemaState = this.getSchemaState(element, {
         kind: "schema",
         database: databaseName,
         schema: schemas[0].name,
@@ -979,7 +1109,7 @@ export class ConnectionProvider
       return [];
     }
 
-    const state = this.getSchemaState(element.connectionId, {
+    const state = this.getSchemaState(element, {
       kind: "schema",
       database: databaseName,
       schema: schemaName,
@@ -1010,13 +1140,22 @@ export class ConnectionProvider
     return this.schemaChildNodes(
       element,
       (schema, databaseName, schemaName) => {
+        const type = this.getConnectionType(element.connectionId);
+        const manifest = this.getEntityManifest(element.connectionId);
+        const key = element.id;
+        const cached = key
+          ? this._objectNodes.get(schema)?.get(key)
+          : undefined;
+        if (cached && cached.type === type && cached.manifest === manifest) {
+          return cached.nodes.slice();
+        }
         const filteredObjects = schema.objects.filter((object) =>
-          this.objectMatchesCategory(kind, object, element.connectionId),
+          this.objectMatchesCategory(kind, object, type),
         );
 
         element.description = `(${filteredObjects.length})`;
 
-        const manifest = this.getEntityManifest(element.connectionId);
+        const includeSchema = this.hasSchemaConcept(element.connectionId);
         const objectNodes = filteredObjects.map((object) =>
           this.makeObjectNode(
             object.type,
@@ -1026,10 +1165,17 @@ export class ConnectionProvider
             object.name,
             object.routineIdentity,
             manifest,
+            type,
+            includeSchema,
           ),
         );
         if (schema.objectsTruncated && filteredObjects.length > 0) {
           objectNodes.unshift(this.makeTruncatedObjectsNode(element));
+        }
+        if (key && Object.isFrozen(schema) && Object.isFrozen(schema.objects)) {
+          const categories = this._objectNodes.get(schema) ?? new Map();
+          categories.set(key, { type, manifest, nodes: objectNodes.slice() });
+          this._objectNodes.set(schema, categories);
         }
         return objectNodes;
       },
@@ -1051,13 +1197,13 @@ export class ConnectionProvider
   private objectMatchesCategory(
     kind: CategoryKind,
     object: SchemaSnapshotSchemaEntry["objects"][number],
-    connectionId: string,
+    connectionType: ConnectionConfig["type"] | undefined,
   ): boolean {
     if (!CATEGORY_TYPES[kind].includes(object.type)) {
       return false;
     }
 
-    if (this.getConnectionType(connectionId) !== "oracle") {
+    if (connectionType !== "oracle") {
       return kind !== "category_packages";
     }
 
@@ -1080,6 +1226,8 @@ export class ConnectionProvider
 
     this.connectionManager.ensureTableDetailLoading(request);
     const state = this.connectionManager.getTableDetailState(request);
+    if (state.status === "loading") this._loadingTables.set(element, request);
+    else this._loadingTables.delete(element);
 
     return (
       this.pendingDetailNodes(element, state, () =>
@@ -1148,11 +1296,22 @@ export class ConnectionProvider
   }
 
   private getSchemaState(
-    connectionId: string,
-    scope: ExplorerSchemaScope,
+    node: RapiDBNode,
+    scope?: ExplorerSchemaScope,
   ): SchemaSnapshotState {
-    this.connectionManager.ensureSchemaScopeLoading(connectionId, scope);
-    return this.connectionManager.getSchemaSnapshotState(connectionId, scope);
+    const { connectionId } = node;
+    if (scope)
+      this.connectionManager.ensureSchemaScopeLoading(connectionId, scope);
+    const state = this.connectionManager.getSchemaSnapshotState(
+      connectionId,
+      scope,
+    );
+    if (!this.isCategoryKind(node.kind)) {
+      const scopes = this._renderedScopes.get(node) ?? [];
+      scopes.push({ scope, state });
+      this._renderedScopes.set(node, scopes);
+    }
+    return state;
   }
 
   private appendStateNodes(
@@ -1235,9 +1394,7 @@ export class ConnectionProvider
       connections.map((connection) => connection.id),
     );
     for (const perConnection of [
-      this._connectionNodes,
       this._expandedConnectionRoots,
-      this._expandedDescendantNodes,
       this._connectionNodeGenerations,
     ]) {
       for (const connectionId of perConnection.keys()) {
@@ -1316,9 +1473,13 @@ export class ConnectionProvider
     objectName: string,
     detailKey: string | undefined,
     manifest: DriverEntityManifest,
+    connectionType: ConnectionConfig["type"] | undefined,
+    includeSchema: boolean,
   ): RapiDBNode {
-    const displayName = this.getObjectDisplayName(connectionId, objectName);
-    const connectionType = this.getConnectionType(connectionId);
+    const displayName =
+      connectionType === "redis"
+        ? redisKeyspaceDisplayName(objectName)
+        : objectName;
     const isOraclePackage =
       connectionType === "oracle" &&
       this.isOraclePackageRoutine({ routineIdentity: detailKey });
@@ -1342,7 +1503,6 @@ export class ConnectionProvider
       undefined,
       dataObjectKind,
     );
-    const includeSchema = this.hasSchemaConcept(connectionId);
     const kindLabel = formatTooltipObjectKindLabel(
       isOraclePackage
         ? "package"
@@ -1358,7 +1518,11 @@ export class ConnectionProvider
       node.iconPath = new vscode.ThemeIcon(ICON_MAP.category_packages);
       node.accessibilityInformation = { label: node.tooltip };
     }
-    node.contextValue = this.composeContextValue(kind, connectionId);
+    node.contextValue = composeOpenDdlAwareContextValue(
+      kind,
+      connectionType,
+      manifest,
+    );
 
     if (isDataDbObjectKind(kind)) {
       node.command = {
@@ -1725,6 +1889,12 @@ export class ConnectionProvider
   }
 
   private makeConnectionNode(config: ConnectionConfig): RapiDBNode {
+    const node = this.buildConnectionNode(config);
+    this._connectionNodes.set(config.id, node);
+    return node;
+  }
+
+  private buildConnectionNode(config: ConnectionConfig): RapiDBNode {
     const kind = this.connectionNodeKind(config.id);
     const connected = kind === "connectionNode_connected";
     const connecting = kind === "connectionNode_connecting";
@@ -1741,8 +1911,6 @@ export class ConnectionProvider
     if (generation) {
       node.id = `${node.id}#${generation}`;
     }
-
-    this._connectionNodes.set(config.id, node);
 
     node.description = config.type;
     if (connected) {
@@ -1899,7 +2067,7 @@ export class ConnectionProvider
       counts.set(
         categoryKind,
         schema.objects.filter((object) =>
-          this.objectMatchesCategory(categoryKind, object, connectionId),
+          this.objectMatchesCategory(categoryKind, object, connectionType),
         ).length,
       );
     }

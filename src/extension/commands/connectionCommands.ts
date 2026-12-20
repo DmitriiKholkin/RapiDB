@@ -18,7 +18,7 @@ import { resolveConnectionId } from "../utils/resolveConnectionId";
 export interface ConnectionCommandContext {
   readonly context: vscode.ExtensionContext;
   readonly connectionManager: ConnectionManager;
-  readonly refresh: () => void;
+  readonly refresh: (connectionId?: string) => void;
 }
 
 export function registerConnectionCommands(
@@ -139,7 +139,7 @@ export function registerConnectionCommands(
     }
 
     if (connectionManager.isConnected(id)) {
-      refresh();
+      refresh(id);
       return;
     }
 
@@ -154,7 +154,7 @@ export function registerConnectionCommands(
         undefined,
         "explicit",
       );
-      refresh();
+      refresh(id);
       if (!connected && joinedPendingAttempt) {
         vscode.window.showInformationMessage(
           `[RapiDB] The pending connection to "${conn?.name ?? id}" was cancelled before it completed.`,
@@ -189,6 +189,6 @@ export function registerConnectionCommands(
     }
 
     await connectionManager.disconnectFrom(id, "explicit");
-    refresh();
+    refresh(id);
   });
 }

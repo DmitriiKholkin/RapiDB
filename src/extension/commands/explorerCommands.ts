@@ -35,7 +35,7 @@ import { resolveConnectionId } from "../utils/resolveConnectionId";
 export interface ExplorerCommandContext {
   readonly context: vscode.ExtensionContext;
   readonly connectionManager: ConnectionManager;
-  readonly refresh: () => void;
+  readonly refresh: (connectionId?: string) => void;
 }
 
 function readNodeLocation(node: RapiDBNode): {
@@ -60,7 +60,7 @@ function getOpenDdlPresentation(): {
 async function ensureConnectionReady(
   connectionManager: ConnectionManager,
   connectionId: string,
-  refresh: () => void,
+  refresh: (connectionId?: string) => void,
   failureContext: string,
 ): Promise<boolean> {
   if (connectionManager.isConnected(connectionId)) {
@@ -76,7 +76,7 @@ async function ensureConnectionReady(
       undefined,
       "automatic",
     );
-    refresh();
+    refresh(connectionId);
     return connected;
   } catch (err: unknown) {
     const error = logger.error(

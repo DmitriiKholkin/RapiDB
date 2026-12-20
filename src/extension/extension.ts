@@ -240,7 +240,7 @@ function activateOnce(context: vscode.ExtensionContext): void {
       context,
       connectionManager,
       connectionProvider,
-      refresh: () => connectionProvider.refresh(),
+      refresh: (id) => connectionProvider.refresh(id),
     }),
   ];
 
@@ -286,7 +286,7 @@ function activateOnce(context: vscode.ExtensionContext): void {
     connectionManager,
     connectionProvider,
     mcpService,
-    refresh: () => connectionProvider.refresh(),
+    refresh: (id) => connectionProvider.refresh(id),
   };
 
   const registrar = createCommandRegistrar(context);

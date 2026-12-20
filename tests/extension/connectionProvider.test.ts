@@ -728,6 +728,158 @@ describe("ConnectionProvider", () => {
     vi.useRealTimers();
   });
 
+  it("targets the displayed schema through names preview, completion and errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const { connectionManager, schemaState } = createConnectionStateManager({
+        isConnected: () => true,
+      });
+      const snapshot = (names: string[]) => ({
+        databases: [
+          {
+            name: "db",
+            schemas: [
+              {
+                name: "app",
+                objects: names.map((name) => ({
+                  name,
+                  type: "table",
+                  columns: [],
+                })),
+                objectsTruncated: true,
+              },
+            ],
+          },
+        ],
+      });
+      const catalog = loadedState(snapshot([]));
+      let state = loadingState({ databases: [] });
+      Object.assign(connectionManager, {
+        getSchemaSnapshotState: (_id: string, scope: { kind: string }) =>
+          scope.kind === "schema" ? state : catalog,
+      });
+      const { ConnectionProvider } = await import(
+        "../../src/extension/providers/connectionProvider"
+      );
+      const provider = new ConnectionProvider(connectionManager);
+      const [root] = await provider.getChildren();
+      const [db] = await provider.getChildren(root);
+      const [schema] = await provider.getChildren(db);
+      expect((await provider.getChildren(schema))[0].kind).toBe(
+        "status_loading",
+      );
+      const changes = vi.fn();
+      provider.onDidChangeTreeData(changes);
+      state = loadingState(snapshot(["users"]), true);
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes.mock.calls[0][0]).toBe(schema);
+      const [tables] = await provider.getChildren(schema);
+      expect(tables.description).toBe("(1)");
+      expect((await provider.getChildren(tables)).map((n) => n.kind)).toEqual([
+        "status_info",
+        "table",
+      ]);
+      state = loadedState(snapshot(["users"]));
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes).toHaveBeenCalledTimes(1);
+      state = loadedState(snapshot(["orders", "users"]));
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes.mock.calls[1][0]).toBe(schema);
+      expect((await provider.getChildren(schema))[0].description).toBe("(2)");
+      state = errorState("permission denied");
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes.mock.calls[2][0]).toBe(schema);
+      expect((await provider.getChildren(schema))[0].kind).toBe("status_error");
+      expect(changes).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps tracking expanded branches after the connection is collapsed and re-expanded from cache", async () => {
+    vi.useFakeTimers();
+    try {
+      const { connectionManager, schemaState } = createConnectionStateManager({
+        isConnected: () => true,
+      });
+      const catalog = loadedState({
+        databases: [{ name: "db", schemas: [{ name: "app", objects: [] }] }],
+      });
+      let state = loadingState({ databases: [] });
+      Object.assign(connectionManager, {
+        getSchemaSnapshotState: (_id: string, scope: { kind: string }) =>
+          scope.kind === "schema" ? state : catalog,
+      });
+      const { ConnectionProvider } = await import(
+        "../../src/extension/providers/connectionProvider"
+      );
+      const provider = new ConnectionProvider(connectionManager);
+      const [root] = await provider.getChildren();
+      const [db] = await provider.getChildren(root);
+      const [schema] = await provider.getChildren(db);
+      await provider.getChildren(schema);
+      // VS Code collapses the root and re-expands it without asking for children.
+      provider.markConnectionRootExpanded("conn-1", false);
+      provider.markExplorerNodeExpanded(root);
+      const changes = vi.fn();
+      provider.onDidChangeTreeData(changes);
+      state = loadedState({
+        databases: [
+          {
+            name: "db",
+            schemas: [
+              {
+                name: "app",
+                objects: [{ name: "users", type: "table", columns: [] }],
+              },
+            ],
+          },
+        ],
+      });
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes.mock.calls.map(([node]) => node)).toEqual([schema]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reuses a frozen category only while its menu and detail capabilities match", async () => {
+    const { connectionManager } = createConnectionStateManager({
+      isConnected: () => true,
+    });
+    const schema = Object.freeze({
+      name: "app",
+      objects: Object.freeze([{ name: "users", type: "table", columns: [] }]),
+    });
+    const state = loadedState({
+      databases: [{ name: "db", schemas: [schema] }],
+    });
+    let manifest = connectionManager.getDriverEntityManifest("conn-1");
+    Object.assign(connectionManager, {
+      getSchemaSnapshotState: () => state,
+      getDriverEntityManifest: () => manifest,
+    });
+    const { ConnectionProvider } = await import(
+      "../../src/extension/providers/connectionProvider"
+    );
+    const provider = new ConnectionProvider(connectionManager);
+    const [root] = await provider.getChildren();
+    const [db] = await provider.getChildren(root);
+    const [app] = await provider.getChildren(db);
+    const [tables] = await provider.getChildren(app);
+    const [table] = await provider.getChildren(tables);
+    expect((await provider.getChildren(tables))[0]).toBe(table);
+    manifest = { ...manifest, dbObjectKinds: [] };
+    const [updated] = await provider.getChildren(tables);
+    expect(updated.contextValue).not.toBe(table.contextValue);
+    expect(updated.command?.arguments?.[0]).toBe(updated);
+  });
+
   it("groups folder connections ahead of ungrouped roots and preserves folder metadata", async () => {
     const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
@@ -878,7 +1030,7 @@ describe("ConnectionProvider", () => {
     ]);
   });
 
-  it("disables connection node expansion while dragging so only folders act as targets", async () => {
+  it("keeps connection nodes collapsed and avoids rebuilding the tree for a rejected drag", async () => {
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
     );
@@ -910,41 +1062,50 @@ describe("ConnectionProvider", () => {
     const dragNode = folderChildren[0];
 
     const vscode = await import("vscode");
-    await provider.handleDrag(
-      [dragNode],
-      { set: vi.fn() } as never,
-      {
-        isCancellationRequested: false,
-        onCancellationRequested: vi.fn((_listener: () => void) => ({
-          dispose: vi.fn(),
-        })),
-      } as never,
-    );
+    const changes = vi.fn();
+    provider.onDidChangeTreeData(changes);
+    vi.useFakeTimers();
+    try {
+      await provider.handleDrag(
+        [dragNode],
+        { set: vi.fn() } as never,
+        {
+          isCancellationRequested: false,
+          onCancellationRequested: vi.fn((_listener: () => void) => ({
+            dispose: vi.fn(),
+          })),
+        } as never,
+      );
 
-    const updatedChildren = await provider.getChildren(folder);
-    expect(updatedChildren[0].collapsibleState).toBe(
-      vscode.TreeItemCollapsibleState.Collapsed,
-    );
+      const updatedChildren = await provider.getChildren(folder);
+      expect(updatedChildren[0].collapsibleState).toBe(
+        vscode.TreeItemCollapsibleState.Collapsed,
+      );
 
-    await provider.handleDrop(
-      dragNode,
-      {
-        get: vi.fn(() => ({
-          asString: vi.fn().mockResolvedValue(JSON.stringify(["conn-d"])),
-        })),
-      } as never,
-      {
-        isCancellationRequested: false,
-        onCancellationRequested: vi.fn((_listener: () => void) => ({
-          dispose: vi.fn(),
-        })),
-      } as never,
-    );
+      await provider.handleDrop(
+        dragNode,
+        {
+          get: vi.fn(() => ({
+            asString: vi.fn().mockResolvedValue(JSON.stringify(["conn-d"])),
+          })),
+        } as never,
+        {
+          isCancellationRequested: false,
+          onCancellationRequested: vi.fn((_listener: () => void) => ({
+            dispose: vi.fn(),
+          })),
+        } as never,
+      );
 
-    const resetChildren = await provider.getChildren(folder);
-    expect(resetChildren[0].collapsibleState).not.toBe(
-      vscode.TreeItemCollapsibleState.None,
-    );
+      const resetChildren = await provider.getChildren(folder);
+      expect(resetChildren[0].collapsibleState).not.toBe(
+        vscode.TreeItemCollapsibleState.None,
+      );
+      vi.runAllTimers();
+      expect(changes).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("uses canonical context values for connected and disconnected connection nodes", async () => {
@@ -1258,24 +1419,31 @@ describe("ConnectionProvider", () => {
     return { connectionManager, schemaState, disconnectState, beginConnect };
   }
 
-  it("refreshes the root after a disconnect event", async () => {
+  it("coalesces disconnect and schema changes on the displayed connection", async () => {
     vi.useFakeTimers();
-    const { connectionManager, disconnectState } = createConnectionStateManager(
-      { isConnected: () => false },
-    );
+    let connected = true;
+    const { connectionManager, disconnectState, schemaState } =
+      createConnectionStateManager({ isConnected: () => connected });
     const { ConnectionProvider } = await import(
       "../../src/extension/providers/connectionProvider"
     );
 
     const provider = new ConnectionProvider(connectionManager as never);
-    await provider.getChildren();
+    const [node] = await provider.getChildren();
     const treeChangeSpy = vi.fn();
     provider.onDidChangeTreeData(treeChangeSpy);
 
-    disconnectState.fire("conn-1");
+    schemaState.fire("conn-1");
     await vi.advanceTimersByTimeAsync(60);
+    expect(treeChangeSpy.mock.calls).toEqual([[node]]);
 
-    expect(treeChangeSpy).toHaveBeenCalledWith(undefined);
+    // A new state is a new id: VS Code would keep the old expansion state of
+    // an element whose id changed, so the root is rebuilt instead.
+    connected = false;
+    disconnectState.fire("conn-1");
+    schemaState.fire("conn-1");
+    await vi.advanceTimersByTimeAsync(60);
+    expect(treeChangeSpy.mock.calls).toEqual([[node], [undefined]]);
 
     vi.useRealTimers();
   });
@@ -1295,6 +1463,7 @@ describe("ConnectionProvider", () => {
 
     const provider = new ConnectionProvider(connectionManager as never);
     const [node] = await provider.getChildren();
+    const originalId = node.id;
     await provider.getChildren(node);
     await vi.advanceTimersByTimeAsync(60);
 
@@ -1307,7 +1476,7 @@ describe("ConnectionProvider", () => {
     expect(claimConnectFailureReport(failure)).toBe(false);
     const [rebuilt] = await provider.getChildren();
     expect(rebuilt?.kind).toBe("connectionNode_disconnected");
-    expect(rebuilt?.id).not.toBe(node?.id);
+    expect(rebuilt?.id).not.toBe(originalId);
     expect(rebuilt?.collapsibleState).toBe(1);
 
     vi.useRealTimers();

@@ -8,7 +8,7 @@ export interface ActivationServices {
   connectionManager: ConnectionManager;
   connectionProvider: ConnectionProvider;
   mcpService?: McpService;
-  refresh: () => void;
+  refresh: (connectionId?: string) => void;
 }
 
 export interface ActivationState {

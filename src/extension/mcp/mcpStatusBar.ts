@@ -16,7 +16,7 @@ export interface McpExposureSource {
   getConnections(): ConnectionConfig[];
   isConnectionExposedToMcp(connection: ConnectionConfig): boolean;
   isConnectionWritableByMcp(connection: ConnectionConfig): boolean;
-  readonly onDidChangeConnections: vscode.Event<void>;
+  onDidChangeConnections(listener: () => void): vscode.Disposable;
 }
 
 const LOOKS: Record<
