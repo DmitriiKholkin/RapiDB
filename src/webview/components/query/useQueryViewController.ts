@@ -174,8 +174,9 @@ export function useQueryViewController({
   const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [targetChangeError, setTargetChangeError] = useState(false);
 
-  const { status, result, setRunning, setResult, setError, reset } =
-    useQueryStore();
+  const status = useQueryStore((state) => state.status);
+  const result = useQueryStore((state) => state.result);
+  const { setRunning, setResult, setError, reset } = useQueryStore.getState();
   const {
     marker,
     markerRef,
@@ -185,13 +186,12 @@ export function useQueryViewController({
     markUnknown,
     acknowledgeUnknown,
   } = useQueryRunRecovery(panelId);
-  const {
-    connections,
-    activeConnectionId,
-    setConnections,
-    setActiveConnection,
-  } = useConnectionStore();
-  const { schemaByConnection, setSchema } = useSchemaStore();
+  const connections = useConnectionStore((state) => state.connections);
+  const activeConnectionId = useConnectionStore(
+    (state) => state.activeConnectionId,
+  );
+  const { setConnections, setActiveConnection } = useConnectionStore.getState();
+  const setSchema = useSchemaStore((state) => state.setSchema);
 
   const schemaFetchedRef = useRef<Set<string>>(new Set());
   const schemaErrorsRef = useRef<Record<string, string>>({});
@@ -284,9 +284,12 @@ export function useQueryViewController({
     (!targetBinding.sessionKey ||
       (connectionsLoaded &&
         activeConnection?.targetSessionKey !== targetBinding.sessionKey));
+  const activeSchema = useSchemaStore(
+    (state) => state.schemaByConnection[resolvedConnectionId],
+  );
   const schema: SchemaObject[] = targetReviewRequired
     ? []
-    : (schemaByConnection[resolvedConnectionId] ?? []);
+    : (activeSchema ?? []);
   const editorState = resolveQueryEditorState({
     activeConnection,
     editorLanguage,
@@ -600,18 +603,16 @@ export function useQueryViewController({
     const unsubscribeSchema = onMessage<QuerySchemaPayload<SchemaObject>>(
       "schema",
       (payload) => {
-        const { [payload.connectionId]: _previous, ...otherErrors } =
-          schemaErrorsRef.current;
-        if (payload.error) {
+        if (payload.error)
           schemaFetchedRef.current.delete(payload.connectionId);
-          schemaErrorsRef.current = {
-            ...otherErrors,
-            [payload.connectionId]: payload.error,
-          };
-        } else {
-          schemaErrorsRef.current = otherErrors;
+        if (schemaErrorsRef.current[payload.connectionId] !== payload.error) {
+          const { [payload.connectionId]: _previous, ...otherErrors } =
+            schemaErrorsRef.current;
+          schemaErrorsRef.current = payload.error
+            ? { ...otherErrors, [payload.connectionId]: payload.error }
+            : otherErrors;
+          setSchemaErrors(schemaErrorsRef.current);
         }
-        setSchemaErrors(schemaErrorsRef.current);
         setSchema(payload.connectionId, payload.schema);
       },
     );
@@ -1050,7 +1051,7 @@ export function useQueryViewController({
     schemaLoading:
       !!resolvedConnectionId &&
       connections.length > 0 &&
-      schemaByConnection[resolvedConnectionId] === undefined,
+      activeSchema === undefined,
     startResizing,
     status: marker?.phase === "pending" ? ("running" as const) : status,
     unknownRun:

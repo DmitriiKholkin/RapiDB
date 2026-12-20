@@ -3,6 +3,29 @@ import { describe, expect, it } from "vitest";
 import { buildSqlCompletionSuggestions } from "../../src/webview/utils/sqlCompletionSuggestions";
 
 describe("buildSqlCompletionSuggestions", () => {
+  it("reuses suggestions across prefixes but rebuilds after column metadata changes", () => {
+    const entry = {
+      database: "db",
+      schema: "public",
+      object: "users",
+      columns: [{ name: "id", type: "int" }],
+    };
+    const schema = [entry];
+    const all = buildSqlCompletionSuggestions(schema, "SELECT ");
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        label: "id",
+        sortText: "2_0_00000_col_00000",
+      }),
+    );
+    expect(buildSqlCompletionSuggestions(schema, "WHERE i")).toBe(all);
+    const columns = buildSqlCompletionSuggestions(schema, "users.");
+    expect(buildSqlCompletionSuggestions(schema, "USERS.i")).toBe(columns);
+    const refreshed = [{ ...entry, columns: [{ name: "id", type: "bigint" }] }];
+    expect(buildSqlCompletionSuggestions(refreshed, "users.")[0].detail).toBe(
+      "db.public.users.id  bigint",
+    );
+  });
   it("returns objects from every database but columns only for the configured database cache", () => {
     const schema = [
       {

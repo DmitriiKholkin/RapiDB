@@ -3451,6 +3451,16 @@ describe("ConnectionManager", () => {
       expect(await completion).toMatchObject([
         { object: "users", columns: [{ name: "id" }] },
       ]);
+      const snapshot = manager.getSchemaSnapshot("discovery");
+      const scoped = manager.getSchemaSnapshotState("discovery", schemaScope);
+      const columnsInTree =
+        scoped.snapshot.databases[0].schemas[0].objects[0].columns;
+      expect(manager.getSchemaSnapshot("discovery")).toBe(snapshot);
+      expect(manager.getSchema("discovery")[0].columns).toBe(columnsInTree);
+      expect(() => {
+        columnsInTree[0].name = "changed";
+      }).toThrow();
+      expect(() => snapshot.databases.pop()).toThrow();
       expect(behavior.describeTableImpl).toHaveBeenCalledTimes(1);
       await manager.dispose();
     });

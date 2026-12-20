@@ -1979,7 +1979,8 @@ describe("QueryPanelController", () => {
     expect(postgres.query).toHaveBeenCalledOnce();
   });
 
-  it("pushes merged cached schema only for the active or initial connection when schema loads", async () => {
+  it("pushes only complete cached schema for the active connection after switching", async () => {
+    vi.useFakeTimers();
     const getSchema = vi.fn((connectionId: string) => [
       {
         database: "app_db",
@@ -1997,8 +1998,8 @@ describe("QueryPanelController", () => {
     });
 
     const view = {
-      getActiveConnectionId: vi.fn(() => "conn-2"),
-      getInitialConnectionId: vi.fn(() => "conn-1"),
+      getActiveConnectionId: vi.fn(() => "conn-1"),
+      getInitialConnectionId: vi.fn(() => "conn-2"),
       getLastQueryResult: vi.fn(() => null),
       postMessage: vi.fn(),
       setActiveConnectionId: vi.fn(),
@@ -2014,10 +2015,13 @@ describe("QueryPanelController", () => {
       view,
     );
 
-    await controller.handleSchemaLoaded("conn-1");
-    await controller.handleSchemaLoaded("conn-1");
+    controller.handleSchemaLoaded("conn-1");
+    await vi.advanceTimersByTimeAsync(100);
+    controller.handleSchemaLoaded("conn-1");
+    await vi.advanceTimersByTimeAsync(100);
     expect(view.postMessage).not.toHaveBeenCalled();
-    await controller.handleSchemaLoaded("conn-1");
+    controller.handleSchemaLoaded("conn-1");
+    await vi.advanceTimersByTimeAsync(100);
 
     expect(getSchema).toHaveBeenCalledWith("conn-1");
     expect(view.postMessage).toHaveBeenCalledWith({
@@ -2037,7 +2041,10 @@ describe("QueryPanelController", () => {
 
     view.postMessage.mockClear();
 
-    await controller.handleSchemaLoaded("conn-3");
+    controller.handleSchemaLoaded("conn-2");
+    controller.handleSchemaLoaded("conn-3");
+    await vi.advanceTimersByTimeAsync(100);
+    vi.useRealTimers();
 
     expect(getSchema).toHaveBeenCalledTimes(1);
     expect(view.postMessage).not.toHaveBeenCalled();
@@ -2508,6 +2515,58 @@ describe("QueryPanelController", () => {
       type: "schema",
       payload: { connectionId: "conn-2", schema: [{ object: "newer" }] },
     });
+  });
+
+  it("answers every getSchema, even while loading, and skips identical load pushes", async () => {
+    vi.useFakeTimers();
+    try {
+      const schema = [{ object: "users", columns: [{ name: "id" }] }];
+      const connectionManager = createFakeConnectionManager({
+        isConnected: vi.fn(() => true),
+        getSchema: vi.fn(() => structuredClone(schema)),
+        getSchemaAsync: vi.fn(async () => schema),
+        getSchemaSnapshotState: vi
+          .fn(() => ({ status: "loaded", isPartial: false }))
+          .mockReturnValueOnce({ status: "loading", isPartial: true }),
+      });
+      const view = {
+        getActiveConnectionId: vi.fn(() => "conn-1"),
+        getInitialConnectionId: vi.fn(() => "conn-1"),
+        getLastQueryResult: vi.fn(() => null),
+        postMessage: vi.fn(),
+        setActiveConnectionId: vi.fn(),
+        setLastQueryResult: vi.fn(),
+        syncTitle: vi.fn(),
+      };
+      const { QueryPanelController } = await import(
+        "../../src/extension/panels/queryPanelController"
+      );
+      const controller = new QueryPanelController(
+        connectionManager as never,
+        view,
+      );
+      const getSchema = { type: "getSchema", payload: {} };
+
+      await controller.handleMessage(getSchema);
+      expect(view.postMessage).toHaveBeenCalledTimes(1);
+      controller.handleSchemaLoaded("conn-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(view.postMessage).toHaveBeenCalledTimes(1);
+      // A re-mounted webview has lost the earlier answer.
+      await controller.handleMessage(getSchema);
+      expect(view.postMessage).toHaveBeenCalledTimes(2);
+      expect(view.postMessage).toHaveBeenLastCalledWith({
+        type: "schema",
+        payload: { connectionId: "conn-1", schema },
+      });
+      connectionManager.getSchema.mockReturnValueOnce([]);
+      controller.handleSchemaLoaded("conn-1");
+      await controller.dispose();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(view.postMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not execute or persist stale query after a newer request supersedes it", async () => {

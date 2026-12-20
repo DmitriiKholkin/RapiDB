@@ -169,15 +169,15 @@ function uniqueValues(values: readonly string[]): string[] {
 function databaseSchemaMap(
   schema: readonly SchemaObject[],
 ): Map<string, string[]> {
-  const byDatabase = new Map<string, string[]>();
+  const byDatabase = new Map<string, Set<string>>();
   for (const entry of schema) {
-    const existing = byDatabase.get(entry.database) ?? [];
-    if (!existing.includes(entry.schema)) {
-      existing.push(entry.schema);
-      byDatabase.set(entry.database, existing);
-    }
+    const existing = byDatabase.get(entry.database) ?? new Set<string>();
+    existing.add(entry.schema);
+    byDatabase.set(entry.database, existing);
   }
-  return byDatabase;
+  return new Map(
+    Array.from(byDatabase, ([name, schemas]) => [name, [...schemas]]),
+  );
 }
 
 function isCollapsedSchemaDatabase(
@@ -293,167 +293,149 @@ const SQL_KEYWORD_SUGGESTIONS: SqlCompletionSuggestion[] = SQL_KEYWORDS.map(
   }),
 );
 
-export function buildSqlCompletionSuggestions(
-  schema: readonly SchemaObject[],
-  lineUpToCursor: string,
-): SqlCompletionSuggestion[] {
+function createIndex(schema: readonly SchemaObject[]) {
   const byDatabase = databaseSchemaMap(schema);
   const primaryDatabase =
     schema.find((entry) => entry.columns.length > 0)?.database ??
     schema[0]?.database ??
     "";
 
-  const databaseSchemaObjectMatch = lineUpToCursor.match(
-    /(\w+)\.(\w+)\.(\w+)\.\s*(\w*)$/,
-  );
-  if (databaseSchemaObjectMatch) {
-    const databaseHint = normalizeName(databaseSchemaObjectMatch[1]);
-    const schemaHint = normalizeName(databaseSchemaObjectMatch[2]);
-    const objectHint = normalizeName(databaseSchemaObjectMatch[3]);
-    const matched = preferredEntry(
-      schema.filter(
-        (entry) =>
-          normalizeName(entry.database) === databaseHint &&
-          normalizeName(entry.schema) === schemaHint &&
-          normalizeName(entry.object) === objectHint,
-      ),
-      primaryDatabase,
-    );
-    return matched
-      ? buildColumnSuggestions(
-          matched,
-          fullyQualifiedObjectLabel(matched, byDatabase),
-        )
-      : [];
+  return {
+    byDatabase,
+    primaryDatabase,
+    results: new Map<string, SqlCompletionSuggestion[]>(),
+    paths: undefined as ReturnType<typeof indexPaths> | undefined,
+  };
+}
+
+const indexes = new WeakMap<
+  readonly SchemaObject[],
+  ReturnType<typeof createIndex>
+>();
+
+function indexPaths(
+  schema: readonly SchemaObject[],
+  byDatabase: ReadonlyMap<string, string[]>,
+) {
+  const databases = new Map<string, SchemaObject[]>();
+  const schemas = new Map<string, SchemaObject[]>();
+  const objects = new Map<string, SchemaObject[]>();
+  const collapsed = new Map<string, SchemaObject[]>();
+  function add(
+    map: Map<string, SchemaObject[]>,
+    key: string,
+    entry: SchemaObject,
+  ) {
+    const group = map.get(key);
+    if (group) group.push(entry);
+    else map.set(key, [entry]);
   }
+  for (const entry of schema) {
+    const db = normalizeName(entry.database);
+    const namespace = normalizeName(entry.schema);
+    const name = normalizeName(entry.object);
+    add(databases, db, entry);
+    add(schemas, namespace, entry);
+    add(schemas, `${db}\0${namespace}`, entry);
+    add(objects, name, entry);
+    add(objects, `${namespace}\0${name}`, entry);
+    add(objects, `${db}\0${namespace}\0${name}`, entry);
+    if (isCollapsedSchemaDatabase(entry.database, byDatabase))
+      add(collapsed, `${db}\0${name}`, entry);
+  }
+  return { databases, schemas, objects, collapsed };
+}
 
-  const twoSegmentMatch = lineUpToCursor.match(/(\w+)\.(\w+)\.\s*(\w*)$/);
-  if (twoSegmentMatch) {
-    const firstHint = normalizeName(twoSegmentMatch[1]);
-    const secondHint = normalizeName(twoSegmentMatch[2]);
-
-    const collapsedDatabaseObjectMatches = schema.filter(
-      (entry) =>
-        normalizeName(entry.database) === firstHint &&
-        normalizeName(entry.object) === secondHint &&
-        isCollapsedSchemaDatabase(entry.database, byDatabase),
-    );
-    const collapsedDatabaseObject = preferredEntry(
-      collapsedDatabaseObjectMatches,
-      primaryDatabase,
-    );
-    if (collapsedDatabaseObject) {
-      return buildColumnSuggestions(
-        collapsedDatabaseObject,
-        fullyQualifiedObjectLabel(collapsedDatabaseObject, byDatabase),
+// The store replaces an entire schema on update. Materialize only contexts
+// actually used and never retain arbitrary unmatched editor input.
+export function buildSqlCompletionSuggestions(
+  schema: readonly SchemaObject[],
+  lineUpToCursor: string,
+): readonly SqlCompletionSuggestion[] {
+  let index = indexes.get(schema);
+  if (!index) {
+    index = createIndex(schema);
+    indexes.set(schema, index);
+  }
+  const { byDatabase, primaryDatabase, results } = index;
+  const match =
+    lineUpToCursor.match(/(\w+)\.(\w+)\.(\w+)\.\s*\w*$/) ??
+    lineUpToCursor.match(/(\w+)\.(\w+)\.\s*\w*$/) ??
+    lineUpToCursor.match(/(\w+)\.\w*$/);
+  const key = match ? normalizeName(match.slice(1).join("\0")) : "";
+  const cached = results.get(key);
+  if (cached) return cached;
+  let suggestions: SqlCompletionSuggestion[];
+  if (!match) {
+    suggestions = buildGlobalSuggestions(schema, byDatabase, primaryDatabase);
+  } else {
+    index.paths ??= indexPaths(schema, byDatabase);
+    const paths = index.paths;
+    const database = paths.databases.get(key);
+    const collapsed = paths.collapsed.get(key);
+    const namespace = paths.schemas.get(key);
+    // A database wins over a schema, and db.object in a collapsed
+    // database wins over db.schema. Otherwise prefer schemas to objects.
+    if (
+      database &&
+      !isCollapsedSchemaDatabase(database[0].database, byDatabase)
+    ) {
+      suggestions = buildSchemaSuggestions(
+        database[0].database,
+        uniqueValues(database.map((entry) => entry.schema)),
       );
-    }
-
-    const databaseSchemaMatches = schema.filter(
-      (entry) =>
-        normalizeName(entry.database) === firstHint &&
-        normalizeName(entry.schema) === secondHint,
-    );
-    if (databaseSchemaMatches.length > 0) {
-      return buildObjectSuggestions(
-        databaseSchemaMatches,
+    } else if (database || (namespace && !collapsed)) {
+      suggestions = buildObjectSuggestions(
+        database ?? namespace ?? [],
         byDatabase,
         primaryDatabase,
       );
-    }
-
-    const schemaObjectMatches = schema.filter(
-      (entry) =>
-        normalizeName(entry.schema) === firstHint &&
-        normalizeName(entry.object) === secondHint,
-    );
-    const schemaObject = preferredEntry(schemaObjectMatches, primaryDatabase);
-    if (schemaObject) {
-      return buildColumnSuggestions(
-        schemaObject,
-        fullyQualifiedObjectLabel(schemaObject, byDatabase),
-      );
-    }
-
-    return [];
-  }
-
-  const oneSegmentMatch = lineUpToCursor.match(/(\w+)\.(\w*)$/);
-  if (oneSegmentMatch) {
-    const hint = normalizeName(oneSegmentMatch[1]);
-    const databaseMatches = schema.filter(
-      (entry) => normalizeName(entry.database) === hint,
-    );
-    if (databaseMatches.length > 0) {
-      const databaseName = databaseMatches[0].database;
-      if (isCollapsedSchemaDatabase(databaseName, byDatabase)) {
-        return buildObjectSuggestions(
-          databaseMatches,
-          byDatabase,
-          primaryDatabase,
-        );
-      }
-
-      const schemaNames = uniqueValues(
-        databaseMatches.map((entry) => entry.schema),
-      );
-      return buildSchemaSuggestions(databaseName, schemaNames);
-    }
-
-    const schemasWithHint = schema.filter(
-      (entry) => normalizeName(entry.schema) === hint,
-    );
-    if (schemasWithHint.length > 0) {
-      return buildObjectSuggestions(
-        schemasWithHint,
-        byDatabase,
+    } else {
+      const entry = preferredEntry(
+        collapsed ?? paths.objects.get(key) ?? [],
         primaryDatabase,
       );
-    }
-
-    const objectMatches = schema.filter(
-      (entry) => normalizeName(entry.object) === hint,
-    );
-    const objectEntry = preferredEntry(objectMatches, primaryDatabase);
-    if (objectEntry) {
-      return buildColumnSuggestions(
-        objectEntry,
-        fullyQualifiedObjectLabel(objectEntry, byDatabase),
+      if (!entry) return [];
+      suggestions = buildColumnSuggestions(
+        entry,
+        fullyQualifiedObjectLabel(entry, byDatabase),
       );
     }
-
-    return [];
   }
+  results.set(key, suggestions);
+  return suggestions;
+}
 
+function buildGlobalSuggestions(
+  schema: readonly SchemaObject[],
+  byDatabase: ReadonlyMap<string, string[]>,
+  primaryDatabase: string,
+) {
   const suggestions: SqlCompletionSuggestion[] = [...SQL_KEYWORD_SUGGESTIONS];
 
-  uniqueValues(schema.map((entry) => entry.database)).forEach(
-    (databaseName, index) => {
-      suggestions.push({
-        label: databaseName,
-        detail: "database",
-        kind: "module",
-        insertText: databaseName,
-        sortText: sortIndex(index, "0"),
-      });
-    },
-  );
+  [...byDatabase.keys()].forEach((databaseName, index) => {
+    suggestions.push({
+      label: databaseName,
+      detail: "database",
+      kind: "module",
+      insertText: databaseName,
+      sortText: sortIndex(index, "0"),
+    });
+  });
 
-  const schemaUsage = new Map<string, string[]>();
+  const schemaUsage = new Map<string, Set<string>>();
   schema.forEach((entry) => {
     if (isCollapsedSchemaDatabase(entry.database, byDatabase)) {
       return;
     }
-    const existing = schemaUsage.get(entry.schema) ?? [];
-    if (!existing.includes(entry.database)) {
-      existing.push(entry.database);
-      schemaUsage.set(entry.schema, existing);
-    }
+    const existing = schemaUsage.get(entry.schema) ?? new Set<string>();
+    existing.add(entry.database);
+    schemaUsage.set(entry.schema, existing);
   });
   [...schemaUsage.entries()].forEach(([schemaName, databases], index) => {
     suggestions.push({
       label: schemaName,
-      detail: `schema in ${databases.join(", ")}`,
+      detail: `schema in ${[...databases].join(", ")}`,
       kind: "module",
       insertText: schemaName,
       sortText: `1_${String(index).padStart(5, "0")}_schema`,
@@ -463,6 +445,7 @@ export function buildSqlCompletionSuggestions(
   schema.forEach((entry, index) => {
     const isPrimary =
       normalizeName(entry.database) === normalizeName(primaryDatabase);
+    const prefix = `2_${isPrimary ? "0" : "1"}_${sortIndex(index)}`;
     const isRoutineEntry = isRoutine(entry);
     const detailLabel = objectDetailLabel(entry.type, entry.columns.length);
     const schemaQualifiedLabel = schemaQualifiedObjectLabel(entry, byDatabase);
@@ -474,7 +457,7 @@ export function buildSqlCompletionSuggestions(
       detail: `${detailLabel} in ${location}`,
       kind: objectKindFor(entry.type),
       insertText: entry.object,
-      sortText: `2_${isPrimary ? "0" : "1"}_${String(index).padStart(5, "0")}_obj`,
+      sortText: `${prefix}_obj`,
     });
 
     suggestions.push({
@@ -482,7 +465,7 @@ export function buildSqlCompletionSuggestions(
       detail: `qualified ${detailLabel} in ${location}`,
       kind: objectKindFor(entry.type),
       insertText: schemaQualifiedLabel,
-      sortText: `2_${isPrimary ? "0" : "1"}_${String(index).padStart(5, "0")}_schema`,
+      sortText: `${prefix}_schema`,
     });
 
     if (fullyQualifiedLabel !== schemaQualifiedLabel) {
@@ -491,18 +474,20 @@ export function buildSqlCompletionSuggestions(
         detail: `fully qualified ${detailLabel}`,
         kind: objectKindFor(entry.type),
         insertText: fullyQualifiedLabel,
-        sortText: `2_${isPrimary ? "0" : "1"}_${String(index).padStart(5, "0")}_db`,
+        sortText: `${prefix}_db`,
       });
     }
 
     if (entry.columns.length > 0 && !isRoutineEntry) {
+      const columnPrefix = `${prefix}_col_`;
+      const path = `${fullyQualifiedLabel}.`;
       entry.columns.forEach((column, columnIndex) => {
         suggestions.push({
           label: column.name,
-          detail: `${fullyQualifiedLabel}.${column.name}  ${column.type}`,
+          detail: `${path}${column.name}  ${column.type}`,
           kind: "field",
           insertText: column.name,
-          sortText: `2_${isPrimary ? "0" : "1"}_${String(index).padStart(5, "0")}_col_${String(columnIndex).padStart(5, "0")}`,
+          sortText: `${columnPrefix}${sortIndex(columnIndex)}`,
         });
       });
     }

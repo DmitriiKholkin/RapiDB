@@ -30,7 +30,10 @@ import {
   sameQueryRun,
 } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
-import type { SchemaObjectEntry } from "../connectionManagerModels";
+import type {
+  SchemaObjectEntry,
+  SchemaSnapshotState,
+} from "../connectionManagerModels";
 import { connectionSessionKey } from "../connectionManagerStore";
 import {
   isQueryNotSent,
@@ -229,8 +232,45 @@ interface TrackedQueryRun {
   status: QueryRunStatus;
 }
 
+function canPublishSchema(state: SchemaSnapshotState): boolean {
+  return (
+    state.status === "error" || (state.status === "loaded" && !state.isPartial)
+  );
+}
+
+// Identity handles repeated notifications. Across refreshes compare the exact
+// wire fields in order, without allocating a second serialized payload.
+function sameCompletionSchema(
+  a: SchemaObjectEntry[],
+  b: SchemaObjectEntry[],
+): boolean {
+  return (
+    a === b ||
+    (a.length === b.length &&
+      a.every((entry, index) => {
+        const other = b[index];
+        return (
+          entry.database === other.database &&
+          entry.schema === other.schema &&
+          entry.object === other.object &&
+          entry.type === other.type &&
+          entry.routineIdentity === other.routineIdentity &&
+          (entry.columns === other.columns ||
+            (entry.columns.length === other.columns.length &&
+              entry.columns.every(
+                (column, i) =>
+                  column.name === other.columns[i].name &&
+                  column.type === other.columns[i].type,
+              )))
+        );
+      }))
+  );
+}
+
 export class QueryPanelController {
   private schemaRequestToken = 0;
+  private schemaTimer?: ReturnType<typeof setTimeout>;
+  private lastSchema?: QuerySchemaPayload<SchemaObjectEntry>;
 
   private connectionChangeToken = 0;
   private requestedConnectionId: string | undefined;
@@ -408,6 +448,8 @@ export class QueryPanelController {
         break;
       }
       case "getSchema":
+        // A newly mounted webview has no state, even if an earlier post succeeded.
+        this.lastSchema = undefined;
         await this.pushSchema(parsed.payload?.connectionId);
         break;
       case "exportResultsCSV":
@@ -438,40 +480,52 @@ export class QueryPanelController {
     }
   }
 
-  handleConnectionsChanged(): void {
+  handleConnectionSettingsChanged(): void {
     this.pushConnections();
     this.view.syncTitle();
-    void this.pushSchema();
+  }
+
+  handleConnectionsChanged(changedId?: string): void {
+    this.handleConnectionSettingsChanged();
+    this.handleSchemaRefresh(changedId);
+  }
+
+  handleSchemaRefresh(changedId?: string): void {
+    if (changedId === undefined || changedId === this.resolveConnectionId()) {
+      void this.pushSchema();
+    }
   }
 
   handleBookmarksChanged(): void {
     this.view.postMessage({ type: "bookmarksChanged", payload: {} });
   }
 
-  async handleSchemaLoaded(connectionId: string): Promise<void> {
-    if (this.pinnedTarget) return;
-    if (!this.isValidTarget(connectionId, this.targetBinding?.sessionKey))
-      return;
-    const activeConnectionId = this.view.getActiveConnectionId();
-    const initialConnectionId = this.view.getInitialConnectionId();
+  handleSchemaLoaded(connectionId: string): void {
     if (
-      connectionId !== activeConnectionId &&
-      connectionId !== initialConnectionId
-    ) {
-      return;
-    }
-
-    const state = this.connectionManager.getSchemaSnapshotState(connectionId);
-    if (
-      state.status === "loading" ||
-      (state.status === "loaded" && state.isPartial)
+      this.disposed ||
+      this.pinnedTarget ||
+      connectionId !== this.resolveConnectionId() ||
+      this.schemaTimer
     )
       return;
-    const schema = this.connectionManager.getSchema(connectionId);
-    this.view.postMessage({
-      type: "schema",
-      payload: this.buildSchemaPayload(connectionId, schema, state),
-    });
+    // Read the latest aggregate once per burst. Explicit requests never wait.
+    this.schemaTimer = setTimeout(() => {
+      this.schemaTimer = undefined;
+      if (
+        connectionId !== this.resolveConnectionId() ||
+        !this.isValidTarget(connectionId, this.targetBinding?.sessionKey)
+      )
+        return;
+      const state = this.connectionManager.getSchemaSnapshotState(connectionId);
+      if (!canPublishSchema(state)) return;
+      this.postSchema(
+        this.buildSchemaPayload(
+          connectionId,
+          this.connectionManager.getSchema(connectionId),
+          state,
+        ),
+      );
+    }, 25);
   }
 
   private async handleActiveConnectionChanged(
@@ -523,6 +577,7 @@ export class QueryPanelController {
         (this.targetBinding.connectionId !== nextBinding.connectionId ||
           this.targetBinding.sessionKey !== nextBinding.sessionKey);
       if (changed) {
+        this.lastSchema = undefined;
         this.targetBinding = nextBinding;
         ++this.schemaRequestToken;
         this.queryRequestToken = 0;
@@ -1396,6 +1451,7 @@ export class QueryPanelController {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    clearTimeout(this.schemaTimer);
     this.queryRuns.clear();
     ++this.connectionChangeToken;
     this.queryRequestToken = 0;
@@ -1460,6 +1516,8 @@ export class QueryPanelController {
 
   private async pushSchema(connectionIdOverride?: string): Promise<void> {
     if (this.disposed || this.rejectsTarget(connectionIdOverride)) return;
+    clearTimeout(this.schemaTimer);
+    this.schemaTimer = undefined;
     const requestToken = ++this.schemaRequestToken;
     const connectionId = this.resolveConnectionId(connectionIdOverride);
     const targetSessionKey = this.targetBinding?.sessionKey;
@@ -1472,14 +1530,7 @@ export class QueryPanelController {
           ? "Not connected."
           : undefined;
     const postError = (error: string) =>
-      this.view.postMessage({
-        type: "schema",
-        payload: {
-          connectionId,
-          schema: [],
-          error,
-        } satisfies QuerySchemaPayload<SchemaObjectEntry>,
-      });
+      this.postSchema({ connectionId, schema: [], error });
     if (unavailable) {
       if (!this.isCurrentSchemaRequest(requestToken)) {
         return;
@@ -1503,10 +1554,15 @@ export class QueryPanelController {
       ) {
         return;
       }
-      this.view.postMessage({
-        type: "schema",
-        payload: this.buildSchemaPayload(connectionId, schema),
-      });
+      // Always answer: pinned tabs get no load events, and a dropped database
+      // leaves its scope idle. A later load event replaces a partial answer.
+      const state = this.pinnedTarget
+        ? this.connectionManager.getSchemaSnapshotState(connectionId, {
+            kind: "database",
+            database: this.pinnedTarget.database,
+          })
+        : this.connectionManager.getSchemaSnapshotState(connectionId);
+      this.postSchema(this.buildSchemaPayload(connectionId, schema, state));
     } catch (error: unknown) {
       if (
         !this.isCurrentSchemaRequest(requestToken) ||
@@ -1523,15 +1579,22 @@ export class QueryPanelController {
     }
   }
 
+  private postSchema(payload: QuerySchemaPayload<SchemaObjectEntry>): void {
+    const previous = this.lastSchema;
+    this.lastSchema = payload;
+    if (
+      previous?.connectionId === payload.connectionId &&
+      previous.error === payload.error &&
+      sameCompletionSchema(previous.schema, payload.schema)
+    )
+      return;
+    this.view.postMessage({ type: "schema", payload });
+  }
+
   private buildSchemaPayload(
     connectionId: string,
     schema: SchemaObjectEntry[],
-    schemaState = !this.pinnedTarget
-      ? this.connectionManager.getSchemaSnapshotState(connectionId)
-      : this.connectionManager.getSchemaSnapshotState(connectionId, {
-          kind: "database",
-          database: this.pinnedTarget.database,
-        }),
+    schemaState: SchemaSnapshotState,
   ): QuerySchemaPayload<SchemaObjectEntry> {
     return {
       connectionId,

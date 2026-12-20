@@ -2035,8 +2035,9 @@ describe("QueryPanel", () => {
   });
 
   it("pushes incremental shared-cache schema updates and refresh reloads into the webview", async () => {
+    vi.useFakeTimers();
     const schemaLoad = createEventSource<string>();
-    const refreshSchemas = createEventSource<void>();
+    const refreshSchemas = createEventSource<string | undefined>();
     const mergedSchema = [
       {
         database: "app_db",
@@ -2073,7 +2074,7 @@ describe("QueryPanel", () => {
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: refreshSchemas.event,
       isConnected: vi.fn((id: string) => id === "conn-1"),
-      getSchema: vi.fn(() => mergedSchema),
+      getSchema: vi.fn(() => structuredClone(mergedSchema)),
       getSchemaAsync: vi.fn(async () => refreshedSchema),
       getSchemaSnapshotState: vi.fn(() => ({ status: "loaded" })),
       getConnections: vi.fn(() => [
@@ -2101,10 +2102,10 @@ describe("QueryPanel", () => {
     panel.webview.postMessage.mockClear();
 
     schemaLoad.fire("conn-1");
+    schemaLoad.fire("conn-1");
+    await vi.advanceTimersByTimeAsync(100);
 
-    await Promise.resolve();
-    await Promise.resolve();
-
+    expect(connectionManager.getSchema).toHaveBeenCalledTimes(1);
     expect(connectionManager.getSchema).toHaveBeenCalledWith("conn-1");
     expect(connectionManager.getSchemaAsync).not.toHaveBeenCalled();
     expect(panel.webview.postMessage).toHaveBeenCalledWith({
@@ -2115,6 +2116,14 @@ describe("QueryPanel", () => {
     panel.webview.postMessage.mockClear();
     connectionManager.getSchemaAsync.mockClear();
 
+    refreshSchemas.fire("conn-2");
+    schemaLoad.fire("conn-1");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(connectionManager.getSchemaAsync).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "schema" }),
+    );
+    vi.useRealTimers();
     refreshSchemas.fire(undefined);
 
     await Promise.resolve();

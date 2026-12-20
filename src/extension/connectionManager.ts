@@ -43,7 +43,6 @@ import type {
   SchemaScopeKey,
   SchemaSnapshot,
   SchemaSnapshotDatabaseEntry,
-  SchemaSnapshotObjectEntry,
   SchemaSnapshotSchemaEntry,
   SchemaSnapshotState,
   ScopeAwareConnectionManagerApi,
@@ -124,7 +123,6 @@ import {
   loadSchemaScope,
   loadTableDetail,
   PartialSchemaLoadError,
-  snapshotErdColumns,
 } from "./schema/schemaLoaders";
 import { ConnectionValidationService } from "./services/connectionValidationService";
 import { resolvePostgresPort } from "./services/postgresPort";
@@ -409,45 +407,27 @@ function getTableDetailCacheKey(
     .join(":");
 }
 
-function cloneSchemaSnapshotObjectEntry(
-  object: SchemaSnapshotObjectEntry,
-): SchemaSnapshotObjectEntry {
-  const columns = object.columns.map(({ name, type }) => ({ name, type }));
-  const erd = snapshotErdColumns.get(object.columns);
-  if (erd) snapshotErdColumns.set(columns, erd);
-  return {
-    name: object.name,
-    type: object.type,
-    ...(object.routineIdentity
-      ? { routineIdentity: object.routineIdentity }
-      : {}),
-    columns,
-  };
-}
-
-function cloneSchemaSnapshotSchemaEntry(
-  schema: SchemaSnapshotSchemaEntry,
-): SchemaSnapshotSchemaEntry {
-  return {
-    name: schema.name,
-    objects: schema.objects.map(cloneSchemaSnapshotObjectEntry),
-    ...(schema.objectsTruncated ? { objectsTruncated: true } : {}),
-  };
-}
-
-function cloneSchemaSnapshotDatabaseEntry(
-  database: SchemaSnapshotDatabaseEntry,
-): SchemaSnapshotDatabaseEntry {
-  return {
-    name: database.name,
-    schemas: database.schemas.map(cloneSchemaSnapshotSchemaEntry),
-  };
-}
-
-function cloneSchemaSnapshot(snapshot: SchemaSnapshot): SchemaSnapshot {
-  return {
-    databases: snapshot.databases.map(cloneSchemaSnapshotDatabaseEntry),
-  };
+// Loaders replace committed fragments, never edit them. Freeze on first
+// exposure and share column identity (also the key for the ERD projection).
+function shareSnapshot(snapshot: SchemaSnapshot): SchemaSnapshot {
+  if (Object.isFrozen(snapshot)) return snapshot;
+  for (const database of snapshot.databases) {
+    if (Object.isFrozen(database)) continue;
+    for (const schema of database.schemas) {
+      if (Object.isFrozen(schema)) continue;
+      for (const object of schema.objects) {
+        for (const column of object.columns) Object.freeze(column);
+        Object.freeze(object.columns);
+        Object.freeze(object);
+      }
+      Object.freeze(schema.objects);
+      Object.freeze(schema);
+    }
+    Object.freeze(database.schemas);
+    Object.freeze(database);
+  }
+  Object.freeze(snapshot.databases);
+  return Object.freeze(snapshot);
 }
 
 function cloneExplorerSchemaScope(
@@ -498,7 +478,7 @@ function createScopedSchemaCacheEntry(
 ): InternalScopedSchemaCacheEntry {
   return {
     ...createSchemaSnapshotState(
-      cloneSchemaSnapshot(state.snapshot),
+      state.snapshot,
       state.status,
       state.isPartial,
       state.error,
@@ -542,7 +522,7 @@ function cloneSchemaSnapshotState(
   state: SchemaSnapshotState,
 ): SchemaSnapshotState {
   return createSchemaSnapshotState(
-    cloneSchemaSnapshot(state.snapshot),
+    shareSnapshot(state.snapshot),
     state.status,
     state.isPartial,
     state.error,
@@ -563,52 +543,17 @@ function isDescendantScope(
   }
 }
 
-function mergeSchemaIntoDatabase(
-  database: SchemaSnapshotDatabaseEntry,
-  schema: SchemaSnapshotSchemaEntry,
-): SchemaSnapshotDatabaseEntry {
-  // The aggregate owns this database (cloned once before merging child scopes).
-  const nextDatabase = database;
-  const schemaIndex = nextDatabase.schemas.findIndex(
-    (entry) => entry.name === schema.name,
-  );
-  const nextSchema = cloneSchemaSnapshotSchemaEntry(schema);
-
-  if (schemaIndex >= 0) {
-    nextDatabase.schemas[schemaIndex] = nextSchema;
-    return nextDatabase;
-  }
-
-  nextDatabase.schemas.push(nextSchema);
-  nextDatabase.schemas.sort((left, right) =>
-    left.name.localeCompare(right.name),
-  );
-  return nextDatabase;
-}
-
 function buildAggregateSchemaSnapshot(
   entry: ConnectionSchemaCacheEntry,
 ): SchemaSnapshot {
   const rootEntry = entry.scopes.get(
     getExplorerSchemaScopeKey(CONNECTION_ROOT_SCOPE),
   ) as InternalScopedSchemaCacheEntry | undefined;
-  const orderedDatabaseNames: string[] = [];
-  const databaseMap = new Map<string, SchemaSnapshotDatabaseEntry>();
-
-  const ensureDatabaseSlot = (databaseName: string): void => {
-    if (!orderedDatabaseNames.includes(databaseName)) {
-      orderedDatabaseNames.push(databaseName);
-    }
-    if (!databaseMap.has(databaseName)) {
-      databaseMap.set(databaseName, {
-        name: databaseName,
-        schemas: [],
-      });
-    }
-  };
+  const databaseMap = new Map<string, Map<string, SchemaSnapshotSchemaEntry>>();
+  const needsSort = new Set<string>();
 
   for (const database of rootEntry?.snapshot.databases ?? []) {
-    ensureDatabaseSlot(database.name);
+    databaseMap.set(database.name, new Map());
   }
 
   for (const scopedEntry of entry.scopes.values()) {
@@ -619,10 +564,10 @@ function buildAggregateSchemaSnapshot(
       continue;
     }
 
-    ensureDatabaseSlot(scopedEntry.fragment.database.name);
+    const { name, schemas } = scopedEntry.fragment.database;
     databaseMap.set(
-      scopedEntry.fragment.database.name,
-      cloneSchemaSnapshotDatabaseEntry(scopedEntry.fragment.database),
+      name,
+      new Map(schemas.map((schema) => [schema.name, schema])),
     );
   }
 
@@ -631,24 +576,22 @@ function buildAggregateSchemaSnapshot(
       continue;
     }
 
-    ensureDatabaseSlot(scopedEntry.scope.database);
-    const currentDatabase = databaseMap.get(scopedEntry.scope.database) ?? {
-      name: scopedEntry.scope.database,
-      schemas: [],
-    };
-    databaseMap.set(
-      scopedEntry.scope.database,
-      mergeSchemaIntoDatabase(currentDatabase, scopedEntry.fragment.schema),
-    );
+    const { database } = scopedEntry.scope;
+    const { schema } = scopedEntry.fragment;
+    const schemas =
+      databaseMap.get(database) ?? new Map<string, SchemaSnapshotSchemaEntry>();
+    if (!schemas.has(schema.name)) needsSort.add(database);
+    schemas.set(schema.name, schema);
+    databaseMap.set(database, schemas);
   }
 
   return {
-    databases: orderedDatabaseNames
-      .map((databaseName) => databaseMap.get(databaseName))
-      .filter(
-        (database): database is SchemaSnapshotDatabaseEntry =>
-          database !== undefined,
-      ),
+    databases: Array.from(databaseMap, ([name, entries]) => {
+      const schemas = [...entries.values()];
+      if (needsSort.has(name))
+        schemas.sort((a, b) => a.name.localeCompare(b.name));
+      return { name, schemas };
+    }),
   };
 }
 
@@ -703,21 +646,30 @@ function deriveAggregateSchemaState(
     : { status: "loaded", isPartial: baselineEntry?.fullyLoaded === false };
 }
 
+const flattenedSchemas = new WeakMap<SchemaSnapshot, SchemaObjectEntry[]>();
+
 function flattenSchemaSnapshot(snapshot: SchemaSnapshot): SchemaObjectEntry[] {
-  return snapshot.databases.flatMap((database) =>
+  const cached = flattenedSchemas.get(snapshot);
+  if (cached) return cached;
+  const entries = snapshot.databases.flatMap((database) =>
     database.schemas.flatMap((schema) =>
-      schema.objects.map<SchemaObjectEntry>((object) => ({
-        database: database.name,
-        schema: schema.name,
-        object: object.name,
-        type: object.type,
-        ...(object.routineIdentity
-          ? { routineIdentity: object.routineIdentity }
-          : {}),
-        columns: object.columns,
-      })),
+      schema.objects.map<SchemaObjectEntry>((object) =>
+        Object.freeze({
+          database: database.name,
+          schema: schema.name,
+          object: object.name,
+          type: object.type,
+          ...(object.routineIdentity
+            ? { routineIdentity: object.routineIdentity }
+            : {}),
+          columns: object.columns,
+        }),
+      ),
     ),
   );
+  Object.freeze(entries);
+  flattenedSchemas.set(snapshot, entries);
+  return entries;
 }
 
 const TEST_CONNECTION_ID = "__test__";
@@ -828,7 +780,7 @@ export class ConnectionManager
   readonly onDidChangeBookmarks = this._onDidChangeBookmarks.event;
   private readonly _onDidDisconnect = new vscode.EventEmitter<string>();
   readonly onDidDisconnect = this._onDidDisconnect.event;
-  private readonly _onDidConnect = new vscode.EventEmitter<void>();
+  private readonly _onDidConnect = new vscode.EventEmitter<string>();
   readonly onDidConnect = this._onDidConnect.event;
   private readonly _onDidInvalidateConnectionMetadata =
     new vscode.EventEmitter<string>();
@@ -3200,7 +3152,7 @@ export class ConnectionManager
         ) {
           this._onDidChangeConnectionSession.fire(id);
         }
-        this._onDidConnect.fire();
+        this._onDidConnect.fire(id);
         resolveAttempt();
       } catch (err) {
         if (ac.signal.aborted && this._isStaleConnectEpoch(id, connectEpoch)) {
@@ -3930,7 +3882,7 @@ export class ConnectionManager
           ),
         );
       }
-      next.snapshot = cloneSchemaSnapshot(previous.snapshot);
+      next.snapshot = previous.snapshot;
       next.completionRequested = previous.completionRequested;
       this._schemaCacheMap.set(connectionId, next);
     }
@@ -4115,7 +4067,16 @@ export class ConnectionManager
       this._onDidChangeSchemaState.fire(connectionId);
       return;
     }
-    this._commitAggregateSchemaState(connectionId, entry, loaded);
+    this._commitAggregateSchemaState(
+      connectionId,
+      entry,
+      loaded,
+      // Starting a child load changes status only. A new root generation
+      // may have discarded collapsed scopes and must rebuild its aggregate.
+      child.status === "loading" && scope.kind !== "connectionRoot"
+        ? entry.snapshot
+        : undefined,
+    );
   }
 
   private _markScopeLoadError(
@@ -4153,6 +4114,7 @@ export class ConnectionManager
     connectionId: string,
     entry: ConnectionSchemaCacheEntry,
     fireSchemaLoadEvent = false,
+    unchangedSnapshot?: SchemaSnapshot,
   ): boolean {
     if (!this._isLiveConnectionEntry(connectionId, entry)) {
       return false;
@@ -4162,7 +4124,8 @@ export class ConnectionManager
       return false;
     }
 
-    const nextSnapshot = buildAggregateSchemaSnapshot(entry);
+    const nextSnapshot =
+      unchangedSnapshot ?? buildAggregateSchemaSnapshot(entry);
     const nextState = deriveAggregateSchemaState(entry, nextSnapshot);
 
     entry.snapshot = nextSnapshot;
@@ -4485,7 +4448,7 @@ export class ConnectionManager
         );
         databaseEntry.status = "loaded";
         databaseEntry.fragment = {
-          database: cloneSchemaSnapshotDatabaseEntry(result.database),
+          database: result.database,
         };
         databaseEntry.fullyLoaded =
           loadMode === "baseline" ||
@@ -4553,7 +4516,11 @@ export class ConnectionManager
             return;
           child.snapshot = createScopeSnapshotForSchema(
             databaseName,
-            cloneSchemaSnapshotSchemaEntry(schema),
+            // The loader still assigns columns to these objects after preview.
+            {
+              ...schema,
+              objects: schema.objects.map((object) => ({ ...object })),
+            },
           );
           child.isPartial = true;
           this._onDidChangeSchemaState.fire(connectionId);
@@ -4583,7 +4550,7 @@ export class ConnectionManager
       }
     }
     schemaEntry.fragment = {
-      schema: cloneSchemaSnapshotSchemaEntry(schema),
+      schema,
     };
   }
 

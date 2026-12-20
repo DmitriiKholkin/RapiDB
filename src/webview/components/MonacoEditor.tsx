@@ -165,9 +165,14 @@ function ensureCompletionProvider() {
         .getLineContent(position.lineNumber)
         .slice(0, position.column - 1);
       return {
+        // Monaco owns the item and its cursor range. Keep cached descriptors
+        // independent of earlier requests, including those from other models.
         suggestions: buildSqlCompletionSuggestions(schema, lineUpToCursor).map(
           (item) => ({
-            ...item,
+            label: item.label,
+            detail: item.detail,
+            insertText: item.insertText,
+            sortText: item.sortText,
             kind: monacoCompletionKindFor(item.kind),
             range,
           }),

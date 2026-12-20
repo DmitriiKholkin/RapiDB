@@ -173,21 +173,22 @@ export class QueryPanel {
       if (!event.affectsConfiguration("rapidb.connections")) {
         return;
       }
-      this.controller.handleConnectionsChanged();
+      this.controller.handleConnectionSettingsChanged();
     });
 
     const schemaWatcher = connectionManager.onDidSchemaLoad(
       (loadedConnectionId) => {
-        void this.controller.handleSchemaLoaded(loadedConnectionId);
+        this.controller.handleSchemaLoaded(loadedConnectionId);
       },
     );
-    const onConnectionsChanged = () =>
-      this.controller.handleConnectionsChanged();
+    const onConnectionsChanged = (id?: string) =>
+      this.controller.handleConnectionsChanged(id);
     const connectWatcher = connectionManager.onDidConnect(onConnectionsChanged);
     const disconnectWatcher =
       connectionManager.onDidDisconnect(onConnectionsChanged);
-    const schemaRefreshWatcher =
-      connectionManager.onDidRefreshSchemas(onConnectionsChanged);
+    const schemaRefreshWatcher = connectionManager.onDidRefreshSchemas((id) =>
+      this.controller.handleSchemaRefresh(id),
+    );
     const sessionWatcher =
       connectionManager.onDidChangeConnectionSession(onConnectionsChanged);
     const bookmarksWatcher = connectionManager.onDidChangeBookmarks(() =>
