@@ -1,10 +1,7 @@
 import {
-  type CellContext,
   flexRender,
   getCoreRowModel,
   type ColumnDef as TanColumnDef,
-  type Cell as TanStackCell,
-  type Column as TanStackColumn,
   type Row as TanStackRow,
   useReactTable,
 } from "@tanstack/react-table";
@@ -61,6 +58,7 @@ import { GridContextMenu } from "./GridContextMenu";
 import { QueryModeTableGrid } from "./grid/QueryModeTableGrid";
 import {
   BottomSpacerRow,
+  ColumnGapCell,
   ColumnResizeHandle,
   GridErrorAlert,
   getBaseTableStyle,
@@ -92,6 +90,12 @@ import {
   useCellSelection,
 } from "./useCellSelection";
 import { useColumnDragReorder } from "./useColumnDragReorder";
+import {
+  type ColumnSlot,
+  rowSelection,
+  useGridColumns,
+  useGridEvent,
+} from "./useGridColumns";
 
 injectStyleOnce(
   "rapidb-table-row-style",
@@ -137,13 +141,6 @@ injectStyleOnce(
     "}",
   ].join("\n"),
 );
-
-function renderBodyCell(cell: TanStackCell<Row, unknown>): React.ReactNode {
-  const renderer = cell.column.columnDef.cell;
-  return typeof renderer === "function"
-    ? renderer(cell.getContext())
-    : flexRender(renderer, cell.getContext());
-}
 
 function toDraftEditInitialValue(value: unknown): string | null {
   if (value === INSERT_DEFAULT_SENTINEL) {
@@ -1137,6 +1134,50 @@ function TableDataGrid({
     excludedIds: [selectionColumnId],
   });
 
+  const checkbox = useCallback(
+    (index: number) => (
+      <input
+        type="checkbox"
+        aria-label={`Select row ${index + 1}`}
+        disabled={
+          rowSelectionDisabled || Boolean(getRowMutationBlockReason?.(index))
+        }
+        title={getRowMutationBlockReason?.(index) ?? undefined}
+        checked={selected.has(index)}
+        onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+          if (rowSelectionDisabled || getRowMutationBlockReason?.(index))
+            return;
+          const nextSelection = new Set(selected);
+          if (event.target.checked) {
+            nextSelection.add(index);
+          } else {
+            nextSelection.delete(index);
+          }
+          onSelectionChange(nextSelection);
+        }}
+        style={{
+          cursor: "pointer",
+          accentColor: "var(--vscode-button-background)",
+          margin: 0,
+        }}
+      />
+    ),
+    [
+      selected,
+      onSelectionChange,
+      rowSelectionDisabled,
+      getRowMutationBlockReason,
+    ],
+  );
+  const editor = useMemo(
+    () => ({
+      canEditRows,
+      onCommitCellEdit,
+      onCancelEdit,
+      onEditorDirtyChange,
+    }),
+    [canEditRows, onCommitCellEdit, onCancelEdit, onEditorDirtyChange],
+  );
   const tanColumns = useMemo<TanColumnDef<Row>[]>(
     () => [
       ...(canSelectAndDeleteRows
@@ -1169,37 +1210,6 @@ function TableDataGrid({
                         ? new Set(selectableRowIndexes)
                         : new Set(),
                     );
-                  }}
-                  style={{
-                    cursor: "pointer",
-                    accentColor: "var(--vscode-button-background)",
-                    margin: 0,
-                  }}
-                />
-              ),
-              cell: ({ row }: CellContext<Row, unknown>) => (
-                <input
-                  type="checkbox"
-                  aria-label={`Select row ${row.index + 1}`}
-                  disabled={
-                    rowSelectionDisabled ||
-                    Boolean(getRowMutationBlockReason?.(row.index))
-                  }
-                  title={getRowMutationBlockReason?.(row.index) ?? undefined}
-                  checked={selected.has(row.index)}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                    if (
-                      rowSelectionDisabled ||
-                      getRowMutationBlockReason?.(row.index)
-                    )
-                      return;
-                    const nextSelection = new Set(selected);
-                    if (event.target.checked) {
-                      nextSelection.add(row.index);
-                    } else {
-                      nextSelection.delete(row.index);
-                    }
-                    onSelectionChange(nextSelection);
                   }}
                   style={{
                     cursor: "pointer",
@@ -1247,82 +1257,18 @@ function TableDataGrid({
               )}
             </span>
           ),
-          cell: ({ row }) => {
-            const originalValue = Object.hasOwn(row.original, column.name)
-              ? row.original[column.name]
-              : undefined;
-            const rowIdx = row.index;
-            const isEditing =
-              editCell?.kind === "persisted" &&
-              editCell.rowIdx === rowIdx &&
-              editCell.col === column.name;
-            const pendingRow = pendingEdits.get(rowIdx);
-            const hasPending = pendingRow?.has(column.name) ?? false;
-            const pendingValue = pendingRow?.get(column.name);
-            const displayValue = hasPending ? pendingValue : originalValue;
-
-            if (isEditing) {
-              const startValue = hasPending ? pendingValue : originalValue;
-              const editColumn = resolveRedisValueEditColumn(
-                column,
-                row.original.type,
-              );
-              return (
-                <EditInput
-                  initial={toEditValue(startValue)}
-                  initialMissing={startValue === undefined}
-                  commitEmptyTextOnEnter
-                  nullable={column.nullable}
-                  category={editColumn.category}
-                  postgresEnum={editColumn.postgresEnum}
-                  readOnly={
-                    !canEditRows ||
-                    !canUpdateColumn(column) ||
-                    Boolean(getRowUpdateBlockReason?.(rowIdx))
-                  }
-                  onCommit={(value) =>
-                    onCommitCellEdit(rowIdx, column, value, originalValue)
-                  }
-                  onCancel={onCancelEdit}
-                  onDirtyChange={onEditorDirtyChange}
-                />
-              );
-            }
-
-            return (
-              <div title={getRowUpdateBlockReason?.(rowIdx) ?? undefined}>
-                <CellDisplay
-                  value={displayValue}
-                  isMissing={
-                    !hasPending && !Object.hasOwn(row.original, column.name)
-                  }
-                  isPending={hasPending}
-                  category={column.category}
-                  nativeType={column.nativeType}
-                />
-              </div>
-            );
-          },
         }),
       ),
     ],
     [
-      canEditRows,
       selectionColumnId,
       canSelectAndDeleteRows,
       rowSelectionDisabled,
-      getRowMutationBlockReason,
-      getRowUpdateBlockReason,
       selectableRowIndexes,
       colSizes,
       defaultColSizes,
       columns,
-      editCell,
-      onCancelEdit,
-      onCommitCellEdit,
-      onEditorDirtyChange,
       onSelectionChange,
-      pendingEdits,
       selected,
     ],
   );
@@ -1338,7 +1284,7 @@ function TableDataGrid({
     enableColumnResizing: true,
   });
   const tableRows = tanTable.getRowModel().rows;
-  const visibleColumns = tanTable.getVisibleLeafColumns();
+
   const draftRowCount = newRows.length;
   const hasDraftRow = draftRowCount > 0;
   const editingVirtualIndex = editCell
@@ -1371,9 +1317,17 @@ function TableDataGrid({
   const virtualItems = virtualizer.getVirtualItems();
   const totalVirtualHeight = virtualizer.getTotalSize();
 
+  const { slots, reveal } = useGridColumns(
+    scrollRef,
+    tanTable.getVisibleLeafColumns(),
+    columnSizing,
+    editCell?.col,
+  );
+  const handleOpen = useGridEvent(openCell);
   const scrollToCell = useCallback(
     (row: number, col: number) => {
       const virtualIndex = row + draftRowCount;
+      reveal(col);
       virtualizer.scrollToIndex(virtualIndex, { align: "auto" });
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -1387,13 +1341,245 @@ function TableDataGrid({
         });
       });
     },
-    [draftRowCount, scrollRef, selColOffset, virtualizer],
+    [draftRowCount, scrollRef, selColOffset, reveal, virtualizer],
   );
 
   useLayoutEffect(() => {
     scrollToCellRef.current = scrollToCell;
   }, [scrollToCell]);
 
+  const sortColumn = useGridEvent(onSort);
+  const changeFilter = useGridEvent(onFilterDraftChange);
+  const groups = tanTable.getHeaderGroups();
+  const resizing = tanTable.getState().columnSizingInfo.isResizingColumn;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: TanStack getters read sizing and resizing through stable header objects.
+  const head = useMemo(
+    () => (
+      <thead>
+        {groups.map((headerGroup) => (
+          <tr key={headerGroup.id}>
+            {headerGroup.headers.map((header, index) => {
+              const isSelectionColumn = header.column.id === selectionColumnId;
+              const columnId = header.column.id;
+              const columnMeta = header.column.columnDef.meta as
+                | ColumnMeta
+                | undefined;
+              const canSort =
+                !isSelectionColumn &&
+                !columnMeta?.sortUnsupportedReason &&
+                !nonSortableColumnNames?.has(columnId);
+              const headerSize = header.getSize();
+              const isCollapsed = isCollapsedWidth(headerSize);
+              const displayHeaderSize = getDisplaySize(headerSize);
+              const isSorted = sort?.column === columnId;
+              const sortDirection = isSorted ? (sort?.direction ?? null) : null;
+
+              return (
+                <th
+                  key={header.id}
+                  aria-colindex={index + 1}
+                  data-column-id={columnId}
+                  title={
+                    isSelectionColumn || !columnMeta
+                      ? undefined
+                      : buildColumnHeaderTitle(columnMeta)
+                  }
+                  style={{
+                    width: displayHeaderSize,
+                    height: HEADER_H,
+                    padding: isSelectionColumn
+                      ? "0 6px"
+                      : isCollapsed
+                        ? 0
+                        : "0 8px",
+                    textAlign: isSelectionColumn ? "center" : "left",
+                    background: isSorted
+                      ? "var(--vscode-list-inactiveSelectionBackground, rgba(128,128,128,0.1))"
+                      : "var(--vscode-editorGroupHeader-tabsBackground)",
+                    borderRight: "1px solid var(--vscode-panel-border)",
+                    borderLeft: "1px solid var(--vscode-panel-border)",
+                    position: "sticky",
+                    top: 0,
+                    zIndex: 2,
+                    whiteSpace: "nowrap",
+                    overflow: "visible",
+                    fontWeight: 600,
+                    boxSizing: "border-box",
+                    userSelect: "none",
+                    cursor: isSelectionColumn ? "default" : "grab",
+                  }}
+                  onMouseDown={(event) => {
+                    if (!isSelectionColumn && event.button === 0) {
+                      cancelResize();
+                      handleHeaderMouseDown(columnId, event);
+                    }
+                  }}
+                  onClick={() => {
+                    if (!isSelectionColumn) {
+                      if (!consumeDragClick() && canSort) {
+                        sortColumn(columnId);
+                      }
+                    }
+                  }}
+                >
+                  <HeaderContent
+                    isCollapsed={isCollapsed}
+                    justifyContent={isSelectionColumn ? "center" : "flex-start"}
+                  >
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {flexRender(
+                        header.column.columnDef.header,
+                        header.getContext(),
+                      )}
+                    </span>
+                    {canSort && (
+                      <span
+                        style={{
+                          opacity: isSorted ? 1 : 0.25,
+                          fontSize: 10,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {sortDirection === "asc" ? (
+                          <Icon name="triangle-up" size={10} />
+                        ) : sortDirection === "desc" ? (
+                          <Icon name="triangle-down" size={10} />
+                        ) : (
+                          <Icon name="unfold" size={10} />
+                        )}
+                      </span>
+                    )}
+                  </HeaderContent>
+                  {!isSelectionColumn && header.column.getCanResize() && (
+                    <ColumnResizeHandle
+                      ariaLabel={`Resize ${columnId} column`}
+                      tabIndex={-1}
+                      onMouseDown={(event) => {
+                        if (event.button !== 0) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelResize();
+                        cancelDrag();
+
+                        const startSize = Math.max(headerSize, 1);
+                        const startX = event.clientX;
+
+                        const applyWidth = (clientX: number) => {
+                          const nextWidth = Math.max(
+                            1,
+                            startSize + (clientX - startX),
+                          );
+                          const oldWidth =
+                            columnSizingRef.current[columnId] ??
+                            colSizesRef.current[columnId] ??
+                            160;
+                          if (
+                            isCollapsedWidth(oldWidth) !==
+                            isCollapsedWidth(nextWidth)
+                          ) {
+                            pendingPasteRef.current = null;
+                            layoutUpdatePendingRef.current = true;
+                          }
+                          setColumnSizing((previous) => ({
+                            ...previous,
+                            [columnId]: nextWidth,
+                          }));
+                        };
+
+                        const onMove = (moveEvent: MouseEvent) => {
+                          applyWidth(moveEvent.clientX);
+                        };
+
+                        const onUp = (upEvent: MouseEvent) => {
+                          applyWidth(upEvent.clientX);
+                          cleanup();
+                        };
+                        const cleanup = () => {
+                          document.removeEventListener("mousemove", onMove);
+                          document.removeEventListener("mouseup", onUp);
+                          resizeCleanupRef.current = null;
+                        };
+
+                        resizeCleanupRef.current = cleanup;
+                        document.addEventListener("mousemove", onMove);
+                        document.addEventListener("mouseup", onUp);
+                      }}
+                      onClick={(event) => event.stopPropagation()}
+                      isResizing={header.column.getIsResizing()}
+                    />
+                  )}
+                </th>
+              );
+            })}
+          </tr>
+        ))}
+        <tr>
+          {groups[0]?.headers.map((header, index) => {
+            const isSelectionColumn = header.column.id === selectionColumnId;
+            const column = columnsMap.get(header.column.id);
+            const headerSize = header.getSize();
+            const isCollapsed = isCollapsedWidth(headerSize);
+            const displayHeaderSize = getDisplaySize(headerSize);
+
+            return (
+              <th
+                key={`${header.id}_f`}
+                aria-colindex={index + 1}
+                data-column-id={header.column.id}
+                style={{
+                  width: displayHeaderSize,
+                  height: FILTER_H,
+                  padding: isSelectionColumn || isCollapsed ? 0 : "2px 4px",
+                  background: "var(--vscode-editorGroupHeader-tabsBackground)",
+                  borderRight: "1px solid var(--vscode-panel-border)",
+                  borderLeft: "1px solid var(--vscode-panel-border)",
+                  borderBottom: "1px solid var(--vscode-panel-border)",
+                  position: "sticky",
+                  top: HEADER_H,
+                  zIndex: 2,
+                  boxSizing: "border-box",
+                  boxShadow:
+                    "0 -1px 0 0 var(--vscode-editorGroupHeader-tabsBackground)",
+                  overflow: "visible",
+                }}
+              >
+                {isSelectionColumn || isCollapsed ? (
+                  <span style={visuallyHiddenStyle}>Selection column</span>
+                ) : column ? (
+                  <GridFilter
+                    column={column}
+                    draft={filterDrafts[header.column.id]}
+                    onChange={changeFilter}
+                  />
+                ) : null}
+              </th>
+            );
+          })}
+        </tr>
+      </thead>
+    ),
+    [
+      groups,
+      columnSizing,
+      resizing,
+      handleHeaderMouseDown,
+      consumeDragClick,
+      sort,
+      nonSortableColumnNames,
+      sortColumn,
+      selectionColumnId,
+      columnsMap,
+      filterDrafts,
+      changeFilter,
+      cancelResize,
+      cancelDrag,
+    ],
+  );
   return (
     <div
       ref={containerRef}
@@ -1409,225 +1595,11 @@ function TableDataGrid({
         }}
         tabIndex={0}
       >
-        <table style={getBaseTableStyle(tanTable.getTotalSize())}>
-          <thead>
-            {tanTable.getHeaderGroups().map((headerGroup) => (
-              <tr key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
-                  const isSelectionColumn =
-                    header.column.id === selectionColumnId;
-                  const columnId = header.column.id;
-                  const columnMeta = header.column.columnDef.meta as
-                    | ColumnMeta
-                    | undefined;
-                  const canSort =
-                    !isSelectionColumn &&
-                    !columnMeta?.sortUnsupportedReason &&
-                    !nonSortableColumnNames?.has(columnId);
-                  const headerSize = header.getSize();
-                  const isCollapsed = isCollapsedWidth(headerSize);
-                  const displayHeaderSize = getDisplaySize(headerSize);
-                  const isSorted = sort?.column === columnId;
-                  const sortDirection = isSorted
-                    ? (sort?.direction ?? null)
-                    : null;
-
-                  return (
-                    <th
-                      key={header.id}
-                      data-column-id={columnId}
-                      title={
-                        isSelectionColumn || !columnMeta
-                          ? undefined
-                          : buildColumnHeaderTitle(columnMeta)
-                      }
-                      style={{
-                        width: displayHeaderSize,
-                        height: HEADER_H,
-                        padding: isSelectionColumn
-                          ? "0 6px"
-                          : isCollapsed
-                            ? 0
-                            : "0 8px",
-                        textAlign: isSelectionColumn ? "center" : "left",
-                        background: isSorted
-                          ? "var(--vscode-list-inactiveSelectionBackground, rgba(128,128,128,0.1))"
-                          : "var(--vscode-editorGroupHeader-tabsBackground)",
-                        borderRight: "1px solid var(--vscode-panel-border)",
-                        borderLeft: "1px solid var(--vscode-panel-border)",
-                        position: "sticky",
-                        top: 0,
-                        zIndex: 2,
-                        whiteSpace: "nowrap",
-                        overflow: "visible",
-                        fontWeight: 600,
-                        boxSizing: "border-box",
-                        userSelect: "none",
-                        cursor: isSelectionColumn ? "default" : "grab",
-                      }}
-                      onMouseDown={(event) => {
-                        if (!isSelectionColumn && event.button === 0) {
-                          cancelResize();
-                          handleHeaderMouseDown(columnId, event);
-                        }
-                      }}
-                      onClick={() => {
-                        if (!isSelectionColumn) {
-                          if (!consumeDragClick() && canSort) {
-                            onSort(columnId);
-                          }
-                        }
-                      }}
-                    >
-                      <HeaderContent
-                        isCollapsed={isCollapsed}
-                        justifyContent={
-                          isSelectionColumn ? "center" : "flex-start"
-                        }
-                      >
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {flexRender(
-                            header.column.columnDef.header,
-                            header.getContext(),
-                          )}
-                        </span>
-                        {canSort && (
-                          <span
-                            style={{
-                              opacity: isSorted ? 1 : 0.25,
-                              fontSize: 10,
-                              flexShrink: 0,
-                            }}
-                          >
-                            {sortDirection === "asc" ? (
-                              <Icon name="triangle-up" size={10} />
-                            ) : sortDirection === "desc" ? (
-                              <Icon name="triangle-down" size={10} />
-                            ) : (
-                              <Icon name="unfold" size={10} />
-                            )}
-                          </span>
-                        )}
-                      </HeaderContent>
-                      {!isSelectionColumn && header.column.getCanResize() && (
-                        <ColumnResizeHandle
-                          ariaLabel={`Resize ${columnId} column`}
-                          tabIndex={-1}
-                          onMouseDown={(event) => {
-                            if (event.button !== 0) return;
-                            event.preventDefault();
-                            event.stopPropagation();
-                            cancelResize();
-                            cancelDrag();
-
-                            const startSize = Math.max(headerSize, 1);
-                            const startX = event.clientX;
-
-                            const applyWidth = (clientX: number) => {
-                              const nextWidth = Math.max(
-                                1,
-                                startSize + (clientX - startX),
-                              );
-                              const oldWidth =
-                                columnSizingRef.current[columnId] ??
-                                colSizesRef.current[columnId] ??
-                                160;
-                              if (
-                                isCollapsedWidth(oldWidth) !==
-                                isCollapsedWidth(nextWidth)
-                              ) {
-                                pendingPasteRef.current = null;
-                                layoutUpdatePendingRef.current = true;
-                              }
-                              setColumnSizing((previous) => ({
-                                ...previous,
-                                [columnId]: nextWidth,
-                              }));
-                            };
-
-                            const onMove = (moveEvent: MouseEvent) => {
-                              applyWidth(moveEvent.clientX);
-                            };
-
-                            const onUp = (upEvent: MouseEvent) => {
-                              applyWidth(upEvent.clientX);
-                              cleanup();
-                            };
-                            const cleanup = () => {
-                              document.removeEventListener("mousemove", onMove);
-                              document.removeEventListener("mouseup", onUp);
-                              resizeCleanupRef.current = null;
-                            };
-
-                            resizeCleanupRef.current = cleanup;
-                            document.addEventListener("mousemove", onMove);
-                            document.addEventListener("mouseup", onUp);
-                          }}
-                          onClick={(event) => event.stopPropagation()}
-                          isResizing={header.column.getIsResizing()}
-                        />
-                      )}
-                    </th>
-                  );
-                })}
-              </tr>
-            ))}
-            <tr>
-              {tanTable.getHeaderGroups()[0]?.headers.map((header) => {
-                const isSelectionColumn =
-                  header.column.id === selectionColumnId;
-                const column = columnsMap.get(header.column.id);
-                const headerSize = header.getSize();
-                const isCollapsed = isCollapsedWidth(headerSize);
-                const displayHeaderSize = getDisplaySize(headerSize);
-
-                return (
-                  <th
-                    key={`${header.id}_f`}
-                    data-column-id={header.column.id}
-                    style={{
-                      width: displayHeaderSize,
-                      height: FILTER_H,
-                      padding: isSelectionColumn || isCollapsed ? 0 : "2px 4px",
-                      background:
-                        "var(--vscode-editorGroupHeader-tabsBackground)",
-                      borderRight: "1px solid var(--vscode-panel-border)",
-                      borderLeft: "1px solid var(--vscode-panel-border)",
-                      borderBottom: "1px solid var(--vscode-panel-border)",
-                      position: "sticky",
-                      top: HEADER_H,
-                      zIndex: 2,
-                      boxSizing: "border-box",
-                      boxShadow:
-                        "0 -1px 0 0 var(--vscode-editorGroupHeader-tabsBackground)",
-                      overflow: "visible",
-                    }}
-                  >
-                    {isSelectionColumn || isCollapsed ? (
-                      <span style={visuallyHiddenStyle}>Selection column</span>
-                    ) : column ? (
-                      <ColumnFilterControl
-                        column={column}
-                        draft={filterDrafts[header.column.id]}
-                        onChange={(nextDraft, options) =>
-                          onFilterDraftChange(
-                            header.column.id,
-                            nextDraft,
-                            options,
-                          )
-                        }
-                      />
-                    ) : null}
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
+        <table
+          aria-colcount={totalColCount}
+          style={getBaseTableStyle(tanTable.getTotalSize())}
+        >
+          {head}
           <tbody>
             <TopSpacerRow
               colSpan={tanColumns.length}
@@ -1653,14 +1625,14 @@ function TableDataGrid({
                     rowIndex={draftIdx}
                     draftRowCount={draftRowCount}
                     columns={columns}
-                    visibleColumns={visibleColumns}
+                    slots={slots}
                     draft={newRows[draftIdx]}
                     editingCol={
                       editCell?.kind === "draft" && editCell.rowIdx === draftIdx
                         ? editCell.col
                         : null
                     }
-                    onOpenCell={openCell}
+                    onOpenCell={handleOpen}
                     onCommit={onCommitDraftCellEdit}
                     onCancelEdit={onCancelEdit}
                     onEditorDirtyChange={onEditorDirtyChange}
@@ -1689,8 +1661,14 @@ function TableDataGrid({
                   pendingCols={pendingEdits.get(persistedIndex)}
                   columnsMap={columnsMap}
                   editingCol={editingCol}
-                  onOpenCell={openCell}
-                  selection={selection}
+                  onOpenCell={handleOpen}
+                  slots={slots}
+                  selection={rowSelection(selection, persistedIndex)}
+                  down={selection.handleCellMouseDown}
+                  enter={selection.handleCellMouseEnter}
+                  checkbox={canSelectAndDeleteRows ? checkbox : undefined}
+                  editor={editingCol !== null ? editor : undefined}
+                  blockReason={getRowUpdateBlockReason?.(persistedIndex)}
                 />,
               ];
             })}
@@ -1781,7 +1759,29 @@ function TableDataGrid({
   );
 }
 
-function TableRow({
+const GridFilter = React.memo(function GridFilter({
+  column,
+  draft,
+  onChange,
+}: {
+  column: ColumnMeta;
+  draft?: FilterDraft;
+  onChange: TableGridProps["onFilterDraftChange"];
+}) {
+  return (
+    <ColumnFilterControl
+      column={column}
+      draft={draft}
+      onChange={(value, options) => onChange(column.name, value, options)}
+    />
+  );
+});
+
+type EditorProps = Pick<
+  TableGridProps,
+  "canEditRows" | "onCommitCellEdit" | "onCancelEdit" | "onEditorDirtyChange"
+>;
+const TableRow = React.memo(function TableRow({
   row,
   visualIndex,
   rowIndex,
@@ -1791,6 +1791,12 @@ function TableRow({
   editingCol,
   onOpenCell,
   selection,
+  slots,
+  down,
+  enter,
+  editor,
+  blockReason,
+  checkbox,
 }: {
   row: TanStackRow<Row>;
   visualIndex: number;
@@ -1800,7 +1806,13 @@ function TableRow({
   columnsMap: Map<string, ColumnMeta>;
   editingCol: string | null;
   onOpenCell: (rowIndex: number, columnId: string) => void;
-  selection: CellSelectionRowHandlers;
+  slots: readonly ColumnSlot[];
+  selection?: CellSelectionRowHandlers;
+  down: CellSelectionRowHandlers["handleCellMouseDown"];
+  enter: CellSelectionRowHandlers["handleCellMouseEnter"];
+  editor?: EditorProps;
+  blockReason?: string | null;
+  checkbox?: (index: number) => React.ReactNode;
 }) {
   return (
     <tr
@@ -1815,102 +1827,196 @@ function TableRow({
           : {}),
       }}
     >
-      {row.getVisibleCells().map((cell, cellIndex) => {
-        const columnId = cell.column.id;
+      {slots.map((slot) => {
+        if ("span" in slot)
+          return <ColumnGapCell key={`gap:${slot.index}`} span={slot.span} />;
+        const { id: columnId, index: cellIndex, width } = slot;
         const columnDef = columnsMap.get(columnId);
-        const isPrimaryKey = columnDef?.isPrimaryKey ?? false;
-        const cellSize = cell.column.getSize();
-        const isCollapsed = isCollapsedWidth(cellSize);
-        const displayCellSize = isCollapsed ? 0 : cellSize;
-        const primaryKeyLabel = isPrimaryKey
-          ? columnDef?.primaryKeyRole === "sort"
-            ? "Sort key"
-            : columnDef?.primaryKeyRole === "partition"
-              ? "Partition key"
-              : "Primary key"
-          : undefined;
-        const isSelectionColumn = !columnDef;
-        const isCellPending = pendingCols?.has(columnId) ?? false;
-        const isEditing = columnId === editingCol;
-        const canOpenCellEditor =
-          !isSelectionColumn && canOpenColumn(columnDef, "persisted");
-
-        const isDataCol = !isSelectionColumn;
-
         return (
-          <td
-            key={cell.id}
-            data-row={isDataCol ? rowIndex : undefined}
-            data-col={isDataCol ? cellIndex : undefined}
+          <TableCell
+            key={`col:${columnId}`}
+            columnDef={columnDef}
+            columnId={columnId}
+            cellIndex={cellIndex}
+            cellSize={width}
+            rowIndex={rowIndex}
+            original={row.original}
+            isCellPending={pendingCols?.has(columnId) ?? false}
+            pendingValue={pendingCols?.get(columnId)}
+            editor={columnId === editingCol ? editor : undefined}
+            blockReason={blockReason}
+            checkbox={!columnDef ? checkbox : undefined}
             className={buildCellSelectionClassName(
               "rdb-trow-cell",
               "rdb-tcell",
-              isDataCol ? selection : undefined,
+              columnDef ? selection : undefined,
               rowIndex,
               cellIndex,
             )}
-            style={{
-              width: displayCellSize,
-              height: ROW_H,
-              padding: isEditing
-                ? "0"
-                : isSelectionColumn
-                  ? "0 6px"
-                  : isCollapsed
-                    ? 0
-                    : "0 0 0 8px",
-              textAlign: isSelectionColumn
-                ? "center"
-                : columnDef && isNumericCategory(columnDef.category)
-                  ? "right"
-                  : "left",
-              border: "1px solid var(--vscode-panel-border)",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              boxSizing: "border-box",
-              verticalAlign: "middle",
-              cursor: canOpenCellEditor && !isCollapsed ? "pointer" : "default",
-              userSelect: isSelectionColumn ? "auto" : "none",
-              background: isCellPending ? "rgba(200, 150, 0, 0.23)" : undefined,
-            }}
-            title={
-              !isCollapsed && isPrimaryKey
-                ? `${primaryKeyLabel}: ${getCellPreviewTitle(Object.hasOwn(row.original, columnId) ? row.original[columnId] : undefined)}`
-                : undefined
-            }
-            onMouseDown={(event) => {
-              if (isDataCol && !isCollapsed && !isEditing) {
-                selection.handleCellMouseDown(rowIndex, cellIndex, event);
-              }
-            }}
-            onMouseEnter={(event) => {
-              if (isDataCol) {
-                selection.handleCellMouseEnter(rowIndex, cellIndex, event);
-              }
-            }}
-            onDoubleClick={() => {
-              if (
-                !isEditing &&
-                columnDef &&
-                canOpenCellEditor &&
-                !isCollapsed
-              ) {
-                onOpenCell(rowIndex, columnId);
-              }
-            }}
-          >
-            {!isCollapsed && renderBodyCell(cell)}
-          </td>
+            down={down}
+            enter={enter}
+            onOpenCell={onOpenCell}
+          />
         );
       })}
     </tr>
   );
-}
+});
+
+const TableCell = React.memo(function TableCell({
+  columnDef,
+  columnId,
+  cellIndex,
+  cellSize,
+  rowIndex,
+  original,
+  isCellPending,
+  pendingValue,
+  editor,
+  blockReason,
+  checkbox,
+  className,
+  down,
+  enter,
+  onOpenCell,
+}: {
+  columnDef?: ColumnMeta;
+  columnId: string;
+  cellIndex: number;
+  cellSize: number;
+  rowIndex: number;
+  original: Row;
+  isCellPending: boolean;
+  pendingValue: unknown;
+  editor?: EditorProps;
+  blockReason?: string | null;
+  checkbox?: (index: number) => React.ReactNode;
+  className: string;
+  down: CellSelectionRowHandlers["handleCellMouseDown"];
+  enter: CellSelectionRowHandlers["handleCellMouseEnter"];
+  onOpenCell: (row: number, id: string) => void;
+}) {
+  const isPrimaryKey = columnDef?.isPrimaryKey ?? false;
+
+  const isCollapsed = isCollapsedWidth(cellSize);
+  const displayCellSize = isCollapsed ? 0 : cellSize;
+  const primaryKeyLabel = isPrimaryKey
+    ? columnDef?.primaryKeyRole === "sort"
+      ? "Sort key"
+      : columnDef?.primaryKeyRole === "partition"
+        ? "Partition key"
+        : "Primary key"
+    : undefined;
+  const isSelectionColumn = !columnDef;
+  const isEditing = !!editor;
+  const originalValue = Object.hasOwn(original, columnId)
+    ? original[columnId]
+    : undefined;
+  const displayValue = isCellPending ? pendingValue : originalValue;
+  const editColumn =
+    editor && columnDef
+      ? resolveRedisValueEditColumn(columnDef, original.type)
+      : undefined;
+  const title = useMemo(
+    () =>
+      !isCollapsed && isPrimaryKey
+        ? `${primaryKeyLabel}: ${getCellPreviewTitle(originalValue)}`
+        : undefined,
+    [isCollapsed, isPrimaryKey, primaryKeyLabel, originalValue],
+  );
+  const canOpenCellEditor =
+    !isSelectionColumn && canOpenColumn(columnDef, "persisted");
+
+  const isDataCol = !isSelectionColumn;
+
+  return (
+    <td
+      aria-colindex={cellIndex + 1}
+      data-row={isDataCol ? rowIndex : undefined}
+      data-col={isDataCol ? cellIndex : undefined}
+      className={className}
+      style={{
+        width: displayCellSize,
+        height: ROW_H,
+        padding: isEditing
+          ? "0"
+          : isSelectionColumn
+            ? "0 6px"
+            : isCollapsed
+              ? 0
+              : "0 0 0 8px",
+        textAlign: isSelectionColumn
+          ? "center"
+          : columnDef && isNumericCategory(columnDef.category)
+            ? "right"
+            : "left",
+        border: "1px solid var(--vscode-panel-border)",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        boxSizing: "border-box",
+        verticalAlign: "middle",
+        cursor: canOpenCellEditor && !isCollapsed ? "pointer" : "default",
+        userSelect: isSelectionColumn ? "auto" : "none",
+        background: isCellPending ? "rgba(200, 150, 0, 0.23)" : undefined,
+      }}
+      title={title}
+      onMouseDown={(event) => {
+        if (isDataCol && !isCollapsed && !isEditing) {
+          down(rowIndex, cellIndex, event);
+        }
+      }}
+      onMouseEnter={(event) => {
+        if (isDataCol) {
+          enter(rowIndex, cellIndex, event);
+        }
+      }}
+      onDoubleClick={() => {
+        if (!isEditing && columnDef && canOpenCellEditor && !isCollapsed) {
+          onOpenCell(rowIndex, columnId);
+        }
+      }}
+    >
+      {!isCollapsed &&
+        (!columnDef ? (
+          checkbox?.(rowIndex)
+        ) : editor && editColumn ? (
+          <EditInput
+            initial={toEditValue(displayValue)}
+            initialMissing={displayValue === undefined}
+            commitEmptyTextOnEnter
+            nullable={columnDef.nullable}
+            category={editColumn.category}
+            postgresEnum={editColumn.postgresEnum}
+            readOnly={
+              !editor.canEditRows ||
+              !canUpdateColumn(columnDef) ||
+              Boolean(blockReason)
+            }
+            onCommit={(value) =>
+              editor.onCommitCellEdit(rowIndex, columnDef, value, originalValue)
+            }
+            onCancel={editor.onCancelEdit}
+            onDirtyChange={editor.onEditorDirtyChange}
+          />
+        ) : (
+          <div title={blockReason ?? undefined}>
+            <CellDisplay
+              value={displayValue}
+              isMissing={!isCellPending && !Object.hasOwn(original, columnId)}
+              isPending={isCellPending}
+              category={columnDef.category}
+              nativeType={columnDef.nativeType}
+            />
+          </div>
+        ))}
+    </td>
+  );
+});
 
 function DraftTableRow({
   columns,
-  visibleColumns,
+  slots,
   draft,
   rowIndex,
   draftRowCount,
@@ -1922,7 +2028,7 @@ function DraftTableRow({
   selection,
 }: {
   columns: readonly ColumnMeta[];
-  visibleColumns: readonly TanStackColumn<Row, unknown>[];
+  slots: readonly ColumnSlot[];
   draft: InsertDraftRow;
   rowIndex: number;
   draftRowCount: number;
@@ -1940,7 +2046,11 @@ function DraftTableRow({
 
   return (
     <tr className="rdb-trow" data-even="true" data-selected="false">
-      {visibleColumns.map((column) => {
+      {slots.map((column) => {
+        if ("span" in column)
+          return (
+            <ColumnGapCell key={`gap:${column.index}`} span={column.span} />
+          );
         const columnId = column.id;
         const columnDef = columnsMap.get(columnId);
         const isSelectionColumn = !columnDef;
@@ -1948,9 +2058,10 @@ function DraftTableRow({
         if (isSelectionColumn || !columnDef) {
           return (
             <td
-              key={columnId}
+              key={`col:${columnId}`}
+              aria-colindex={column.index + 1}
               style={{
-                width: column.getSize(),
+                width: column.width,
                 height: ROW_H,
                 padding: "0 6px",
                 textAlign: "center",
@@ -1969,15 +2080,16 @@ function DraftTableRow({
         const isEditing = editingCol === columnId;
         const isDefault = draftCell.value === INSERT_DEFAULT_SENTINEL;
         const displayValue = draftCell.value;
-        const columnSize = column.getSize();
+        const columnSize = column.width;
         const isCollapsed = isCollapsedWidth(columnSize);
         const displayColumnSize = isCollapsed ? 0 : columnSize;
-        const colIndex = visibleColumns.indexOf(column);
+        const colIndex = column.index;
         const isDataCol = !isSelectionColumn;
         const selRow = rowIndex - draftRowCount;
         return (
           <td
-            key={columnId}
+            key={`col:${columnId}`}
+            aria-colindex={colIndex + 1}
             data-row={isDataCol ? selRow : undefined}
             data-col={isDataCol ? colIndex : undefined}
             className={buildCellSelectionClassName(

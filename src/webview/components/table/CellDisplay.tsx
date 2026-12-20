@@ -1,10 +1,11 @@
+import { memo } from "react";
 import { redisBinarySnapshotDisplay } from "../../../shared/redisValueSnapshot";
 import type { TypeCategory } from "../../../shared/tableTypes";
 import { getCategoryPresentation } from "../../types";
 import { CELL_PREVIEW_NOTICE, getCellPreview } from "../../utils/cellPreview";
 
 const PENDING_COLOR = "var(--vscode-editorWarning-foreground, #cca700)";
-export function CellDisplay({
+export const CellDisplay = memo(function CellDisplay({
   value,
   isPending,
   isMissing = false,
@@ -97,4 +98,4 @@ export function CellDisplay({
       {singleLineStr}
     </span>
   );
-}
+});

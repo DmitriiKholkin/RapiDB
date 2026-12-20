@@ -92,6 +92,34 @@ function setup(rows: Record<string, unknown>[], pendingEdits: PendingEdits) {
 }
 
 describe("TableGrid pending clipboard values", () => {
+  it("copies pending values through unmounted columns and keeps the editor mounted", () => {
+    const wide = Array.from({ length: 36 }, (_, i) => ({
+      ...columns[0],
+      name: `c${i}`,
+    }));
+    const row = Object.fromEntries(wide.map(({ name }) => [name, name]));
+    const view = setup([row], new Map([[0, new Map([["c18", "edited"]])]]));
+    view.rerender(
+      <TableGrid
+        {...view.props}
+        columns={wide}
+        editCell={{ kind: "persisted", rowIdx: 0, col: "c35" }}
+      />,
+    );
+    expect(view.container.querySelector('[data-col="18"]')).toBeNull();
+    expect(
+      view.cell(0, 35).querySelector('[aria-label="Cell value"]'),
+    ).toBeTruthy();
+    view.rerender(<TableGrid {...view.props} columns={wide} />);
+    view.select([0, 0]);
+    const scroller = view.props.scrollRef.current as HTMLDivElement;
+    scroller.scrollLeft = 4800;
+    fireEvent.scroll(scroller);
+    fireEvent.mouseDown(view.cell(0, 35), { button: 0, shiftKey: true });
+    expect(view.copy().split("\t")).toEqual(
+      wide.map(({ name }) => (name === "c18" ? "edited" : name)),
+    );
+  });
   it("copies current structured and binary values in single cells and ranges", () => {
     const binary = {
       __rapidbRedisBinary: 1,

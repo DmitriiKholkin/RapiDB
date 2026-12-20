@@ -35,6 +35,7 @@ import { EditInput, toEditValue } from "../EditInput";
 import { GridContextMenu } from "../GridContextMenu";
 import {
   BottomSpacerRow,
+  ColumnGapCell,
   ColumnResizeHandle,
   GridErrorAlert,
   getBaseTableStyle,
@@ -50,6 +51,12 @@ import {
   useCellSelection,
 } from "../useCellSelection";
 import { useColumnDragReorder } from "../useColumnDragReorder";
+import {
+  type ColumnSlot,
+  rowSelection,
+  useGridColumns,
+  useGridEvent,
+} from "../useGridColumns";
 import { exactNumericSortingFn } from "./queryResultSorting";
 
 interface QueryResultsGridProps {
@@ -276,17 +283,9 @@ export function QueryResultsGrid({
           size: colSizes[key] ?? 160,
           minSize: 1,
           maxSize: 800,
-          cell: (info) => (
-            <CellDisplay
-              value={info.getValue()}
-              isPending={false}
-              isMissing={missingCellKeys.has(`${info.row.index}:${index}`)}
-              category={category ?? undefined}
-            />
-          ),
         };
       }),
-    [colNames, colSizes, columnMeta, missingCellKeys],
+    [colNames, colSizes, columnMeta],
   );
 
   const handleSortingChange = React.useCallback<OnChangeFn<SortingState>>(
@@ -328,8 +327,17 @@ export function QueryResultsGrid({
   const virtualItems = virtualizer.getVirtualItems();
   const totalVirtualHeight = virtualizer.getTotalSize();
 
+  const { slots, reveal } = useGridColumns(
+    scrollRef,
+    table.getVisibleLeafColumns(),
+    columnSizing,
+    activeCell?.columnId,
+  );
+  const deactivate = useCallback(() => setActiveCell(null), []);
+  const handleOpen = useGridEvent(openCell);
   const scrollToCell = useCallback(
     (row: number, col: number) => {
+      reveal(col);
       virtualizer.scrollToIndex(row, { align: "auto" });
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -343,7 +351,7 @@ export function QueryResultsGrid({
         });
       });
     },
-    [virtualizer],
+    [reveal, virtualizer],
   );
 
   useLayoutEffect(() => {
@@ -352,6 +360,158 @@ export function QueryResultsGrid({
     scrollToCellRef.current = scrollToCell;
   }, [columnOrder, scrollToCell, tableRows]);
 
+  const groups = table.getHeaderGroups();
+  const resizing = table.getState().columnSizingInfo.isResizingColumn;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: TanStack getters read sizing, resizing and sorting through stable header objects.
+  const head = useMemo(
+    () => (
+      <thead>
+        {groups.map((headerGroup) => (
+          <tr key={headerGroup.id}>
+            {headerGroup.headers.map((header, index) => {
+              const sorted = header.column.getIsSorted();
+              const headerSize = header.getSize();
+              const isCollapsed = isCollapsedWidth(headerSize);
+              const displayHeaderSize = getDisplaySize(headerSize);
+
+              return (
+                <th
+                  key={header.id}
+                  aria-colindex={index + 1}
+                  data-column-id={header.id}
+                  aria-sort={
+                    sorted === "asc"
+                      ? "ascending"
+                      : sorted === "desc"
+                        ? "descending"
+                        : "none"
+                  }
+                  style={{
+                    width: displayHeaderSize,
+                    height: HEADER_H,
+                    padding: isCollapsed ? 0 : "0 8px",
+                    textAlign: "left",
+                    background:
+                      "var(--vscode-editorGroupHeader-tabsBackground)",
+                    borderRight: "1px solid var(--vscode-panel-border)",
+                    borderLeft: "1px solid var(--vscode-panel-border)",
+                    position: "sticky",
+                    top: 0,
+                    zIndex: 2,
+                    whiteSpace: "nowrap",
+                    overflow: "visible",
+                    textOverflow: "ellipsis",
+                    userSelect: "none",
+                    cursor: header.column.getCanSort() ? "grab" : "default",
+                    fontWeight: 600,
+                    color: "var(--vscode-foreground)",
+                    boxSizing: "border-box",
+                  }}
+                  onMouseDown={(event) =>
+                    handleHeaderMouseDown(header.id, event)
+                  }
+                  onClick={(event) => {
+                    if (!consumeDragClick()) {
+                      header.column.getToggleSortingHandler()?.(event);
+                    }
+                  }}
+                >
+                  <HeaderContent
+                    isCollapsed={isCollapsed}
+                    justifyContent="flex-start"
+                  >
+                    <button
+                      type="button"
+                      aria-label={`Sort by ${colNames[Number.parseInt(header.column.id.replace("__col_", ""), 10)] ?? header.column.id}`}
+                      disabled={!header.column.getCanSort()}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                        padding: 0,
+                        border: "none",
+                        background: "transparent",
+                        color: "inherit",
+                        font: "inherit",
+                        cursor: "pointer",
+                        textAlign: "left",
+                      }}
+                      onMouseDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        consumeDragClick();
+                        header.column.getToggleSortingHandler()?.(event);
+                      }}
+                    >
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {flexRender(
+                          header.column.columnDef.header,
+                          header.getContext(),
+                        )}
+                      </span>
+                      {sorted === "asc" && (
+                        <Icon
+                          name="triangle-up"
+                          size={10}
+                          style={{ opacity: 0.7 }}
+                        />
+                      )}
+                      {sorted === "desc" && (
+                        <Icon
+                          name="triangle-down"
+                          size={10}
+                          style={{ opacity: 0.7 }}
+                        />
+                      )}
+                      {!sorted && header.column.getCanSort() && (
+                        <Icon
+                          name="unfold"
+                          size={10}
+                          style={{ opacity: 0.2 }}
+                        />
+                      )}
+                    </button>
+                  </HeaderContent>
+
+                  {header.column.getCanResize() && (
+                    <ColumnResizeHandle
+                      ariaLabel={`Resize ${typeof header.column.columnDef.header === "string" ? header.column.columnDef.header : header.column.id} column`}
+                      onMouseDown={(event) => {
+                        event.stopPropagation();
+                        header.getResizeHandler()(event);
+                      }}
+                      onTouchStart={(event) => {
+                        event.stopPropagation();
+                        header.getResizeHandler()(event);
+                      }}
+                      onClick={(event) => event.stopPropagation()}
+                      isResizing={header.column.getIsResizing()}
+                    />
+                  )}
+                </th>
+              );
+            })}
+          </tr>
+        ))}
+      </thead>
+    ),
+    [
+      groups,
+      columnSizing,
+      resizing,
+      handleHeaderMouseDown,
+      consumeDragClick,
+      sorting,
+      colNames,
+    ],
+  );
   return (
     <div
       ref={containerRef}
@@ -372,142 +532,11 @@ export function QueryResultsGrid({
         }}
         tabIndex={0}
       >
-        <table style={getBaseTableStyle(table.getTotalSize())}>
-          <thead>
-            {table.getHeaderGroups().map((headerGroup) => (
-              <tr key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
-                  const sorted = header.column.getIsSorted();
-                  const headerSize = header.getSize();
-                  const isCollapsed = isCollapsedWidth(headerSize);
-                  const displayHeaderSize = getDisplaySize(headerSize);
-
-                  return (
-                    <th
-                      key={header.id}
-                      data-column-id={header.id}
-                      aria-sort={
-                        sorted === "asc"
-                          ? "ascending"
-                          : sorted === "desc"
-                            ? "descending"
-                            : "none"
-                      }
-                      style={{
-                        width: displayHeaderSize,
-                        height: HEADER_H,
-                        padding: isCollapsed ? 0 : "0 8px",
-                        textAlign: "left",
-                        background:
-                          "var(--vscode-editorGroupHeader-tabsBackground)",
-                        borderRight: "1px solid var(--vscode-panel-border)",
-                        borderLeft: "1px solid var(--vscode-panel-border)",
-                        position: "sticky",
-                        top: 0,
-                        zIndex: 2,
-                        whiteSpace: "nowrap",
-                        overflow: "visible",
-                        textOverflow: "ellipsis",
-                        userSelect: "none",
-                        cursor: header.column.getCanSort() ? "grab" : "default",
-                        fontWeight: 600,
-                        color: "var(--vscode-foreground)",
-                        boxSizing: "border-box",
-                      }}
-                      onMouseDown={(event) =>
-                        handleHeaderMouseDown(header.id, event)
-                      }
-                      onClick={(event) => {
-                        if (!consumeDragClick()) {
-                          header.column.getToggleSortingHandler()?.(event);
-                        }
-                      }}
-                    >
-                      <HeaderContent
-                        isCollapsed={isCollapsed}
-                        justifyContent="flex-start"
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Sort by ${colNames[Number.parseInt(header.column.id.replace("__col_", ""), 10)] ?? header.column.id}`}
-                          disabled={!header.column.getCanSort()}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 4,
-                            minWidth: 0,
-                            maxWidth: "100%",
-                            padding: 0,
-                            border: "none",
-                            background: "transparent",
-                            color: "inherit",
-                            font: "inherit",
-                            cursor: "pointer",
-                            textAlign: "left",
-                          }}
-                          onMouseDown={(event) => event.stopPropagation()}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            consumeDragClick();
-                            header.column.getToggleSortingHandler()?.(event);
-                          }}
-                        >
-                          <span
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                            }}
-                          >
-                            {flexRender(
-                              header.column.columnDef.header,
-                              header.getContext(),
-                            )}
-                          </span>
-                          {sorted === "asc" && (
-                            <Icon
-                              name="triangle-up"
-                              size={10}
-                              style={{ opacity: 0.7 }}
-                            />
-                          )}
-                          {sorted === "desc" && (
-                            <Icon
-                              name="triangle-down"
-                              size={10}
-                              style={{ opacity: 0.7 }}
-                            />
-                          )}
-                          {!sorted && header.column.getCanSort() && (
-                            <Icon
-                              name="unfold"
-                              size={10}
-                              style={{ opacity: 0.2 }}
-                            />
-                          )}
-                        </button>
-                      </HeaderContent>
-
-                      {header.column.getCanResize() && (
-                        <ColumnResizeHandle
-                          ariaLabel={`Resize ${typeof header.column.columnDef.header === "string" ? header.column.columnDef.header : header.column.id} column`}
-                          onMouseDown={(event) => {
-                            event.stopPropagation();
-                            header.getResizeHandler()(event);
-                          }}
-                          onTouchStart={(event) => {
-                            event.stopPropagation();
-                            header.getResizeHandler()(event);
-                          }}
-                          onClick={(event) => event.stopPropagation()}
-                          isResizing={header.column.getIsResizing()}
-                        />
-                      )}
-                    </th>
-                  );
-                })}
-              </tr>
-            ))}
-          </thead>
+        <table
+          aria-colcount={colCount}
+          style={getBaseTableStyle(table.getTotalSize())}
+        >
+          {head}
           <tbody>
             <TopSpacerRow
               colSpan={columns.length}
@@ -522,11 +551,18 @@ export function QueryResultsGrid({
                   row={row}
                   index={virtualRow.index}
                   columnMeta={columnMeta}
-                  activeCell={activeCell}
+                  activeCell={
+                    activeCell?.rowIndex === virtualRow.index
+                      ? activeCell
+                      : null
+                  }
                   missingCellKeys={missingCellKeys}
-                  onOpenCell={openCell}
-                  onDeactivateCell={() => setActiveCell(null)}
-                  selection={selection}
+                  onOpenCell={handleOpen}
+                  onDeactivateCell={deactivate}
+                  slots={slots}
+                  selection={rowSelection(selection, virtualRow.index)}
+                  down={selection.handleCellMouseDown}
+                  enter={selection.handleCellMouseEnter}
                 />
               );
             })}
@@ -591,6 +627,9 @@ export const QueryTableRow = React.memo(function QueryTableRow({
   onOpenCell,
   onDeactivateCell,
   selection,
+  slots,
+  down,
+  enter,
 }: {
   row: TanStackRow<Record<string, unknown>>;
   index: number;
@@ -599,7 +638,10 @@ export const QueryTableRow = React.memo(function QueryTableRow({
   missingCellKeys: ReadonlySet<string>;
   onOpenCell: (rowIndex: number, columnId: string) => void;
   onDeactivateCell: () => void;
-  selection: CellSelectionRowHandlers;
+  slots: readonly ColumnSlot[];
+  selection?: CellSelectionRowHandlers;
+  down: CellSelectionRowHandlers["handleCellMouseDown"];
+  enter: CellSelectionRowHandlers["handleCellMouseEnter"];
 }) {
   return (
     <tr
@@ -607,24 +649,15 @@ export const QueryTableRow = React.memo(function QueryTableRow({
       data-even={String(index % 2 === 0)}
       style={{ height: ROW_H }}
     >
-      {row.getVisibleCells().map((cell, visualPos) => {
-        const raw = cell.getValue();
-        const isEditing =
-          activeCell?.rowIndex === index &&
-          activeCell.columnId === cell.column.id;
-        const cellSize = cell.column.getSize();
-        const isCollapsed = isCollapsedWidth(cellSize);
-        const displayCellSize = isCollapsed ? 0 : cellSize;
-        const columnIndex = Number.parseInt(
-          cell.column.id.replace("__col_", ""),
-          10,
-        );
+      {slots.map((slot) => {
+        if ("span" in slot)
+          return <ColumnGapCell key={`gap:${slot.index}`} span={slot.span} />;
+        const { id, index: visualPos, width } = slot;
+        const columnIndex = Number.parseInt(id.replace("__col_", ""), 10);
         const category = Number.isNaN(columnIndex)
           ? undefined
           : (columnMeta[columnIndex]?.category ?? undefined);
         const isMissing = missingCellKeys.has(`${row.index}:${columnIndex}`);
-        const isNull = !isMissing && (raw === null || raw === undefined);
-
         const cellClasses = buildCellSelectionClassName(
           "rdb-rrow-cell",
           "rdb-rcell",
@@ -634,66 +667,126 @@ export const QueryTableRow = React.memo(function QueryTableRow({
         );
 
         return (
-          <td
-            key={cell.id}
-            data-column-id={cell.column.id}
-            data-row={index}
-            data-col={visualPos}
-            className={cellClasses}
-            style={{
-              width: displayCellSize,
-              height: ROW_H,
-              padding: isEditing ? "0" : isCollapsed ? 0 : "0 8px",
-              border: "1px solid var(--vscode-panel-border)",
-              textAlign: "left",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              boxSizing: "border-box",
-              verticalAlign: "middle",
-              cursor: isCollapsed ? "default" : "pointer",
-              userSelect: "none",
-            }}
-            title={
-              isCollapsed
-                ? ""
-                : isMissing
-                  ? "This item does not contain the attribute."
-                  : isNull
-                    ? ""
-                    : getCellPreviewTitle(raw)
-            }
-            onMouseDown={(event) => {
-              if (!isCollapsed) {
-                selection.handleCellMouseDown(index, visualPos, event);
-              }
-            }}
-            onMouseEnter={(event) => {
-              selection.handleCellMouseEnter(index, visualPos, event);
-            }}
-            onDoubleClick={() => {
-              if (!isCollapsed && !isEditing) {
-                onOpenCell(index, cell.column.id);
-              }
-            }}
-          >
-            {!isCollapsed && isEditing ? (
-              <EditInput
-                initial={toEditValue(raw)}
-                category={category}
-                nullable
-                readOnly
-                onCommit={onDeactivateCell}
-                onCancel={onDeactivateCell}
-              />
-            ) : (
-              !isCollapsed &&
-              flexRender(cell.column.columnDef.cell, cell.getContext())
-            )}
-          </td>
+          <QueryCell
+            key={id}
+            id={id}
+            index={index}
+            visualPos={visualPos}
+            raw={row.original[id]}
+            category={category}
+            isMissing={isMissing}
+            isEditing={activeCell?.columnId === id}
+            cellSize={width}
+            cellClasses={cellClasses}
+            down={down}
+            enter={enter}
+            onOpenCell={onOpenCell}
+            onDeactivateCell={onDeactivateCell}
+          />
         );
       })}
     </tr>
+  );
+});
+
+const QueryCell = React.memo(function QueryCell({
+  id,
+  index,
+  visualPos,
+  raw,
+  category,
+  isMissing,
+  isEditing,
+  cellSize,
+  cellClasses,
+  down,
+  enter,
+  onOpenCell,
+  onDeactivateCell,
+}: {
+  id: string;
+  index: number;
+  visualPos: number;
+  raw: unknown;
+  category: React.ComponentProps<typeof CellDisplay>["category"];
+  isMissing: boolean;
+  isEditing: boolean;
+  cellSize: number;
+  cellClasses: string;
+  down: CellSelectionRowHandlers["handleCellMouseDown"];
+  enter: CellSelectionRowHandlers["handleCellMouseEnter"];
+  onOpenCell: (row: number, id: string) => void;
+  onDeactivateCell: () => void;
+}) {
+  const isCollapsed = isCollapsedWidth(cellSize);
+  const displayCellSize = getDisplaySize(cellSize);
+  const title = useMemo(
+    () =>
+      isCollapsed || raw == null || isMissing ? "" : getCellPreviewTitle(raw),
+    [isCollapsed, raw, isMissing],
+  );
+  return (
+    <td
+      aria-colindex={visualPos + 1}
+      data-column-id={id}
+      data-row={index}
+      data-col={visualPos}
+      className={cellClasses}
+      style={{
+        width: displayCellSize,
+        height: ROW_H,
+        padding: isEditing ? "0" : isCollapsed ? 0 : "0 8px",
+        border: "1px solid var(--vscode-panel-border)",
+        textAlign: "left",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        boxSizing: "border-box",
+        verticalAlign: "middle",
+        cursor: isCollapsed ? "default" : "pointer",
+        userSelect: "none",
+      }}
+      title={
+        isCollapsed
+          ? ""
+          : isMissing
+            ? "This item does not contain the attribute."
+            : title
+      }
+      onMouseDown={(event) => {
+        if (!isCollapsed) {
+          down(index, visualPos, event);
+        }
+      }}
+      onMouseEnter={(event) => {
+        enter(index, visualPos, event);
+      }}
+      onDoubleClick={() => {
+        if (!isCollapsed && !isEditing) {
+          onOpenCell(index, id);
+        }
+      }}
+    >
+      {!isCollapsed && isEditing ? (
+        <EditInput
+          initial={toEditValue(raw)}
+          category={category}
+          nullable
+          readOnly
+          onCommit={onDeactivateCell}
+          onCancel={onDeactivateCell}
+        />
+      ) : (
+        !isCollapsed && (
+          <CellDisplay
+            value={raw}
+            isPending={false}
+            isMissing={isMissing}
+            category={category}
+          />
+        )
+      )}
+    </td>
   );
 });
 

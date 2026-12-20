@@ -23,7 +23,9 @@ function cellRange(row: number, col: number): CellRange {
 
 function extendTo(row: number, col: number) {
   return (prev: CellRange | null): CellRange | null =>
-    prev ? { ...prev, activeRow: row, activeCol: col } : null;
+    prev && (prev.activeRow !== row || prev.activeCol !== col)
+      ? { ...prev, activeRow: row, activeCol: col }
+      : prev;
 }
 
 export interface UseCellSelectionOptions {
@@ -263,6 +265,7 @@ export function useCellSelection({
 
   const handleCellMouseDown = useCallback(
     (rowIndex: number, colIndex: number, event: React.MouseEvent) => {
+      const range = rangeRef.current;
       const target = event.target as HTMLElement;
       const isInput =
         target.tagName === "INPUT" || target.tagName === "TEXTAREA";
@@ -313,7 +316,7 @@ export function useCellSelection({
         isDraggingRef.current = false;
       }
     },
-    [range, scrollRef],
+    [scrollRef],
   );
 
   const handleCellMouseEnter = useCallback(

@@ -51,6 +51,35 @@ function QueryResultsGridHarness({ result }: { result: QueryResult }) {
   );
 }
 
+it("windows wide results and exposes the logical column count", () => {
+  const columns = Array.from({ length: 40 }, (_, i) => `field${i}`);
+  const { container } = render(
+    <QueryResultsGridHarness result={{ ...decimalResult, columns }} />,
+  );
+  expect(container.querySelectorAll("tr[data-even] td").length).toBeLessThan(
+    80,
+  );
+  expect(container.querySelector("table")?.getAttribute("aria-colcount")).toBe(
+    "40",
+  );
+  const table = container.querySelector("table") as HTMLTableElement;
+  const scroller = table.parentElement as HTMLDivElement;
+  const lastCell = () =>
+    container.querySelector('tr[data-even] td[aria-colindex="40"]');
+  expect(lastCell()).toBeNull();
+  scroller.scrollLeft = Number.parseFloat(table.style.width) - 300;
+  // Outside act(): the window must move inside the scroll event itself,
+  // before the browser can paint the empty gap.
+  const actEnvironment = Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+  Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", false);
+  try {
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(lastCell()).not.toBeNull();
+  } finally {
+    Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", actEnvironment);
+  }
+});
+
 function readRowValues(container: HTMLElement): string[] {
   return Array.from(
     container.querySelectorAll("tr[data-even]"),

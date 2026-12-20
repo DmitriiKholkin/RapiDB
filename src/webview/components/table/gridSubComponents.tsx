@@ -90,6 +90,14 @@ export function ColumnResizeHandle({
   );
 }
 
+const COLUMN_GAP_STYLE: React.CSSProperties = { padding: 0 };
+
+// Stands in for body columns outside the horizontal window (useGridColumns);
+// the always-mounted header row keeps their widths.
+export function ColumnGapCell({ span }: { span: number }) {
+  return <td colSpan={span} aria-hidden="true" style={COLUMN_GAP_STYLE} />;
+}
+
 export function TopSpacerRow({
   height,
   colSpan,
