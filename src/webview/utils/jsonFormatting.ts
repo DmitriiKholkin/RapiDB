@@ -58,9 +58,7 @@ function readStringAt(input: string, start: number): string {
   throw new JsonFormatError("Unexpected end of JSON string");
 }
 
-function tokenize(input: string): JsonToken[] {
-  const tokens: JsonToken[] = [];
-  let pos = 0;
+function nextToken(input: string, pos: number): JsonToken | undefined {
   while (pos < input.length) {
     const ch = input[pos];
     if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
@@ -75,9 +73,7 @@ function tokenize(input: string): JsonToken[] {
       ch === "," ||
       ch === ":"
     ) {
-      tokens.push({ kind: ch, text: ch, offset: pos, isString: false });
-      pos++;
-      continue;
+      return { kind: ch, text: ch, offset: pos, isString: false };
     }
     let text: string | undefined;
     if (ch === '"') {
@@ -90,21 +86,34 @@ function tokenize(input: string): JsonToken[] {
     if (!text) {
       throw new JsonFormatError(`Unexpected token ${ch} at position ${pos}`);
     }
-    tokens.push({ kind: "value", text, offset: pos, isString: ch === '"' });
-    pos += text.length;
+    return { kind: "value", text, offset: pos, isString: ch === '"' };
   }
-  return tokens;
 }
 
-function validate(tokens: readonly JsonToken[]): void {
+// One token of lookahead is enough for both validation and empty containers.
+// Do not retain an object per punctuation mark in large cell values.
+function visitTokens(
+  input: string,
+  visit: (token: JsonToken, next: JsonTokenKind | undefined) => void,
+): void {
   const stack: ("{" | "[")[] = [];
-  let pos = 0;
-  const consume = (predicate: (token: JsonToken) => boolean): JsonToken => {
-    const token = tokens[pos];
-    if (!token || !predicate(token)) {
-      throw new JsonFormatError(describeToken(token));
+  let current = nextToken(input, 0);
+  const unexpected = (): never => {
+    // The original tokenizer reported lexical errors before syntax errors,
+    // even when the bad escape or character occurred later in the input.
+    let remaining = current;
+    while (remaining) {
+      remaining = nextToken(input, remaining.offset + remaining.text.length);
     }
-    pos++;
+    throw new JsonFormatError(describeToken(current));
+  };
+  const consume = (predicate: (token: JsonToken) => boolean): JsonToken => {
+    const token = current;
+    if (!token || !predicate(token)) {
+      return unexpected();
+    }
+    current = nextToken(input, token.offset + token.text.length);
+    visit(token, current?.kind);
     return token;
   };
   const expectKey = () => {
@@ -123,8 +132,8 @@ function validate(tokens: readonly JsonToken[]): void {
       } else {
         stack.push(token.kind);
         const close = token.kind === "{" ? "}" : "]";
-        if (tokens[pos]?.kind === close) {
-          pos++;
+        if (current?.kind === close) {
+          consume((t) => t.kind === close);
           stack.pop();
           needValue = false;
         } else if (token.kind === "{") {
@@ -148,18 +157,18 @@ function validate(tokens: readonly JsonToken[]): void {
       stack.pop();
     }
   }
-  if (pos !== tokens.length) {
-    throw new JsonFormatError(describeToken(tokens[pos]));
-  }
+  if (current) unexpected();
 }
 
 export function jsonTokenSpans(
   input: string,
 ): { text: string; start: number }[] | null {
   try {
-    const tokens = tokenize(input);
-    validate(tokens);
-    return tokens.map(({ text, offset }) => ({ text, start: offset }));
+    const spans: { text: string; start: number }[] = [];
+    visitTokens(input, ({ text, offset }) =>
+      spans.push({ text, start: offset }),
+    );
+    return spans;
   } catch {
     return null;
   }
@@ -172,43 +181,44 @@ export function formatJsonPreservingTokens(
     return { result: input };
   }
   try {
-    const tokens = tokenize(input);
-    validate(tokens);
-
     const maxLength = Math.max(16 * 1024 * 1024, input.length * 4);
     const parts: string[] = [];
+    const chunks: string[] = [];
     let length = 0;
     let indent = 0;
-    const reserve = (size: number) => {
-      if (length + size > maxLength) {
-        throw new JsonFormatError(
-          "Formatted JSON exceeds the safe output size limit",
-        );
-      }
-      length += size;
-    };
     const append = (text: string) => {
-      reserve(text.length);
-      parts.push(text);
+      length += text.length;
+      if (length <= maxLength) parts.push(text);
     };
+    const indentation: string[] = [];
     const indentAfter = (text: string) => {
-      reserve(text.length + indent * 2);
-      parts.push(text, "  ".repeat(indent));
+      length += text.length + indent * 2;
+      if (length > maxLength) return;
+      // Reuse common widths without retaining quadratic space for deep input.
+      if (indent < 32) indentation[indent] ??= "  ".repeat(indent);
+      parts.push(text, indentation[indent] ?? "  ".repeat(indent));
     };
-    for (let i = 0; i < tokens.length; i++) {
-      const { kind, text } = tokens[i];
+    let empty = false;
+    visitTokens(input, ({ kind, text }, next) => {
+      if (length > maxLength) return;
+      if (parts.length >= 8192) {
+        chunks.push(parts.join(""));
+        parts.length = 0;
+      }
       if (kind === "{" || kind === "[") {
-        const next = tokens[i + 1]?.kind;
         if (next === "}" || next === "]") {
           append(text);
-          append(tokens[++i].text);
-          continue;
+          empty = true;
+          return;
         }
         indent++;
         indentAfter(`${text}\n`);
       } else if (kind === "}" || kind === "]") {
-        indent--;
-        indentAfter("\n");
+        if (!empty) {
+          indent--;
+          indentAfter("\n");
+        }
+        empty = false;
         append(text);
       } else if (kind === ",") {
         indentAfter(",\n");
@@ -217,8 +227,12 @@ export function formatJsonPreservingTokens(
       } else {
         append(text);
       }
+    });
+    if (length > maxLength) {
+      return { error: "Formatted JSON exceeds the safe output size limit" };
     }
-    return { result: parts.join("") };
+    chunks.push(parts.join(""));
+    return { result: chunks.join("") };
   } catch (err: unknown) {
     return { error: err instanceof Error ? err.message : String(err) };
   }

@@ -5,6 +5,7 @@ import {
   getStructuredCellDraftValidationError,
   serializeStructuredCellDialogDraft,
 } from "../../src/webview/components/table/structuredCellDialog";
+import { formatJsonPreservingTokens } from "../../src/webview/utils/jsonFormatting";
 
 const textColumn: Pick<ColumnTypeMeta, "category" | "nativeType"> = {
   category: "text",
@@ -89,6 +90,32 @@ describe("DynamoDB native structured drafts", () => {
 });
 
 describe("getStructuredCellDialogValue", () => {
+  it("formats a long JSON array without rewriting duplicate keys, escapes or numbers", () => {
+    const column = { category: "json", nativeType: "JSON" } as const;
+    const item = String.raw`{"a":1.00e+3,"a":["\u0061",{},[]]}`;
+    const pretty =
+      '  {\n    "a": 1.00e+3,\n    "a": [\n      "\\u0061",\n      {},\n      []\n    ]\n  }';
+    const text = `[${Array(2000).fill(item).join(",")}]`;
+    expect(getStructuredCellDialogValue(text, column)?.formattedText).toBe(
+      `[\n${Array(2000).fill(pretty).join(",\n")}\n]`,
+    );
+    const invalid = `${text.slice(0, -1)},]`;
+    expect(getStructuredCellDialogValue(invalid, column)?.formattedText).toBe(
+      invalid,
+    );
+  });
+
+  // Lexical errors win over earlier syntax errors, and syntax errors over the
+  // output size limit, even though formatting now streams one token at a time.
+  const deep = `${"[".repeat(3000)}1${"]".repeat(3000)}`;
+  it.each([
+    [String.raw`[1 2, "\q"]`, "Invalid escape at position 8"],
+    [deep, "Formatted JSON exceeds the safe output size limit"],
+    [`${deep},`, "Unexpected token , at position 6001"],
+  ])("keeps JSON diagnostic priority for %#", (input, error) => {
+    expect(formatJsonPreservingTokens(input)).toEqual({ error });
+  });
+
   it("returns empty editors for nullable structured null values", () => {
     expect(
       getStructuredCellDialogValue(null, {

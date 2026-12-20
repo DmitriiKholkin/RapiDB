@@ -1,4 +1,12 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import dagre from "@dagrejs/dagre";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NodeChange, Viewport } from "@xyflow/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,6 +20,7 @@ import {
 } from "./testUtils";
 
 const fitViewMock = vi.hoisted(() => vi.fn());
+const handleRender = vi.hoisted(() => vi.fn());
 
 interface MockFlowNode {
   id: string;
@@ -99,6 +108,7 @@ vi.mock("@xyflow/react", async (importOriginal) => {
   }
 
   function Handle(props: { id: string; type: string }): React.JSX.Element {
+    handleRender();
     return (
       <div
         data-testid="react-flow-handle"
@@ -336,6 +346,30 @@ function expectSeparatedTables(first: string, second: string) {
 }
 
 describe("ErdView", () => {
+  it("packs isolated cards without running a graph layout for each", async () => {
+    const layout = vi.spyOn(dagre, "layout");
+    render(<ErdView connectionId="test" />);
+    await sendGraph({ ...sampleGraph(), edges: [] });
+    expect(renderedPosition(USERS)).toEqual({ x: 36, y: 36 });
+    expect(renderedPosition(ORDERS)).toEqual({ x: 412, y: 36 });
+    const calls = layout.mock.calls.length;
+    layout.mockRestore();
+    expect(calls).toBe(0);
+  });
+
+  it("keeps unchanged cards stable while narrowing a search", async () => {
+    render(<ErdView connectionId="test" />);
+    await sendGraph();
+    const search = screen.getByRole("textbox", {
+      name: "Search tables and columns",
+    });
+    fireEvent.change(search, { target: { value: "us" } });
+    handleRender.mockClear();
+    fireEvent.change(search, { target: { value: "users" } });
+    expect(handleRender).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("public.audit").style.opacity).toBe("0.4");
+    expect(screen.getByLabelText("public.orders").style.opacity).toBe("1");
+  });
   it("reflows untouched tables when Reload adds a disconnected table in their old slot", async () => {
     const view = render(<ErdView connectionId="conn-1" />);
     await sendGraph(disconnectedGraph("users"));

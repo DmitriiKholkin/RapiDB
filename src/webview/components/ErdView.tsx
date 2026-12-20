@@ -447,6 +447,18 @@ function layoutGraph(
   }
 
   const packedComponents: PackedComponent[] = components.map((componentIds) => {
+    // Normalizing a single rectangle always puts its top left at the origin.
+    if (componentIds.length === 1) {
+      const id = componentIds[0];
+      const height = heights.get(id) ?? 220;
+      return {
+        positions: new Map([[id, { x: 0, y: 0 }]]),
+        width: CARD_WIDTH,
+        height,
+        area: CARD_WIDTH * height,
+      };
+    }
+
     const graph = new dagre.graphlib.Graph();
     graph.setDefaultEdgeLabel(() => ({}));
     graph.setGraph({
@@ -565,7 +577,6 @@ const TableNode = React.memo(function TableNode({
   dragging,
 }: NodeProps<ErdFlowNode>): React.JSX.Element {
   const node = data.node;
-  const isFullLOD = data.lodLevel === "full";
 
   return (
     <section
@@ -585,6 +596,23 @@ const TableNode = React.memo(function TableNode({
         overflow: "visible",
       }}
     >
+      <TableContents
+        node={node}
+        lodLevel={data.lodLevel}
+        onOpenData={data.onOpenData}
+      />
+    </section>
+  );
+});
+
+const TableContents = React.memo(function TableContents({
+  node,
+  lodLevel,
+  onOpenData,
+}: Pick<TableNodeData, "node" | "lodLevel" | "onOpenData">) {
+  const isFullLOD = lodLevel === "full";
+  return (
+    <>
       <div
         style={{
           padding: "8px 10px",
@@ -623,7 +651,7 @@ const TableNode = React.memo(function TableNode({
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
-                data.onOpenData(node);
+                onOpenData(node);
               }}
               style={miniButtonStyle}
             >
@@ -789,7 +817,7 @@ const TableNode = React.memo(function TableNode({
           );
         })}
       </div>
-    </section>
+    </>
   );
 });
 

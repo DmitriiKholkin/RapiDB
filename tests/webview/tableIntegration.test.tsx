@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,9 @@ import {
   type UseCellSelectionReturn,
   useCellSelection,
 } from "../../src/webview/components/table/useCellSelection";
+
+let pointedCell = { row: 0, col: 0 };
+const getCellFromPoint = () => pointedCell;
 
 function TableIntegrationHarness({
   onReady,
@@ -32,7 +35,7 @@ function TableIntegrationHarness({
     getCellValue: (rowIndex: number, colIndex: number) =>
       `R${rowIndex}C${colIndex}`,
     scrollRef,
-    getCellFromPoint: () => ({ row: 0, col: 0 }),
+    getCellFromPoint,
     onPaste: onPasteCallback
       ? () => {
           if (selectionRef.current?.range) {
@@ -269,6 +272,31 @@ function renderHarness(options?: {
 }
 
 describe("Table focus management — integration tests", () => {
+  it("ends edge scrolling when a drag loses the window before mouseup", () => {
+    vi.useFakeTimers();
+    try {
+      const scroll = vi.fn();
+      screen.getByTestId("scroll-container").scrollBy = scroll;
+      fireEvent.mouseDown(screen.getByTestId("cell-0-0"));
+      fireEvent.mouseMove(document, { clientX: 60, clientY: 60 });
+      pointedCell = { row: 1, col: 1 };
+      act(() => vi.advanceTimersByTime(16));
+      expect(scroll).toHaveBeenCalledOnce();
+      const selected = harness.api.range;
+      expect(selected).toMatchObject({ activeRow: 1, activeCol: 1 });
+      fireEvent.blur(window);
+      scroll.mockClear();
+      pointedCell = { row: 2, col: 1 };
+      act(() => vi.advanceTimersByTime(1000));
+      fireEvent.mouseMove(document, { clientX: 70, clientY: 70 });
+      expect(scroll).not.toHaveBeenCalled();
+      expect(harness.api.range).toBe(selected);
+    } finally {
+      pointedCell = { row: 0, col: 0 };
+      vi.useRealTimers();
+    }
+  });
+
   let harness: ReturnType<typeof renderHarness>;
 
   beforeEach(() => {

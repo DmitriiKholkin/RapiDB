@@ -253,10 +253,17 @@ export function useCellSelection({
       stopAutoScroll();
     };
 
+    const handleVisibilityChange = () => {
+      if (document.hidden) handleMouseUp();
+    };
+    window.addEventListener("blur", handleMouseUp);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     document.addEventListener("mousemove", handleMouseMove);
     document.addEventListener("mouseup", handleMouseUp);
 
     return () => {
+      window.removeEventListener("blur", handleMouseUp);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       document.removeEventListener("mousemove", handleMouseMove);
       document.removeEventListener("mouseup", handleMouseUp);
       stopAutoScroll();
