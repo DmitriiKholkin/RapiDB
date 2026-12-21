@@ -96,6 +96,87 @@ describe("esbuild config", () => {
     expect([...copied]).toEqual([]);
   });
 
+  it("recognizes foreign DynamoDB errors with a minified SDK", async () => {
+    const result = await build({
+      ...extensionConfig,
+      stdin: {
+        contents: `
+          export { isServerReportedQueryError } from "./src/extension/dbDrivers/queryErrorOutcome";
+          export { ResourceNotFoundException } from "./src/extension/dbDrivers/clients/dynamodb";
+          export { isDynamoDBError } from "./src/extension/dbDrivers/clientModules";
+          export { ResourceNotFoundException as SsoNotFound } from "@aws-sdk/nested-clients/sso";
+        `,
+        resolveDir: process.cwd(),
+      },
+      entryPoints: [],
+      plugins: [],
+      minify: true,
+      sourcemap: false,
+      write: false,
+      logLevel: "silent",
+    });
+    const load = createRequire(import.meta.url);
+    const host = evaluateHost(
+      result.outputFiles[0].text,
+      load,
+      [],
+    ) as typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
+      typeof import("../../src/extension/dbDrivers/clientModules") &
+      typeof import("@aws-sdk/client-dynamodb") & {
+        SsoNotFound: typeof import("@aws-sdk/nested-clients/sso").ResourceNotFoundException;
+      };
+    const foreign = load(
+      "@aws-sdk/client-dynamodb",
+    ) as typeof import("@aws-sdk/client-dynamodb");
+    const options = { $metadata: { httpStatusCode: 400 }, message: "missing" };
+    expect(
+      host.isServerReportedQueryError(
+        new host.ResourceNotFoundException(options),
+      ),
+    ).toBe(true);
+    const shape = {
+      ...options,
+      $fault: "client",
+      name: "ResourceNotFoundException",
+    };
+    for (const error of [
+      // Same name from our own SSO client (credential providers).
+      new host.SsoNotFound(options),
+      Object.assign(new Error(), { name: shape.name }),
+      { ...shape, $metadata: undefined },
+      { ...shape, $fault: "unknown" },
+      { ...shape, name: "OtherServiceException" },
+    ])
+      expect(host.isDynamoDBError(error)).toBe(false);
+    expect(
+      host.isServerReportedQueryError(
+        new foreign.ResourceNotFoundException(options),
+      ),
+    ).toBe(true);
+    expect(
+      host.isServerReportedQueryError({
+        ...options,
+        name: "DynamoDBServiceException",
+        $fault: "client",
+      }),
+    ).toBe(true);
+    // Catch new modeled exceptions on SDK upgrades, including non-Exception names.
+    const modeled = Object.values(foreign).filter(
+      (ctor): ctor is typeof foreign.ResourceNotFoundException =>
+        typeof ctor === "function" &&
+        Object.prototype.isPrototypeOf.call(
+          foreign.DynamoDBServiceException.prototype,
+          ctor.prototype,
+        ),
+    );
+    expect(modeled.length).toBeGreaterThan(0);
+    for (const Exception of modeled) {
+      // The wire name, not the export key.
+      const { name } = new Exception(options);
+      expect(host.isDynamoDBError({ ...shape, name }), name).toBe(true);
+    }
+  });
+
   it("loads clients only for the requested driver and reuses their modules", async () => {
     // Leave package names intact to observe individual imports and inject
     // errors constructed by the same client that the driver received.
@@ -166,7 +247,7 @@ describe("esbuild config", () => {
     manager.createDriver({ type: "pg" });
     expect(loaded).toHaveLength(firstLoad);
     expect(loaded).not.toContain("oracledb");
-    // Smithy accepts compatible service exceptions from another SDK copy.
+    // A compatible service error must not trigger the first SDK load.
     expect(
       host.isServerReportedQueryError({
         name: "DynamoDBServiceException",
@@ -174,6 +255,7 @@ describe("esbuild config", () => {
         $metadata: { httpStatusCode: 400 },
       }),
     ).toBe(true);
+    expect(loaded).not.toContain("@aws-sdk/client-dynamodb");
   });
 
   it("keeps the extension bundle configured for the VS Code host runtime", () => {

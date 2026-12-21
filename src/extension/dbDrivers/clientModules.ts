@@ -17,13 +17,69 @@ export function isInstance<T>(
   return ctor !== undefined && value instanceof ctor;
 }
 
+// Stable service names, not constructor names (esbuild renames those).
+// Includes unmodeled request errors used by MCP. The bundle test checks
+// coverage of the SDK's exported subclasses on upgrades.
+const dynamoErrorNames = new Set([
+  "DynamoDBServiceException",
+  "BackupInUseException",
+  "BackupNotFoundException",
+  "ConditionalCheckFailedException",
+  "ContinuousBackupsUnavailableException",
+  "DuplicateItemException",
+  "ExportConflictException",
+  "ExportNotFoundException",
+  "GlobalTableAlreadyExistsException",
+  "GlobalTableNotFoundException",
+  "IdempotentParameterMismatchException",
+  "ImportConflictException",
+  "ImportNotFoundException",
+  "IndexNotFoundException",
+  "InternalServerError",
+  "InvalidEndpointException",
+  "InvalidExportTimeException",
+  "InvalidRestoreTimeException",
+  "ItemCollectionSizeLimitExceededException",
+  "LimitExceededException",
+  "PointInTimeRecoveryUnavailableException",
+  "PolicyNotFoundException",
+  "ProvisionedThroughputExceededException",
+  "ReplicaAlreadyExistsException",
+  "ReplicaNotFoundException",
+  "ReplicatedWriteConflictException",
+  "RequestLimitExceeded",
+  "ResourceInUseException",
+  "ResourceNotFoundException",
+  "SerializationException",
+  "TableAlreadyExistsException",
+  "TableInUseException",
+  "TableNotFoundException",
+  "ThrottlingException",
+  "TransactionCanceledException",
+  "TransactionConflictException",
+  "TransactionInProgressException",
+  "ValidationException",
+]);
+
 export function isDynamoDBError(
   value: object,
 ): value is DynamoDBServiceException {
-  // Smithy's Symbol.hasInstance also accepts foreign exceptions with $fault
-  // and $metadata. Let the SDK decide those even before our first AWS client.
-  if (!clients.aws && "$fault" in value) {
-    clients.aws = require("@aws-sdk/client-dynamodb");
+  // Bypass Smithy's Symbol.hasInstance: its name comparison can even
+  // accept an unrelated error named like the minified constructor.
+  const prototype = clients.aws?.DynamoDBServiceException.prototype;
+  if (prototype) {
+    if (Object.prototype.isPrototypeOf.call(prototype, value)) return true;
+    // Other clients of our SDK (SSO and Signin in the credential providers)
+    // reuse names such as ResourceNotFoundException.
+    const serviceException = Object.getPrototypeOf(prototype) as object;
+    if (Object.prototype.isPrototypeOf.call(serviceException, value))
+      return false;
   }
-  return isInstance(value, clients.aws?.DynamoDBServiceException);
+  const candidate = value as Partial<DynamoDBServiceException>;
+  return (
+    (candidate.$fault === "client" || candidate.$fault === "server") &&
+    Boolean(candidate.$metadata) &&
+    typeof candidate.name === "string" &&
+    dynamoErrorNames.has(candidate.name)
+  );
 }
