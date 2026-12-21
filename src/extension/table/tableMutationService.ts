@@ -794,6 +794,17 @@ export class TableMutationService {
       throw unattempted(errorMessage(error));
     }
 
+    // Every driver compares each statement's server-reported count with
+    // expectedAffectedRows and rolls back on a mismatch, so after COMMIT the
+    // database reported exactly their sum. Without an expectation it is unknown.
+    const affectedRows = plan.operations.every(
+      (operation) => operation.expectedAffectedRows !== undefined,
+    )
+      ? plan.operations.reduce(
+          (sum, operation) => sum + (operation.expectedAffectedRows ?? 0),
+          0,
+        )
+      : undefined;
     let committed = false;
     try {
       await runLockedTableTransaction(
@@ -844,11 +855,11 @@ export class TableMutationService {
       throw new DeleteExecutionError(
         buildDeleteResult(
           identities,
-          {
-            affectedRows: committed ? plan.verificationCriteriaList.length : 0,
-          },
+          { affectedRows: committed ? (affectedRows ?? 0) : 0 },
           errorMessage(error),
-          committed ? { committed: true } : undefined,
+          committed
+            ? { committed: true, countUnknown: affectedRows === undefined }
+            : undefined,
         ),
       );
     }

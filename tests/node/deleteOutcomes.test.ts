@@ -715,9 +715,10 @@ describe("B12 service and preview results", () => {
   });
 
   it.each([
-    "metadata",
-    "verification",
-  ] as const)("does not mark a committed delete as unknown when %s reads fail", async (failedRead) => {
+    ["metadata", 2],
+    ["verification", 2],
+    ["verification", undefined],
+  ] as const)("reports the checked database count after a committed delete and failed %s read (count: %s)", async (failedRead, count) => {
     const driver = new PostgresDriver({
       id: config.id,
       name: config.name,
@@ -755,6 +756,7 @@ describe("B12 service and preview results", () => {
       getColumns,
     });
     const prepared = plan([{ id: 1 }, { id: 2 }], "sql");
+    if (count === undefined) delete prepared.operations[0].expectedAffectedRows;
     const error = await tableMutationService
       .executePreparedDeletePlan(prepared)
       .catch((caught: unknown) => caught);
@@ -771,14 +773,16 @@ describe("B12 service and preview results", () => {
     expect(error).toMatchObject({
       deleteResult: {
         success: false,
-        affectedRows: 2,
+        affectedRows: count ?? 0,
         changesPossible: true,
         outcomeUnknown: false,
         rowOutcomes: [{ status: "unknown" }, { status: "unknown" }],
       },
     });
-    expect((error as DeleteExecutionError).deleteResult.error).toMatch(
-      /Delete committed, but verification failed/,
+    expect((error as DeleteExecutionError).deleteResult.error).toContain(
+      count === undefined
+        ? "Delete committed, but verification failed: affected row count is unknown"
+        : `Delete committed, but verification failed: the database reported ${count} row(s) affected by DELETE`,
     );
     expect((error as DeleteExecutionError).deleteResult.error).toContain(
       failedRead === "verification"

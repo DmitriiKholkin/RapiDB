@@ -35,7 +35,7 @@ export function buildDeleteResult(
   identities: readonly Record<string, unknown>[],
   evidence: DriverMutationResult,
   cause?: string,
-  options: { committed?: boolean } = {},
+  options: { committed?: boolean; countUnknown?: boolean } = {},
 ): DeleteResultPayload {
   const rowOutcomes = identities.map(
     (primaryKeys, rowIndex): DeleteRowOutcome => {
@@ -57,6 +57,7 @@ export function buildDeleteResult(
   const success =
     rowOutcomes.every((row) => row.status === "deleted") && !cause;
   const changesPossible =
+    options.committed === true ||
     evidence.affectedRows > 0 ||
     outcomeUnknown ||
     rowOutcomes.some((row) => row.status === "notfound");
@@ -69,7 +70,7 @@ export function buildDeleteResult(
     ...(!success
       ? {
           error: options.committed
-            ? `Delete committed, but verification failed: ${evidence.affectedRows} row(s) were affected. Refresh and verify before retrying.${cause ? ` ${cause}` : ""}`
+            ? `Delete committed, but verification failed: ${options.countUnknown ? "affected row count is unknown" : `the database reported ${evidence.affectedRows} row(s) affected by DELETE`}. Refresh and verify before retrying.${cause ? ` ${cause}` : ""}`
             : `Delete ${evidence.affectedRows > 0 ? "partially changed the data" : outcomeUnknown ? "may have changed the data" : "did not delete all selected rows"}: ${evidence.affectedRows} row(s) confirmed deleted. ${outcomeUnknown ? "An in-flight write may finish after this refresh; refresh again and verify before retrying." : "Refresh and verify before retrying."}${cause ? ` ${cause}` : ""}`,
         }
       : {}),
