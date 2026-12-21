@@ -8,6 +8,7 @@ import type { OperationCancellationContext } from "../../shared/safetyContracts"
 import type { QueryResultSet } from "../../shared/webviewContracts";
 import type { ConnectionConfig } from "../connectionManager";
 import { getSshTcpForwardTransport } from "../driverRuntimeConfig";
+import { classifyConnectionLoss } from "../utils/connectionLoss";
 import { isValidDateOnly } from "../utils/dateUtils";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import {
@@ -359,15 +360,6 @@ function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
   if (connection.thin && impl?.isHealthy) impl.isHealthy = () => false;
   return connection.close({ drop: true });
 }
-
-// Thin 6.10 only surfaces a failed background refill on the next checkout
-// (ThinPoolImpl.bgThreadFunc sets `_bgErr`, acquire() clears it). Read, never
-// consume it: an older failure can outlive a successful refill. Re-check on any
-// oracledb upgrade; without it a loss is still caught by the refill deadline.
-function oracleRefillError(pool: oracledb.Pool): unknown {
-  return (pool as unknown as { _impl?: { _bgErr?: unknown } })._impl?._bgErr;
-}
-const REFILL_SLACK_MS = 1_000;
 
 function changesOracleSessionState(sql: string): boolean {
   if (ORACLE_SESSION_STATE_SQL_RE.test(sql)) return true;
@@ -1894,13 +1886,10 @@ export class OracleDriver extends BaseDBDriver {
   }
 
   private pool: oracledb.Pool | null = null;
-  // A purposeful drop after the database answered: Thin refills poolMin in
-  // the background, so an empty pool briefly still counts as connected.
-  private replacement?: {
-    closing: boolean;
-    previousError: unknown;
-    deadline: number;
-  };
+  // An idle pool can be empty indefinitely. Track loss on actual I/O.
+  private connectionLost = false;
+  // Bumped on every loss; a reply clears the loss only if none came after it.
+  private lossMark = 0;
   private connectionEpoch = 0;
   private connectionAttempt: Promise<void> | null = null;
   private publishedConnectionAttempt: Promise<void> | null = null;
@@ -1958,10 +1947,11 @@ export class OracleDriver extends BaseDBDriver {
       connectTimeout: this.getTimeoutSettings().connectionTimeoutSeconds,
       transportConnectTimeout:
         this.getTimeoutSettings().connectionTimeoutSeconds,
-      poolMin: 1,
+      // Thin 6.10 retries failed refills without backoff below poolMin.
+      poolMin: 0,
       poolMax: 5,
       poolIncrement: 1,
-      poolTimeout: 30,
+      poolTimeout: 120,
       poolPingInterval: 60,
     })) as unknown as oracledb.Pool;
     this.pendingPools.add(pool);
@@ -2010,7 +2000,7 @@ export class OracleDriver extends BaseDBDriver {
     const pools = new Set(this.pendingPools);
     if (this.pool) pools.add(this.pool);
     this.pool = null;
-    this.replacement = undefined;
+    this.connectionLost = false;
     this.pendingPools.clear();
     await Promise.all([...pools].map((pool) => this.closePool(pool)));
   }
@@ -2050,59 +2040,59 @@ export class OracleDriver extends BaseDBDriver {
     );
   }
   isConnected(): boolean {
-    if (!this.pool) {
-      return false;
+    return this.pool !== null && !this.connectionLost;
+  }
+
+  private markLost(pool: oracledb.Pool): void {
+    if (pool !== this.pool) return;
+    this.connectionLost = true;
+    this.lossMark += 1;
+  }
+
+  private markAnswered(pool: oracledb.Pool, mark: number): void {
+    if (pool === this.pool && mark === this.lossMark) {
+      this.connectionLost = false;
     }
-    if (this.pool.connectionsInUse > 0 || this.pool.connectionsOpen > 0) {
-      // Until release finishes, this may still be the session being dropped.
-      if (!this.replacement?.closing) this.replacement = undefined;
-      return true;
-    }
-    if (!this.replacement) return false;
-    const error = oracleRefillError(this.pool);
-    if (
-      (error && error !== this.replacement.previousError) ||
-      // A refill attempt is bounded by connectTimeout. A pool that is still
-      // empty after it (no refill started, unknown pool internals) is lost.
-      Date.now() > this.replacement.deadline
-    ) {
-      this.replacement = undefined;
-      return false;
-    }
-    return true;
   }
 
   /**
    * Drops a session that must not be reused. `answered`: the database answered
-   * this session's last round trip, so an empty pool during the refill is not
-   * a loss. Without that proof the gap reports a loss, as before.
+   * this session's last round trip (a server error or a successful rollback),
+   * so the drop is not a loss. Otherwise the driver reports a loss until one
+   * replacement session answers a ping: a single attempt, never a retry loop.
    */
   private async dropSession(
     pool: oracledb.Pool | null,
     connection: oracledb.Connection,
     answered: boolean,
   ): Promise<void> {
-    // Cover the gap starting before close(), but never publish a late release
-    // into a reconnected driver.
-    if (!pool || pool !== this.pool) return dropOracleConnection(connection);
-    const pending = answered
-      ? {
-          closing: true,
-          previousError: oracleRefillError(pool),
-          deadline: Infinity,
-        }
-      : undefined;
-    this.replacement = pending;
+    if (answered || !pool || pool !== this.pool) {
+      return dropOracleConnection(connection);
+    }
+    this.markLost(pool);
+    const mark = this.lossMark;
     try {
       await dropOracleConnection(connection);
-      if (pending) {
-        pending.closing = false;
-        pending.deadline =
-          Date.now() + this.getConnectionTimeoutMs() + REFILL_SLACK_MS;
+    } finally {
+      void this.checkReplacement(pool, mark);
+    }
+  }
+
+  private async checkReplacement(
+    pool: oracledb.Pool,
+    mark: number,
+  ): Promise<void> {
+    try {
+      const conn = await pool.getConnection();
+      try {
+        conn.callTimeout = this.getDbOperationTimeoutMs();
+        await conn.ping();
+        this.markAnswered(pool, mark);
+      } finally {
+        await conn.close();
       }
-    } catch (error) {
-      if (this.replacement === pending) this.replacement = undefined;
-      throw error;
+    } catch {
+      // Still lost; the next operation or the connection manager decides.
     }
   }
 
@@ -2122,11 +2112,15 @@ export class OracleDriver extends BaseDBDriver {
       throw new Error("[RapiDB] Oracle connection pool is not initialized.");
     }
     const pool = this.pool;
+    const mark = this.lossMark;
     let connection: oracledb.Connection;
     try {
       connection = await pool.getConnection();
-    } finally {
-      if (pool === this.pool) this.replacement = undefined;
+    } catch (error) {
+      // As in PostgreSQL: only a confirmed loss (refused, unreachable, DNS)
+      // marks the driver; the connection manager's check decides the rest.
+      if (classifyConnectionLoss(error)?.confirmed) this.markLost(pool);
+      throw error;
     }
     if (metadata) {
       if (metadata.signal.aborted) {
@@ -2147,7 +2141,8 @@ export class OracleDriver extends BaseDBDriver {
       });
     }
     if (operation) operation.connection = connection;
-    let setupAnswered = false;
+    // Cancellation before dispatch does not invalidate a successful checkout.
+    let setupAnswered = true;
     try {
       check();
       connection.callTimeout = this.getDbOperationTimeoutMs();
@@ -2156,7 +2151,8 @@ export class OracleDriver extends BaseDBDriver {
           "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
             "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
         );
-        setupAnswered = true;
+        // A checkout from the free list may involve no round trip; this does.
+        this.markAnswered(pool, mark);
       } catch (setupError) {
         setupAnswered = isServerReportedQueryError(setupError);
         check();

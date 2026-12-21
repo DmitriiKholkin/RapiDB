@@ -72,6 +72,7 @@ function mockPool(
     rollback: vi.fn(async () => undefined),
     close: vi.fn(async (_options?: { drop?: boolean }) => undefined),
     break: vi.fn(async () => undefined),
+    ping: vi.fn(async () => undefined),
   };
   const pool = {
     connectionsInUse: 0,
@@ -331,9 +332,34 @@ describe("Oracle NUMBER and FLOAT values", () => {
 describe("Oracle session setup", () => {
   afterEach(() => vi.useRealTimers());
 
-  // The pool refills poolMin in the background after a drop. Only a session
-  // whose last round trip the database answered (here: the rollback) may
-  // count as connected while the pool is empty.
+  it("keeps idle sessions warm without requiring a background refill", async () => {
+    vi.useFakeTimers();
+    const oracle = driver();
+    const pool = {
+      connectionsOpen: 1,
+      connectionsInUse: 0,
+      getConnection: async () => ({ ping: vi.fn(), close: vi.fn() }),
+    };
+    // Select the promise overload rather than the callback overload.
+    const client: {
+      createPool(options: oracledb.PoolAttributes): Promise<oracledb.Pool>;
+    } = oracledb;
+    const create = vi
+      .spyOn(client, "createPool")
+      .mockResolvedValueOnce(pool as unknown as oracledb.Pool);
+    try {
+      await oracle.connect();
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({ poolMin: 0, poolTimeout: 120 }),
+      );
+      vi.advanceTimersByTime(240_000);
+      pool.connectionsOpen = 0;
+      expect(oracle.isConnected()).toBe(true);
+    } finally {
+      create.mockRestore();
+    }
+  });
+
   it.each([
     ["ORA-00001", 1, true],
     ["ORA-01013", 1013, true],
@@ -350,20 +376,25 @@ describe("Oracle session setup", () => {
     connection.close.mockImplementation(async (options) => {
       if (options?.drop) pool.connectionsOpen = 0;
     });
+    let answerPing = () => {};
+    connection.ping.mockImplementation(
+      () =>
+        new Promise<undefined>((resolve) => {
+          answerPing = () => resolve(undefined);
+        }),
+    );
 
     await expect(oracle.query("INSERT INTO T VALUES (1)")).rejects.toThrow(
       code,
     );
     expect(pool.connectionsOpen).toBe(0);
     expect(oracle.isConnected()).toBe(connected);
-    // No refill within connectTimeout (default 15 s): the pool is lost.
-    vi.advanceTimersByTime(17_000);
-    expect(oracle.isConnected()).toBe(false);
-    pool.getConnection.mockRejectedValueOnce(new Error("listener unavailable"));
-    await expect(oracle.query("SELECT 1 FROM DUAL")).rejects.toThrow(
-      "listener unavailable",
-    );
-    expect(oracle.isConnected()).toBe(false);
+    // An unanswered drop makes one replacement attempt, never a retry loop.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(pool.getConnection).toHaveBeenCalledTimes(connected ? 1 : 2);
+    expect(oracle.isConnected()).toBe(connected);
+    answerPing();
+    await vi.waitFor(() => expect(oracle.isConnected()).toBe(true));
   });
 
   it("counts a cancelled transaction as connected only when its rollback answered", async () => {
@@ -381,6 +412,8 @@ describe("Oracle session setup", () => {
       const { pool } = connection;
       if (!rollbackAnswered) {
         connection.rollback.mockRejectedValue(new Error("NJS-500"));
+        // The replacement session fails too: the loss stays.
+        connection.ping.mockRejectedValue(new Error("NJS-500"));
       }
       connection.close.mockImplementation(async (options) => {
         if (options?.drop) pool.connectionsOpen = 0;
@@ -529,9 +562,6 @@ describe("Oracle session setup", () => {
     const impl = { isHealthy: () => true };
     Object.assign(connection, { thin: true, _impl: impl });
     const { pool } = connection;
-    // A failure from an earlier, recovered refill stays until a checkout.
-    const background = { _bgErr: new Error("old outage") };
-    Object.assign(pool, { _impl: background });
     connection.close.mockImplementation(async () => {
       pool.connectionsOpen = 0;
       expect(oracle.isConnected()).toBe(true);
@@ -540,8 +570,24 @@ describe("Oracle session setup", () => {
     expect(connection.close).toHaveBeenCalledWith({ drop: true });
     expect(impl.isHealthy()).toBe(false);
     expect(oracle.isConnected()).toBe(true);
-    background._bgErr = new Error("listener unavailable");
+    // Only a confirmed loss marks the driver; the connection manager's own
+    // check decides about a timeout.
+    pool.getConnection.mockRejectedValueOnce(
+      Object.assign(new Error("connect timeout"), { code: "NJS-510" }),
+    );
+    await expect(oracle.query("SELECT 1 FROM DUAL")).rejects.toThrow(
+      "connect timeout",
+    );
+    expect(oracle.isConnected()).toBe(true);
+    pool.getConnection.mockRejectedValueOnce(
+      Object.assign(new Error("listener unavailable"), { code: "NJS-511" }),
+    );
+    await expect(oracle.query("SELECT 1 FROM DUAL")).rejects.toThrow(
+      "listener unavailable",
+    );
     expect(oracle.isConnected()).toBe(false);
+    await oracle.query("SELECT 1 FROM DUAL");
+    expect(oracle.isConnected()).toBe(true);
 
     const plain = driver();
     const plainConnection = mockPool(plain, () => ({ rowsAffected: 1 }));
