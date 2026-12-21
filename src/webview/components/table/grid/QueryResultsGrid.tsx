@@ -5,7 +5,6 @@ import {
   type OnChangeFn,
   type SortingState,
   type ColumnDef as TanColumnDef,
-  type Row as TanStackRow,
   useReactTable,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -71,6 +70,22 @@ interface QueryResultsGridProps {
   >;
 }
 
+type ResultRow = { original: QueryResult["rows"][number]; index: number };
+const EMPTY_ROWS: QueryResult["rows"] = [];
+
+// Keep TanStack's row objects out of rendered cells and event handlers.
+// Only the permutation changes when sorting; source indexes identify missing cells.
+function useResultRows(rows: QueryResult["rows"], sorted: ResultRow[]) {
+  const source = useMemo(
+    () => rows.map((original, index) => ({ original, index })),
+    [rows],
+  );
+  return useMemo(
+    () => (sorted.length ? sorted.map((row) => source[row.index]) : source),
+    [source, sorted],
+  );
+}
+
 export function QueryResultsGrid({
   result,
   columnOrder,
@@ -112,9 +127,7 @@ export function QueryResultsGrid({
       ),
     [result.missingCells],
   );
-  const sortedRowsRef = useRef<readonly TanStackRow<Record<string, unknown>>[]>(
-    [],
-  );
+  const sortedRowsRef = useRef<readonly ResultRow[]>([]);
   const scrollToCellRef = useRef<(row: number, col: number) => void>(() => {});
 
   const onCellNavigate = useCallback((row: number, col: number) => {
@@ -274,6 +287,8 @@ export function QueryResultsGrid({
         return {
           id: key,
           accessorKey: key,
+          // Match TanStack's getAutoSortDir even with an empty row model.
+          sortDescFirst: typeof rows[0]?.[key] !== "string",
           header: name,
           ...(category === "integer" ||
           category === "decimal" ||
@@ -285,7 +300,7 @@ export function QueryResultsGrid({
           maxSize: 800,
         };
       }),
-    [colNames, colSizes, columnMeta],
+    [colNames, colSizes, columnMeta, rows],
   );
 
   const handleSortingChange = React.useCallback<OnChangeFn<SortingState>>(
@@ -305,7 +320,8 @@ export function QueryResultsGrid({
     });
 
   const table = useReactTable({
-    data: rows,
+    // Only local sorting needs TanStack's per-row methods and caches.
+    data: sorting.length ? rows : EMPTY_ROWS,
     columns,
     state: { sorting, columnSizing, columnOrder },
     onSortingChange: handleSortingChange,
@@ -317,7 +333,7 @@ export function QueryResultsGrid({
     enableColumnResizing: true,
   });
 
-  const tableRows = table.getRowModel().rows;
+  const tableRows = useResultRows(rows, table.getRowModel().rows);
   const virtualizer = useVirtualizer({
     count: tableRows.length,
     getScrollElement: () => scrollRef.current,
@@ -631,7 +647,7 @@ export const QueryTableRow = React.memo(function QueryTableRow({
   down,
   enter,
 }: {
-  row: TanStackRow<Record<string, unknown>>;
+  row: ResultRow;
   index: number;
   columnMeta: QueryResult["columnMeta"];
   activeCell: { rowIndex: number; columnId: string } | null;

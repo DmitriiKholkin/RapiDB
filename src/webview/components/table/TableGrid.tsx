@@ -2,7 +2,6 @@ import {
   flexRender,
   getCoreRowModel,
   type ColumnDef as TanColumnDef,
-  type Row as TanStackRow,
   useReactTable,
 } from "@tanstack/react-table";
 import {
@@ -1283,8 +1282,8 @@ function TableDataGrid({
     columnResizeMode: "onChange",
     enableColumnResizing: true,
   });
-  const tableRows = tanTable.getRowModel().rows;
-
+  // The server already ordered the page. Only the headers need TanStack;
+  // building its row model would retain a second object graph per open tab.
   const draftRowCount = newRows.length;
   const hasDraftRow = draftRowCount > 0;
   const editingVirtualIndex = editCell
@@ -1308,7 +1307,7 @@ function TableDataGrid({
     [editingVirtualIndex],
   );
   const virtualizer = useVirtualizer({
-    count: tableRows.length + draftRowCount,
+    count: rows.length + draftRowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_H,
     overscan: 15,
@@ -1642,7 +1641,7 @@ function TableDataGrid({
               }
 
               const persistedIndex = virtualRow.index - draftRowCount;
-              const row = tableRows[persistedIndex];
+              const row = rows[persistedIndex];
               const isSelected = selected.has(persistedIndex);
               const editingCol =
                 editCell?.kind === "persisted" &&
@@ -1798,7 +1797,7 @@ const TableRow = React.memo(function TableRow({
   blockReason,
   checkbox,
 }: {
-  row: TanStackRow<Row>;
+  row: Row;
   visualIndex: number;
   rowIndex: number;
   isSelected: boolean;
@@ -1840,7 +1839,7 @@ const TableRow = React.memo(function TableRow({
             cellIndex={cellIndex}
             cellSize={width}
             rowIndex={rowIndex}
-            original={row.original}
+            original={row}
             isCellPending={pendingCols?.has(columnId) ?? false}
             pendingValue={pendingCols?.get(columnId)}
             editor={columnId === editingCol ? editor : undefined}

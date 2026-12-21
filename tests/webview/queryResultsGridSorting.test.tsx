@@ -170,6 +170,45 @@ describe("Query Results exact numeric sorting", () => {
       "A",
       "a",
     ]);
+    fireEvent.click(header);
+    expect(readRowValues(container)).toEqual(values);
+    fireEvent.click(header);
+    expect(readRowValues(container).slice(0, 3)).toEqual(["A", "a", "item2"]);
+  });
+
+  it("keeps MISSING cells on their source row through the desc, asc, unsorted cycle", () => {
+    const result: QueryResult = {
+      ...decimalResult,
+      columns: ["n", "attr"],
+      columnMeta: [{ category: null }, { category: null }],
+      rows: [
+        { __col_0: 1, __col_1: "x" },
+        { __col_0: 3 },
+        { __col_0: 2, __col_1: "y" },
+      ],
+      missingCells: [{ rowIndex: 1, columnIndex: 1 }],
+    };
+    const { container } = render(<QueryResultsGridHarness result={result} />);
+    const header = container.querySelector(
+      'th[data-column-id="__col_0"]',
+    ) as HTMLTableCellElement;
+    const missingRows = () =>
+      Array.from(
+        container.querySelectorAll('td[data-column-id="__col_1"]'),
+        (cell) =>
+          cell.getAttribute("title") ===
+          "This item does not contain the attribute.",
+      );
+
+    expect(missingRows()).toEqual([false, true, false]);
+    fireEvent.click(header);
+    expect(readRowValues(container)).toEqual(["3undefined", "2y", "1x"]);
+    expect(missingRows()).toEqual([true, false, false]);
+    fireEvent.click(header);
+    expect(readRowValues(container)).toEqual(["1x", "2y", "3undefined"]);
+    fireEvent.click(header);
+    expect(readRowValues(container)).toEqual(["1x", "3undefined", "2y"]);
+    expect(missingRows()).toEqual([false, true, false]);
   });
 
   it("sorts exact decimal strings numerically in both directions", () => {
