@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { posix } from "node:path";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { createElement } from "react";
@@ -14,8 +15,90 @@ function readEsbuildConfigSource(): string {
   );
 }
 
+function evaluateHost(source: string, load: NodeJS.Require, loaded: string[]) {
+  const target = { exports: {} };
+  runInNewContext(source, {
+    module: target,
+    Error,
+    Buffer,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    process,
+    AbortController,
+    require: (name: string) => {
+      loaded.push(name);
+      return name === "vscode"
+        ? Object.create(new Proxy({}, { get: () => class {} }))
+        : load(name);
+    },
+  });
+  return target.exports;
+}
+
 describe("esbuild config", () => {
+  it("keeps lazy dependencies out of the file parsed on activation", async () => {
+    const { metafile, outputFiles } = await build({
+      ...extensionConfig,
+      minify: true,
+      sourcemap: false,
+      write: false,
+      metafile: true,
+      logLevel: "silent",
+    });
+    const host = metafile.outputs["dist/extension.js"];
+    expect(host.bytes).toBeLessThan(2_000_000);
+    const entry = outputFiles.find((file) =>
+      file.path.endsWith("extension.js"),
+    );
+    const loaded: string[] = [];
+    evaluateHost(entry?.text ?? "", createRequire(import.meta.url), loaded);
+    expect(loaded).toContain("vscode");
+    expect(loaded.filter((name) => name.startsWith("."))).toEqual([]);
+    expect(
+      Object.keys(host.inputs).filter(
+        (file) =>
+          file.startsWith("node_modules/") &&
+          !file.startsWith("node_modules/agent-base/") &&
+          !file.endsWith("/package.json"),
+      ),
+    ).toEqual([]);
+    // A module bundled into two outputs runs twice: separate classes break
+    // instanceof and separate registries lose shared state. Only packages
+    // without state RapiDB relies on may be copied (OpenTelemetry keeps its
+    // state on a global Symbol).
+    const copyable = new Set([
+      "@opentelemetry/api",
+      "debug",
+      "inherits",
+      "ms",
+      "safe-buffer",
+      "tslib",
+    ]);
+    const owners = new Map<string, string>();
+    const copied = new Set<string>();
+    for (const [file, output] of Object.entries(metafile.outputs)) {
+      for (const edge of output.imports) {
+        if (edge.path.startsWith(".") || posix.isAbsolute(edge.path)) {
+          expect(
+            metafile.outputs[posix.join(posix.dirname(file), edge.path)],
+            edge.path,
+          ).toBeDefined();
+        }
+      }
+      for (const input of Object.keys(output.inputs)) {
+        if (input.includes(":") || input.endsWith("/package.json")) continue;
+        const name = /.*node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1];
+        if (owners.has(input) && !copyable.has(name ?? "")) copied.add(input);
+        owners.set(input, file);
+      }
+    }
+    expect([...copied]).toEqual([]);
+  });
+
   it("loads clients only for the requested driver and reuses their modules", async () => {
+    // Leave package names intact to observe individual imports and inject
+    // errors constructed by the same client that the driver received.
     const result = await build({
       ...extensionConfig,
       stdin: {
@@ -29,6 +112,7 @@ describe("esbuild config", () => {
         resolveDir: process.cwd(),
       },
       entryPoints: [],
+      plugins: [],
       packages: "external",
       sourcemap: false,
       write: false,
@@ -36,28 +120,14 @@ describe("esbuild config", () => {
     });
     const loaded: string[] = [];
     const load = createRequire(import.meta.url);
-    const target = { exports: {} };
-    runInNewContext(result.outputFiles[0].text, {
-      module: target,
-      Error,
-      Buffer,
-      URL,
-      TextEncoder,
-      TextDecoder,
-      process,
-      AbortController,
-      require: (name: string) => {
-        loaded.push(name);
-        return name === "vscode"
-          ? Object.create(new Proxy({}, { get: () => class {} }))
-          : load(name);
-      },
-    });
-    const host =
-      target.exports as typeof import("../../src/extension/connectionManager") &
-        typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
-        typeof import("../../src/extension/dbDrivers/postgresStatementRejection") &
-        typeof import("../../src/extension/mcp/mcpErrors");
+    const host = evaluateHost(
+      result.outputFiles[0].text,
+      load,
+      loaded,
+    ) as typeof import("../../src/extension/connectionManager") &
+      typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
+      typeof import("../../src/extension/dbDrivers/postgresStatementRejection") &
+      typeof import("../../src/extension/mcp/mcpErrors");
     const { ConnectionManager } = host;
     const manager = Object.create(ConnectionManager.prototype);
     const heavy =
@@ -109,7 +179,9 @@ describe("esbuild config", () => {
   it("keeps the extension bundle configured for the VS Code host runtime", () => {
     const source = readEsbuildConfigSource();
 
-    expect(source).toContain('entryPoints: ["src/extension/extension.ts"]');
+    expect(extensionConfig.entryPoints).toMatchObject({
+      extension: "src/extension/extension.ts",
+    });
     expect(source).toContain('platform: "node"');
     expect(source).toContain('target: "node20"');
     expect(source).toContain('format: "cjs"');

@@ -6,6 +6,7 @@
 !LICENSE.md
 !CHANGELOG.md
 !dist/extension.js
+!dist/vendor/*.js
 !dist/sqliteWorker.js
 # dist/webview holds only generated webview chunks; the build empties it first.
 # Only the stylesheets that createWebviewShell links are packaged.

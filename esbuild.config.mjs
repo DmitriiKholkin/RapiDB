@@ -24,15 +24,119 @@ const webviewBaseConfig = {
   define: defineNodeEnv,
 };
 
-export const extensionConfig = {
+const nodeConfig = {
   ...baseConfig,
-  entryPoints: ["src/extension/extension.ts"],
-  outfile: "dist/extension.js",
   external: ["vscode", "oracledb", "better-sqlite3", "ssh2"],
   format: "cjs",
   platform: "node",
   target: "node20",
   sourcemap: isProduction ? false : "inline",
+};
+
+// Split only third-party modules. All drivers, Symbols and client registrations
+// stay in one host graph. Group subpaths that must share constructors or patches
+// (notably tedious's value parser) in the same CommonJS file.
+const vendors = {
+  pg: ["pg"],
+  mysql: ["mysql2", "mysql2/promise"],
+  mssql: [
+    "mssql",
+    "tedious",
+    "tedious/lib/value-parser",
+    "tedious/lib/token/helpers",
+  ],
+  iconv: ["iconv-lite"],
+  mongo: ["mongodb"],
+  mongoUrl: ["mongodb-connection-string-url"],
+  redis: ["redis"],
+  elastic: ["@elastic/elasticsearch", "@elastic/transport"],
+  dynamo: [
+    "@aws-sdk/client-dynamodb",
+    "@aws-sdk/core/client",
+    "@aws-sdk/xml-builder",
+    "@aws-sdk/credential-providers",
+    "@aws-sdk/util-dynamodb",
+    "@smithy/core/endpoints",
+    "@smithy/core/protocols",
+    "@smithy/core/schema",
+    "@smithy/core/serde",
+    "@smithy/node-http-handler",
+    "@smithy/signature-v4",
+  ],
+  mcp: ["@modelcontextprotocol/node", "@modelcontextprotocol/server", "zod"],
+  typescript: ["typescript"],
+  formatter: ["sql-formatter"],
+  export: ["@tanstack/react-table"],
+  archive: ["tar-stream"],
+};
+
+const vendorPlugin = {
+  name: "rapidb-vendors",
+  setup(build) {
+    const files = new Map();
+    for (const [name, packages] of Object.entries(vendors)) {
+      for (const pkg of packages) files.set(pkg, name);
+    }
+    build.onResolve({ filter: /^vendor:/ }, ({ path }) => ({
+      path: path.slice(7),
+      namespace: "vendor",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "vendor" }, ({ path }) => ({
+      resolveDir: process.cwd(),
+      // Preserve import conditions for dual packages (especially Elastic).
+      // CJS getters keep optional paths like Mongo's AWS credentials lazy.
+      contents: vendors[path]
+        .map((pkg, i) =>
+          /^(pg|@elastic\/|@modelcontextprotocol\/|zod|@smithy\/core\/|@aws-sdk\/core\/)/.test(
+            pkg,
+          )
+            ? `import * as m${i} from "${pkg}"; exports["${pkg}"] = m${i};`
+            : `Object.defineProperty(exports, "${pkg}", {get: () => require("${pkg}")});`,
+        )
+        .join("\n"),
+    }));
+    const filter = new RegExp(`^(${[...files.keys()].join("|")})$`);
+    build.onResolve({ filter, namespace: "file" }, ({ path, importer }) => {
+      // Also share iconv between SQL clients, and Mongo's URL and AWS
+      // providers with the standalone validator and DynamoDB respectively.
+      const sibling = /[/\\]node_modules[/\\]/.test(importer);
+      if (
+        sibling &&
+        path !== "iconv-lite" &&
+        path !== "mongodb-connection-string-url" &&
+        !(
+          path === "@aws-sdk/credential-providers" &&
+          /[/\\]mongodb[/\\]/.test(importer)
+        )
+      )
+        return;
+      return { path, namespace: sibling ? "vendor-sibling" : "vendor-ref" };
+    });
+    for (const [namespace, prefix] of [
+      ["vendor-ref", "./vendor/"],
+      ["vendor-sibling", "./"],
+    ]) {
+      build.onLoad({ filter: /.*/, namespace }, ({ path }) => ({
+        contents: `module.exports = require("${prefix}${files.get(path)}.js")["${path}"];`,
+      }));
+      build.onResolve({ filter: /^\.\//, namespace }, ({ path }) => ({
+        path,
+        external: true,
+      }));
+    }
+  },
+};
+
+export const extensionConfig = {
+  ...nodeConfig,
+  entryPoints: {
+    extension: "src/extension/extension.ts",
+    ...Object.fromEntries(
+      Object.keys(vendors).map((name) => [`vendor/${name}`, `vendor:${name}`]),
+    ),
+  },
+  outdir: "dist",
+  plugins: [vendorPlugin],
 };
 
 const webviewOutdir = "dist/webview";
@@ -106,7 +210,7 @@ export const webviewConfig = {
 };
 
 export const sqliteWorkerConfig = {
-  ...extensionConfig,
+  ...nodeConfig,
   entryPoints: ["src/extension/dbDrivers/sqliteWorker.ts"],
   outfile: "dist/sqliteWorker.js",
 };
@@ -115,6 +219,7 @@ export async function build() {
   // Chunk names carry a content hash: drop chunks of earlier builds so they
   // are not packaged.
   await rm(webviewOutdir, { recursive: true, force: true });
+  await rm("dist/vendor", { recursive: true, force: true });
   if (isWatch) {
     console.log("⚡ RapiDB — watch mode (extension + webview)");
     const [extCtx, wvCtx, sqliteCtx] = await Promise.all([
