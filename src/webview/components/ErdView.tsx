@@ -24,7 +24,6 @@ import React, {
   useRef,
   useState,
 } from "react";
-import "../xyflow.css";
 import { formatPrimaryKeyBadgeLabel } from "../../shared/tableTypes";
 import { type ErdGraph, isRecord } from "../../shared/webviewContracts";
 import { formatErdDiscoveryNotice } from "../../shared/webviewContracts/erd";

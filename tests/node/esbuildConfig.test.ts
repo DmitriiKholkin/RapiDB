@@ -277,9 +277,25 @@ describe("esbuild config", () => {
     expect(css("main.css").some((input) => input.includes("monaco"))).toBe(
       false,
     );
-    expect(css("main.css")).toContain(
+    expect(css("main.css")).toEqual([
       "node_modules/@vscode/codicons/dist/codicon.css",
+    ]);
+    expect(css("xyflow.css")).toContain(
+      "node_modules/@xyflow/react/dist/style.css",
     );
+    // The build discards hashed language stylesheets. A new CSS dependency
+    // unique to a language would otherwise silently disappear.
+    const editorStyles = new Set(css("MonacoEditor.css"));
+    for (const path of Object.keys(outputs)) {
+      if (/\/[^/]+-[A-Z0-9]+\.css$/.test(path)) {
+        expect(
+          Object.keys(outputs[path].inputs).filter(
+            (input) => !editorStyles.has(input),
+          ),
+          path,
+        ).toEqual([]);
+      }
+    }
     expect(
       result.outputFiles?.find((file) =>
         file.path.endsWith("/MonacoEditor.css"),

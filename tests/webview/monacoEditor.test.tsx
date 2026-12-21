@@ -437,3 +437,38 @@ describe("MonacoEditor", () => {
     expect(revealPosition).toHaveBeenCalledWith({ lineNumber: 2, column: 4 });
   });
 });
+
+describe("monacoEditorChunk", () => {
+  it.each([
+    ["load", false],
+    ["error", true],
+  ] as const)("activates the deferred Monaco stylesheet and resolves after its %s", async (event, logs) => {
+    vi.resetModules();
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const href = "vscode-webview-resource:/dist/webview/MonacoEditor.css";
+    const link = document.createElement("link");
+    link.dataset.monacoHref = href;
+    document.head.append(link);
+    try {
+      const { monacoEditorChunk } = await import(
+        "../../src/webview/components/monacoEditorChunk"
+      );
+      const loaded = vi.fn();
+      void monacoEditorChunk.load().then(loaded);
+      expect(link.rel).toBe("stylesheet");
+      expect(link.getAttribute("href")).toBe(href);
+      await Promise.resolve();
+      expect(loaded).not.toHaveBeenCalled();
+
+      link.dispatchEvent(new Event(event));
+      await waitFor(() =>
+        expect(loaded).toHaveBeenCalledWith(
+          expect.objectContaining({ formatSQLOrError: expect.any(Function) }),
+        ),
+      );
+      expect(errorLog).toHaveBeenCalledTimes(logs ? 1 : 0);
+    } finally {
+      link.remove();
+    }
+  });
+});

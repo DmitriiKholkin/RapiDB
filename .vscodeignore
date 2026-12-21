@@ -12,6 +12,7 @@
 # Only the stylesheets that createWebviewShell links are packaged.
 !dist/webview/*.js
 !dist/webview/main.css
+!dist/webview/xyflow.css
 !dist/webview/MonacoEditor.css
 !media/icon-app.png
 !media/icon-market.png

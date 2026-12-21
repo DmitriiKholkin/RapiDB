@@ -1,4 +1,4 @@
-import { readFile, rm } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 
@@ -141,6 +141,29 @@ export const extensionConfig = {
 
 const webviewOutdir = "dist/webview";
 
+// esbuild also emits CSS for Monaco's dynamic language imports. Native ESM
+// never links it; esbuildConfig.test checks MonacoEditor.css covers it all.
+const discardLanguageStyles = {
+  name: "discard-language-styles",
+  setup(build) {
+    const { outdir, write } = build.initialOptions;
+    if (!outdir || write === false) return;
+    build.onEnd(async ({ errors }) => {
+      if (errors.length) return;
+      const files = await readdir(outdir);
+      await Promise.all(
+        files
+          .filter((file) =>
+            /^(javascript|jsonMode|tsMode|xml)-[A-Z0-9]+\.css(\.map)?$/.test(
+              file,
+            ),
+          )
+          .map((file) => rm(`${outdir}/${file}`)),
+      );
+    });
+  },
+};
+
 const monacoCodiconCss =
   /[\\/]monaco-editor[\\/]esm[\\/]vs[\\/]base[\\/]browser[\\/]ui[\\/]codicons[\\/]codicon[\\/]codicon\.css$/;
 
@@ -181,11 +204,13 @@ const monacoEditorPlugin = {
 
 // ES modules with code splitting: each view is a chunk that App loads with
 // import(), so a panel evaluates only its own view. createWebviewShell links
-// main.css (codicons, React Flow) and, for views with editors, MonacoEditor.css.
+// main.css (codicons) and the view's own styles. Keep React Flow a standalone
+// CSS entry: importing it from the lazy ErdView would copy it into main.css.
 export const webviewConfig = {
   ...webviewBaseConfig,
   entryPoints: [
     "src/webview/main.tsx",
+    "src/webview/xyflow.css",
     "src/webview/components/MonacoEditor.tsx",
   ],
   outdir: webviewOutdir,
@@ -194,7 +219,7 @@ export const webviewConfig = {
   splitting: true,
   external: [],
   format: "esm",
-  plugins: [monacoEditorPlugin],
+  plugins: [monacoEditorPlugin, discardLanguageStyles],
   sourcemap: isProduction ? false : "external",
   loader: {
     ".tsx": "tsx",

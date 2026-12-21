@@ -70,17 +70,25 @@ describe("webview CSP", () => {
   });
 
   it.each([
-    ["table", ["MonacoEditor.css", "main.css"]],
-    ["erd", ["main.css"]],
+    ["table", ["main.css"]],
+    ["query", ["MonacoEditor.css", "main.css"]],
+    ["mcpWriteReview", ["MonacoEditor.css", "main.css"]],
+    ["erd", ["xyflow.css", "main.css"]],
   ] as const)("links the stylesheets the %s view needs", (view, files) => {
+    const html = buildShell([], view);
     const links = [
-      ...buildShell([], view).matchAll(
-        /<link rel="stylesheet" href="([^"]+)"/g,
-      ),
+      ...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g),
     ].map(([, href]) => href);
     expect(links).toEqual(
       files.map((file) => `vscode-webview-resource:/dist/webview/${file}`),
     );
+    if (view === "table") {
+      expect(html).toMatch(
+        /data-monaco-href="vscode-webview-resource:\/dist\/webview\/MonacoEditor\.css".*main\.css/s,
+      );
+    } else {
+      expect(html).not.toContain("data-monaco-href");
+    }
   });
 });
 

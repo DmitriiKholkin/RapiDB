@@ -42,16 +42,14 @@ export const MONACO_SCROLLBAR_STYLES = `
 `;
 
 // Stylesheets of the split webview build (see webviewConfig in
-// esbuild.config.mjs). main.css holds the codicons and React Flow; views that
-// show an editor or an editor dialog also need Monaco's, linked first as in the
-// former single webview.css.
+// esbuild.config.mjs). Keep view styles before main.css (codicons).
 const VIEW_STYLESHEETS: Readonly<
   Record<WebviewInitialState["view"], readonly string[]>
 > = {
   query: ["MonacoEditor.css", "main.css"],
-  table: ["MonacoEditor.css", "main.css"],
+  table: ["main.css"],
   mcpWriteReview: ["MonacoEditor.css", "main.css"],
-  erd: ["main.css"],
+  erd: ["xyflow.css", "main.css"],
   connection: ["main.css"],
 };
 
@@ -95,6 +93,12 @@ export function createWebviewShell({
     webview.asWebviewUri(
       vscode.Uri.joinPath(context.extensionUri, "dist", "webview", file),
     );
+  // Reserve Monaco's place in the cascade without fetching it until a table
+  // dialog opens. Query and MCP review both mount an editor immediately.
+  const deferredEditor =
+    initialState.view === "table"
+      ? `<link data-monaco-href="${escapeHtml(String(webviewAsset("MonacoEditor.css")))}" />`
+      : "";
   const stylesheets = VIEW_STYLESHEETS[initialState.view]
     .map((file) => `<link rel="stylesheet" href="${webviewAsset(file)}" />`)
     .join("\n  ");
@@ -115,6 +119,7 @@ export function createWebviewShell({
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <title>${escapeHtml(title)}</title>
+  ${deferredEditor}
   ${stylesheets}
   <style nonce="${nonce}">
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
