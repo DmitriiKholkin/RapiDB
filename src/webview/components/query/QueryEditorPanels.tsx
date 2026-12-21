@@ -2,7 +2,7 @@ import type React from "react";
 import type { RefObject } from "react";
 import type { QueryEditorSqlDialect } from "../../../shared/webviewContracts";
 import type { QueryResult, QueryStatus, SchemaObject } from "../../store";
-import { useChunk } from "../../utils/lazyChunk";
+import { ChunkLoadError, useChunk } from "../../utils/lazyChunk";
 import { ErrorBoundary } from "../ErrorBoundary";
 import type { MonacoEditorHandle } from "../MonacoEditor";
 import { monacoEditorChunk } from "../monacoEditorChunk";
@@ -51,7 +51,8 @@ export function QueryEditorPanels({
   onStartResizing,
 }: QueryEditorPanelsProps): React.ReactElement {
   // Loaded before the query view renders (see App).
-  const MonacoEditor = useChunk(monacoEditorChunk)?.MonacoEditor;
+  const { module, retry } = useChunk(monacoEditorChunk);
+  const MonacoEditor = module?.MonacoEditor;
   return (
     <>
       <div
@@ -62,6 +63,7 @@ export function QueryEditorPanels({
           overflow: "hidden",
         }}
       >
+        {retry && <ChunkLoadError retry={retry} />}
         {MonacoEditor && (
           <MonacoEditor
             ref={editorRef}

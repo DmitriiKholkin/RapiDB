@@ -1,5 +1,7 @@
 import { lazyChunk } from "../utils/lazyChunk";
 
+let styles: Promise<void> | undefined;
+
 /**
  * The editor (Monaco and sql-formatter, most of the webview code). The build
  * emits it as dist/webview/MonacoEditor.js; it loads when an editor is shown.
@@ -9,16 +11,22 @@ import { lazyChunk } from "../utils/lazyChunk";
  */
 export const monacoEditorChunk = lazyChunk(() => {
   const editor = import("./MonacoEditor");
+  if (!styles) styles = activateStyles();
+  return styles
+    ? Promise.all([editor, styles]).then(([module]) => module)
+    : editor;
+});
+
+function activateStyles() {
   const link = document.head.querySelector<HTMLLinkElement>(
     "link[data-monaco-href]",
   );
   const href = link?.dataset.monacoHref;
-  if (!link || !href) return editor;
+  if (!link || !href) return;
 
   // A failed stylesheet leaves the editor unstyled, as a failed eager link
-  // did. Rejecting would be cached by lazyChunk and replace the whole Table
-  // Viewer (with its unsaved edits) by the error boundary.
-  const styles = new Promise<void>((resolve) => {
+  // did. Reuse this promise on JS retries: the link may have fired already.
+  return new Promise<void>((resolve) => {
     link.onload = () => resolve();
     link.onerror = () => {
       console.error("[RapiDB] Failed to load Monaco editor styles:", href);
@@ -27,5 +35,4 @@ export const monacoEditorChunk = lazyChunk(() => {
     link.rel = "stylesheet";
     link.href = href;
   });
-  return Promise.all([editor, styles]).then(([module]) => module);
-});
+}

@@ -50,12 +50,30 @@ export const dialogCloseButtonStyle: CSSProperties = {
 };
 
 // The dialog mounts once the editor chunk has loaded (at once after the first
-// time), so its focus handling runs with the editor in place.
+// time), so its focus handling runs with the editor in place. A dialog that
+// shows a message instead of the editor does not wait for (or need) it.
 export function LargeMonacoDialog(props: LargeMonacoDialogProps) {
-  const editor = useChunk(monacoEditorChunk);
-  return editor ? (
-    <LargeMonacoDialogContent {...props} MonacoEditor={editor.MonacoEditor} />
-  ) : null;
+  const { module, retry } = useChunk(monacoEditorChunk);
+  const MonacoEditor = module?.MonacoEditor;
+  if (MonacoEditor || props.unavailableMessage) {
+    return <LargeMonacoDialogContent {...props} MonacoEditor={MonacoEditor} />;
+  }
+  if (!retry) return null;
+  // Never confirm a value the user could not see: only Retry or Cancel.
+  return (
+    <LargeMonacoDialogContent
+      {...props}
+      loadFailed
+      unavailableMessage="Failed to load the editor."
+      confirmLabel="Retry"
+      confirmDisabled={false}
+      onConfirm={retry}
+      extraActions={null}
+      belowEditor={null}
+      validationMessage={null}
+      hideCancelAction={false}
+    />
+  );
 }
 
 function LargeMonacoDialogContent({
@@ -81,7 +99,11 @@ function LargeMonacoDialogContent({
   fullWindow = false,
   fillPanel = false,
   unavailableMessage,
-}: LargeMonacoDialogProps & { MonacoEditor: typeof MonacoEditorComponent }) {
+  loadFailed = false,
+}: LargeMonacoDialogProps & {
+  MonacoEditor?: typeof MonacoEditorComponent;
+  loadFailed?: boolean;
+}) {
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -228,8 +250,11 @@ function LargeMonacoDialogContent({
                 : undefined
           }
         >
-          {unavailableMessage ? (
-            <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}>
+          {unavailableMessage || !MonacoEditor ? (
+            <p
+              role={loadFailed ? "alert" : undefined}
+              style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}
+            >
               {unavailableMessage}
             </p>
           ) : (

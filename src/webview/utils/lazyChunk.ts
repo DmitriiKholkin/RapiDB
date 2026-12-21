@@ -1,8 +1,9 @@
 import { type ComponentType, createElement, useEffect, useState } from "react";
+import { buildButtonStyle } from "./buttonStyles";
 
 /** A module that the webview build emits as a separate chunk. */
 export interface LazyChunk<T> {
-  /** Starts the import() once; later calls return the same promise. */
+  /** Share pending and successful imports; a rejection permits another attempt. */
   load(): Promise<T>;
   loaded(): T | undefined;
 }
@@ -12,10 +13,17 @@ export function lazyChunk<T>(importChunk: () => Promise<T>): LazyChunk<T> {
   let loading: Promise<T> | undefined;
   return {
     load() {
-      loading ??= importChunk().then((value) => {
-        module = value;
-        return value;
-      });
+      if (!loading) {
+        loading = importChunk();
+        void loading.then(
+          (value) => {
+            module = value;
+          },
+          () => {
+            loading = undefined;
+          },
+        );
+      }
       return loading;
     },
     loaded: () => module,
@@ -27,25 +35,45 @@ export function lazyChunk<T>(importChunk: () => Promise<T>): LazyChunk<T> {
  * renders again. Not Suspense: React 19 delays content that replaces a
  * Suspense fallback by up to 300 ms.
  */
-export function useChunk<T>(chunk: LazyChunk<T>): T | undefined {
-  const [module, setModule] = useState(() => {
-    void chunk.load();
-    return chunk.loaded();
-  });
-  const [failure, setFailure] = useState<{ error: unknown }>();
+export function useChunk<T>(chunk: LazyChunk<T>) {
+  // Subscribe to the exact attempt started during render, even if it failed
+  // and left the cache before the effect ran.
+  const [attempt, setAttempt] = useState(() => chunk.load());
+  const [module, setModule] = useState(() => chunk.loaded());
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (module) return;
     let current = true;
-    chunk.load().then(
+    attempt.then(
       (value) => current && setModule(() => value),
-      (error: unknown) => current && setFailure({ error }),
+      (error: unknown) => {
+        if (!current) return;
+        console.error("[RapiDB] Failed to load webview module:", error);
+        setFailed(true);
+      },
     );
     return () => {
       current = false;
     };
-  }, [module, chunk]);
-  if (failure) throw failure.error;
-  return module;
+  }, [module, attempt]);
+  function retry() {
+    setFailed(false);
+    setAttempt(chunk.load());
+  }
+  return { module, retry: failed ? retry : undefined };
+}
+
+export function ChunkLoadError({ retry }: { retry: () => void }) {
+  return createElement(
+    "div",
+    { role: "alert", style: { padding: 16 } },
+    "Failed to load the view or its editor. ",
+    createElement(
+      "button",
+      { type: "button", onClick: retry, style: buildButtonStyle("primary") },
+      "Retry",
+    ),
+  );
 }
 
 /** A component from a chunk; renders nothing until the chunk has loaded. */
@@ -54,7 +82,8 @@ export function lazyComponent<M, P extends object>(
   pick: (module: M) => ComponentType<P>,
 ): ComponentType<P> {
   return function LazyComponent(props: P) {
-    const module = useChunk(chunk);
+    const { module, retry } = useChunk(chunk);
+    if (retry) return createElement(ChunkLoadError, { retry });
     return module ? createElement(pick(module), props) : null;
   };
 }

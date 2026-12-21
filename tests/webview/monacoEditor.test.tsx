@@ -8,10 +8,13 @@ import {
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { LargeMonacoDialog } from "../../src/webview/components/LargeMonacoDialog";
 import {
   MonacoEditor,
   type MonacoEditorHandle,
 } from "../../src/webview/components/MonacoEditor";
+import { monacoEditorChunk } from "../../src/webview/components/monacoEditorChunk";
+import { lazyChunk } from "../../src/webview/utils/lazyChunk";
 import {
   __resetMockMonacoState,
   __setMockSelectionText,
@@ -51,6 +54,66 @@ function clipboardMessages() {
 }
 
 describe("MonacoEditor", () => {
+  it("keeps the cell dialog open and retries a failed import with the original value", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const editor = await import("../../src/webview/components/MonacoEditor");
+    const load = vi
+      .fn(async () => editor)
+      .mockRejectedValueOnce(new Error("offline"));
+    const chunk = lazyChunk(load);
+    vi.spyOn(monacoEditorChunk, "load").mockImplementation(chunk.load);
+    vi.spyOn(monacoEditorChunk, "loaded").mockImplementation(chunk.loaded);
+    const instance = spyOnEditorInstance(() => {});
+    await act(async () => {
+      render(
+        <LargeMonacoDialog
+          title="Cell data"
+          description="notes"
+          ariaLabel="Cell value"
+          language="plaintext"
+          value="staged"
+          confirmLabel="Apply"
+          onCancel={vi.fn()}
+          onConfirm={vi.fn()}
+        />,
+      );
+    });
+    expect(screen.getByRole("dialog").textContent).toMatch(/failed to load/i);
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(instance().getValue()).toBe("staged");
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("confirms a dialog that shows no editor while the editor chunk fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(monacoEditorChunk, "load").mockRejectedValue(new Error("offline"));
+    vi.spyOn(monacoEditorChunk, "loaded").mockReturnValue(undefined);
+    const onConfirm = vi.fn();
+    await act(async () => {
+      render(
+        <LargeMonacoDialog
+          title="Apply changes"
+          description="1 planned operation."
+          ariaLabel="Mutation preview"
+          language="sql"
+          value="UPDATE t SET a = 1"
+          readOnly
+          unavailableMessage="Command preview is disabled in settings."
+          confirmLabel="Apply Changes"
+          onCancel={vi.fn()}
+          onConfirm={onConfirm}
+        />,
+      );
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
   it("notifies the current selection callback and disposes the subscription on unmount", () => {
     const create = mockEditor.create;
     const disposeSelection = vi.fn();
@@ -439,6 +502,17 @@ describe("MonacoEditor", () => {
 });
 
 describe("monacoEditorChunk", () => {
+  it("shares one retry between pending callers and caches its result", async () => {
+    const chunk = lazyChunk(
+      vi.fn(async () => "ready").mockRejectedValueOnce(new Error("offline")),
+    );
+    await expect(chunk.load()).rejects.toThrow("offline");
+    const pending = chunk.load();
+    expect(chunk.load()).toBe(pending);
+    expect(await pending).toBe("ready");
+    expect(chunk.load()).toBe(pending);
+  });
+
   it.each([
     ["load", false],
     ["error", true],

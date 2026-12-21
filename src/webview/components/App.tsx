@@ -14,7 +14,10 @@ import { monacoEditorChunk } from "./monacoEditorChunk";
 function withEditor<T>(importView: () => Promise<T>): () => Promise<T> {
   return () => {
     const view = importView();
-    return monacoEditorChunk.load().then(() => view);
+    const editor = monacoEditorChunk.load();
+    if (monacoEditorChunk.loaded()) return view;
+    // Observe both failures immediately, even if the other import is pending.
+    return Promise.all([view, editor]).then(([module]) => module);
   };
 }
 

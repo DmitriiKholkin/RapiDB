@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type {
   QueryInitialState,
@@ -22,12 +22,14 @@ vi.mock("../../src/webview/components/QueryView", () => ({
     connectionId,
     editorLanguage,
     editorPresentation,
+    initialQueryText,
   }: {
     connectionId: string;
     editorLanguage?: string;
     editorPresentation?: { sqlDialect?: string };
+    initialQueryText: string;
   }) => (
-    <div>
+    <div data-query={initialQueryText}>
       Query:{connectionId}:{editorLanguage ?? "default"}:
       {editorPresentation?.sqlDialect ?? "none"}
     </div>
@@ -61,6 +63,33 @@ vi.mock("../../src/webview/components/ErdView", () => ({
 import { App } from "../../src/webview/components/App";
 
 describe("App", () => {
+  it("retries editor startup before mounting the query view with its draft", async () => {
+    vi.resetModules();
+    const { App: FreshApp } = await import("../../src/webview/components/App");
+    const { monacoEditorChunk } = await import(
+      "../../src/webview/components/monacoEditorChunk"
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(monacoEditorChunk, "load").mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    window.__RAPIDB_INITIAL_STATE__ = {
+      view: "query",
+      connectionId: "draft",
+      connectionType: "pg",
+      queryText: "select 42",
+    };
+    await act(async () => {
+      render(<FreshApp />);
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/editor/i);
+    expect(screen.queryByText(/Query:draft/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(screen.getByText(/Query:draft/).dataset.query).toBe("select 42");
+  });
+
   it("selects the current view from window state on each render", () => {
     const hostWindow = window as AppHostWindow;
     const queryState: QueryInitialState = {
