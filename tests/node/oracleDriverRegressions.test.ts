@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import oracledb from "oracledb";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   OracleDriver,
   splitOracleStatements,
@@ -73,14 +73,13 @@ function mockPool(
     close: vi.fn(async (_options?: { drop?: boolean }) => undefined),
     break: vi.fn(async () => undefined),
   };
-  Object.assign(target, {
-    pool: {
-      connectionsInUse: 0,
-      connectionsOpen: 1,
-      getConnection: vi.fn(async () => connection),
-    },
-  });
-  return connection;
+  const pool = {
+    connectionsInUse: 0,
+    connectionsOpen: 1,
+    getConnection: vi.fn(async () => connection),
+  };
+  Object.assign(target, { pool });
+  return Object.assign(connection, { pool });
 }
 
 function mockLease(
@@ -330,6 +329,73 @@ describe("Oracle NUMBER and FLOAT values", () => {
 });
 
 describe("Oracle session setup", () => {
+  afterEach(() => vi.useRealTimers());
+
+  // The pool refills poolMin in the background after a drop. Only a session
+  // whose last round trip the database answered (here: the rollback) may
+  // count as connected while the pool is empty.
+  it.each([
+    ["ORA-00001", 1, true],
+    ["ORA-01013", 1013, true],
+    ["NJS-500", undefined, false],
+  ] as const)("reports connectivity after dropping a session on %s", async (code, errorNum, connected) => {
+    vi.useFakeTimers();
+    const oracle = driver();
+    const connection = mockPool(oracle, (sql) => {
+      if (sql.startsWith("ALTER SESSION")) return {};
+      throw Object.assign(new Error(code), { code, errorNum });
+    });
+    const { pool } = connection;
+    if (!connected) connection.rollback.mockRejectedValue(new Error(code));
+    connection.close.mockImplementation(async (options) => {
+      if (options?.drop) pool.connectionsOpen = 0;
+    });
+
+    await expect(oracle.query("INSERT INTO T VALUES (1)")).rejects.toThrow(
+      code,
+    );
+    expect(pool.connectionsOpen).toBe(0);
+    expect(oracle.isConnected()).toBe(connected);
+    // No refill within connectTimeout (default 15 s): the pool is lost.
+    vi.advanceTimersByTime(17_000);
+    expect(oracle.isConnected()).toBe(false);
+    pool.getConnection.mockRejectedValueOnce(new Error("listener unavailable"));
+    await expect(oracle.query("SELECT 1 FROM DUAL")).rejects.toThrow(
+      "listener unavailable",
+    );
+    expect(oracle.isConnected()).toBe(false);
+  });
+
+  it("counts a cancelled transaction as connected only when its rollback answered", async () => {
+    for (const rollbackAnswered of [true, false]) {
+      const oracle = driver();
+      const ac = new AbortController();
+      const connection = mockPool(oracle, (sql) => {
+        if (sql.startsWith("ALTER SESSION")) return {};
+        ac.abort();
+        throw Object.assign(new Error("ORA-01013"), {
+          code: "ORA-01013",
+          errorNum: 1013,
+        });
+      });
+      const { pool } = connection;
+      if (!rollbackAnswered) {
+        connection.rollback.mockRejectedValue(new Error("NJS-500"));
+      }
+      connection.close.mockImplementation(async (options) => {
+        if (options?.drop) pool.connectionsOpen = 0;
+      });
+      await expect(
+        oracle.runTransaction([{ sql: "INSERT INTO T VALUES (1)" }], {
+          signal: ac.signal,
+          deadline: Number.POSITIVE_INFINITY,
+        }),
+      ).rejects.toThrow();
+      expect(connection.close).toHaveBeenCalledWith({ drop: true });
+      expect(oracle.isConnected()).toBe(rollbackAnswered);
+    }
+  });
+
   it("retains only checked generated reads after a successful read-only rollback", async () => {
     const oracle = driver();
     let plain = true;
@@ -462,9 +528,20 @@ describe("Oracle session setup", () => {
     // keeps the pool from handing the session out again.
     const impl = { isHealthy: () => true };
     Object.assign(connection, { thin: true, _impl: impl });
+    const { pool } = connection;
+    // A failure from an earlier, recovered refill stays until a checkout.
+    const background = { _bgErr: new Error("old outage") };
+    Object.assign(pool, { _impl: background });
+    connection.close.mockImplementation(async () => {
+      pool.connectionsOpen = 0;
+      expect(oracle.isConnected()).toBe(true);
+    });
     await oracle.query("ALTER SESSION SET CURRENT_SCHEMA = OTHER");
     expect(connection.close).toHaveBeenCalledWith({ drop: true });
     expect(impl.isHealthy()).toBe(false);
+    expect(oracle.isConnected()).toBe(true);
+    background._bgErr = new Error("listener unavailable");
+    expect(oracle.isConnected()).toBe(false);
 
     const plain = driver();
     const plainConnection = mockPool(plain, () => ({ rowsAffected: 1 }));

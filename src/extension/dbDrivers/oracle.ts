@@ -360,6 +360,15 @@ function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
   return connection.close({ drop: true });
 }
 
+// Thin 6.10 only surfaces a failed background refill on the next checkout
+// (ThinPoolImpl.bgThreadFunc sets `_bgErr`, acquire() clears it). Read, never
+// consume it: an older failure can outlive a successful refill. Re-check on any
+// oracledb upgrade; without it a loss is still caught by the refill deadline.
+function oracleRefillError(pool: oracledb.Pool): unknown {
+  return (pool as unknown as { _impl?: { _bgErr?: unknown } })._impl?._bgErr;
+}
+const REFILL_SLACK_MS = 1_000;
+
 function changesOracleSessionState(sql: string): boolean {
   if (ORACLE_SESSION_STATE_SQL_RE.test(sql)) return true;
   let tokens: SqlCapToken[];
@@ -735,7 +744,10 @@ async function oracleTransactionTriggerRisk(
   conn: oracledb.Connection,
   targets: readonly import("./types").TableMutationTarget[] | undefined,
   rowTriggersMayHaveFired: boolean,
-): Promise<{ risk: string | null; readFailed: boolean }> {
+): Promise<{
+  risk: string | null;
+  readFailed: false | "answered" | "unknown";
+}> {
   const possibleWork = `may have run${rowTriggersMayHaveFired ? " before the error" : ""} and committed work in an autonomous transaction, which the rollback does not undo.`;
   if (!targets?.length) {
     return {
@@ -770,7 +782,7 @@ async function oracleTransactionTriggerRisk(
     } catch (error) {
       return {
         risk: `RapiDB could not list the triggers of ${name} (${oracleErrorMessage(error)}); a trigger ${possibleWork}`,
-        readFailed: true,
+        readFailed: isServerReportedQueryError(error) ? "answered" : "unknown",
       };
     }
   }
@@ -1882,6 +1894,13 @@ export class OracleDriver extends BaseDBDriver {
   }
 
   private pool: oracledb.Pool | null = null;
+  // A purposeful drop after the database answered: Thin refills poolMin in
+  // the background, so an empty pool briefly still counts as connected.
+  private replacement?: {
+    closing: boolean;
+    previousError: unknown;
+    deadline: number;
+  };
   private connectionEpoch = 0;
   private connectionAttempt: Promise<void> | null = null;
   private publishedConnectionAttempt: Promise<void> | null = null;
@@ -1991,6 +2010,7 @@ export class OracleDriver extends BaseDBDriver {
     const pools = new Set(this.pendingPools);
     if (this.pool) pools.add(this.pool);
     this.pool = null;
+    this.replacement = undefined;
     this.pendingPools.clear();
     await Promise.all([...pools].map((pool) => this.closePool(pool)));
   }
@@ -2033,7 +2053,57 @@ export class OracleDriver extends BaseDBDriver {
     if (!this.pool) {
       return false;
     }
-    return this.pool.connectionsInUse > 0 || this.pool.connectionsOpen > 0;
+    if (this.pool.connectionsInUse > 0 || this.pool.connectionsOpen > 0) {
+      // Until release finishes, this may still be the session being dropped.
+      if (!this.replacement?.closing) this.replacement = undefined;
+      return true;
+    }
+    if (!this.replacement) return false;
+    const error = oracleRefillError(this.pool);
+    if (
+      (error && error !== this.replacement.previousError) ||
+      // A refill attempt is bounded by connectTimeout. A pool that is still
+      // empty after it (no refill started, unknown pool internals) is lost.
+      Date.now() > this.replacement.deadline
+    ) {
+      this.replacement = undefined;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Drops a session that must not be reused. `answered`: the database answered
+   * this session's last round trip, so an empty pool during the refill is not
+   * a loss. Without that proof the gap reports a loss, as before.
+   */
+  private async dropSession(
+    pool: oracledb.Pool | null,
+    connection: oracledb.Connection,
+    answered: boolean,
+  ): Promise<void> {
+    // Cover the gap starting before close(), but never publish a late release
+    // into a reconnected driver.
+    if (!pool || pool !== this.pool) return dropOracleConnection(connection);
+    const pending = answered
+      ? {
+          closing: true,
+          previousError: oracleRefillError(pool),
+          deadline: Infinity,
+        }
+      : undefined;
+    this.replacement = pending;
+    try {
+      await dropOracleConnection(connection);
+      if (pending) {
+        pending.closing = false;
+        pending.deadline =
+          Date.now() + this.getConnectionTimeoutMs() + REFILL_SLACK_MS;
+      }
+    } catch (error) {
+      if (this.replacement === pending) this.replacement = undefined;
+      throw error;
+    }
   }
 
   getEntityManifest(): DriverEntityManifest {
@@ -2051,7 +2121,13 @@ export class OracleDriver extends BaseDBDriver {
     if (!this.pool) {
       throw new Error("[RapiDB] Oracle connection pool is not initialized.");
     }
-    let connection = await this.pool.getConnection();
+    const pool = this.pool;
+    let connection: oracledb.Connection;
+    try {
+      connection = await pool.getConnection();
+    } finally {
+      if (pool === this.pool) this.replacement = undefined;
+    }
     if (metadata) {
       if (metadata.signal.aborted) {
         await connection.close().catch(() => undefined);
@@ -2071,6 +2147,7 @@ export class OracleDriver extends BaseDBDriver {
       });
     }
     if (operation) operation.connection = connection;
+    let setupAnswered = false;
     try {
       check();
       connection.callTimeout = this.getDbOperationTimeoutMs();
@@ -2079,14 +2156,18 @@ export class OracleDriver extends BaseDBDriver {
           "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
             "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
         );
-      } catch {
+        setupAnswered = true;
+      } catch (setupError) {
+        setupAnswered = isServerReportedQueryError(setupError);
         check();
       }
       check();
       return connection;
     } catch (error) {
       if (operation) operation.connection = undefined;
-      await dropOracleConnection(connection).catch(() => undefined);
+      await this.dropSession(pool, connection, setupAnswered).catch(
+        () => undefined,
+      );
       throw error;
     }
   }
@@ -3623,8 +3704,11 @@ export class OracleDriver extends BaseDBDriver {
     };
     signal?.addEventListener("abort", abort, { once: true });
     this.activeQueryOperations.add(operation);
+    const pool = this.pool;
     let conn: oracledb.Connection | undefined;
     let failed = false;
+    // The database answered the session's last round trip (see dropSession).
+    let sessionAnswered = true;
     const resultSets: QueryResultSet[] = [];
     const budget = {
       rows: limit ?? Infinity,
@@ -3902,6 +3986,7 @@ export class OracleDriver extends BaseDBDriver {
       await conn?.rollback().catch((rollbackFailure: unknown) => {
         rollbackError = rollbackFailure;
       });
+      sessionAnswered = rollbackError === undefined;
       const answered =
         operationContext?.ownSession === true &&
         (completedStatements < statementCount || closingCommit) &&
@@ -4211,7 +4296,7 @@ export class OracleDriver extends BaseDBDriver {
       const closing =
         conn &&
         (failed || (read && !keepReadSession) || changesOracleSessionState(sql))
-          ? dropOracleConnection(conn)
+          ? this.dropSession(pool, conn, sessionAnswered)
           : conn?.close();
       await closing?.catch((error: unknown) => {
         if (!failed) throw error;
@@ -4692,9 +4777,12 @@ END;`,
     scope?: import("./types").TransactionOptions,
   ): Promise<void> {
     throwIfTransactionCancelled(context);
+    const pool = this.pool;
     const conn = await this.getConnection();
     // A cancelled session or a failed trigger read is not returned to the pool.
     let dropConnection = false;
+    // The database answered the session's last round trip (see dropSession).
+    let sessionAnswered = true;
     const cancel = () => {
       dropConnection = true;
       void conn.break().catch(() => undefined);
@@ -4822,11 +4910,15 @@ END;`,
             scope?.mutationTargets,
             true,
           );
-          dropConnection ||= readFailed;
+          if (readFailed) {
+            dropConnection = true;
+            sessionAnswered = readFailed === "answered";
+          }
           if (risk) e.message = `${e.message} ${risk}`;
           else e.rollbackConfirmed = true;
         }
       } catch (rollbackError) {
+        sessionAnswered = isServerReportedQueryError(rollbackError);
         throw new AggregateError(
           [e, rollbackError],
           `Oracle transaction and rollback failed; the outcome may be unknown. ${normalizeUnknownError(e).message}; rollback: ${normalizeUnknownError(rollbackError).message}`,
@@ -4847,7 +4939,10 @@ END;`,
               rowTriggersMayHaveFired,
             )
           : { risk: null, readFailed: false };
-        dropConnection ||= readFailed;
+        if (readFailed) {
+          dropConnection = true;
+          sessionAnswered = readFailed === "answered";
+        }
         if (triggerRisk) {
           throw Object.assign(
             new Error(`${oracleErrorMessage(e)} ${triggerRisk}`, { cause: e }),
@@ -4860,7 +4955,9 @@ END;`,
     } finally {
       context?.signal.removeEventListener("abort", cancel);
       try {
-        await (dropConnection ? dropOracleConnection(conn) : conn.close());
+        await (dropConnection
+          ? this.dropSession(pool, conn, sessionAnswered)
+          : conn.close());
       } catch {}
     }
   }
