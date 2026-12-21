@@ -4680,6 +4680,13 @@ describe("ConnectionManager", () => {
             primaryKeyOrdinal: 1,
             isForeignKey: false,
           },
+          {
+            name: "added",
+            type: "int",
+            nullable: true,
+            isPrimaryKey: false,
+            isForeignKey: false,
+          },
         ],
       },
       getTriggersByScope: {
@@ -4698,8 +4705,8 @@ describe("ConnectionManager", () => {
       connectionId: "conn-1",
       reason: "manual",
     });
+    manager.ensureTableDetailLoading(request);
     await manager.getSchemaSnapshotAsync("conn-1");
-
     manager.ensureTableDetailLoading(request);
     await waitForTableDetailCondition(
       manager,
@@ -4707,9 +4714,14 @@ describe("ConnectionManager", () => {
       () => manager.getTableDetailState(request).status === "loaded",
     );
 
-    expect(
-      manager.getTableDetailState(request).snapshot.triggers.items,
-    ).toEqual([expect.objectContaining({ name: "users_trigger_v2" })]);
+    const detail = manager.getTableDetailState(request).snapshot;
+    expect(detail.columns.items.map((column) => column.name)).toEqual([
+      "id",
+      "added",
+    ]);
+    expect(detail.triggers.items).toEqual([
+      expect.objectContaining({ name: "users_trigger_v2" }),
+    ]);
     expect(driverInstances[0]?.getTriggersCalls).toEqual([
       "app_db.public.users",
       "app_db.public.users",

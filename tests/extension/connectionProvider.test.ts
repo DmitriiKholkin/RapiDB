@@ -2502,6 +2502,23 @@ describe("ConnectionProvider", () => {
       table: "users",
       objectKind: "table",
     });
+
+    // Refresh temporarily replaces the sections with a single loading row.
+    provider.markExplorerNodeExpanded(sections[0]);
+    getTableDetailState.mockReturnValueOnce(loadingTableDetailState());
+    expect((await provider.getChildren(tableNode))[0].kind).toBe(
+      "status_loading",
+    );
+    const afterDdl = loadedTableDetailState();
+    afterDdl.snapshot.columns.items[1].name = "added";
+    getTableDetailState.mockReturnValue(afterDdl);
+    const [columns] = await provider.getChildren(tableNode);
+    expect(columns.collapsibleState).toBe(2);
+    expect(
+      (await provider.getChildren(columns)).map((node) => node.label),
+    ).toEqual(["id", "added"]);
+    provider.markExplorerNodeCollapsed(columns);
+    expect((await provider.getChildren(tableNode))[0].collapsibleState).toBe(1);
   });
 
   it("shows a single table-level loader until all table detail sections are ready", async () => {

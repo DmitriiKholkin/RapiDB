@@ -449,6 +449,9 @@ export class ConnectionProvider
   private readonly _subscriptions: vscode.Disposable[] = [];
   private readonly _connectionNodes = new Map<string, RapiDBNode>();
   private readonly _expandedConnectionRoots = new Set<string>();
+  // The temporary table loader removes section nodes from VS Code's tree.
+  // Remember expansion across that gap, never the old metadata or elements.
+  private readonly _expandedSections = new Map<string, Set<string>>();
   private readonly _expandedDescendantNodes = new Map<
     string,
     Map<string, RapiDBNode>
@@ -495,6 +498,7 @@ export class ConnectionProvider
       connectionManager.onDidDisconnect((connectionId) => {
         this.markConnectionRootExpanded(connectionId, false);
         this._expandedDescendantNodes.delete(connectionId);
+        this._expandedSections.delete(connectionId);
         scheduleRefresh(connectionId);
       }),
       connectionManager.onDidChangeConnections(scheduleRefresh),
@@ -592,6 +596,15 @@ export class ConnectionProvider
   }
 
   markExplorerNodeExpanded(node: RapiDBNode): void {
+    if (node.id && this.isTableSectionKind(node.kind)) {
+      let sections = this._expandedSections.get(node.connectionId);
+      if (!sections) {
+        sections = new Set();
+        this._expandedSections.set(node.connectionId, sections);
+      }
+      sections.add(node.id);
+      return;
+    }
     // An expansion can reuse cached children after a load finished hidden.
     if (this.scopeChanged(node)) {
       this._pendingSchemaIds.add(node.connectionId);
@@ -613,6 +626,10 @@ export class ConnectionProvider
   }
 
   markExplorerNodeCollapsed(node: RapiDBNode): void {
+    if (node.id && this.isTableSectionKind(node.kind)) {
+      this._expandedSections.get(node.connectionId)?.delete(node.id);
+      return;
+    }
     if (node.kind === "folder" || this.isConnectionNode(node)) {
       return;
     }
@@ -1608,6 +1625,13 @@ export class ConnectionProvider
         undefined,
         request.objectKind,
       );
+      if (
+        hasChildren &&
+        node.id &&
+        this._expandedSections.get(request.connectionId)?.has(node.id)
+      ) {
+        node.collapsibleState = vscode.TreeItemCollapsibleState.Expanded;
+      }
       node.description = this.describeTableSection(sectionState);
       node.tooltip = this.hasSchemaConcept(request.connectionId)
         ? `${TABLE_SECTION_LABELS[section]} for ${request.schema}.${this.getObjectDisplayName(request.connectionId, request.table)}`
