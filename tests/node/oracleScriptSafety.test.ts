@@ -385,39 +385,6 @@ describe("Oracle PL/SQL compilation errors", () => {
   });
 });
 
-describe("Oracle dynamic SQL session-state detection", () => {
-  it.each([
-    "BEGIN EXECUTE IMMEDIATE 'ALTER ' || 'SESSION SET NLS_SORT=BINARY_CI'; END;",
-    "DECLARE s VARCHAR2(10) := 'ALTER'; BEGIN EXECUTE IMMEDIATE s || ' SESSION SET TIME_ZONE = ''UTC'''; END;",
-    "BEGIN EXECUTE IMMEDIATE (v_sql); END;",
-    "DECLARE c INTEGER := DBMS_SQL.OPEN_CURSOR; n INTEGER; BEGIN DBMS_SQL.PARSE(c, v, DBMS_SQL.NATIVE); n := DBMS_SQL.EXECUTE(c); END;",
-    "BEGIN SYS.DBMS_UTILITY.EXEC_DDL_STATEMENT(v_sql); END;",
-    "BEGIN EXECUTE IMMEDIATE 'BEGIN EXECUTE IMMEDIATE v; END;'; END;",
-    "BEGIN EXECUTE IMMEDIATE 'DECLARE s VARCHAR2(9) := ''--''; BEGIN EXECUTE IMMEDIATE ''ALTER '' || ''SESSION SET NLS_SORT=BINARY_CI''; END;'; END;",
-    "BEGIN EXECUTE IMMEDIATE 'DECLARE s VARCHAR2(9) := ''--''; BEGIN EXECUTE/**/IMMEDIATE ''ALTER '' || ''SESSION SET NLS_SORT=BINARY_CI''; END;'; END;",
-    "BEGIN EXECUTE IMMEDIATE 'DECLARE s VARCHAR2(9) := ''--''; BEGIN execute -- x\n immediate v; END;'; END;",
-    "BEGIN EXECUTE IMMEDIATE 'DECLARE s VARCHAR2(9) := ''--''; BEGIN DBMS_SESSION.SET_ROLE(''ALL''); END;'; END;",
-    "BEGIN execute/**/immediate 'ALTER ' || 'SESSION SET NLS_SORT=BINARY_CI'; END;",
-    "begin execute immediate 'alter ' || 'session set nls_sort=binary_ci'; end;",
-    "BEGIN EXECUTE IMMEDIATE q'[ALTER ]' || 'SESSION SET NLS_SORT=BINARY_CI'; END;",
-  ])("drops the connection after %s", async (sql) => {
-    const { driver, connection } = oracleHarness(() => ({}));
-    await driver.query(sql);
-    expect(connection.close).toHaveBeenCalledWith({ drop: true });
-  });
-
-  it.each([
-    "BEGIN EXECUTE IMMEDIATE 'DROP TABLE t'; EXCEPTION WHEN OTHERS THEN NULL; END;",
-    "BEGIN EXECUTE IMMEDIATE 'INSERT INTO t VALUES (:1)' USING 1; END;",
-    "BEGIN EXECUTE IMMEDIATE q'[DELETE FROM t WHERE c = 'x']'; END;",
-    "INSERT INTO notes VALUES ('-- O''Brien /* :) */', 'execute later')",
-  ])("returns the connection to the pool after %s", async (sql) => {
-    const { driver, connection } = oracleHarness(() => ({}));
-    await driver.query(sql);
-    expect(connection.close).toHaveBeenCalledWith();
-  });
-});
-
 describe("Oracle write outcome after a PL/SQL block", () => {
   const failure = Object.assign(new Error("ORA-00904: invalid identifier"), {
     code: "ORA-00904",

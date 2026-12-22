@@ -521,27 +521,3 @@ describe("Oracle query AbortSignal", () => {
     expect(connection.close).toHaveBeenCalledOnce();
   });
 });
-
-describe("Oracle session-changing detection", () => {
-  it.each([
-    "ALTER/**/SESSION SET CURRENT_SCHEMA = other",
-    "ALTER -- comment\nSESSION SET NLS_DATE_FORMAT = 'YYYY'",
-    "BEGIN SYS.\"DBMS_SESSION\".SET_ROLE('ALL'); END;",
-    "SET/* x */ROLE ALL",
-    "BEGIN EXECUTE IMMEDIATE 'ALTER /* x */ SESSION SET CURRENT_SCHEMA = other'; END;",
-    "BEGIN EXECUTE IMMEDIATE q'[ALTER--x\nSESSION SET CURRENT_SCHEMA = other]'; END;",
-  ])("drops the connection after %s", async (sql) => {
-    const { driver, connection } = oracleHarness(() => ({}));
-    await driver.query(sql);
-    expect(connection.close).toHaveBeenCalledWith({ drop: true });
-  });
-
-  it.each([
-    "SELECT 1 FROM dual",
-    "UPDATE t SET /* c */ role = 'x'",
-  ])("returns the connection to the pool after %s", async (sql) => {
-    const { driver, connection } = oracleHarness(() => ({}));
-    await driver.query(sql);
-    expect(connection.close).toHaveBeenCalledWith();
-  });
-});

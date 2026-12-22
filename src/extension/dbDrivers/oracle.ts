@@ -100,6 +100,7 @@ import type {
   QueryResult,
   SchemaInfo,
   TableInfo,
+  TableSource,
   TypeCategory,
   ValueSemantics,
 } from "./types";
@@ -112,6 +113,7 @@ import {
   REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
   TABLE_PROJECTION,
+  TABLE_SOURCE,
 } from "./types";
 
 const ORACLE_ENTITY_MANIFEST: DriverEntityManifest = {
@@ -199,6 +201,30 @@ BEGIN
   DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
   DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'CONSTRAINTS_AS_ALTER', FALSE);
 END;`;
+const ORACLE_DDL_TRANSFORM_RESET =
+  "BEGIN DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'DEFAULT', TRUE); END;";
+const ORACLE_SESSION_SETUP =
+  "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
+  "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'";
+// The same setup, which also tells in its round trip whether a table read may
+// return its session: cached columns do not show that the table has become a
+// view or got a virtual column or a policy, which can run user code.
+const ORACLE_TABLE_READ_SETUP = `
+BEGIN
+  EXECUTE IMMEDIATE '${ORACLE_SESSION_SETUP.replace(/'/g, "''")}';
+  BEGIN
+    SELECT COUNT(*) INTO :plain FROM SYS.ALL_TABLES
+     WHERE owner = :owner AND table_name = :name
+       AND NOT EXISTS (SELECT 1 FROM SYS.ALL_TAB_COLS
+                        WHERE owner = :owner AND table_name = :name
+                          AND (virtual_column = 'YES' OR data_type_owner IS NOT NULL))
+       AND NOT EXISTS (SELECT 1 FROM SYS.ALL_POLICIES
+                        WHERE object_owner = :owner AND object_name = :name);
+  EXCEPTION WHEN OTHERS THEN :plain := 0;
+  END;
+END;`;
+// As the pool's poolTimeout: a session opened ahead closes unused after it.
+const ORACLE_IDLE_SESSION_SECONDS = 120;
 const ORACLE_INTERVAL_DS_NANOS_PER_SECOND = 1000000000n;
 const ORACLE_MAX_RETAINED_RESULT_SETS = 100;
 const ORACLE_MAX_RETAINED_RESULT_COLUMNS = 4096;
@@ -211,98 +237,6 @@ const ORACLE_INTERVAL_DS_NANOS_PER_DAY =
 const ORACLE_MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 const ORACLE_MIN_SAFE_INTEGER = BigInt(Number.MIN_SAFE_INTEGER);
 const ORACLE_PREVIEW_LITERAL_CHUNK_SIZE = 500;
-const ORACLE_SESSION_STATE_SQL_RE =
-  /\b(?:ALTER\s+SESSION|DBMS_SESSION|SET\s+ROLE)\b(?!\s*=)/i;
-const ORACLE_LITERAL_WORD_PAIRS = new Map([
-  ["ALTER", "SESSION"],
-  ["SET", "ROLE"],
-  ["EXECUTE", "IMMEDIATE"],
-]);
-function oracleLiteralGapEnds(text: string): Int32Array {
-  const ends = new Int32Array(text.length + 1);
-  ends[text.length] = text.length;
-  let closeFrom1 = -1;
-  let closeFrom2 = -1;
-  let newline = -1;
-  for (let i = text.length - 1; i >= 0; i--) {
-    if (text[i] === "\n") newline = i;
-    if (/\s/.test(text[i])) {
-      ends[i] = ends[i + 1];
-    } else if (text.startsWith("/*", i) && closeFrom2 !== -1) {
-      ends[i] = ends[closeFrom2 + 2];
-    } else if (text.startsWith("--", i)) {
-      ends[i] = newline === -1 ? text.length : ends[newline + 1];
-    } else {
-      ends[i] = i;
-    }
-    closeFrom2 = closeFrom1;
-    closeFrom1 = text.startsWith("*/", i) ? i : closeFrom1;
-  }
-  return ends;
-}
-function hasOracleLiteralSessionState(text: string): boolean {
-  const words = new Map<number, string>();
-  for (const match of text.matchAll(/\w+/g)) {
-    words.set(match.index, match[0].toUpperCase());
-  }
-  if (
-    [...words.values()].some((word) =>
-      /^(?:DBMS_SQL|DBMS_SYS_SQL|EXEC_DDL_STATEMENT)$/.test(word),
-    )
-  ) {
-    return true;
-  }
-  const followedByEquals = (index: number) => {
-    const equals = /\s*=/y;
-    equals.lastIndex = index;
-    return equals.test(text);
-  };
-  let gapEnds: Int32Array | undefined;
-  for (const [index, word] of words) {
-    const end = index + word.length;
-    if (word === "DBMS_SESSION") {
-      if (!followedByEquals(end)) return true;
-      continue;
-    }
-    const pair = ORACLE_LITERAL_WORD_PAIRS.get(word);
-    if (!pair) continue;
-    gapEnds ??= oracleLiteralGapEnds(text);
-    const next = gapEnds[end];
-    if (next === end || words.get(next) !== pair) continue;
-    if (word === "EXECUTE" || !followedByEquals(next + pair.length)) {
-      return true;
-    }
-  }
-  return false;
-}
-const ORACLE_DYNAMIC_SQL_LITERAL_END_RE =
-  /^(?:;|USING|INTO|BULK|RETURN|RETURNING)$/i;
-function oracleLiteralText(literal: string): string {
-  if (literal.startsWith("'")) return literal.slice(1, -1).replace(/''/g, "'");
-  return literal.replace(/^n?q'./i, "").slice(0, -2);
-}
-function hasUnprovenOracleDynamicSql(
-  tokens: SqlCapToken[],
-  normalized: string[],
-): boolean {
-  return normalized.some((text, index) => {
-    if (/^(?:DBMS_SQL|DBMS_SYS_SQL|EXEC_DDL_STATEMENT)$/i.test(text)) {
-      return true;
-    }
-    if (
-      !/^EXECUTE$/i.test(text) ||
-      !/^IMMEDIATE$/i.test(normalized[index + 1] ?? "")
-    ) {
-      return false;
-    }
-    const statement = tokens[index + 2];
-    const next = tokens[index + 3];
-    return (
-      statement?.kind !== "literal" ||
-      (next !== undefined && !ORACLE_DYNAMIC_SQL_LITERAL_END_RE.test(next.text))
-    );
-  });
-}
 type OracleScriptWork = "none" | "maybe" | "some";
 function moreOracleScriptWork(
   a: OracleScriptWork,
@@ -348,7 +282,8 @@ function oracleSavepointName(tokens: SqlCapToken[]): string | undefined {
   if (token?.kind === "quoted") return token.text.slice(1, -1);
   return token?.kind === "word" ? token.text.toUpperCase() : undefined;
 }
-function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
+/** Makes the pool close this session when it is released. */
+function refuseOracleSessionReuse(connection: oracledb.Connection): void {
   // node-oracledb 6.10 ThinConnectionImpl.close ignores options.drop.
   // Fail its pool retention check so release still accounts for the lease
   // and schedules the physical logoff instead of recycling session state.
@@ -358,34 +293,12 @@ function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
     }
   )._impl;
   if (connection.thin && impl?.isHealthy) impl.isHealthy = () => false;
+}
+function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
+  refuseOracleSessionReuse(connection);
   return connection.close({ drop: true });
 }
 
-function changesOracleSessionState(sql: string): boolean {
-  if (ORACLE_SESSION_STATE_SQL_RE.test(sql)) return true;
-  let tokens: SqlCapToken[];
-  try {
-    tokens = scanSqlForCap(sql, "oracle");
-  } catch {
-    return true;
-  }
-  const normalizedTokens = tokens.map((token) =>
-    token.kind === "quoted"
-      ? token.text.slice(1, -1).replace(/""/g, '"')
-      : token.kind === "literal"
-        ? "''"
-        : token.text,
-  );
-  return (
-    ORACLE_SESSION_STATE_SQL_RE.test(normalizedTokens.join(" ")) ||
-    hasUnprovenOracleDynamicSql(tokens, normalizedTokens) ||
-    tokens.some(
-      (token) =>
-        token.kind === "literal" &&
-        hasOracleLiteralSessionState(oracleLiteralText(token.text)),
-    )
-  );
-}
 function isOracleInvalidIdentifierError(error: unknown): boolean {
   if (!(error instanceof Error)) {
     return false;
@@ -1700,6 +1613,9 @@ const ORACLE_FILTER_DENYLIST = new Set([
   "anytype",
 ]);
 interface OracleQueryOperation {
+  /** The table of a generated read, checked when its session is set up. */
+  table?: TableSource;
+  tableIsPlain?: boolean;
   projection?: QueryExecutionOptions[typeof TABLE_PROJECTION];
   requestToken?: number;
   signal?: AbortSignal;
@@ -1890,6 +1806,12 @@ export class OracleDriver extends BaseDBDriver {
   private connectionLost = false;
   // Bumped on every loss; a reply clears the loss only if none came after it.
   private lossMark = 0;
+  // A session being opened for the next operation (see openReplacement).
+  private replacement: {
+    pool: oracledb.Pool;
+    opening: Promise<oracledb.Connection>;
+  } | null = null;
+  private lastUserCodeAt = Number.NEGATIVE_INFINITY;
   private connectionEpoch = 0;
   private connectionAttempt: Promise<void> | null = null;
   private publishedConnectionAttempt: Promise<void> | null = null;
@@ -1951,7 +1873,7 @@ export class OracleDriver extends BaseDBDriver {
       poolMin: 0,
       poolMax: 5,
       poolIncrement: 1,
-      poolTimeout: 120,
+      poolTimeout: ORACLE_IDLE_SESSION_SECONDS,
       poolPingInterval: 60,
     })) as unknown as oracledb.Pool;
     this.pendingPools.add(pool);
@@ -2001,6 +1923,7 @@ export class OracleDriver extends BaseDBDriver {
     if (this.pool) pools.add(this.pool);
     this.pool = null;
     this.connectionLost = false;
+    this.replacement = null;
     this.pendingPools.clear();
     await Promise.all([...pools].map((pool) => this.closePool(pool)));
   }
@@ -2078,21 +2001,67 @@ export class OracleDriver extends BaseDBDriver {
     }
   }
 
+  /**
+   * Opens a session while one that will be dropped is still in use, so that
+   * the next operation need not wait for a logon. One attempt; a failure
+   * changes nothing, and the next operation makes its own.
+   */
+  private openReplacement(pool: oracledb.Pool | null): void {
+    if (!pool || pool !== this.pool || this.replacement) return;
+    const { connectionsOpen, connectionsInUse, poolMax } = pool;
+    if (connectionsOpen !== connectionsInUse || !(connectionsInUse < poolMax))
+      return;
+    const replacement = { pool, opening: pool.getConnection() };
+    this.replacement = replacement;
+    const settle = () => {
+      const unclaimed = this.replacement === replacement;
+      if (unclaimed) this.replacement = null;
+      return unclaimed;
+    };
+    void replacement.opening
+      .then((connection) => (settle() ? connection.close() : undefined))
+      .catch(settle);
+  }
+
+  // The Thin pool opens sessions one by one and does not hand a released one
+  // to a waiting request, so join a replacement that is still opening.
+  private checkout(pool: oracledb.Pool): Promise<oracledb.Connection> {
+    const { replacement } = this;
+    if (
+      replacement?.pool !== pool ||
+      pool.connectionsOpen > pool.connectionsInUse
+    )
+      return pool.getConnection();
+    this.replacement = null;
+    return replacement.opening;
+  }
+
+  // The loss may have killed the pool's free sessions too: try each of them
+  // before one new session, and never open a second one.
   private async checkReplacement(
     pool: oracledb.Pool,
     mark: number,
   ): Promise<void> {
-    try {
-      const conn = await pool.getConnection();
+    let opened = false;
+    let free = pool.connectionsOpen - pool.connectionsInUse;
+    for (; !opened && free >= 0; free--) {
+      opened = pool.connectionsOpen <= pool.connectionsInUse;
       try {
-        conn.callTimeout = this.getDbOperationTimeoutMs();
-        await conn.ping();
+        const conn = await this.checkout(pool);
+        try {
+          conn.callTimeout = this.getDbOperationTimeoutMs();
+          await conn.ping();
+        } catch (error) {
+          refuseOracleSessionReuse(conn);
+          throw error;
+        } finally {
+          await conn.close();
+        }
         this.markAnswered(pool, mark);
-      } finally {
-        await conn.close();
+        return;
+      } catch {
+        // Still lost; the next operation or the connection manager decides.
       }
-    } catch {
-      // Still lost; the next operation or the connection manager decides.
     }
   }
 
@@ -2112,10 +2081,9 @@ export class OracleDriver extends BaseDBDriver {
       throw new Error("[RapiDB] Oracle connection pool is not initialized.");
     }
     const pool = this.pool;
-    const mark = this.lossMark;
     let connection: oracledb.Connection;
     try {
-      connection = await pool.getConnection();
+      connection = await this.checkout(pool);
     } catch (error) {
       // As in PostgreSQL: only a confirmed loss (refused, unreachable, DNS)
       // marks the driver; the connection manager's check decides the rest.
@@ -2146,11 +2114,17 @@ export class OracleDriver extends BaseDBDriver {
     try {
       check();
       connection.callTimeout = this.getDbOperationTimeoutMs();
+      // Taken after the checkout: a reply to this round trip proves the
+      // database answers now, even if the checkout waited out a loss.
+      const mark = this.lossMark;
       try {
-        await connection.execute(
-          "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
-            "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'",
-        );
+        if (operation?.table)
+          operation.tableIsPlain = await this.setUpTableRead(
+            connection,
+            operation.table,
+          );
+        if (operation?.tableIsPlain === undefined)
+          await connection.execute(ORACLE_SESSION_SETUP);
         // A checkout from the free list may involve no round trip; this does.
         this.markAnswered(pool, mark);
       } catch (setupError) {
@@ -2165,6 +2139,23 @@ export class OracleDriver extends BaseDBDriver {
         () => undefined,
       );
       throw error;
+    }
+  }
+
+  /** Whether the table is plain; undefined when the session is not set up. */
+  private async setUpTableRead(
+    connection: oracledb.Connection,
+    { schema: owner, table: name }: TableSource,
+  ): Promise<boolean | undefined> {
+    const plain = { dir: oracledb.BIND_OUT, type: oracledb.NUMBER };
+    try {
+      const { outBinds } = await connection.execute<{ plain: number }>(
+        ORACLE_TABLE_READ_SETUP,
+        { owner, name, plain },
+      );
+      return outBinds?.plain === 1;
+    } catch {
+      return undefined;
     }
   }
 
@@ -2384,8 +2375,8 @@ export class OracleDriver extends BaseDBDriver {
       >(
         `SELECT c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_precision, c.data_scale,
                 c.data_length, c.char_length, c.char_used, c.nullable, c.data_default, c.virtual_column, c.column_id,
-                CASE WHEN c.owner = USER AND EXISTS (
-                  SELECT 1 FROM SYS.USER_TABLES t WHERE t.table_name = c.table_name
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM SYS.ALL_TABLES t WHERE t.owner = c.owner AND t.table_name = c.table_name
                 ) THEN 1 ELSE 0 END AS base_table
          FROM all_tab_cols c
          WHERE c.owner = :1 AND c.hidden_column = 'NO' AND c.table_name ${inTables}
@@ -2449,6 +2440,7 @@ export class OracleDriver extends BaseDBDriver {
         // Object, collection and XMLTYPE columns need the per-table type
         // lookups: leave such tables out so the caller describes them alone.
         if (rows.some((row) => row.DATA_TYPE_OWNER !== null)) continue;
+        const source = { schema, table };
         result.set(
           table,
           rows.map((row) => {
@@ -2461,6 +2453,7 @@ export class OracleDriver extends BaseDBDriver {
               structuredKinds.get(key),
               undefined,
               undefined,
+              source,
             );
           }),
         );
@@ -2608,6 +2601,7 @@ export class OracleDriver extends BaseDBDriver {
           );
         }
       } catch {}
+      const source = { schema, table };
       return colRows.map((r) =>
         this.catalogColumn(
           r,
@@ -2617,6 +2611,7 @@ export class OracleDriver extends BaseDBDriver {
           structuredConstraintKinds.get(r.COLUMN_NAME),
           collectionByColumn.get(r.COLUMN_NAME),
           objectByColumn.get(r.COLUMN_NAME),
+          source,
         ),
       );
     });
@@ -2629,6 +2624,7 @@ export class OracleDriver extends BaseDBDriver {
     structuredKind: OracleStructuredConstraintKind | undefined,
     collection: OracleCollection | undefined,
     objectType: OracleObjectType | undefined,
+    source: TableSource,
   ): ColumnMeta {
     const isComputed = r.VIRTUAL_COLUMN === "YES";
     const rawDefault = r.DATA_DEFAULT?.trim() ?? undefined;
@@ -2653,7 +2649,7 @@ export class OracleDriver extends BaseDBDriver {
       ...(r.BASE_TABLE === 1 &&
       r.VIRTUAL_COLUMN === "NO" &&
       r.DATA_TYPE_OWNER === null
-        ? { [REUSABLE_TABLE_COLUMN]: true }
+        ? { [REUSABLE_TABLE_COLUMN]: true, [TABLE_SOURCE]: source }
         : {}),
       name: r.COLUMN_NAME,
       type: displayType,
@@ -3305,6 +3301,11 @@ export class OracleDriver extends BaseDBDriver {
       return toOracleDdlText(ddl);
     } catch {
       return null;
+    } finally {
+      // The transform is session state that a user's own GET_DDL would show.
+      await conn
+        .execute(ORACLE_DDL_TRANSFORM_RESET)
+        .catch(() => refuseOracleSessionReuse(conn));
     }
   }
   private async _fallbackSequenceDDL(
@@ -3511,8 +3512,8 @@ export class OracleDriver extends BaseDBDriver {
       const res = await conn.execute<OracleTableColumnRow>(
         `SELECT column_name, data_type, data_type_owner, data_precision, data_scale,
                 data_length, char_length, char_used, nullable, data_default, virtual_column, column_id,
-                CASE WHEN owner = USER AND EXISTS (
-                  SELECT 1 FROM SYS.USER_TABLES t WHERE t.table_name = c.table_name
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM SYS.ALL_TABLES t WHERE t.owner = c.owner AND t.table_name = c.table_name
                 ) THEN 1 ELSE 0 END AS base_table
          FROM all_tab_cols c
          WHERE owner = :1 AND table_name = :2 AND hidden_column = 'NO'
@@ -3694,6 +3695,10 @@ export class OracleDriver extends BaseDBDriver {
       deadline: operationContext?.deadline,
       cancelled: false,
     };
+    const generatedRead = operationContext?.[GENERATED_TABLE_READ] === true;
+    // A read-only read checks its table after its transaction instead.
+    if (generatedRead && !read)
+      operation.table = operationContext[TABLE_SOURCE];
     const abort = () => {
       operation.cancelled = true;
       void operation.connection?.break().catch(() => undefined);
@@ -3754,10 +3759,25 @@ export class OracleDriver extends BaseDBDriver {
     let controlsTransactions = false;
     let editorEarlierMayCommit = false;
     let editorFailingMayCommit = false;
+    let mayKeepSession = false;
     let keepReadSession = false;
     try {
       conn = await this.getConnection(operation);
       checkOracleQueryOperation(operation);
+      mayKeepSession = read
+        ? generatedRead &&
+          !operationContext?.ownSession &&
+          !operationContext?.allowShortRead &&
+          read.oracle !== undefined &&
+          !this.isForeignOracleSchema(read.oracle.query)
+        : operation.tableIsPlain === true && !operationContext?.ownSession;
+      if (!mayKeepSession) {
+        // Not for a single query, which would only pay for a second logon.
+        const now = Date.now();
+        if (now - this.lastUserCodeAt < ORACLE_IDLE_SESSION_SECONDS * 1000)
+          this.openReplacement(pool);
+        this.lastUserCodeAt = now;
+      }
       let preparedRead: Awaited<ReturnType<typeof bindOracleRead>> | undefined;
       if (read) {
         if (!read.oracle) throw new OracleReadBindingError();
@@ -3926,10 +3946,8 @@ export class OracleDriver extends BaseDBDriver {
         await conn.rollback();
         checkOracleQueryOperation(operation);
         keepReadSession =
+          mayKeepSession &&
           operation.projection !== undefined &&
-          operationContext?.[GENERATED_TABLE_READ] === true &&
-          !operationContext.ownSession &&
-          !operationContext.allowShortRead &&
           read.oracle !== undefined &&
           conn.transactionInProgress === false &&
           (await reusableOracleRead(conn, read.oracle.query)) &&
@@ -4289,15 +4307,26 @@ export class OracleDriver extends BaseDBDriver {
     } finally {
       signal?.removeEventListener("abort", abort);
       this.activeQueryOperations.delete(operation);
+      // Oracle has no complete session reset: user SQL can change NLS, roles,
+      // contexts or package state through procedures, functions in a SELECT
+      // or triggers, so only a read of a plain table returns its session.
+      const keepSession =
+        !failed && mayKeepSession && (!read || keepReadSession);
       const closing =
-        conn &&
-        (failed || (read && !keepReadSession) || changesOracleSessionState(sql))
+        conn && !keepSession
           ? this.dropSession(pool, conn, sessionAnswered)
           : conn?.close();
       await closing?.catch((error: unknown) => {
         if (!failed) throw error;
       });
     }
+  }
+  /** Saves the reuse check, which only our own schema can pass, a round trip. */
+  private isForeignOracleSchema(query: OracleReadQuery): boolean {
+    const username = this.config.username ?? "";
+    const owner = query.blocks[0]?.sources[0]?.name?.[0];
+    // A quoted, proxy or external user name does not tell the schema.
+    return /^\w+$/.test(username) && owner !== username.toUpperCase();
   }
   private _fetchTypeHandler(
     metaData: oracledb.Metadata<unknown>,
@@ -4775,7 +4804,6 @@ END;`,
     throwIfTransactionCancelled(context);
     const pool = this.pool;
     const conn = await this.getConnection();
-    // A cancelled session or a failed trigger read is not returned to the pool.
     let dropConnection = false;
     // The database answered the session's last round trip (see dropSession).
     let sessionAnswered = true;
@@ -4788,6 +4816,13 @@ END;`,
     // A trigger can only have fired once a DML statement was sent, and a row
     // trigger only once a statement failed or touched a row.
     let dmlSent = false;
+    // Triggers, and views or policies under a row lock, can run user code.
+    const willRunUserCode = () => {
+      if (dropConnection) return;
+      dropConnection = true;
+      // The table is read again right after an edit.
+      this.openReplacement(pool);
+    };
     let rowTriggersMayHaveFired = false;
     context?.signal.addEventListener("abort", cancel, { once: true });
     try {
@@ -4797,6 +4832,7 @@ END;`,
       const identities = new TransactionIdentityStore();
       for (const [index, op] of operations.entries()) {
         throwIfTransactionCancelled(context);
+        willRunUserCode();
         if (op.oracleDeleteRowLock) {
           const lock = replacePositionalParams(
             op.oracleDeleteRowLock.sql,

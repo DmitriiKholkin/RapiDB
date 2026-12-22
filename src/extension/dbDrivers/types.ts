@@ -157,8 +157,8 @@ export interface DatabaseExecutionScope {
 // supplied by the webview or MCP. Unknown relation metadata fails closed.
 export const REUSABLE_TABLE_COLUMN = Symbol("rapidb.reusableTableColumn");
 export const GENERATED_TABLE_READ = Symbol("rapidb.generatedTableRead");
-// The table behind the described columns, for a driver (PostgreSQL) that checks
-// during the read that the name still means a plain table: cached metadata may
+// The table behind the described columns, for the drivers (PostgreSQL, Oracle)
+// that check with the read that the name still means a plain table: cached metadata may
 // be older than the table.
 export const TABLE_SOURCE = Symbol("rapidb.tableSource");
 export interface TableSource {
