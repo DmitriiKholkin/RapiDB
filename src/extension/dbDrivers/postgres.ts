@@ -76,6 +76,7 @@ import {
   type PostgresSavepointStatement,
   type PostgresScriptStatement,
   PostgresSessionReset,
+  postgresProtocolIncompatibility,
 } from "./postgresBoundedQuery";
 import {
   cancelPostgresSession,
@@ -1326,6 +1327,14 @@ function postgresWire(client: PoolClient): PortalConnection | undefined {
   return typeof connection?.parse === "function" ? connection : undefined;
 }
 
+/** As of the last ReadyForQuery; undefined if this pg does not tell. */
+function postgresTransactionStatus(client: PoolClient): string | undefined {
+  const { getTransactionStatus } = client as {
+    getTransactionStatus?: () => string | null;
+  };
+  return getTransactionStatus?.call(client) ?? undefined;
+}
+
 export class PostgresDriver extends BaseDBDriver {
   protected override getQueryEditorSqlDialect() {
     return "postgresql" as const;
@@ -1370,6 +1379,7 @@ export class PostgresDriver extends BaseDBDriver {
   private readonly sessionCancels = new Set<PostgresSessionCancel>();
   private readonly metadataCancels = new Set<() => Promise<void> | undefined>();
   private sessionResetUnsupported = false;
+  private protocolWarned = false;
   private requirePool(database?: string): Pool {
     if (!this.pool) {
       throw new Error("[RapiDB] PostgreSQL connection is not open");
@@ -2545,7 +2555,7 @@ export class PostgresDriver extends BaseDBDriver {
       let boundedQuery: BoundedPostgresQuery | undefined;
       const scriptStatements = postgresScriptStatements(sql);
       let res: PgArrayQueryResult | PgArrayQueryResult[];
-      if (tableSource) {
+      if (tableSource && this.protocolSupported()) {
         dispatched = true;
         const reading = new Promise<PgArrayQueryResult>((resolve, reject) => {
           const read = new CheckedPostgresTableRead(
@@ -2931,11 +2941,7 @@ export class PostgresDriver extends BaseDBDriver {
     } finally {
       try {
         if (client && this.activeQueryClients.has(client)) {
-          const status = (
-            client as PoolClient & {
-              getTransactionStatus?: () => string | null;
-            }
-          ).getTransactionStatus?.();
+          const status = postgresTransactionStatus(client);
           unfinishedTransaction =
             partialQueryError === undefined &&
             !operationContext?.readOnly &&
@@ -2995,29 +3001,67 @@ export class PostgresDriver extends BaseDBDriver {
     return output as QueryResult;
   }
   /**
+   * Sends the session reset as one message; undefined: this pg cannot do it.
+   * `behind`: the statement an otherwise idle client has just sent. The reset
+   * then goes out at once, and the client must not get another statement
+   * before it is answered (see PostgresSessionReset.sendAhead).
+   */
+  private sendSessionReset(
+    client: PoolClient,
+    behind?: Promise<unknown>,
+  ): Promise<void> | undefined {
+    const connection = postgresWire(client);
+    if (!connection || !this.protocolSupported()) return undefined;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answered = new Promise<void>((resolve, reject) => {
+      const reset = new PostgresSessionReset(
+        POSTGRES_SESSION_FLOAT_DIGITS_SQL,
+        (error) => (error ? reject(error) : resolve()),
+      );
+      if (behind) {
+        reset.sendAhead(connection);
+        const limit = () => {
+          // Both answers usually arrive together.
+          if (settled) return;
+          timer = setTimeout(
+            () => reject(new Error("Query read timeout")),
+            this.getDbOperationTimeoutMs(),
+          );
+        };
+        void behind.then(limit, limit);
+      }
+      client.query(reset);
+    });
+    return this.whileOwned(client, answered).finally(() => {
+      settled = true;
+      clearTimeout(timer);
+    });
+  }
+  /** The classes that send several statements at a time work on this pg. */
+  private protocolSupported(): boolean {
+    const incompatibility = postgresProtocolIncompatibility();
+    if (incompatibility && !this.protocolWarned) {
+      this.protocolWarned = true;
+      logger.warn(
+        `PostgreSQL table reads and edits take more round trips: ${incompatibility}`,
+      );
+    }
+    return !incompatibility;
+  }
+  /**
    * Undoes everything user code left in the session; false: discard it.
-   * `ahead`: the client was idle until it sent the statement it now waits
-   * for; send the reset right behind that one.
+   * `sent`: the reset, if it is already on its way.
    */
   private async resetSession(
     client: PoolClient,
-    ahead = false,
+    sent?: Promise<void>,
   ): Promise<boolean> {
-    if (this.sessionResetUnsupported) return false;
+    if (!sent && this.sessionResetUnsupported) return false;
     try {
-      const connection = postgresWire(client);
-      if (connection) {
-        await this.whileOwned(
-          client,
-          new Promise<void>((resolve, reject) => {
-            const reset = new PostgresSessionReset(
-              POSTGRES_SESSION_FLOAT_DIGITS_SQL,
-              (error) => (error ? reject(error) : resolve()),
-            );
-            if (ahead) reset.sendAhead(connection);
-            client.query(reset);
-          }),
-        );
+      const resetting = sent ?? this.sendSessionReset(client);
+      if (resetting) {
+        await resetting;
       } else {
         await this.whileOwned(client, client.query("DISCARD ALL"));
         await this.whileOwned(
@@ -3986,15 +4030,55 @@ export class PostgresDriver extends BaseDBDriver {
     let resetting: Promise<boolean> | undefined;
     // The table is read again right after an edit: send the reset without
     // waiting for the answer, so that this session is free for that read.
+    // Once `resetting` is set, the client must not get another statement.
     const endTransaction = async (
       owned: PoolClient,
       sql: "COMMIT" | "ROLLBACK",
     ) => {
       const { readyForQuery } = owned as { readyForQuery?: unknown };
       const ending = this.whileOwned(owned, owned.query(sql));
-      if (!resetting && readyForQuery === true && postgresWire(owned))
-        resetting = this.resetSession(owned, true);
-      await ending;
+      if (
+        readyForQuery === true &&
+        !this.sessionResetUnsupported &&
+        postgresTransactionStatus(owned) !== undefined
+      ) {
+        const sent = this.sendSessionReset(owned, ending);
+        if (sent) resetting = this.resetSession(owned, sent);
+      }
+      return ending;
+    };
+    // True: the server confirmed that nothing was written.
+    const undoTransaction = async (owned: PoolClient, error: unknown) => {
+      if (commitAttempted && isMutationNotExecutedError(error)) return true;
+      if (commitAttempted && !(error instanceof DatabaseError)) {
+        // No answer to COMMIT: nothing sent now could tell what became of it.
+        this.activeTransactionClients.delete(owned);
+        if (error instanceof Error && error.message === "Query read timeout")
+          void this.discardAfterCancel([owned]);
+        else owned.release(true);
+        return false;
+      }
+      if (resetting) {
+        // The server refused COMMIT. If it also ended that statement, the
+        // session lives and its transaction has failed or is over; a ROLLBACK
+        // would say no more than that.
+        await resetting;
+        if (/^[IE]$/.test(postgresTransactionStatus(owned) ?? "")) return true;
+        throw new AggregateError(
+          [error],
+          `PostgreSQL refused COMMIT, but the session ended before the rollback was confirmed; the connection was discarded. ${normalizeUnknownError(error).message}`,
+        );
+      }
+      try {
+        await endTransaction(owned, "ROLLBACK");
+        return true;
+      } catch (rollbackError) {
+        discardTransactionClient = true;
+        throw new AggregateError(
+          [error, rollbackError],
+          "PostgreSQL transaction and rollback failed; the connection was discarded.",
+        );
+      }
     };
     const cancel = () => {
       waitOperation.cancelled = true;
@@ -4085,23 +4169,19 @@ export class PostgresDriver extends BaseDBDriver {
       assertActive();
       commitAttempted = true;
       // Once the server confirms it the edit is done, cancelled or not.
-      await endTransaction(transactionClient, "COMMIT");
+      const committed = await endTransaction(transactionClient, "COMMIT");
+      if (committed?.command === "ROLLBACK") {
+        throw new MutationNotExecutedError(
+          "PostgreSQL answered COMMIT with ROLLBACK: an earlier statement of the transaction had failed.",
+        );
+      }
     } catch (error) {
       if (
         client &&
         transactionStarted &&
         this.activeTransactionClients.has(client)
       ) {
-        try {
-          await endTransaction(client, "ROLLBACK");
-          rollbackConfirmed = true;
-        } catch (rollbackError) {
-          discardTransactionClient = true;
-          throw new AggregateError(
-            [error, rollbackError],
-            "PostgreSQL transaction and rollback failed; the connection was discarded.",
-          );
-        }
+        rollbackConfirmed = await undoTransaction(client, error);
       }
       if (rollbackConfirmed && isPostgresStatementRejection(error)) {
         throw new PostgresStatementRejectedAndRolledBackError(error);

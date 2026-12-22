@@ -114,6 +114,15 @@ interface ReconciliationState {
   conflictView?: PersistedTableViewState;
 }
 
+/** The status says what an earlier Apply did; only a Refresh can settle that. */
+function applyStatusNeedsRefresh(recovery: ReconciliationState | null) {
+  if (recovery?.kind !== "apply") return false;
+  if (recovery.applyConflict) return true;
+  return (
+    recovery.unknown && !(recovery.verified && recovery.explicitReadRequested)
+  );
+}
+
 const APPLY_CONFLICT_WARNING =
   "The data changed before Apply; no changes were written. Refresh this page to review the database values and your drafts.";
 const RESTORED_MUTATION_WARNING =
@@ -490,18 +499,26 @@ export function useTableMutationController({
     }
     setReconciliation(null);
   }, [setReconciliation]);
+  // Clears what a new step makes obsolete. The user must have seen what became
+  // of a write with an unknown outcome or a conflict, so those stay.
+  const clearApplyStatus = useCallback(() => {
+    const recovery = reconciliationRef.current;
+    if (
+      recovery?.kind === "apply" &&
+      (recovery.unknown || recovery.applyConflict)
+    )
+      return;
+    setApplyStatus(null);
+  }, []);
+  // The banner's own button. With no drafts left Revert All is hidden: this is
+  // then the only way to clear an unknown outcome, once the user's own Refresh
+  // has succeeded.
   const dismissApplyStatus = useCallback(() => {
     const recovery = reconciliationRef.current;
-    if (recovery?.kind === "apply") {
-      if (recovery.applyConflict) return;
-      if (recovery.unknown) {
-        // With no drafts left Revert All is hidden: this is then the only way
-        // to clear the warning, once the user's own Refresh has succeeded.
-        if (!recovery.verified || !recovery.explicitReadRequested) return;
-        resolveReconciliation();
-      }
-    }
+    if (applyStatusNeedsRefresh(recovery)) return false;
+    if (recovery?.kind === "apply" && recovery.unknown) resolveReconciliation();
     setApplyStatus(null);
+    return true;
   }, [resolveReconciliation]);
   const setLocalMutationError = useCallback(
     (message: string | null, untilRowsCommit = false) => {
@@ -1438,10 +1455,10 @@ export function useTableMutationController({
     )
       resolveReconciliation();
     setLocalMutationError(null);
-    dismissApplyStatus();
+    clearApplyStatus();
     return true;
   }, [
-    dismissApplyStatus,
+    clearApplyStatus,
     history,
     loadingRef,
     setLocalMutationError,
@@ -1744,13 +1761,13 @@ export function useTableMutationController({
       }
 
       setEditCell({ kind: "persisted", rowIdx, col: column.name });
-      dismissApplyStatus();
+      clearApplyStatus();
     },
     [
       isBusy,
       committedColumnNamesRef,
       blockUnsafeRows,
-      dismissApplyStatus,
+      clearApplyStatus,
       setLocalMutationError,
     ],
   );
@@ -1760,9 +1777,9 @@ export function useTableMutationController({
       if (isBusy()) return;
       if (!canOpenColumn(column, "draft")) return;
       setEditCell({ kind: "draft", rowIdx, col: column.name });
-      dismissApplyStatus();
+      clearApplyStatus();
     },
-    [isBusy, dismissApplyStatus],
+    [isBusy, clearApplyStatus],
   );
 
   const getRowCellColumn = useCallback(
@@ -1841,7 +1858,7 @@ export function useTableMutationController({
           : `Structured ${cellValue.kind} data`;
 
       setEditCell(null);
-      dismissApplyStatus();
+      clearApplyStatus();
       setStructuredCellDialog({
         rowKind,
         rowIdx: rowIdx ?? null,
@@ -1867,7 +1884,7 @@ export function useTableMutationController({
       committedColumnNamesRef,
       getRowUpdateBlockReason,
       getRowCellColumn,
-      dismissApplyStatus,
+      clearApplyStatus,
     ],
   );
 
@@ -2158,6 +2175,7 @@ export function useTableMutationController({
     }),
     applying,
     applyStatus,
+    applyStatusNeedsRefresh: applyStatusNeedsRefresh(reconciliation),
     applyConflictRefreshRequired: reconciliation?.applyConflict === true,
     commitBatchCellEdits,
     commitMixedBatchEdits,

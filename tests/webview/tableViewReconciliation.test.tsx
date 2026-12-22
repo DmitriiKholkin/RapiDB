@@ -4,7 +4,6 @@ import {
   renderHook,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -420,14 +419,14 @@ describe("TableView", () => {
     ).toBe(true);
     // No drafts are left, so only the dismiss button can clear the warning,
     // and only after an explicit Refresh has succeeded.
-    const dismissWarning = () =>
-      user.click(
-        within(
-          screen.getByText(/first refresh may precede a late write/)
-            .parentElement as HTMLElement,
-        ).getByTitle("Dismiss"),
-      );
-    await dismissWarning();
+    const dismissButton = () =>
+      screen.getByRole("button", { name: "Dismiss warning" });
+    // Focusable, so that a screen reader can read why it does nothing yet.
+    dismissButton().focus();
+    expect(document.activeElement).toBe(dismissButton());
+    expect(dismissButton().getAttribute("aria-disabled")).toBe("true");
+    expect(dismissButton().title).toMatch(/^Refresh .* first/);
+    await user.click(dismissButton());
     expect(
       screen.getByText(/first refresh may precede a late write/),
     ).toBeTruthy();
@@ -458,10 +457,22 @@ describe("TableView", () => {
     const savedDraft = () =>
       vi.mocked(window.__vscode as VSCodeAPI).setState.mock.lastCall?.[0];
     expect(savedDraft()).toHaveProperty("tableDraft");
-    await dismissWarning();
+    // Starting an edit is no statement about the earlier write.
+    await user.dblClick(getBodyCell("name"));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText(/first refresh may precede a late write/),
+    ).toBeTruthy();
+    expect(savedDraft()).toHaveProperty("tableDraft");
+    expect(dismissButton().getAttribute("aria-disabled")).toBe("false");
+    expect(dismissButton().title).toBe("Dismiss");
+    await user.click(dismissButton());
     expect(
       screen.queryByText(/first refresh may precede a late write/),
     ).toBeNull();
+    // The button is gone; focus goes on to the grid.
+    expect(document.activeElement?.contains(getBodyCell("name"))).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
     expect(savedDraft()).not.toHaveProperty("tableDraft");
   });
   it("does not permit editing new persisted columns against an unread old-row snapshot", async () => {

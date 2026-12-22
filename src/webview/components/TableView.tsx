@@ -496,6 +496,7 @@ export function TableView({
 
       <TableMutationStatusBar
         applyStatus={mutation.applyStatus}
+        applyStatusNeedsRefresh={mutation.applyStatusNeedsRefresh}
         schemaBlocked={
           Boolean(data.schemaWarning) ||
           mutation.reconciliationRequired ||
@@ -519,7 +520,11 @@ export function TableView({
         canUndo={mutation.canUndo}
         canRedo={mutation.canRedo}
         onApplyChanges={mutation.applyChanges}
-        onDismissApplyStatus={mutation.dismissApplyStatus}
+        onDismissApplyStatus={() => {
+          // The button goes away with the banner; do not lose the focus.
+          if (mutation.dismissApplyStatus())
+            scrollRef.current?.focus({ preventScroll: true });
+        }}
         onDismissMutationError={mutation.dismissMutationError}
         onAcknowledgeDeleteRecovery={
           mutation.canAcknowledgeDeleteRecovery

@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BoundedPostgresQuery,
   CheckedPostgresTableRead,
+  PostgresSessionReset,
+  postgresProtocolIncompatibility,
 } from "../../src/extension/dbDrivers/postgresBoundedQuery";
 import { PostgresQueryResultBudget } from "../../src/extension/dbDrivers/postgresQueryResultBudget";
 import {
@@ -77,6 +79,24 @@ describe("PostgreSQL Query Editor byte limits", () => {
     expect(done).toHaveBeenCalledOnce();
     expect(done.mock.calls[0][1]).toMatchObject({ rows: [[7]], rowCount: 1 });
     expect(read.plainTable).toBe(plain);
+  });
+
+  it("works on the installed pg and keeps a reset sent ahead out of its time limit", () => {
+    expect(postgresProtocolIncompatibility()).toBeUndefined();
+    const reset = new PostgresSessionReset("SET a = 1", vi.fn());
+    const connection = {
+      ...portalConnection(),
+      describe: vi.fn(),
+      stream: {},
+      parsedStatements: {},
+    };
+    // pg would drop the query from its queue, and the next one would get the
+    // answer that is already on its way.
+    expect(reset.query_timeout).toBeUndefined();
+    reset.sendAhead(connection);
+    expect(reset.query_timeout).toBeGreaterThan(24 * 60 * 60 * 1000);
+    expect(reset.submit(connection)).toBeNull();
+    expect(connection.sync).toHaveBeenCalledOnce();
   });
 
   it("closes a pure sampled portal and waits for ReadyForQuery instead of fetching another page", () => {

@@ -153,18 +153,9 @@ const StreamingQueryBase = Query as unknown as new (
 
 const SUPPORTED_PG_VERSION = "8.21.0";
 
-function assertStreamingCompatibility(
-  query: InstanceType<typeof StreamingQueryBase>,
-): void {
-  const incompatible = (detail: string): never => {
-    throw new Error(
-      `[RapiDB] Cannot safely bound PostgreSQL query results: incompatible pg ${pgPackage.version} (${detail}). Expected the JavaScript Query implementation from pg ${SUPPORTED_PG_VERSION}; query was not submitted. No fully buffered fallback is allowed.`,
-    );
-  };
-  if (pgPackage.version !== SUPPORTED_PG_VERSION)
-    incompatible("unvalidated version");
-  if (query._canceledDueToError !== false)
-    incompatible("unexpected parser-error state");
+/** What the query classes below need of pg but its API does not promise. */
+function findProtocolIncompatibility(): string | undefined {
+  if (pgPackage.version !== SUPPORTED_PG_VERSION) return "unvalidated version";
   for (const method of [
     "_checkForMultirow",
     "_getRows",
@@ -172,12 +163,19 @@ function assertStreamingCompatibility(
     "handleRowDescription",
     "handleDataRow",
     "handleCommandComplete",
+    "handleError",
     "handleReadyForQuery",
     "submit",
   ]) {
     if (typeof Reflect.get(StreamingQueryBase.prototype, method) !== "function")
-      incompatible(`missing Query.${method}`);
+      return `missing Query.${method}`;
   }
+  const query = new StreamingQueryBase(
+    { text: "", rowMode: "array" },
+    () => {},
+  );
+  if (query._canceledDueToError !== false)
+    return "unexpected parser-error state";
   const result = query._result;
   if (
     !result ||
@@ -190,7 +188,7 @@ function assertStreamingCompatibility(
     result.command !== null ||
     result.rowCount !== null
   )
-    incompatible("unexpected _result/_results shape");
+    return "unexpected _result/_results shape";
   for (const method of [
     "addFields",
     "parseRow",
@@ -198,27 +196,69 @@ function assertStreamingCompatibility(
     "addCommandComplete",
   ]) {
     if (typeof Reflect.get(result, method) !== "function")
-      incompatible(`missing Result.${method}`);
+      return `missing Result.${method}`;
   }
   try {
-    const probe = new StreamingQueryBase(
-      { text: "", rowMode: "array" },
-      () => {},
-    );
     let emitted = 0;
-    probe.on("row", () => emitted++);
-    probe.handleRowDescription({ fields: [] });
-    if (typeof probe._accumulateRows !== "function")
+    query.on("row", () => emitted++);
+    query.handleRowDescription({ fields: [] });
+    if (typeof query._accumulateRows !== "function")
       throw new Error("missing _accumulateRows callback switch");
-    probe._accumulateRows = false;
-    probe.handleDataRow({ fields: [] });
-    if (emitted !== 1 || probe._result.rows.length !== 0)
+    query._accumulateRows = false;
+    query.handleDataRow({ fields: [] });
+    if (emitted !== 1 || query._result.rows.length !== 0)
       throw new Error("_accumulateRows does not disable row buffering");
   } catch (error) {
-    incompatible(
-      `row-buffering probe failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    return `row-buffering probe failed: ${error instanceof Error ? error.message : String(error)}`;
   }
+  try {
+    // The classes add their own messages in _getRows(), before the Sync.
+    const sent: string[] = [];
+    const record = (message: string) => () => void sent.push(message);
+    const probe = new StreamingQueryBase(
+      { text: "SELECT", rowMode: "array" },
+      () => {},
+    );
+    probe.queryMode = "extended";
+    probe._getRows = record("_getRows");
+    probe.submit({
+      stream: {},
+      parsedStatements: {},
+      parse: record("parse"),
+      bind: record("bind"),
+      describe: record("describe"),
+      query: record("query"),
+      sync: record("sync"),
+    });
+    if (sent.join() !== "parse,bind,describe,_getRows")
+      throw new Error(`submit() sent ${sent.join()}`);
+  } catch (error) {
+    return `extended-protocol probe failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  return undefined;
+}
+
+let protocolIncompatibility: { detail: string | undefined } | undefined;
+
+/**
+ * Why the query classes below cannot run on the loaded pg, if so. Checked
+ * once: the library does not change while it is loaded.
+ */
+export function postgresProtocolIncompatibility(): string | undefined {
+  protocolIncompatibility ??= { detail: findProtocolIncompatibility() };
+  const { detail } = protocolIncompatibility;
+  return (
+    detail &&
+    `incompatible pg ${pgPackage.version} (${detail}). Expected the JavaScript Query implementation from pg ${SUPPORTED_PG_VERSION}. Install that version, or check postgresBoundedQuery.ts and postgresSessionCancel.ts against the new one and update SUPPORTED_PG_VERSION.`
+  );
+}
+
+function assertProtocolCompatibility(): void {
+  const incompatibility = postgresProtocolIncompatibility();
+  if (incompatibility)
+    throw new Error(
+      `[RapiDB] Cannot safely bound PostgreSQL query results: ${incompatibility} The query was not submitted. No fully buffered fallback is allowed.`,
+    );
 }
 
 /**
@@ -238,6 +278,7 @@ export class CheckedPostgresTableRead extends StreamingQueryBase {
     complete: Completion,
   ) {
     super({ text, values, rowMode: "array" }, complete);
+    assertProtocolCompatibility();
     this.queryMode = "extended";
   }
 
@@ -268,11 +309,15 @@ export class CheckedPostgresTableRead extends StreamingQueryBase {
   }
 }
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * DISCARD ALL and `setting` before one Sync, so in one round trip. DISCARD ALL
  * comes first because the server refuses it inside a transaction.
  */
 export class PostgresSessionReset extends StreamingQueryBase {
+  /** pg's own time limit for this query; it reads it in Client.query(). */
+  query_timeout?: number;
   private sent = false;
 
   constructor(
@@ -280,6 +325,7 @@ export class PostgresSessionReset extends StreamingQueryBase {
     complete: Completion,
   ) {
     super({ text: "DISCARD ALL", rowMode: "array" }, complete);
+    assertProtocolCompatibility();
     this.queryMode = "extended";
   }
 
@@ -287,10 +333,16 @@ export class PostgresSessionReset extends StreamingQueryBase {
    * Sends it now, behind a statement the server has not answered yet. The
    * client must still queue this query, to receive the answer. The server
    * answers the earlier statement by itself, whatever becomes of this one.
+   *
+   * From here on the client must not get another statement before this one is
+   * answered. pg must not time it out either: it would drop the query from its
+   * queue and give the answer to the next one. The caller limits the wait and
+   * then discards the client.
    */
   sendAhead(connection: PortalConnection): void {
     super.submit(connection);
     this.sent = true;
+    this.query_timeout = MAX_TIMER_MS;
   }
 
   override submit(connection: object): Error | null {
@@ -355,7 +407,7 @@ export class BoundedPostgresQuery extends StreamingQueryBase {
     private readonly budget = new PostgresQueryResultBudget(),
   ) {
     super({ text, values, rowMode: "array" }, complete);
-    assertStreamingCompatibility(this);
+    assertProtocolCompatibility();
     this.retained = new BoundedQueryRows(limit);
   }
 

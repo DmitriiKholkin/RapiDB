@@ -485,6 +485,32 @@ describe("PostgreSQL query abort signal", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("frees the slot of a discarded client while pg-pool leaves the socket to its end()", async () => {
+    // postgresSessionCancel.ts replaces end() to keep the session open. This
+    // pins the installed pg-pool, which no version check covers.
+    const { Pool } = await vi.importActual<typeof import("pg")>("pg");
+    let finishEnd: (() => void) | undefined;
+    class StubClient extends EventEmitter {
+      _queryable = true;
+      connection = { stream: { destroy: vi.fn() } };
+      connect = (done: () => void) => done();
+      end = vi.fn((done?: () => void) => {
+        finishEnd = done;
+      });
+    }
+    const pool = new Pool({ Client: StubClient, max: 1 } as never);
+    const client = (await pool.connect()) as unknown as StubClient & {
+      release(destroy: boolean): void;
+    };
+    client.release(true);
+    expect(client.end).toHaveBeenCalledExactlyOnceWith(expect.any(Function));
+    expect(client.connection.stream.destroy).not.toHaveBeenCalled();
+    expect(pool.totalCount).toBe(0);
+    // The callback, which cancelPostgresSession calls at once, wakes waiters.
+    finishEnd?.();
+    await expect(pool.connect()).resolves.not.toBe(client);
+  });
+
   it("sends no cancel to a session that runs nothing", async () => {
     const { client, cancels } = await cancelBusyQuery(true);
     expect(client.release).toHaveBeenCalledExactlyOnceWith(true);

@@ -37,7 +37,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - PostgreSQL: when the server closes an idle session, RapiDB no longer treats the whole connection as lost.
 - Oracle: **Show DDL** no longer changes the output of your own `DBMS_METADATA.GET_DDL` calls.
 - Table Viewer: when a delete was committed but the check after it failed, the message says how many rows the database reported as deleted, or that the number is unknown.
-- Table Viewer: the warning about a write with an unknown outcome could stay for good after **Revert All**. You can now close it after a successful **Refresh**.
+- Table Viewer: the warning about a write with an unknown outcome could stay for good after **Revert All**. You can now close it after a successful **Refresh**; until then its close button is inactive and says why.
 - Explorer: the expanded columns, constraints, indexes and triggers of a table stay open after a refresh or a schema change.
 - Selecting cells by dragging stops when you switch to another window. The grid could keep scrolling before.
 - MySQL: a table with 4,096 columns and a primary key now shows its rows in the Table Viewer. It opened as an empty grid before.

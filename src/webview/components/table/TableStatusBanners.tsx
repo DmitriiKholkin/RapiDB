@@ -195,6 +195,7 @@ interface TableMutationStatusBarProps {
   schemaBlocked?: boolean;
   reconciliationPending?: boolean;
   applyStatus: TableApplyStatus | null;
+  applyStatusNeedsRefresh?: boolean;
   applying: boolean;
   awaitingConfirmation?: boolean;
   loading: boolean;
@@ -223,6 +224,7 @@ export function TableMutationStatusBar({
   schemaBlocked = false,
   reconciliationPending = false,
   applyStatus,
+  applyStatusNeedsRefresh = false,
   applying,
   awaitingConfirmation = false,
   loading,
@@ -447,9 +449,16 @@ export function TableMutationStatusBar({
           {applyStatus && unsavedRowCount === 0 && (
             <button
               type="button"
-              style={tableButtonStyle("ghost")}
+              aria-label="Dismiss warning"
+              style={tableButtonStyle("ghost", applyStatusNeedsRefresh)}
+              // Not `disabled`: it stays focusable, so that its title is read.
+              aria-disabled={applyStatusNeedsRefresh}
               onClick={onDismissApplyStatus}
-              title="Dismiss"
+              title={
+                applyStatusNeedsRefresh
+                  ? "Refresh the table first, then dismiss this warning"
+                  : "Dismiss"
+              }
             >
               <Icon name="close" size={13} />
             </button>

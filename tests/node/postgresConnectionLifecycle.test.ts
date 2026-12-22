@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { Client, DatabaseError } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { createTimeoutAwareDriver } from "../../src/extension/dbDrivers/timeout";
@@ -47,13 +49,18 @@ function createPool(name = "main") {
 }
 
 const drivers: PostgresDriver[] = [];
-function createDriver() {
-  const driver = new PostgresDriver({
-    id: "lifecycle",
-    name: "PG",
-    type: "pg",
-    database: "main",
-  });
+function createDriver(
+  timeouts?: ConstructorParameters<typeof PostgresDriver>[1],
+) {
+  const driver = new PostgresDriver(
+    {
+      id: "lifecycle",
+      name: "PG",
+      type: "pg",
+      database: "main",
+    },
+    timeouts,
+  );
   drivers.push(driver);
   return driver;
 }
@@ -396,10 +403,7 @@ describe("B01 PostgreSQL pending connection lifecycle", () => {
     expect(pool.connect).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    ["confirmed", undefined],
-    ["refused", new Error("deferred constraint violated")],
-  ])("sends the session reset behind COMMIT, and reports only what COMMIT answered (%s)", async (_answer, failure) => {
+  it("sends the session reset behind COMMIT, and reports only what COMMIT answered", async () => {
     const { client } = createPool();
     const driver = createDriver();
     await driver.connect();
@@ -416,7 +420,11 @@ describe("B01 PostgreSQL pending connection lifecycle", () => {
     };
     const commit = deferred<{ rows: never[] }>();
     let reset: { callback(error: Error | null): void } | undefined;
-    Object.assign(client, { connection, readyForQuery: true });
+    Object.assign(client, {
+      connection,
+      readyForQuery: true,
+      getTransactionStatus: () => "I",
+    });
     client.query.mockReset().mockImplementation(((
       query: string | NonNullable<typeof reset>,
     ) => {
@@ -435,15 +443,188 @@ describe("B01 PostgreSQL pending connection lifecycle", () => {
       "Sync",
     ]);
     expect(settled).not.toHaveBeenCalled();
-    if (failure) commit.reject(failure);
-    else commit.resolve({ rows: [] });
-    if (failure) await expect(edit).rejects.toThrow(failure.message);
-    else await edit;
+    commit.resolve({ rows: [] });
+    await edit;
     // Whatever became of the reset, the edit's outcome is already reported.
     expect(client.release).not.toHaveBeenCalled();
-    reset?.callback(failure ? null : new Error("socket closed"));
+    reset?.callback(new Error("socket closed"));
     await flushMicrotasks();
-    expect(client.release.mock.calls).toEqual([failure ? [] : [true]]);
+    expect(client.release.mock.calls).toEqual([[true]]);
+  });
+
+  // The real pg client over a fake wire: which answer goes to which statement
+  // is decided by its queue.
+  async function editOverWire() {
+    const { pool } = createPool();
+    const driver = createDriver(() => ({
+      connectionTimeoutSeconds: 1,
+      dbOperationTimeoutSeconds: 1,
+      connectionTimeoutMs: 1_000,
+      dbOperationTimeoutMs: 1_000,
+    }));
+    await driver.connect();
+    const sent: string[] = [];
+    const wire = Object.assign(new EventEmitter(), {
+      _connecting: true,
+      parsedStatements: {},
+      stream: { destroy: () => wire.emit("end") },
+      connect: () => undefined,
+      startup: () => undefined,
+      query: (text: string) => sent.push(text),
+      parse: ({ text }: { text: string }) => sent.push(text),
+      bind: () => undefined,
+      describe: () => undefined,
+      execute: () => undefined,
+      sync: () => undefined,
+      end: () => wire.emit("end"),
+    });
+    const answer = (text: string, status: string) => {
+      wire.emit("commandComplete", { text });
+      wire.emit("readyForQuery", { status });
+    };
+    vi.useFakeTimers();
+    const session = new Client({
+      connection: wire,
+      query_timeout: 1_000,
+    } as never);
+    const connecting = session.connect();
+    wire.emit("readyForQuery", { status: "I" });
+    await connecting;
+    const release = vi.fn((destroy?: boolean) => {
+      if (destroy) void session.end();
+    });
+    pool.connect.mockResolvedValueOnce(
+      Object.assign(session, { release }) as never,
+    );
+    const query = vi.spyOn(session, "query");
+    const edit = driver.runTransaction([{ sql: "UPDATE edits SET a = 1" }]);
+    const outcome = edit.then(
+      () => "committed",
+      (error: unknown) => error,
+    );
+    await flushMicrotasks();
+    answer("BEGIN", "T");
+    await flushMicrotasks();
+    answer("UPDATE 1", "T");
+    await flushMicrotasks();
+    expect(sent.slice(-3)).toEqual([
+      "COMMIT",
+      "DISCARD ALL",
+      "SET extra_float_digits = 3",
+    ]);
+    return { answer, outcome, query, release, wire };
+  }
+
+  it.each([
+    ["refused", "I", [undefined]],
+    ["cancelled before it ran", "E", [true]],
+    ["answered with ROLLBACK", "I", [undefined]],
+  ])("reports an edit as not executed when COMMIT is %s, without a second statement", async (how, status, released) => {
+    const { answer, outcome, query, release, wire } = await editOverWire();
+    const refused = Object.assign(new DatabaseError("refused", 0, "error"), {
+      code: "23503",
+    });
+    if (how === "answered with ROLLBACK") answer("ROLLBACK", status);
+    else {
+      wire.emit("errorMessage", refused);
+      await flushMicrotasks();
+      wire.emit("readyForQuery", { status });
+    }
+    if (status === "E") {
+      wire.emit("errorMessage", refused);
+      wire.emit("readyForQuery", { status });
+    } else {
+      wire.emit("commandComplete", { text: "DISCARD ALL" });
+      answer("SET", "I");
+    }
+    expect(await outcome).toMatchObject({ executionState: "not-executed" });
+    await flushMicrotasks();
+    expect(release.mock.calls.map(([destroy]) => destroy)).toEqual(released);
+    expect(query).not.toHaveBeenCalledWith("ROLLBACK");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ["COMMIT", false, "Query read timeout"],
+    ["the end of a refused COMMIT", true, "refused"],
+  ])("leaves the outcome unknown and gives up the session when %s does not come in time", async (_what, refused, message) => {
+    const { outcome, query, release, wire } = await editOverWire();
+    if (refused)
+      wire.emit(
+        "errorMessage",
+        Object.assign(new DatabaseError("refused", 0, "error"), {
+          code: "23503",
+        }),
+      );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = await outcome;
+    expect(error).toMatchObject({ message: expect.stringContaining(message) });
+    // Neither a class nor a mark that callers read as "no changes".
+    expect(error).not.toBeInstanceOf(DatabaseError);
+    expect(error).not.toHaveProperty("executionState");
+    // The reset is on the wire: a statement queued now would get its answer.
+    expect(query).not.toHaveBeenCalledWith("ROLLBACK");
+    expect(release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reads tables and clears sessions one statement at a time on a pg it does not know", async () => {
+    vi.resetModules();
+    vi.doMock("pg/package.json", () => ({ default: { version: "8.99.0" } }));
+    try {
+      const { PostgresDriver: Driver } = await import(
+        "../../src/extension/dbDrivers/postgres"
+      );
+      const { GENERATED_TABLE_READ, TABLE_SOURCE } = await import(
+        "../../src/extension/dbDrivers/types"
+      );
+      const { client } = createPool();
+      const driver = new Driver({
+        id: "unknown-pg",
+        name: "PG",
+        type: "pg",
+        database: "main",
+      });
+      drivers.push(driver);
+      await driver.connect();
+      Object.assign(client, {
+        connection: { parse: vi.fn() },
+        readyForQuery: true,
+        getTransactionStatus: () => "I",
+      });
+      const sent = () =>
+        (client.query.mock.calls as unknown[][]).map(([query]) =>
+          typeof query === "string" ? query : (query as { text: string }).text,
+        );
+      client.query.mockReset().mockImplementation((async () => ({
+        fields: [{ name: "id" }],
+        rows: [[7]],
+        rowCount: 1,
+      })) as never);
+      const read = await driver.query("SELECT id FROM t", [], {
+        [GENERATED_TABLE_READ]: true,
+        [TABLE_SOURCE]: { schema: "s", table: "t" },
+      });
+      expect(read.rows).toEqual([{ __col_0: 7 }]);
+      const reset = ["DISCARD ALL", "SET extra_float_digits = 3"];
+      expect(sent()).toEqual(["SELECT id FROM t", ...reset]);
+      client.query.mockClear();
+      await driver.runTransaction([{ sql: "UPDATE t SET a = 1" }]);
+      await flushMicrotasks();
+      expect(sent()).toEqual([
+        "BEGIN",
+        "UPDATE t SET a = 1",
+        "COMMIT",
+        ...reset,
+      ]);
+      // Results the user limits have no safe fallback.
+      await expect(
+        driver.query("SELECT 1", [], { hardCap: 10 }),
+      ).rejects.toThrow(/incompatible pg 8\.99\.0.*Install that version/);
+    } finally {
+      vi.doUnmock("pg/package.json");
+      vi.resetModules();
+    }
   });
 
   it("reports a COMMIT the server confirmed as done even when a disconnect came first", async () => {
