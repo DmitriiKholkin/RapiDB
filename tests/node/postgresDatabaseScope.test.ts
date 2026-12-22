@@ -1,8 +1,12 @@
 import { DatabaseError } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { CheckedPostgresTableRead } from "../../src/extension/dbDrivers/postgresBoundedQuery";
 import { createTimeoutAwareDriver } from "../../src/extension/dbDrivers/timeout";
-import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
+import {
+  type ColumnTypeMeta,
+  generatedTableReadOptions,
+} from "../../src/extension/dbDrivers/types";
 import { ErdGraphService } from "../../src/extension/services/erdGraphService";
 import type { PreparedInsertPlan } from "../../src/extension/table/tableDataContracts";
 import {
@@ -17,6 +21,7 @@ import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import { deleteTableRows } from "../support/tableMutations";
 
 const harness = vi.hoisted(() => ({
+  plainTable: true,
   pools: [] as Array<{
     options: Record<string, unknown>;
     query: ReturnType<typeof vi.fn>;
@@ -173,6 +178,13 @@ vi.mock("pg", async (importOriginal) => {
       const client = {
         query: vi.fn((input: string | { text: string }, params?: unknown[]) => {
           const sql = typeof input === "string" ? input : input.text;
+          if (input instanceof CheckedPostgresTableRead) {
+            void this.query(input).then(
+              (result) => answerTableRead(input, result, harness.plainTable),
+              (error) => input.handleError(error, {}),
+            );
+            return input;
+          }
           if (sql.includes("slow"))
             return new Promise((_, reject) => {
               rejectPending = reject;
@@ -182,6 +194,7 @@ vi.mock("pg", async (importOriginal) => {
         release: vi.fn((destroy?: boolean) => {
           if (destroy) rejectPending?.(new Error("cancelled"));
         }),
+        getTransactionStatus: () => "I",
       };
       this.clients.push(client);
       return client;
@@ -189,6 +202,27 @@ vi.mock("pg", async (importOriginal) => {
   }
   return { ...actual, Pool: MockPool };
 });
+
+// Plays the server for a checked table read: its rows, then the check's answer.
+function answerTableRead(
+  read: CheckedPostgresTableRead,
+  { fields = [], rows }: { fields?: { name: string }[]; rows: unknown[] },
+  plainTable: boolean,
+) {
+  const values = rows as unknown[][];
+  read.handleRowDescription({
+    fields: fields.map(({ name }, i) => ({
+      name,
+      dataTypeID: typeof values[0]?.[i] === "number" ? 23 : 25,
+      format: "text",
+    })),
+  });
+  for (const row of values) read.handleDataRow({ fields: row.map(String) });
+  read.handleCommandComplete({ text: `SELECT ${rows.length}` }, {});
+  read.handleDataRow({ fields: [plainTable ? "t" : "f"] });
+  read.handleCommandComplete({ text: "SELECT 1" }, {});
+  read.handleReadyForQuery({});
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -258,6 +292,7 @@ const enumEditColumns: ColumnTypeMeta[] = [
 
 beforeEach(async () => {
   harness.pools.length = 0;
+  harness.plainTable = true;
   driver = new PostgresDriver(config);
   await driver.connect();
 });
@@ -292,6 +327,30 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
     pool.query.mockClear();
     await read.getPage(config.id, "a", "public", "other", 1, 10, []);
     expect(commands()).toContain("DISCARD ALL");
+  });
+  it("resets the session at once when a page or count no longer read a plain table", async () => {
+    const pool = poolFor("a");
+    const columns = await driver.describeColumns("a", "public", "items");
+    const generated = { database: "a", ...generatedTableReadOptions(columns) };
+    for (const sql of [
+      'SELECT * FROM ONLY "public"."items" LIMIT $1',
+      'SELECT COUNT(*) AS cnt FROM ONLY "public"."items"',
+    ]) {
+      // The described columns still say "plain table" in both cases.
+      for (const plain of [true, false]) {
+        harness.plainTable = plain;
+        pool.query.mockClear();
+        await driver.query(sql, [5], generated);
+        const sent = pool.query.mock.calls.map(([input]) =>
+          typeof input === "string" ? input : input.text,
+        );
+        expect(sent).toEqual([
+          sql,
+          ...(plain ? [] : ["DISCARD ALL", "SET extra_float_digits = 3"]),
+        ]);
+      }
+    }
+    expect(pool.clients.at(-1)?.release).toHaveBeenCalledWith();
   });
   it("maps PostgreSQL query field OIDs to exact numeric metadata", async () => {
     const pool = poolFor("a");
@@ -1211,6 +1270,32 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
     expect(poolFor("a").clients[1].query).not.toHaveBeenCalledWith("COMMIT");
     secondAbort.abort();
     await secondRejected;
+  });
+
+  it.each([
+    ["1000", 500],
+    ["600000", 120_000],
+    ["0", 120_000],
+    ["unreadable settings", 120_000],
+  ] as const)("closes idle clients before a server idle_session_timeout of %s ms", async (setting, expected) => {
+    const { options } = poolFor("a");
+    const sent: string[] = [];
+    const query = vi.fn(async (sql: string) => {
+      sent.push(sql);
+      if (!sql.includes("pg_settings")) return { rows: [] };
+      if (setting === "unreadable settings")
+        throw Object.assign(new DatabaseError("denied", 0, "error"), {
+          code: "42501",
+        });
+      return [{ rows: [] }, { rows: [{ setting }] }];
+    });
+    await (options.onConnect as (client: object) => Promise<void>)({ query });
+    expect(options.idleTimeoutMillis).toBe(expected);
+    // One message per new session; the float digits survive a failed read.
+    expect(sent[0]).toMatch(/^SET extra_float_digits = 3;/);
+    expect(sent.slice(1)).toEqual(
+      setting === "unreadable settings" ? ["SET extra_float_digits = 3"] : [],
+    );
   });
 
   it("uses native timeout settings in scoped pools and cleans every pool on reconnect/disconnect, including failed scopes", async () => {

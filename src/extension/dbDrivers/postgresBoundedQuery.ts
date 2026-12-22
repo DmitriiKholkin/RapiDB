@@ -8,6 +8,7 @@ import {
 } from "./clients/pg";
 import type { PostgresCommitsInside } from "./postgres";
 import { PostgresQueryResultBudget } from "./postgresQueryResultBudget";
+import type { TableSource } from "./types";
 
 type Result = QueryArrayResult<unknown[]> & {
   parseRow(fields: readonly unknown[]): unknown[];
@@ -109,15 +110,26 @@ const SAMPLE_CHECK_PORTAL = "rapidb_sample_check";
 // Read while the suspended portal holds ACCESS SHARE on the relation: RLS,
 // rules, kind and column changes need stronger locks. User-defined types run
 // their own output functions; a virtual generated column is an expression.
+// relam 2 is heap; before PostgreSQL 12 a table is always heap and has 0.
 function plainHeapTableSql(oid: number): string {
   return `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relhasrules
-  AND NOT c.relhassubclass AND c.relam = 2
+  AND NOT c.relhassubclass AND c.relam IN (0, 2)
   AND NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_attribute a
     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
       AND (a.atttypid >= 16384 OR pg_catalog.to_jsonb(a)->>'attgenerated' = 'v'))
 FROM pg_catalog.pg_class c WHERE c.oid = ${oid}`;
 }
+
+// What the name means now: the same condition as `reusable` of the described
+// columns, which may be older. User-defined types start at OID 16384.
+const PLAIN_TABLE_BY_NAME_SQL = `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relhasrules
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      AND a.atttypid >= 16384)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relname = $2`;
 
 const StreamingQueryBase = Query as unknown as new (
   config: QueryArrayConfig,
@@ -205,6 +217,53 @@ function assertStreamingCompatibility(
     incompatible(
       `row-buffering probe failed: ${error instanceof Error ? error.message : String(error)}`,
     );
+  }
+}
+
+/**
+ * A generated table read with a check of its relation in the same round trip.
+ * Both run before one Sync, so in one transaction: the read still holds its
+ * lock on the relation, and replacing the table or adding row security or a
+ * rule waits for a stronger one. The check therefore describes what was read.
+ */
+export class CheckedPostgresTableRead extends StreamingQueryBase {
+  plainTable = false;
+  private readCompleted = false;
+
+  constructor(
+    text: string,
+    values: unknown[],
+    private readonly source: TableSource,
+    complete: Completion,
+  ) {
+    super({ text, values, rowMode: "array" }, complete);
+    this.queryMode = "extended";
+  }
+
+  override _getRows(connection: PortalConnection): void {
+    connection.execute({ portal: "", rows: 0 });
+    connection.parse({ text: PLAIN_TABLE_BY_NAME_SQL, name: "", types: [] });
+    connection.bind({
+      portal: "",
+      statement: "",
+      values: [this.source.schema, this.source.table],
+    });
+    connection.execute({ portal: "", rows: 0 });
+    connection.sync();
+  }
+
+  override handleDataRow(message: { fields: unknown[] }): void {
+    if (this.readCompleted) this.plainTable = message.fields[0] === "t";
+    else super.handleDataRow(message);
+  }
+
+  override handleCommandComplete(
+    message: { text?: string },
+    connection: object,
+  ): void {
+    if (this.readCompleted) return;
+    super.handleCommandComplete(message, connection);
+    this.readCompleted = true;
   }
 }
 

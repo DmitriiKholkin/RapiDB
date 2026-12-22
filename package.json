@@ -799,7 +799,7 @@
           "default": 10000,
           "minimum": 10,
           "maximum": 100000,
-          "description": "Maximum number of rows displayed per SQL editor result, subject to the 10,000-row safety ceiling. A truncation warning is shown when additional rows are discarded. This display limit does not limit rows affected by mutations or cancel query execution.",
+          "description": "Maximum number of rows displayed per SQL editor result, subject to the 10,000-row safety ceiling. A truncation warning is shown when additional rows are discarded. This display limit does not limit rows affected by mutations or cancel query execution, except that a plain read of a whole table can stop once the limit is reached.",
           "scope": "application"
         },
         "rapidb.connectionTimeoutSeconds": {

@@ -1,6 +1,9 @@
 import { DatabaseError } from "pg";
 import { describe, expect, it, vi } from "vitest";
-import { BoundedPostgresQuery } from "../../src/extension/dbDrivers/postgresBoundedQuery";
+import {
+  BoundedPostgresQuery,
+  CheckedPostgresTableRead,
+} from "../../src/extension/dbDrivers/postgresBoundedQuery";
 import { PostgresQueryResultBudget } from "../../src/extension/dbDrivers/postgresQueryResultBudget";
 import {
   jsonStringByteSize,
@@ -36,6 +39,44 @@ describe("PostgreSQL Query Editor byte limits", () => {
     close: vi.fn(),
     flush: vi.fn(),
     sync: vi.fn(),
+  });
+
+  it.each([
+    ["t", true],
+    ["f", false],
+  ] as const)("checks a generated read's table before the same Sync (plain %s)", (answer, plain) => {
+    const done = vi.fn();
+    const read = new CheckedPostgresTableRead(
+      "SELECT id FROM t",
+      [],
+      { schema: "s", table: "t" },
+      done,
+    );
+    const connection = portalConnection();
+    read._getRows(connection);
+    expect(connection.bind).toHaveBeenCalledWith({
+      portal: "",
+      statement: "",
+      values: ["s", "t"],
+    });
+    // Read and check are one transaction: the read keeps its table lock.
+    expect(connection.execute).toHaveBeenCalledTimes(2);
+    expect(connection.sync).toHaveBeenCalledOnce();
+    expect(connection.sync.mock.invocationCallOrder[0]).toBeGreaterThan(
+      connection.execute.mock.invocationCallOrder[1],
+    );
+    read.handleRowDescription({
+      fields: [{ name: "id", dataTypeID: 23, format: "text" }],
+    });
+    read.handleDataRow({ fields: ["7"] });
+    read.handleCommandComplete({ text: "SELECT 1" }, connection);
+    read.handleDataRow({ fields: [answer] });
+    read.handleCommandComplete({ text: "SELECT 1" }, connection);
+    expect(done).not.toHaveBeenCalled();
+    read.handleReadyForQuery(connection);
+    expect(done).toHaveBeenCalledOnce();
+    expect(done.mock.calls[0][1]).toMatchObject({ rows: [[7]], rowCount: 1 });
+    expect(read.plainTable).toBe(plain);
   });
 
   it("closes a pure sampled portal and waits for ReadyForQuery instead of fetching another page", () => {
@@ -76,6 +117,10 @@ describe("PostgreSQL Query Editor byte limits", () => {
     for (let i = 0; i < 11; i++) row(String(i));
     query.handlePortalSuspended(connection);
     expect(connection.parse.mock.calls[0][0].text).toMatch(/c\.oid = 4242$/);
+    // PostgreSQL before 12 has no table access methods: relam is 0 there.
+    expect(connection.parse.mock.calls[0][0].text).toContain(
+      "c.relam IN (0, 2)",
+    );
     expect(connection.execute).toHaveBeenLastCalledWith({
       portal: "rapidb_sample_check",
       rows: 0,

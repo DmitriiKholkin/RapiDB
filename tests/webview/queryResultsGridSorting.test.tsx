@@ -87,6 +87,32 @@ function readRowValues(container: HTMLElement): string[] {
   );
 }
 
+it("names a total for a truncated result only when the driver counted it", () => {
+  const show = (rowCount: number, rowCountKind?: "returned") => {
+    const result = {
+      ...decimalResult,
+      rowCount,
+      rowCountKind,
+      truncated: true,
+      truncatedAt: 2,
+    };
+    const { container, unmount } = render(
+      <QueryModeTableGrid result={result} status="success" />,
+    );
+    const text = container.textContent ?? "";
+    unmount();
+    return text;
+  };
+  const count = (n: number) => n.toLocaleString();
+  expect(show(12345, "returned")).toContain(
+    `2 of ${count(12345)} rows returned (display truncated)`,
+  );
+  // A read stopped early: rowCount is only the rows received until then.
+  const stopped = show(3);
+  expect(stopped).toContain("2 rows (truncated — query returned more)");
+  expect(stopped).not.toMatch(/2 of|3 rows/);
+});
+
 it("renders and switches script tabs with no duplicate top-level rows", () => {
   const { container, getByRole } = render(
     <QueryModeTableGrid

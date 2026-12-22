@@ -2507,6 +2507,10 @@ export class MySQLDriver extends BaseDBDriver {
   private readonly killTargets = new WeakMap<object, MysqlKillTarget>();
   private readonly sessionReady = new WeakMap<object, Promise<void>>();
   private readonly autocommitSessions = new WeakSet<object>();
+  // Pooled sessions a generated table read left as is. Its FOUND_ROWS() and
+  // SHOW WARNINGS survive even COM_RESET_CONNECTION, and field packets cannot
+  // tell a table from a view that replaced it, so user SQL never runs on one.
+  private readonly tableReadSessions = new WeakSet<object>();
   private readonly previewBackslashEscapes = new WeakMap<object, boolean>();
   private forceSessionAutocommit = false;
   private readonly tableIndexCache = new Map<
@@ -4723,10 +4727,23 @@ export class MySQLDriver extends BaseDBDriver {
       await this.waitForQueryConnectionSlot(queryOperation);
       this.activeQueryConnectionSlots += 1;
       slotAcquired = true;
-      try {
-        connection = await this.requirePool().getConnection();
-      } catch (error) {
-        throw markQueryNotSent(error);
+      const generatedRead =
+        operationContext?.[GENERATED_TABLE_READ] === true &&
+        !operationContext.ownSession;
+      while (true) {
+        try {
+          connection = await this.requirePool().getConnection();
+        } catch (error) {
+          throw markQueryNotSent(error);
+        }
+        if (
+          generatedRead ||
+          queryOperation.cancelled ||
+          !this.tableReadSessions.delete(connection.connection)
+        )
+          break;
+        connection.destroy();
+        connection = undefined;
       }
       queryOperation.connection = connection;
       if (queryOperation.cancelled) {
@@ -4739,13 +4756,13 @@ export class MySQLDriver extends BaseDBDriver {
         throw new Error("SQL query cancelled.");
       if (!this.activeQueryConnections.has(connection)) return result;
       if (
-        operationContext?.[GENERATED_TABLE_READ] &&
-        !operationContext.ownSession &&
+        generatedRead &&
         this.autocommitSessions.has(connection.connection) &&
         isQueryResult(result) &&
         result.error === undefined
       ) {
         reusable = true;
+        this.tableReadSessions.add(connection.connection);
         return result;
       }
       const activeConnection = connection;

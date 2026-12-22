@@ -248,7 +248,9 @@ Redis structured table edits (hash, list, set, sorted set) reject JSON numeric l
 
 ## Results and exports
 
-Truncated results show a warning. `rapidb.queryRowLimit` controls the number of displayed rows, subject to a hard ceiling of 10,000 rows; increasing the setting above 10,000 does not lift that ceiling. This display limit does not limit rows affected by a mutation or cancel query execution. Query-result exports include only the displayed rows; use JSON when preserving value types matters.
+Truncated results show a warning. `rapidb.queryRowLimit` controls the number of displayed rows, subject to a hard ceiling of 10,000 rows; increasing the setting above 10,000 does not lift that ceiling. This display limit does not limit rows affected by a mutation or cancel query execution, except for the plain reads described next. Query-result exports include only the displayed rows; use JSON when preserving value types matters.
+
+On SQL databases, a plain read of one whole ordinary table (`SELECT * FROM orders`) with more rows than this limit can stop as soon as RapiDB has the rows it can show, instead of reading the rest of the table. The total is then not known, and RapiDB does not state one: with the default limit the editor shows `10,000 rows (truncated — query returned more)`. On PostgreSQL, a query that runs to its end still shows its total, such as `10,000 of 600,000 rows returned (display truncated)`. Run `SELECT COUNT(*)` when you need the number of rows. MCP `run_query` stops the same way at its own row limit; its `rowCount` is always the number of rows in the answer, and `truncated` with `truncationReasons` says what was left out.
 
 Query and table CSV exports use UTF-8 without a byte order mark (BOM) by default. Enable `rapidb.export.csvUtf8Bom` if Excel on Windows misreads non-ASCII text when opening a CSV directly. Leave it off for CSV readers that treat the BOM as part of the first column name.
 

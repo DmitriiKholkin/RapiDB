@@ -3,6 +3,7 @@ import * as mysql from "mysql2/promise";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import { GENERATED_TABLE_READ } from "../../src/extension/dbDrivers/types";
 import { MYSQL_EXECUTABLE_COMMENT_MESSAGE } from "../../src/extension/utils/sqlStatementScan";
 
 const detector = vi.hoisted(() => ({ misses: false }));
@@ -84,6 +85,49 @@ it.each([
   ]);
   expect(connection.destroy).toHaveBeenCalledOnce();
   expect(connection.release).not.toHaveBeenCalled();
+});
+
+it("keeps a session warm for table reads but never hands it to user SQL", async () => {
+  const { driver, tracked } = harness();
+  const used: string[] = [];
+  const idle: ReturnType<typeof session>[] = [];
+  let opened = 0;
+  const session = () => {
+    const name = `s${++opened}`;
+    const connection = {
+      connection: {},
+      query: vi.fn(async (options: { sql: string } | string) => {
+        const text = typeof options === "string" ? options : options.sql;
+        used.push(`${name}: ${text}`);
+        return [text === "DO 0" ? { serverStatus: 2 } : [], []];
+      }),
+      destroy: vi.fn(),
+      release: vi.fn(() => idle.push(connection)),
+    };
+    (
+      driver as unknown as { autocommitSessions: WeakSet<object> }
+    ).autocommitSessions.add(connection.connection);
+    return connection;
+  };
+  const first = session();
+  idle.push(first);
+  tracked.pool = { getConnection: async () => idle.pop() ?? session() };
+  const read = () =>
+    driver.query("SELECT COUNT(*) FROM t", [], {
+      [GENERATED_TABLE_READ]: true,
+    });
+  await read();
+  await read();
+  expect(first.destroy).not.toHaveBeenCalled();
+  // FOUND_ROWS() and SHOW WARNINGS of the read would be visible on s1.
+  await driver.query("SELECT FOUND_ROWS()");
+  expect(first.destroy).toHaveBeenCalledOnce();
+  expect(used).toEqual([
+    "s1: SELECT COUNT(*) FROM t",
+    "s1: SELECT COUNT(*) FROM t",
+    "s2: SELECT FOUND_ROWS()",
+    "s2: DO 0",
+  ]);
 });
 
 // A read paused at its first overflow row while the kill connection checks it.

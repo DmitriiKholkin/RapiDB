@@ -157,23 +157,38 @@ export interface DatabaseExecutionScope {
 // supplied by the webview or MCP. Unknown relation metadata fails closed.
 export const REUSABLE_TABLE_COLUMN = Symbol("rapidb.reusableTableColumn");
 export const GENERATED_TABLE_READ = Symbol("rapidb.generatedTableRead");
+// The table behind the described columns, for a driver (PostgreSQL) that checks
+// during the read that the name still means a plain table: cached metadata may
+// be older than the table.
+export const TABLE_SOURCE = Symbol("rapidb.tableSource");
+export interface TableSource {
+  readonly schema: string;
+  readonly table: string;
+}
 // Describes the SELECT list, not the source. Even a count can read a view.
 export const TABLE_PROJECTION = Symbol("rapidb.tableProjection");
 export function generatedTableReadOptions(
   columns: readonly ColumnTypeMeta[],
 ): QueryExecutionOptions {
-  return columns.length &&
-    columns.every(
+  if (
+    !columns.length ||
+    !columns.every(
       (column) =>
         REUSABLE_TABLE_COLUMN in column &&
         column[REUSABLE_TABLE_COLUMN] === true,
     )
-    ? { [GENERATED_TABLE_READ]: true }
-    : {};
+  )
+    return {};
+  const source: TableSource | undefined = Reflect.get(columns[0], TABLE_SOURCE);
+  return {
+    [GENERATED_TABLE_READ]: true,
+    ...(source ? { [TABLE_SOURCE]: source } : {}),
+  };
 }
 export interface QueryExecutionOptions extends DatabaseExecutionScope {
   [TABLE_PROJECTION]?: "number" | "page";
   [GENERATED_TABLE_READ]?: true;
+  [TABLE_SOURCE]?: TableSource;
   omitRawWriteDiagnostics?: boolean;
   requestToken?: number;
   readOnly?: boolean;

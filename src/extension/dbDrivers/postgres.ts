@@ -77,6 +77,7 @@ import { numberWithoutTrailingZeros } from "./numericUtils";
 import {
   addPostgresAffectedRows,
   BoundedPostgresQuery,
+  CheckedPostgresTableRead,
   isPostgresTransactionControlCommand,
   type PostgresPortalLimit,
   type PostgresPreparedStatement,
@@ -138,6 +139,7 @@ import {
   ISO_DATETIME_RE,
   REUSABLE_TABLE_COLUMN,
   resolveFilterOperators,
+  TABLE_SOURCE,
 } from "./types";
 
 // Shapes whose early stop has no side effects. generate_series is qualified
@@ -193,6 +195,8 @@ const POSTGRES_ENTITY_MANIFEST: DriverEntityManifest = {
 const POSTGRES_POOL_MAX = 5;
 const POSTGRES_BACKEND_CANCEL_TIMEOUT_MS = 2000;
 const POSTGRES_SESSION_FLOAT_DIGITS_SQL = "SET extra_float_digits = 3";
+// One message for a new session: the setting plus the server's idle limit (ms).
+const POSTGRES_SESSION_INIT_SQL = `${POSTGRES_SESSION_FLOAT_DIGITS_SQL}; SELECT setting FROM pg_catalog.pg_settings WHERE name = 'idle_session_timeout'`;
 const POSTGRES_SESSION_RESET_UNSUPPORTED_CODES = new Set([
   "0A000",
   "42601",
@@ -1504,7 +1508,7 @@ export class PostgresDriver extends BaseDBDriver {
       throw new Error("[RapiDB] PostgreSQL connection transport is not set");
     }
     const dbOperationTimeoutMs = this.getDbOperationTimeoutMs();
-    return new Pool({
+    const pool: Pool = new Pool({
       ...this.transport,
       database,
       user: this.config.username,
@@ -1522,11 +1526,32 @@ export class PostgresDriver extends BaseDBDriver {
       idleTimeoutMillis:
         database === (this.config.database ?? "") ? 120_000 : 30_000,
       onConnect: async (client) => {
-        await client
-          .query(POSTGRES_SESSION_FLOAT_DIGITS_SQL)
-          .catch(() => undefined);
+        let results: unknown;
+        try {
+          results = await client.query(POSTGRES_SESSION_INIT_SQL);
+        } catch (error) {
+          // The server undid both statements as one: set the digits alone.
+          // After a timeout or a lost socket a second query would only wait.
+          if (isServerReportedQueryError(error))
+            await client
+              .query(POSTGRES_SESSION_FLOAT_DIGITS_SQL)
+              .catch(() => undefined);
+          return;
+        }
+        const serverIdleMs = Number(
+          Array.isArray(results) ? results[1]?.rows?.[0]?.setting : 0,
+        );
+        // Close idle clients well before the server does: a query sent just
+        // as the server ends the session fails with 57P05. pg-pool reads this
+        // option on every release.
+        if (serverIdleMs > 0)
+          pool.options.idleTimeoutMillis = Math.min(
+            pool.options.idleTimeoutMillis ?? Number.POSITIVE_INFINITY,
+            Math.max(1, Math.floor(serverIdleMs / 2)),
+          );
       },
     });
+    return pool;
   }
   private async withDatabasePool<T>(
     database: string,
@@ -2331,7 +2356,10 @@ export class PostgresDriver extends BaseDBDriver {
       const defaultValue = !isComputed ? (rawDefault ?? undefined) : undefined;
       columns.push({
         ...(r.reusable === true && generatedKind !== "v"
-          ? { [REUSABLE_TABLE_COLUMN]: true }
+          ? {
+              [REUSABLE_TABLE_COLUMN]: true,
+              [TABLE_SOURCE]: { schema, table: key },
+            }
           : {}),
         name: r.column_name,
         type: r.data_type as string,
@@ -2445,6 +2473,16 @@ export class PostgresDriver extends BaseDBDriver {
       BoundedPostgresQuery,
       "transactionSettled" | "committedWork"
     > = { transactionSettled: hardCap === undefined, committedWork: false };
+    const tableSource =
+      operationContext?.[GENERATED_TABLE_READ] === true &&
+      operationContext.ownSession !== true &&
+      hardCap === undefined
+        ? operationContext[TABLE_SOURCE]
+        : undefined;
+    let resetSession =
+      operationContext?.ownSession === true ||
+      operationContext?.requestToken !== undefined ||
+      tableSource !== undefined;
     try {
       if (hasPostgresCopyFromStdin(sql)) {
         throw markRequestRefusal(new Error(POSTGRES_COPY_FROM_STDIN_MESSAGE));
@@ -2484,7 +2522,25 @@ export class PostgresDriver extends BaseDBDriver {
       let boundedQuery: BoundedPostgresQuery | undefined;
       const scriptStatements = postgresScriptStatements(sql);
       let res: PgArrayQueryResult | PgArrayQueryResult[];
-      if (hardCap === undefined) {
+      if (tableSource) {
+        dispatched = true;
+        res = await new Promise<PgArrayQueryResult>((resolve, reject) => {
+          const read = new CheckedPostgresTableRead(
+            sql,
+            params ?? [],
+            tableSource,
+            (error, result) => {
+              if (error || !result) {
+                reject(error);
+                return;
+              }
+              resetSession = !read.plainTable;
+              resolve(result);
+            },
+          );
+          queryClient.query(read);
+        });
+      } else if (hardCap === undefined) {
         dispatched = true;
         res = await client.query({
           text: sql,
@@ -2869,13 +2925,7 @@ export class PostgresDriver extends BaseDBDriver {
             if (this.activeQueryClients.delete(client)) client.release(true);
           }
         }
-        if (
-          client &&
-          (operationContext?.ownSession === true ||
-            (operationContext?.requestToken !== undefined &&
-              !operationContext[GENERATED_TABLE_READ])) &&
-          this.activeQueryClients.has(client)
-        ) {
+        if (client && resetSession && this.activeQueryClients.has(client)) {
           let sessionReset = false;
           if (!this.sessionResetUnsupported) {
             try {
