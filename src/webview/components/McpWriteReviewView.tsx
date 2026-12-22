@@ -95,7 +95,7 @@ export function McpWriteReviewView() {
           </>
         )
       }
-      value={(showFormatted ? formatted : review?.statement) ?? ""}
+      initialValue={(showFormatted ? formatted : review?.statement) ?? ""}
       language={review?.language ?? "plaintext"}
       ariaLabel="MCP write statement"
       readOnly

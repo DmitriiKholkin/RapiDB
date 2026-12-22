@@ -27,6 +27,8 @@ Times were measured on local test databases. Over a slow network, fewer requests
 
 ### Fixes
 
+- Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
+- Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
 - Oracle: a table edit that was waiting for a locked row could still be saved after you disconnected. It is now rolled back. RapiDB shows its outcome as unknown, so check the data after you reconnect.

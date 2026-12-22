@@ -34,15 +34,19 @@ export function lazyChunk<T>(importChunk: () => Promise<T>): LazyChunk<T> {
  * The chunk's module, or undefined until it has loaded; the component then
  * renders again. Not Suspense: React 19 delays content that replaces a
  * Suspense fallback by up to 300 ms.
+ * With needed = false nothing loads until a render passes true.
  */
-export function useChunk<T>(chunk: LazyChunk<T>) {
+export function useChunk<T>(chunk: LazyChunk<T>, needed = true) {
   // Subscribe to the exact attempt started during render, even if it failed
   // and left the cache before the effect ran.
-  const [attempt, setAttempt] = useState(() => chunk.load());
+  const [attempt, setAttempt] = useState(() =>
+    needed ? chunk.load() : undefined,
+  );
   const [module, setModule] = useState(() => chunk.loaded());
   const [failed, setFailed] = useState(false);
+  if (needed && !attempt) setAttempt(chunk.load());
   useEffect(() => {
-    if (module) return;
+    if (module || !attempt) return;
     let current = true;
     attempt.then(
       (value) => current && setModule(() => value),

@@ -617,7 +617,7 @@ export function QueryResultsGrid({
               ? "This item does not contain the attribute. Copy is unavailable: plain text cannot preserve an absent value."
               : undefined
           }
-          value={cellPreview.value}
+          initialValue={cellPreview.value}
           language="plaintext"
           ariaLabel="Cell data"
           readOnly

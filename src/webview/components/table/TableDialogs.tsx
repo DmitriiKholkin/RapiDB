@@ -220,7 +220,7 @@ function MutationPreviewDialog({
           )}
         </>
       }
-      value={preview.text ?? preview.sql}
+      initialValue={preview.text ?? preview.sql}
       language={
         preview.contentType === "application/json"
           ? "json"
@@ -272,7 +272,9 @@ function StructuredCellDialog({
     <LargeMonacoDialog
       title={dialog.title}
       description={dialog.description}
-      value={dialog.isNull ? "" : dialog.draftText}
+      // The text the cell opened with, never the draft: the editor owns what the
+      // user types, and a draft that comes back late would overwrite newer keys.
+      initialValue={dialog.initialIsNull ? "" : dialog.initialText}
       language={dialog.language}
       ariaLabel="Cell data"
       readOnly={dialog.readOnly}
@@ -363,6 +365,8 @@ export function TableDialogs({
       )}
       {structuredCellDialog && (
         <StructuredCellDialog
+          // Another cell gets a new editor, even when its text is the same.
+          key={`${structuredCellDialog.rowKind}:${structuredCellDialog.rowIdx}:${structuredCellDialog.column.name}`}
           dialog={structuredCellDialog}
           onCancel={onCancelStructuredCellDialog}
           onConfirm={onConfirmStructuredCellDialog}

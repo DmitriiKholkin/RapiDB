@@ -3,10 +3,11 @@ import {
   type ReactNode,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
 import { useChunk } from "../utils/lazyChunk";
 import { Icon } from "./Icon";
@@ -20,7 +21,8 @@ import { useDialogFocusTrap } from "./useDialogFocusTrap";
 interface LargeMonacoDialogProps {
   title: string;
   description: ReactNode;
-  value: string;
+  /** See MonacoEditor: never pass text that came from onChange. */
+  initialValue: string;
   language: string;
   ariaLabel: string;
   readOnly?: boolean;
@@ -52,9 +54,12 @@ export const dialogCloseButtonStyle: CSSProperties = {
 
 // The dialog opens at once; until the editor chunk has loaded (at once after
 // the first time) it shows a loading or failure state in the same frame. A
-// dialog that shows a message instead of the editor does not wait for it.
+// dialog that shows a message instead of the editor does not load it.
 export function LargeMonacoDialog(props: LargeMonacoDialogProps) {
-  const { module, retry } = useChunk(monacoEditorChunk);
+  const { module, retry } = useChunk(
+    monacoEditorChunk,
+    !props.unavailableMessage,
+  );
   return (
     <LargeMonacoDialogContent
       {...props}
@@ -69,7 +74,7 @@ function LargeMonacoDialogContent({
   retry,
   title,
   description,
-  value,
+  initialValue,
   language,
   ariaLabel,
   readOnly = false,
@@ -112,6 +117,18 @@ function LargeMonacoDialogContent({
   // or Retry. With hideCancelAction it only closes the dialog and stays usable.
   const waiting = editorState !== "unused" && !textVisible;
   const confirmBlocked = waiting ? !hideCancelAction : confirmDisabled;
+  const typedRef = useRef<string>(undefined);
+  const confirmRef = useRef({ confirmBlocked, onConfirm });
+  useLayoutEffect(() => {
+    confirmRef.current = { confirmBlocked, onConfirm };
+  });
+  const confirm = () => {
+    // The click can overtake the render of the last keys: render them first,
+    // or the owner would confirm (and validate) the text without them.
+    const typed = typedRef.current;
+    if (typed !== undefined) flushSync(() => onChange?.(typed));
+    if (!confirmRef.current.confirmBlocked) confirmRef.current.onConfirm();
+  };
   const shouldFocusEditor = focusEditorOnOpen && !unavailableMessage;
   const handleDialogKeyDown = useDialogFocusTrap({
     dialogRef,
@@ -210,7 +227,7 @@ function LargeMonacoDialogContent({
           disabled: confirmBlocked,
         })}
         disabled={confirmBlocked}
-        onClick={waiting ? onCancel : onConfirm}
+        onClick={waiting ? onCancel : confirm}
       >
         {confirmLabel}
       </button>
@@ -313,12 +330,15 @@ function LargeMonacoDialogContent({
             <div style={editorFrameStyle}>
               <MonacoEditor
                 ref={editorRef}
-                initialValue={value}
+                initialValue={initialValue}
                 height="100%"
                 readOnly={readOnly}
                 language={language}
                 ariaLabel={ariaLabel}
-                onChange={onChange}
+                onChange={(text) => {
+                  typedRef.current = text;
+                  onChange?.(text);
+                }}
                 onReady={() => {
                   setTextVisible(true);
                   onEditorReady?.();

@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LargeMonacoDialog } from "../../src/webview/components/LargeMonacoDialog";
@@ -18,6 +18,8 @@ import {
   createMonacoEditorChunk,
   monacoEditorChunk,
 } from "../../src/webview/components/monacoEditorChunk";
+import type { StructuredCellDialogState } from "../../src/webview/components/table/structuredCellDialog";
+import { TableDialogs } from "../../src/webview/components/table/TableDialogs";
 import { lazyChunk } from "../../src/webview/utils/lazyChunk";
 import {
   __resetMockMonacoState,
@@ -97,7 +99,7 @@ function CellDialog(props: { onCancel?: () => void; onConfirm?: () => void }) {
       description="notes"
       ariaLabel="Cell value"
       language="plaintext"
-      value="staged"
+      initialValue="staged"
       confirmLabel="Apply"
       focusEditorOnOpen
       extraActions={<button type="button">NULL</button>}
@@ -107,7 +109,165 @@ function CellDialog(props: { onCancel?: () => void; onConfirm?: () => void }) {
   );
 }
 
+const notesCell: StructuredCellDialogState = {
+  rowKind: "persisted",
+  rowIdx: 0,
+  column: {
+    name: "notes",
+    type: "text",
+    category: "text",
+    nativeType: "text",
+    nullable: true,
+    isPrimaryKey: false,
+    isForeignKey: false,
+    filterable: true,
+    filterOperators: [],
+    valueSemantics: "plain",
+  },
+  title: "Cell data: notes",
+  description: "Text data in notes.",
+  language: "plaintext",
+  initialText: "note 4",
+  draftText: "note 4",
+  originalValue: "note 4",
+  nullable: true,
+  readOnly: false,
+  initialIsNull: false,
+  isNull: false,
+};
+
+// The table's cell dialog, whose state follows the typing only when the test
+// calls `render`, as on a busy machine.
+function renderCellDialog(initial = notesCell) {
+  const noop = vi.fn();
+  let setCell: (cell: StructuredCellDialogState) => void = noop;
+  let cell = initial;
+  const typed: string[] = [];
+  function Table() {
+    const [dialog, setDialog] = useState(initial);
+    setCell = setDialog;
+    return (
+      <TableDialogs
+        exportChoice={null}
+        mutationPreview={null}
+        structuredCellDialog={dialog}
+        rowsLength={1}
+        totalCount={1}
+        onCancelExport={noop}
+        onCancelMutationPreview={noop}
+        onCancelStructuredCellDialog={noop}
+        onChangeStructuredCellDialog={(value) => typed.push(value)}
+        onConfirmMutationPreview={noop}
+        onConfirmStructuredCellDialog={noop}
+        onExportAll={noop}
+        onExportVisible={noop}
+        onSetStructuredCellDialogNull={noop}
+        onSetStructuredCellDialogDefault={noop}
+      />
+    );
+  }
+  render(<Table />);
+  return {
+    typed,
+    renderTyped: (draftText: string) => {
+      cell = { ...cell, draftText, isNull: false };
+      act(() => setCell(cell));
+    },
+    open: (next: StructuredCellDialogState) => {
+      cell = next;
+      act(() => setCell(next));
+    },
+  };
+}
+
 describe("MonacoEditor", () => {
+  it("keeps every typed character when the cell dialog's state arrives late", () => {
+    const instance = spyOnEditorInstance(() => {});
+    const dialog = renderCellDialog();
+    const setValue = vi.spyOn(instance(), "setValue");
+    const type = (text: string) => act(() => instance().setValue(text));
+    // Three keys before the first render, then the renders one by one.
+    type("a");
+    type("ab");
+    type("abc");
+    setValue.mockClear();
+    for (const text of ["a", "ab", "abc"]) {
+      dialog.renderTyped(text);
+      expect(instance().getValue()).toBe("abc");
+    }
+    // Back to the text the cell had: still typing, not a value from outside.
+    type("note 4");
+    type("note 4!");
+    setValue.mockClear();
+    dialog.renderTyped("note 4");
+    expect(instance().getValue()).toBe("note 4!");
+    // No setValue at all: it would drop the undo history and the cursor.
+    expect(setValue).not.toHaveBeenCalled();
+    expect(dialog.typed).toEqual(["a", "ab", "abc", "note 4", "note 4!"]);
+  });
+
+  it("applies a key typed right before the Apply click, and only a valid text", () => {
+    const instance = spyOnEditorInstance(() => {});
+    const onChange = vi.fn();
+    const onConfirm = vi.fn();
+    function Dialog() {
+      const [text, setText] = useState("line\r\nbreak");
+      return (
+        <LargeMonacoDialog
+          title="Cell data"
+          description="notes"
+          ariaLabel="Cell value"
+          language="plaintext"
+          initialValue={"line\r\nbreak"}
+          confirmLabel="Apply"
+          confirmDisabled={text === "not valid"}
+          onChange={(value) => {
+            onChange(value);
+            setText(value);
+          }}
+          onCancel={vi.fn()}
+          onConfirm={() => onConfirm(text)}
+        />
+      );
+    }
+    render(<Dialog />);
+    const apply = screen.getByRole("button", { name: "Apply" });
+    // Untouched text is confirmed as it came, not as the editor holds it.
+    fireEvent.click(apply);
+    expect(onConfirm).toHaveBeenLastCalledWith("line\r\nbreak");
+    expect(onChange).not.toHaveBeenCalled();
+    // Inside one act() React has not rendered the key when the click comes.
+    const typeAndClick = (text: string) =>
+      act(() => {
+        instance().setValue(text);
+        apply.click();
+      });
+    typeAndClick("typed");
+    expect(onConfirm).toHaveBeenLastCalledWith("typed");
+    onConfirm.mockClear();
+    typeAndClick("not valid");
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("shows another cell opened in the cell dialog, also one with the same original text", () => {
+    const create = vi.spyOn(mockEditor, "create");
+    const shown = () => create.mock.results.at(-1)?.value.getValue();
+    const dialog = renderCellDialog();
+    act(() => create.mock.results[0].value.setValue("typed"));
+    dialog.renderTyped("typed");
+    dialog.open({ ...notesCell, rowIdx: 1 });
+    expect(shown()).toBe("note 4");
+    dialog.open({
+      ...notesCell,
+      rowIdx: 2,
+      initialText: "ignored",
+      draftText: "ignored",
+      initialIsNull: true,
+      isNull: true,
+    });
+    expect(shown()).toBe("");
+  });
+
   it("opens the cell dialog at once while the editor loads, with Apply disabled and focus inside", async () => {
     const chunk = await deferEditorChunk();
     const applyDuringCreate: boolean[] = [];
@@ -206,7 +366,7 @@ describe("MonacoEditor", () => {
         description="notes"
         ariaLabel="Cell value"
         language="plaintext"
-        value="staged"
+        initialValue="staged"
         readOnly
         hideCancelAction
         confirmLabel="Close"
@@ -255,30 +415,46 @@ describe("MonacoEditor", () => {
     expect(chunk.load).toHaveBeenCalledTimes(2);
   });
 
-  it("confirms a dialog that shows no editor while the editor chunk fails", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.spyOn(monacoEditorChunk, "load").mockRejectedValue(new Error("offline"));
-    vi.spyOn(monacoEditorChunk, "loaded").mockReturnValue(undefined);
+  it("loads the editor only when the dialog stops showing just a message", async () => {
+    const chunk = await deferEditorChunk();
+    const instance = spyOnEditorInstance(() => {});
     const onConfirm = vi.fn();
-    await act(async () => {
-      render(
-        <LargeMonacoDialog
-          title="Apply changes"
-          description="1 planned operation."
-          ariaLabel="Mutation preview"
-          language="sql"
-          value="UPDATE t SET a = 1"
-          readOnly
-          unavailableMessage="Command preview is disabled in settings."
-          confirmLabel="Apply Changes"
-          onCancel={vi.fn()}
-          onConfirm={onConfirm}
-        />,
-      );
-    });
-    expect(screen.queryByRole("alert")).toBeNull();
+    const preview = (unavailableMessage?: string) => (
+      <LargeMonacoDialog
+        title="Apply changes"
+        description="1 planned operation."
+        ariaLabel="Mutation preview"
+        language="sql"
+        initialValue="UPDATE t SET a = 1"
+        readOnly
+        unavailableMessage={unavailableMessage}
+        confirmLabel="Apply Changes"
+        onCancel={vi.fn()}
+        onConfirm={onConfirm}
+      />
+    );
+    const { rerender } = render(preview("Preview is disabled."));
+    const dialog = screen.getByRole("dialog");
+    expect(chunk.load).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(onConfirm).toHaveBeenCalledOnce();
+
+    rerender(preview());
+    expect(chunk.load).toHaveBeenCalledOnce();
+    expect(screen.getByRole("status").textContent).toBe("Loading editor…");
+    expect(dialogButtons()).toEqual(["", "Cancel", "Apply Changes (disabled)"]);
+    await chunk.resolve();
+    expect(instance().getValue()).toBe("UPDATE t SET a = 1");
+    expect(dialogButtons()).toEqual(["", "Cancel", "Apply Changes"]);
+
+    // There and back again: the loaded editor shows at once.
+    rerender(preview("Preview is disabled."));
+    expect(screen.queryByTestId("mock-monaco-dom")).toBeNull();
+    rerender(preview());
+    expect(screen.getByTestId("mock-monaco-dom")).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(chunk.load).toHaveBeenCalledOnce();
   });
 
   it("notifies the current selection callback and disposes the subscription on unmount", () => {
@@ -344,7 +520,8 @@ describe("MonacoEditor", () => {
     expect(nextCallback).toHaveBeenCalledTimes(2);
   });
 
-  it("does not emit onChange when syncing a new initialValue", async () => {
+  it("applies a new initialValue without onChange, and reports the next edit", () => {
+    const instance = spyOnEditorInstance(() => {});
     const handleChange = vi.fn();
 
     const { rerender } = render(
@@ -353,9 +530,10 @@ describe("MonacoEditor", () => {
 
     rerender(<MonacoEditor initialValue="" onChange={handleChange} />);
 
-    await waitFor(() => {
-      expect(handleChange).not.toHaveBeenCalled();
-    });
+    expect(instance().getValue()).toBe("");
+    expect(handleChange).not.toHaveBeenCalled();
+    instance().setValue("typed");
+    expect(handleChange).toHaveBeenCalledExactlyOnceWith("typed");
   });
 
   it("shows a custom context menu and copies selected Monaco text", async () => {

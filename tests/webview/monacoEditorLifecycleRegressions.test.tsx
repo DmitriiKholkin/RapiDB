@@ -1,4 +1,5 @@
 import { act, fireEvent, render, within } from "@testing-library/react";
+import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 interface ActionDescriptor {
@@ -25,6 +26,7 @@ interface TrackedEditor {
       getVersionId(): number;
     };
     executeEdits: ReturnType<typeof vi.fn<(...args: unknown[]) => void>>;
+    pushUndoStop: ReturnType<typeof vi.fn<() => void>>;
     setValue(value: string): void;
     getSelection(): unknown;
   };
@@ -51,6 +53,7 @@ vi.mock("monaco-editor", async (importOriginal) => {
         const instance = {
           ...base,
           executeEdits: vi.fn(base.executeEdits),
+          pushUndoStop: vi.fn(base.pushUndoStop),
           addAction: (descriptor: ActionDescriptor) => {
             tracked.actions.push(descriptor);
             return { dispose: () => tracked.disposeAction(descriptor.id) };
@@ -74,7 +77,10 @@ vi.mock("monaco-editor", async (importOriginal) => {
   };
 });
 
-import { MonacoEditor } from "../../src/webview/components/MonacoEditor";
+import {
+  MonacoEditor,
+  type MonacoEditorHandle,
+} from "../../src/webview/components/MonacoEditor";
 import type { SchemaObject } from "../../src/webview/store";
 import { KeyCode, KeyMod } from "../mocks/monaco-editor";
 import {
@@ -191,6 +197,38 @@ describe("MonacoEditor lifecycle regressions", () => {
 
     secondary.unmount();
     expect(suggestionLabels(main)).toContain("users");
+  });
+
+  // Without the first stop, Undo also removes the word typed before the edit.
+  it.each([
+    "Format button",
+    "Format shortcut",
+    "Paste",
+    "Cut",
+  ])("makes %s its own undo step", (edit) => {
+    const ref = createRef<MonacoEditorHandle>();
+    const { container } = render(
+      <MonacoEditor ref={ref} initialValue="select 1" />,
+    );
+    const { actions, instance } = monacoState.editors[0];
+    const run = (id: string) =>
+      actions.find((action) => action.id === id)?.run();
+    if (edit === "Format button") ref.current?.format();
+    else if (edit === "Format shortcut") run("rapidb.format");
+    else if (edit === "Paste") {
+      const request = requestPaste(container.firstChild as HTMLElement);
+      dispatchIncomingMessage("clipboardText", { ...request, text: "x" });
+    } else {
+      run("rapidb.cut");
+      dispatchIncomingMessage("clipboardWritten", {
+        ...(getPostedMessages().at(-1)?.payload as object),
+        success: true,
+      });
+    }
+    const [edited] = instance.executeEdits.mock.invocationCallOrder;
+    const [before, after] = instance.pushUndoStop.mock.invocationCallOrder;
+    expect(before).toBeLessThan(edited);
+    expect(after).toBeGreaterThan(edited);
   });
 
   it("drops a clipboard response when the content changed after the paste request", () => {

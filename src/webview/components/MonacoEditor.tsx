@@ -380,6 +380,11 @@ function formatEditorValueOrError(options: {
 }
 
 interface Props {
+  /**
+   * The editor owns its text. A changed initialValue replaces that text, the
+   * undo history and the cursor, so pass only a value from outside. Text that
+   * came from onChange would arrive late and overwrite newer keys.
+   */
   initialValue?: string;
   schema?: SchemaObject[];
   dialect?: string;
@@ -501,7 +506,11 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       }
       if (editor.getValue() !== initialValue) {
         suppressChangeEventRef.current = true;
-        editor.setValue(initialValue);
+        try {
+          editor.setValue(initialValue);
+        } finally {
+          suppressChangeEventRef.current = false;
+        }
       }
     }, [initialValue]);
 
@@ -572,6 +581,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         if (out.result === raw) {
           return null;
         }
+        editor.pushUndoStop();
         editor.executeEdits("format-sql", [
           {
             range: model.getFullModelRange(),
@@ -753,6 +763,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             _isTracked: true,
           }),
         );
+        editor.pushUndoStop();
         editor.executeEdits("paste", operations, (inverseEdits) => {
           const insertedRanges = new Map<number, monaco.Range>();
           for (const edit of inverseEdits as IdentifiedInverseEdit[]) {
@@ -853,6 +864,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           ) {
             return;
           }
+          editor.pushUndoStop();
           editor.executeEdits(
             "native-cut",
             pending.ranges.map((range) => ({
@@ -1038,6 +1050,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             if (out.result === raw) {
               return;
             }
+            editor.pushUndoStop();
             editor.executeEdits("format-sql", [
               {
                 range: model.getFullModelRange(),
@@ -1051,11 +1064,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       );
 
       const changeDisposable = editor.onDidChangeModelContent(() => {
-        if (suppressChangeEventRef.current) {
-          suppressChangeEventRef.current = false;
-          return;
-        }
-
+        if (suppressChangeEventRef.current) return;
         onChangeRef.current?.(editor.getValue());
       });
       const selectionDisposable = editor.onDidChangeCursorSelection(() => {
