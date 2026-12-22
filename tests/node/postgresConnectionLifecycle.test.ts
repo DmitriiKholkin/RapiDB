@@ -365,6 +365,127 @@ describe("B01 PostgreSQL pending connection lifecycle", () => {
     else expect(lateClient.release).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it.each([
+    ["committed", undefined],
+    ["rolled back", new Error("rejected by a CHECK")],
+  ])("clears what a trigger left in the session after a %s edit, without delaying or failing it", async (_outcome, failure) => {
+    const { pool, client } = createPool();
+    const driver = createDriver();
+    await driver.connect();
+    client.release.mockClear();
+    const reset = deferred<never>();
+    client.query.mockReset().mockImplementation((async (sql: string) => {
+      if (sql === "DISCARD ALL") return reset.promise;
+      if (failure && String(sql).startsWith("UPDATE")) throw failure;
+      return { rows: [], rowCount: 1 };
+    }) as never);
+    const edit = driver.runTransaction([{ sql: "UPDATE edits SET a = 1" }]);
+    if (failure) await expect(edit).rejects.toThrow("rejected by a CHECK");
+    else await edit;
+    expect(client.query).toHaveBeenLastCalledWith("DISCARD ALL");
+    expect(client.release).not.toHaveBeenCalled();
+
+    // The refresh after an edit takes the cleared session, not a new one.
+    pool.connect.mockClear();
+    const next = driver.query("SELECT 1");
+    await flushMicrotasks();
+    expect(pool.connect).not.toHaveBeenCalled();
+    reset.reject(new Error("socket closed"));
+    await next;
+    expect(client.release.mock.calls[0]).toEqual([true]);
+    expect(pool.connect).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["confirmed", undefined],
+    ["refused", new Error("deferred constraint violated")],
+  ])("sends the session reset behind COMMIT, and reports only what COMMIT answered (%s)", async (_answer, failure) => {
+    const { client } = createPool();
+    const driver = createDriver();
+    await driver.connect();
+    client.release.mockClear();
+    const written: string[] = [];
+    const connection = {
+      parsedStatements: {},
+      stream: {},
+      parse: ({ text }: { text: string }) => written.push(text),
+      bind: vi.fn(),
+      describe: vi.fn(),
+      execute: vi.fn(),
+      sync: () => written.push("Sync"),
+    };
+    const commit = deferred<{ rows: never[] }>();
+    let reset: { callback(error: Error | null): void } | undefined;
+    Object.assign(client, { connection, readyForQuery: true });
+    client.query.mockReset().mockImplementation(((
+      query: string | NonNullable<typeof reset>,
+    ) => {
+      if (typeof query !== "string") reset = query;
+      return query === "COMMIT"
+        ? commit.promise
+        : Promise.resolve({ rows: [], rowCount: 1 });
+    }) as never);
+    const settled = vi.fn();
+    const edit = driver.runTransaction([{ sql: "UPDATE edits SET a = 1" }]);
+    edit.then(settled, settled);
+    await flushMicrotasks();
+    expect(written).toEqual([
+      "DISCARD ALL",
+      "SET extra_float_digits = 3",
+      "Sync",
+    ]);
+    expect(settled).not.toHaveBeenCalled();
+    if (failure) commit.reject(failure);
+    else commit.resolve({ rows: [] });
+    if (failure) await expect(edit).rejects.toThrow(failure.message);
+    else await edit;
+    // Whatever became of the reset, the edit's outcome is already reported.
+    expect(client.release).not.toHaveBeenCalled();
+    reset?.callback(failure ? null : new Error("socket closed"));
+    await flushMicrotasks();
+    expect(client.release.mock.calls).toEqual([failure ? [] : [true]]);
+  });
+
+  it("reports a COMMIT the server confirmed as done even when a disconnect came first", async () => {
+    const { client } = createPool();
+    const driver = createDriver();
+    await driver.connect();
+    const commit = deferred<{ rows: never[] }>();
+    client.query
+      .mockReset()
+      .mockImplementation(((sql: string) =>
+        sql === "COMMIT"
+          ? commit.promise
+          : Promise.resolve({ rows: [], rowCount: 1 })) as never);
+    const edit = driver.runTransaction([{ sql: "UPDATE edits SET a = 1" }]);
+    await flushMicrotasks();
+    expect(client.query).toHaveBeenLastCalledWith("COMMIT");
+    const disconnecting = driver.disconnect();
+    commit.resolve({ rows: [] });
+    await expect(edit).resolves.toBeUndefined();
+    await disconnecting;
+  });
+
+  it("settles a DDL read and disconnect while the network does not answer a new session", async () => {
+    vi.useFakeTimers();
+    createPool();
+    const { pool: catalog } = createPool();
+    catalog.connect.mockReturnValue(new Promise(() => {}));
+    catalog.end.mockReturnValue(new Promise(() => {}));
+    const driver = createDriver();
+    await driver.connect();
+    const reading = expect(
+      driver.getCreateTableDDL("main", "public", "t"),
+    ).rejects.toThrow("cancelled during pool checkout");
+    await flushMicrotasks();
+    const disconnecting = driver.disconnect();
+    await reading;
+    // The connection manager waits 1.5 s for a disconnect.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await disconnecting;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("handles cancellation during a synchronously throwing pool checkout without an unhandled rejection", async () => {
     const { pool } = createPool();
     const driver = createDriver();

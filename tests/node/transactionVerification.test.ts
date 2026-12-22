@@ -87,6 +87,8 @@ function harness(
         throw new Error("SQL on a released PostgreSQL client");
       const sql = typeof input === "string" ? input : input.sql;
       if (sql.startsWith("ALTER SESSION")) return {};
+      // PostgreSQL clears the session after every transaction.
+      if (/^(DISCARD ALL|SET extra_float_digits)/.test(sql)) return {};
       // Oracle reads the table's triggers after a failed verification.
       if (sql.includes("all_triggers")) return { rows: [] };
       if (sql === "BEGIN") {
@@ -236,8 +238,9 @@ describe("transaction-scoped UPDATE verification", () => {
       "READ",
       "COMMIT",
     ]);
+    // MySQL also opens the session for the refresh after the edit.
     if (engine !== "sqlite" && engine !== "mssql")
-      expect(lease).toHaveBeenCalledOnce();
+      expect(lease).toHaveBeenCalledTimes(engine === "mysql" ? 2 : 1);
     expect(outsideQuery).not.toHaveBeenCalled();
   });
 
@@ -290,7 +293,8 @@ describe("transaction-scoped UPDATE verification", () => {
     expect(events).not.toContain("COMMIT");
     expect(events.includes("READ")).toBe(failure !== "affected zero");
     expect(outsideQuery).not.toHaveBeenCalled();
-    if (engine === "pg") expect(release).toHaveBeenCalledExactlyOnceWith();
+    if (engine === "pg")
+      await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith());
   });
 
   it("confirms an MSSQL verification failure only after rollback succeeds", async () => {

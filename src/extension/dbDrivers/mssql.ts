@@ -4844,6 +4844,7 @@ export class MSSQLDriver extends BaseDBDriver {
         }
       | null
       | undefined;
+    const resetSession = MssqlQuerySession.resetAfterEdit(acquired);
     const physical =
       typeof acquired?.on === "function" &&
       typeof acquired.removeListener === "function"
@@ -5108,6 +5109,7 @@ export class MSSQLDriver extends BaseDBDriver {
       throw error;
     } finally {
       context?.signal.removeEventListener("abort", cancel);
+      resetSession();
       physical?.removeListener("errorMessage", onErrorMessage);
       physical?.removeListener("rollbackTransaction", onRollbackTransaction);
     }

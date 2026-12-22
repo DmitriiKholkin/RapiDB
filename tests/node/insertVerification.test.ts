@@ -107,6 +107,9 @@ function harness(
         throw new Error(
           "SQL334: OUTPUT without INTO is forbidden with an enabled trigger",
         );
+      // The background reset of the session after the edit.
+      if (sql === "DISCARD ALL" || sql.startsWith("SET extra_float_digits"))
+        return {};
       if (sql === "BEGIN") {
         events.push("BEGIN");
         return {};

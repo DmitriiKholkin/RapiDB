@@ -87,6 +87,34 @@ it.each([
   expect(connection.release).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["committed", 1],
+  ["rolled back", 0],
+])("drops the session of a %s edit: a trigger may have changed it", async (outcome, affectedRows) => {
+  const { driver, connection, tracked } = harness();
+  const replacement = { release: vi.fn() };
+  const getConnection = vi
+    .fn(async () => replacement as unknown)
+    .mockResolvedValueOnce(connection);
+  tracked.pool = { getConnection };
+  Object.assign(connection, {
+    beginTransaction: vi.fn(async () => {
+      // The whole edit is time to log in for the refresh that follows it.
+      expect(getConnection).toHaveBeenCalledTimes(2);
+    }),
+    commit: vi.fn(async () => undefined),
+  });
+  connection.query.mockResolvedValue([{ affectedRows, warningStatus: 0 }, []]);
+  const edit = driver.runTransaction([
+    { sql: "UPDATE t SET a = 1", expectedAffectedRows: 1 },
+  ]);
+  if (outcome === "committed") await edit;
+  else await expect(edit).rejects.toThrow("affected 0");
+  expect(connection.destroy).toHaveBeenCalledOnce();
+  expect(connection.release).not.toHaveBeenCalled();
+  expect(replacement.release).toHaveBeenCalledOnce();
+});
+
 it("keeps a session warm for table reads but never hands it to user SQL", async () => {
   const { driver, tracked } = harness();
   const used: string[] = [];

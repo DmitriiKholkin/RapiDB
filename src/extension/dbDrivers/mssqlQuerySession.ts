@@ -1,6 +1,7 @@
 import type { EventEmitter } from "node:events";
 import type * as mssql from "mssql";
 import { Request } from "tedious";
+import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
   bridgeMssqlCompletionMetadata,
@@ -16,6 +17,10 @@ interface SessionConnection {
   hasError?: boolean;
   reset(callback: (error?: unknown) => void): void;
   close(): void;
+  execSqlBatch?(request: Request): void;
+  // Not public in tedious: what reset() itself is made of.
+  getInitialSql?(): string;
+  resetConnectionOnNextRequest?: boolean;
 }
 interface SessionPool {
   config: mssql.config;
@@ -31,6 +36,63 @@ interface SessionPool {
 
 const CLEANUP_TIMEOUT_MS = 1_000;
 const validatedDatabase = new WeakMap<object, string>();
+interface EditReset {
+  /** The first call sends it; false: discard the session. */
+  run(): Promise<boolean>;
+  settled: boolean;
+  database?: string;
+}
+// Sessions of table edits: see resetAfterEdit.
+const editResets = new WeakMap<object, EditReset>();
+
+/** `onDatabase` gets the current database if one batch can do both. */
+async function resetSession(
+  connection: SessionConnection,
+  onDatabase?: (database: string) => void,
+): Promise<void> {
+  const send = (done: (error?: unknown) => void) => {
+    if (
+      !onDatabase ||
+      typeof connection.execSqlBatch !== "function" ||
+      typeof connection.getInitialSql !== "function" ||
+      typeof connection.resetConnectionOnNextRequest !== "boolean"
+    ) {
+      connection.reset(done);
+      return;
+    }
+    const batch = new Request(
+      `${connection.getInitialSql()}\nSELECT DB_NAME();`,
+      done,
+    );
+    batch.on("row", (columns) => {
+      const database: unknown = columns[0]?.value;
+      if (typeof database === "string") onDatabase(database);
+    });
+    connection.resetConnectionOnNextRequest = true;
+    connection.execSqlBatch(batch);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      new Promise<void>((resolve, reject) => {
+        send((error) => (error ? reject(error) : resolve()));
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("MSSQL query session reset timed out.")),
+          CLEANUP_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    if (connection.inTransaction || connection.closed || connection.hasError) {
+      throw new Error(
+        "MSSQL query session reset did not restore a healthy session.",
+      );
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export class MssqlQuerySession {
   // Keep node-mssql's SQL-level checkout validation, but ask for the exact
@@ -39,6 +101,17 @@ export class MssqlQuerySession {
     validatedDatabase.delete(connection);
     if (connection.closed || ("hasError" in connection && connection.hasError))
       return false;
+    const reset = editResets.get(connection);
+    if (reset) {
+      const { settled } = reset;
+      if (!(await reset.run())) return false;
+      editResets.delete(connection);
+      // Its answer has just arrived, so it proves what the probe would.
+      if (!settled && reset.database !== undefined) {
+        validatedDatabase.set(connection, reset.database);
+        return true;
+      }
+    }
     return new Promise((resolve) => {
       let database: unknown;
       const probe = new Request("SELECT DB_NAME();", (error) => {
@@ -51,6 +124,45 @@ export class MssqlQuerySession {
       });
       connection.execSql(probe);
     });
+  }
+
+  /**
+   * A trigger can leave session context, application locks or CONTEXT_INFO on
+   * the session of a table edit, also after a rollback. node-mssql puts that
+   * session back into the pool by itself, so mark it before the edit: the
+   * pool's validation then waits for the reset, or drops the session if it
+   * failed. Call the result after the edit to reset without anyone waiting.
+   */
+  static resetAfterEdit(leased: unknown): () => void {
+    const connection = leased as Partial<SessionConnection> | null | undefined;
+    if (typeof connection?.reset !== "function") return () => {};
+    const session = connection as SessionConnection;
+    let result: Promise<boolean> | undefined;
+    const reset: EditReset = {
+      settled: false,
+      run: () =>
+        (result ??= resetSession(session, (database) => {
+          reset.database = database;
+        })
+          .then(
+            () => true,
+            (error: unknown) => {
+              // A disconnect or a lost connection has already ended it.
+              if (!session.closed)
+                logger.warn(
+                  `MSSQL session reset after a table edit failed; the session is discarded: ${normalizeUnknownError(error).message}`,
+                );
+              return false;
+            },
+          )
+          .finally(() => {
+            reset.settled = true;
+          })),
+    };
+    editResets.set(session, reset);
+    return () => {
+      if (editResets.get(session) === reset) void reset.run();
+    };
   }
 
   private verifiedDatabase?: string;
@@ -321,34 +433,6 @@ export class MssqlQuerySession {
     }
   }
 
-  private async reset(connection: SessionConnection): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        new Promise<void>((resolve, reject) => {
-          connection.reset((error) => (error ? reject(error) : resolve()));
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("MSSQL query session reset timed out.")),
-            CLEANUP_TIMEOUT_MS,
-          );
-        }),
-      ]);
-      if (
-        connection.inTransaction ||
-        connection.closed ||
-        connection.hasError
-      ) {
-        throw new Error(
-          "MSSQL query session reset did not restore a healthy session.",
-        );
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   private async cleanup(
     connection: SessionConnection,
     failed: boolean,
@@ -368,7 +452,7 @@ export class MssqlQuerySession {
     )
       return;
     try {
-      await this.reset(connection);
+      await resetSession(connection);
     } catch (error) {
       try {
         this.discard(connection);

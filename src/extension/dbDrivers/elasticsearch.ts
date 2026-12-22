@@ -561,11 +561,23 @@ export class ElasticsearchDriver implements IDBDriver {
       ),
       client ? this.closeReadOnlyPits(client) : undefined,
     ]);
-    if (client)
+    if (client) {
+      // close() waits for running requests and gives no way to end them.
+      const connections = [
+        ...(client.connectionPool?.connections ?? []),
+      ] as unknown as {
+        pool?: { destroy?: () => unknown };
+        agent?: { destroy?: () => unknown };
+      }[];
       await drainElasticsearchCleanup(
         Promise.resolve().then(() => client.close()),
         1000,
       );
+      for (const { pool, agent } of connections)
+        void Promise.resolve((pool ?? agent)?.destroy?.()).catch(
+          () => undefined,
+        );
+    }
   }
 
   private async closeReadOnlyPits(client: Client): Promise<void> {

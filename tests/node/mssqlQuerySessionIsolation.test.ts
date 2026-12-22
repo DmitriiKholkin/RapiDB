@@ -78,6 +78,92 @@ describe("MSSQL query session isolation", () => {
     expect(connection.reset).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ["resets", undefined, true],
+    ["refuses", new Error("reset failed"), false],
+  ])("%s the session of a table edit before anyone else gets it", async (_verb, resetError, usable) => {
+    const { driver, connection } = harness([]);
+    const probe = vi.fn((request: import("tedious").Request) => {
+      request.callback(null, 1, []);
+    });
+    Object.assign(connection, { execSql: probe });
+    let finishReset!: () => void;
+    connection.reset.mockImplementation((callback) => {
+      finishReset = () => callback(resetError);
+    });
+    vi.spyOn(mssql.Transaction.prototype, "begin").mockImplementation(
+      async function (this: mssql.Transaction) {
+        Object.assign(this, { _acquiredConnection: connection });
+      } as never,
+    );
+    vi.spyOn(mssql.Transaction.prototype, "commit").mockResolvedValue(
+      undefined as never,
+    );
+    await driver.runTransaction([]);
+    // The edit is reported without waiting for the reset.
+    expect(connection.reset).toHaveBeenCalledOnce();
+    const next = MssqlQuerySession.validate(
+      connection as unknown as mssql.Connection,
+    );
+    await tick();
+    expect(probe).not.toHaveBeenCalled();
+    finishReset();
+    expect(await next).toBe(usable);
+    expect(probe).toHaveBeenCalledTimes(usable ? 1 : 0);
+    expect(connection.reset).toHaveBeenCalledOnce();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["still running", true, 0],
+    ["over", false, 1],
+  ])("takes the database name from an edit's reset only if that is %s at the checkout", async (_state, running, probes) => {
+    const { driver, connection } = harness([]);
+    const batches: import("tedious").Request[] = [];
+    const probe = vi.fn((request: import("tedious").Request) => {
+      request.emit("row", [{ value: profileDatabase }]);
+      request.callback(null, 1, []);
+    });
+    const native = Object.assign(connection, {
+      execSql: probe,
+      execSqlBatch: (request: import("tedious").Request) => {
+        batches.push(request);
+      },
+      getInitialSql: () => "set textsize 1",
+      resetConnectionOnNextRequest: false,
+    });
+    const begin = vi
+      .spyOn(mssql.Transaction.prototype, "begin")
+      .mockImplementation(async function (this: mssql.Transaction) {
+        Object.assign(this, { _acquiredConnection: connection });
+      } as never);
+    const commit = vi
+      .spyOn(mssql.Transaction.prototype, "commit")
+      .mockResolvedValue(undefined as never);
+    await driver.runTransaction([]);
+    begin.mockRestore();
+    commit.mockRestore();
+    expect(native.resetConnectionOnNextRequest).toBe(true);
+    expect(batches[0].sqlTextOrProcedure).toBe(
+      "set textsize 1\nSELECT DB_NAME();",
+    );
+    const answer = () => {
+      batches[0].emit("row", [{ value: profileDatabase }]);
+      batches[0].callback(null, 1, []);
+    };
+    if (!running) answer();
+    await tick();
+    const next = MssqlQuerySession.validate(
+      connection as unknown as mssql.Connection,
+    );
+    if (running) answer();
+    expect(await next).toBe(true);
+    // An old answer does not prove that the session is still alive.
+    expect(probe).toHaveBeenCalledTimes(probes);
+    expect(batches).toHaveLength(1);
+    expect(connection.reset).not.toHaveBeenCalled();
+  });
+
   it("verifies the exact pinned database on the GO lease and resets before an ordinary query", async () => {
     const [setup, first, second, ordinary] = Array.from(
       { length: 4 },

@@ -1,9 +1,5 @@
 import { isIP } from "node:net";
-import type {
-  ClientConfig,
-  QueryResult as PgQueryResult,
-  PoolClient,
-} from "pg";
+import type { QueryResult as PgQueryResult, PoolClient } from "pg";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { isPostgresArrayPrimaryKeyValue } from "../../shared/postgresArrayRowIdentity";
 import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresIntervalRowIdentity";
@@ -52,12 +48,7 @@ import {
   normalizeSqlDatetimeOffsetSpacing,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
-import {
-  Connection,
-  DatabaseError,
-  Pool,
-  types as pgTypes,
-} from "./clients/pg";
+import { DatabaseError, Pool, types as pgTypes } from "./clients/pg";
 import { createTimeoutRecycler } from "./driverCleanup";
 import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import {
@@ -79,11 +70,18 @@ import {
   BoundedPostgresQuery,
   CheckedPostgresTableRead,
   isPostgresTransactionControlCommand,
+  type PortalConnection,
   type PostgresPortalLimit,
   type PostgresPreparedStatement,
   type PostgresSavepointStatement,
   type PostgresScriptStatement,
+  PostgresSessionReset,
 } from "./postgresBoundedQuery";
+import {
+  cancelPostgresSession,
+  type PostgresSessionCancel,
+  type PostgresTransportOptions,
+} from "./postgresSessionCancel";
 import {
   isPostgresStatementRejection,
   PostgresStatementRejectedAndRolledBackError,
@@ -193,7 +191,12 @@ const POSTGRES_ENTITY_MANIFEST: DriverEntityManifest = {
   },
 };
 const POSTGRES_POOL_MAX = 5;
-const POSTGRES_BACKEND_CANCEL_TIMEOUT_MS = 2000;
+// How long disconnect() waits for cancelled statements to stop and for the
+// pools to close. The connection manager gives it 1.5 s.
+const POSTGRES_DISCONNECT_MS = 1000;
+// How long an operation waits for a session being reset after an edit before
+// it opens another one.
+const POSTGRES_RECYCLE_WAIT_MS = 1000;
 const POSTGRES_SESSION_FLOAT_DIGITS_SQL = "SET extra_float_digits = 3";
 // One message for a new session: the setting plus the server's idle limit (ms).
 const POSTGRES_SESSION_INIT_SQL = `${POSTGRES_SESSION_FLOAT_DIGITS_SQL}; SELECT setting FROM pg_catalog.pg_settings WHERE name = 'idle_session_timeout'`;
@@ -748,64 +751,6 @@ export function hasPostgresCopyFromStdin(sql: string): boolean {
       return words[from] === "from" && words[from + 1] === "stdin";
     }) ?? false
   );
-}
-
-type PostgresTransportOptions = Pick<
-  ClientConfig,
-  "host" | "stream" | "ssl"
-> & { port: number };
-
-type PostgresCancelConnection = Connection & {
-  connect(port: number | string, host?: string): void;
-  cancel(processID: number, secretKey: number): void;
-};
-
-function sendPostgresCancelRequest(
-  transport: PostgresTransportOptions,
-  target: { processID: number; secretKey: number },
-): Promise<void> {
-  return new Promise<void>((resolve) => {
-    let connection: PostgresCancelConnection | undefined;
-    let settled = false;
-    const finish = (error?: unknown) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error !== undefined) {
-        logger.warn(
-          `PostgreSQL backend cancel failed: ${normalizeUnknownError(error).message}`,
-        );
-      }
-      connection?.stream.destroy();
-      resolve();
-    };
-    const timer = setTimeout(
-      () => finish(new Error("cancel request timed out")),
-      POSTGRES_BACKEND_CANCEL_TIMEOUT_MS,
-    );
-    try {
-      const cancelConnection = new Connection({
-        stream: transport.stream,
-        ssl: transport.ssl,
-      }) as PostgresCancelConnection;
-      connection = cancelConnection;
-      cancelConnection.on("error", finish);
-      cancelConnection.on("end", () => finish());
-      cancelConnection.once("connect", () => {
-        cancelConnection.cancel(target.processID, target.secretKey);
-        cancelConnection.stream.end();
-      });
-      const host = transport.host || "localhost";
-      const port = transport.port;
-      if (host.startsWith("/")) {
-        cancelConnection.connect(`${host}/.s.PGSQL.${port}`);
-      } else {
-        cancelConnection.connect(port, host);
-      }
-    } catch (error) {
-      finish(error);
-    }
-  });
 }
 
 function postgresQueryColumnMeta(dataTypeID?: number): QueryColumnMeta {
@@ -1372,6 +1317,15 @@ function canonicalizePostgresFloatSpecial(
   return null;
 }
 
+/**
+ * The protocol connection of a pg client, to send more than one statement at
+ * a time. Not public in pg: undefined falls back to one after the other.
+ */
+function postgresWire(client: PoolClient): PortalConnection | undefined {
+  const { connection } = client as { connection?: PortalConnection };
+  return typeof connection?.parse === "function" ? connection : undefined;
+}
+
 export class PostgresDriver extends BaseDBDriver {
   protected override getQueryEditorSqlDialect() {
     return "postgresql" as const;
@@ -1386,7 +1340,7 @@ export class PostgresDriver extends BaseDBDriver {
   private readonly pendingPools = new Set<Pool>();
   private readonly catalogSessions = new Map<
     Pool,
-    { client?: PoolClient; cancelled: boolean }
+    PostgresPoolWaitOperation & { client?: PoolClient }
   >();
   private readonly poolClosures = new WeakMap<Pool, Promise<void>>();
   private connectionEpoch = 0;
@@ -1405,6 +1359,16 @@ export class PostgresDriver extends BaseDBDriver {
   >();
   private readonly activeQueryClients = new Set<PoolClient>();
   private readonly activeQueryOperations = new Set<PostgresQueryOperation>();
+  private readonly clientWaits = new WeakMap<
+    PoolClient,
+    Set<(error: Error) => void>
+  >();
+  private readonly recyclingClients = new Map<
+    PoolClient,
+    { pool: Pool; until: number; done: Promise<void> }
+  >();
+  private readonly sessionCancels = new Set<PostgresSessionCancel>();
+  private readonly metadataCancels = new Set<() => Promise<void> | undefined>();
   private sessionResetUnsupported = false;
   private requirePool(database?: string): Pool {
     if (!this.pool) {
@@ -1443,19 +1407,24 @@ export class PostgresDriver extends BaseDBDriver {
               client = undefined;
               if (owned) return this.discardAfterCancel([owned]);
             };
-            return withMetadataResource(cancel, async () => {
+            this.metadataCancels.add(cancel);
+            const reading = withMetadataResource(cancel, async () => {
               try {
                 client = await this.acquirePoolClient(operation, pool, () =>
                   metadata.signal.throwIfAborted(),
                 );
                 metadata.signal.throwIfAborted();
-                return await Reflect.apply(client.query, client, args);
+                return await this.whileOwned(
+                  client,
+                  Reflect.apply(client.query, client, args),
+                );
               } finally {
                 const owned = client;
                 client = undefined;
                 owned?.release(metadata.signal.aborted);
               }
             });
+            return reading.finally(() => this.metadataCancels.delete(cancel));
           };
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
@@ -1526,6 +1495,9 @@ export class PostgresDriver extends BaseDBDriver {
       idleTimeoutMillis:
         database === (this.config.database ?? "") ? 120_000 : 30_000,
       onConnect: async (client) => {
+        // pg-pool listens only to idle clients. A socket that dies while its
+        // client is in use fails the query too, if anybody still waits.
+        client.on("error", () => undefined);
         let results: unknown;
         try {
           results = await client.query(POSTGRES_SESSION_INIT_SQL);
@@ -1571,13 +1543,14 @@ export class PostgresDriver extends BaseDBDriver {
       1,
       "RapiDB catalog DDL",
     );
-    const session: { client?: PoolClient; cancelled: boolean } = {
+    const session: PostgresPoolWaitOperation & { client?: PoolClient } = {
       cancelled: false,
     };
     this.catalogSessions.set(pool, session);
     const metadata = getMetadataContext();
     const cancelCatalog = () => {
       session.cancelled = true;
+      session.cancelPoolCheckout?.();
       const owned = session.client;
       session.client = undefined;
       void (owned ? this.discardAfterCancel([owned]) : Promise.resolve())
@@ -1590,7 +1563,7 @@ export class PostgresDriver extends BaseDBDriver {
     );
     let failed = false;
     try {
-      const client = await pool.connect();
+      const client = await this.awaitPoolCheckout(session, pool);
       if (session.cancelled || epoch !== this.connectionEpoch) {
         client.release(true);
         throw new Error("[RapiDB] PostgreSQL catalog session cancelled");
@@ -1602,7 +1575,7 @@ export class PostgresDriver extends BaseDBDriver {
           session.client = undefined;
           if (owned) return this.discardAfterCancel([owned]);
         },
-        () => run(client),
+        () => this.whileOwned(client, run(client)),
       );
       this.assertConnectionEpoch(epoch);
       return result;
@@ -1615,11 +1588,13 @@ export class PostgresDriver extends BaseDBDriver {
       try {
         client?.release(true);
         const closing = this.closePool(pool);
-        if (failed)
-          await closing.catch((error) =>
+        if (failed) {
+          const closed = closing.catch((error) =>
             logger.error("PostgreSQL catalog cleanup error", error),
           );
-        else await closing;
+          // A session that is still being opened ends at its connect timeout.
+          if (!session.cancelled) await closed;
+        } else await closing;
       } finally {
         metadata?.cleanups.delete(cancelCatalog);
         this.catalogSessions.delete(pool);
@@ -1724,7 +1699,6 @@ export class PostgresDriver extends BaseDBDriver {
   }
 
   async disconnect(): Promise<void> {
-    const cancelTransport = this.cancelTransport();
     const discarded: PoolClient[] = [];
     ++this.connectionEpoch;
     this.connectionAbortController?.abort();
@@ -1733,7 +1707,6 @@ export class PostgresDriver extends BaseDBDriver {
     this.publishedConnectionAttempt = null;
     this._connected = false;
     this.connectedDatabaseName = "";
-    this.transport = undefined;
     for (const operation of this.activeQueryOperations) {
       operation.cancelled = true;
       operation.wakePoolWait?.();
@@ -1750,11 +1723,36 @@ export class PostgresDriver extends BaseDBDriver {
       this.activeTransactionClients.delete(client);
       discarded.push(client);
     }
-    const discarding = this.discardAfterCancel(discarded, cancelTransport);
+    discarded.push(...this.recyclingClients.keys());
+    this.recyclingClients.clear();
+    for (const session of this.catalogSessions.values()) {
+      if (session.client) discarded.push(session.client);
+      session.client = undefined;
+    }
+    const discarding = [
+      this.discardAfterCancel(discarded),
+      ...[...this.metadataCancels].map((cancel) => cancel()),
+    ];
+    this.transport = undefined;
+    const cancels = [...this.sessionCancels];
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.closeOwnedPools();
+      // Usually a few milliseconds. A silent network, or a session that is
+      // still being opened, would hold it up to a timeout.
+      await Promise.race([
+        Promise.all([
+          this.closeOwnedPools(),
+          ...discarding,
+          ...cancels.map((cancel) => cancel.closed),
+        ]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, POSTGRES_DISCONNECT_MS);
+        }),
+      ]);
     } finally {
-      await discarding;
+      clearTimeout(timer);
+      // Nothing outlives disconnect().
+      for (const cancel of cancels) cancel.close();
     }
   }
 
@@ -1762,29 +1760,49 @@ export class PostgresDriver extends BaseDBDriver {
     return this.pool ? this.transport : undefined;
   }
 
-  private discardAfterCancel(
-    clients: PoolClient[],
-    transport = this.cancelTransport(),
-  ): Promise<void> {
-    const release = () => {
-      for (const client of clients) client.release(true);
-    };
-    const targets = clients.flatMap((client) => {
-      const { processID, secretKey } = client as {
-        processID?: unknown;
-        secretKey?: unknown;
-      };
-      return typeof processID === "number" && typeof secretKey === "number"
-        ? [{ processID, secretKey }]
-        : [];
-    });
-    if (!transport || targets.length === 0) {
-      release();
-      return Promise.resolve();
+  /** Resolves once the clients have left the pool; retries go on after it. */
+  private async discardAfterCancel(clients: PoolClient[]): Promise<void> {
+    const transport = this.cancelTransport();
+    await Promise.all(
+      clients.map((client) => {
+        const cancel = cancelPostgresSession(client, transport, () => {
+          const error = new Error("Connection terminated");
+          for (const reject of this.clientWaits.get(client) ?? [])
+            reject(error);
+        });
+        this.sessionCancels.add(cancel);
+        void cancel.closed.finally(() => this.sessionCancels.delete(cancel));
+        return cancel.released;
+      }),
+    );
+  }
+
+  /**
+   * Waits for work on a client that may be cancelled. pg rejects it only when
+   * the session closes, and a cancelled session stays open until its statement
+   * stops, so discardAfterCancel rejects it as soon as it lets the client go.
+   */
+  private whileOwned<T>(client: PoolClient, work: Promise<T>): Promise<T> {
+    let waits = this.clientWaits.get(client);
+    if (!waits) {
+      waits = new Set();
+      this.clientWaits.set(client, waits);
     }
-    return Promise.all(
-      targets.map((target) => sendPostgresCancelRequest(transport, target)),
-    ).then(release);
+    const owned = waits;
+    return new Promise<T>((resolve, reject) => {
+      owned.add(reject);
+      const settle = () => owned.delete(reject);
+      work.then(
+        (value) => {
+          settle();
+          resolve(value);
+        },
+        (error) => {
+          settle();
+          reject(error);
+        },
+      );
+    });
   }
 
   private closePool(pool: Pool): Promise<void> {
@@ -1804,6 +1822,7 @@ export class PostgresDriver extends BaseDBDriver {
     ]);
     for (const session of this.catalogSessions.values()) {
       session.cancelled = true;
+      session.cancelPoolCheckout?.();
       const client = session.client;
       session.client = undefined;
       client?.release(true);
@@ -2483,6 +2502,8 @@ export class PostgresDriver extends BaseDBDriver {
       operationContext?.ownSession === true ||
       operationContext?.requestToken !== undefined ||
       tableSource !== undefined;
+    const owned = <T>(work: Promise<T>) =>
+      client ? this.whileOwned(client, work) : work;
     try {
       if (hasPostgresCopyFromStdin(sql)) {
         throw markRequestRefusal(new Error(POSTGRES_COPY_FROM_STDIN_MESSAGE));
@@ -2501,15 +2522,17 @@ export class PostgresDriver extends BaseDBDriver {
       }
       this.activeQueryClients.add(client);
       if (operationContext?.readOnly) {
-        await client.query("BEGIN READ ONLY");
+        await owned(client.query("BEGIN READ ONLY"));
       }
       if (
         operationContext?.ownSession &&
         hasSessionDependentBackslash(sql, "pg")
       ) {
-        const setting = await client.query<{
-          standard_conforming_strings?: unknown;
-        }>("SHOW standard_conforming_strings");
+        const setting = await owned(
+          client.query<{
+            standard_conforming_strings?: unknown;
+          }>("SHOW standard_conforming_strings"),
+        );
         if (setting.rows[0]?.standard_conforming_strings !== "on") {
           throw markRequestRefusal(
             new Error(
@@ -2524,7 +2547,7 @@ export class PostgresDriver extends BaseDBDriver {
       let res: PgArrayQueryResult | PgArrayQueryResult[];
       if (tableSource) {
         dispatched = true;
-        res = await new Promise<PgArrayQueryResult>((resolve, reject) => {
+        const reading = new Promise<PgArrayQueryResult>((resolve, reject) => {
           const read = new CheckedPostgresTableRead(
             sql,
             params ?? [],
@@ -2540,13 +2563,16 @@ export class PostgresDriver extends BaseDBDriver {
           );
           queryClient.query(read);
         });
+        res = await owned(reading);
       } else if (hardCap === undefined) {
         dispatched = true;
-        res = await client.query({
-          text: sql,
-          values: params ?? [],
-          rowMode: "array",
-        });
+        res = await owned(
+          client.query({
+            text: sql,
+            values: params ?? [],
+            rowMode: "array",
+          }),
+        );
       } else {
         const portalLimit = postgresPortalLimit(sql, params, operationContext);
         const noticesShowSkips =
@@ -2554,7 +2580,7 @@ export class PostgresDriver extends BaseDBDriver {
           !operationContext.readOnly &&
           scriptStatements.conditionalDdl &&
           scriptStatements.noticeSettingsFixed &&
-          (await postgresNoticesShowSkips(queryClient));
+          (await owned(postgresNoticesShowSkips(queryClient)));
         if (operation.cancelled) {
           throw new Error("PostgreSQL query cancelled before execution.");
         }
@@ -2566,7 +2592,7 @@ export class PostgresDriver extends BaseDBDriver {
             }) => void)
           | undefined;
         try {
-          res = await new Promise<PgArrayQueryResult>((resolve, reject) => {
+          const running = new Promise<PgArrayQueryResult>((resolve, reject) => {
             const query = new BoundedPostgresQuery(
               sql,
               params ?? [],
@@ -2596,6 +2622,7 @@ export class PostgresDriver extends BaseDBDriver {
             dispatched = true;
             queryClient.query(query);
           });
+          res = await owned(running);
         } catch (error) {
           interruptedAfterCommit =
             boundedQuery?.committedWork === true &&
@@ -2896,8 +2923,11 @@ export class PostgresDriver extends BaseDBDriver {
       ) {
         markQueryBatchRolledBack(error);
       }
-      if (client && this.activeQueryClients.delete(client))
-        client.release(true);
+      if (client && this.activeQueryClients.delete(client)) {
+        if (error instanceof Error && error.message === "Query read timeout")
+          void this.discardAfterCancel([client]);
+        else client.release(true);
+      }
     } finally {
       try {
         if (client && this.activeQueryClients.has(client)) {
@@ -2916,7 +2946,7 @@ export class PostgresDriver extends BaseDBDriver {
               operationContext?.readOnly ||
               status !== "I"
             ) {
-              await client.query("ROLLBACK");
+              await owned(client.query("ROLLBACK"));
             }
           } catch (error) {
             rollbackFailed = true;
@@ -2926,22 +2956,7 @@ export class PostgresDriver extends BaseDBDriver {
           }
         }
         if (client && resetSession && this.activeQueryClients.has(client)) {
-          let sessionReset = false;
-          if (!this.sessionResetUnsupported) {
-            try {
-              await client.query("DISCARD ALL");
-              await client.query(POSTGRES_SESSION_FLOAT_DIGITS_SQL);
-              sessionReset = true;
-            } catch (error) {
-              this.sessionResetUnsupported =
-                error instanceof DatabaseError &&
-                POSTGRES_SESSION_RESET_UNSUPPORTED_CODES.has(error.code ?? "");
-              logger.warn(
-                `PostgreSQL session reset failed; the connection was discarded: ${normalizeUnknownError(error).message}`,
-              );
-            }
-          }
-          if (!sessionReset) {
+          if (!(await this.resetSession(client))) {
             operation.client = undefined;
             if (this.activeQueryClients.delete(client)) client.release(true);
           }
@@ -2979,6 +2994,77 @@ export class PostgresDriver extends BaseDBDriver {
     }
     return output as QueryResult;
   }
+  /**
+   * Undoes everything user code left in the session; false: discard it.
+   * `ahead`: the client was idle until it sent the statement it now waits
+   * for; send the reset right behind that one.
+   */
+  private async resetSession(
+    client: PoolClient,
+    ahead = false,
+  ): Promise<boolean> {
+    if (this.sessionResetUnsupported) return false;
+    try {
+      const connection = postgresWire(client);
+      if (connection) {
+        await this.whileOwned(
+          client,
+          new Promise<void>((resolve, reject) => {
+            const reset = new PostgresSessionReset(
+              POSTGRES_SESSION_FLOAT_DIGITS_SQL,
+              (error) => (error ? reject(error) : resolve()),
+            );
+            if (ahead) reset.sendAhead(connection);
+            client.query(reset);
+          }),
+        );
+      } else {
+        await this.whileOwned(client, client.query("DISCARD ALL"));
+        await this.whileOwned(
+          client,
+          client.query(POSTGRES_SESSION_FLOAT_DIGITS_SQL),
+        );
+      }
+      return true;
+    } catch (error) {
+      this.sessionResetUnsupported =
+        error instanceof DatabaseError &&
+        POSTGRES_SESSION_RESET_UNSUPPORTED_CODES.has(error.code ?? "");
+      logger.warn(
+        `PostgreSQL session reset failed; the connection was discarded: ${normalizeUnknownError(error).message}`,
+      );
+      return false;
+    }
+  }
+  /**
+   * Returns a client whose session ran user code: a trigger, a default, a
+   * CHECK or a policy can leave settings, locks or temporary tables behind,
+   * also after a rollback. The caller does not wait and cannot fail on it.
+   */
+  private recycleClient(
+    pool: Pool,
+    client: PoolClient,
+    resetting = this.resetSession(client),
+  ): void {
+    const recycling = {
+      pool,
+      until: Date.now() + POSTGRES_RECYCLE_WAIT_MS,
+      done: resetting.then((reset) => {
+        if (!this.recyclingClients.delete(client)) return;
+        if (reset) client.release();
+        else client.release(true);
+      }),
+    };
+    this.recyclingClients.set(client, recycling);
+  }
+  /** Set while a session of this pool is about to become free. */
+  private nextRecycledClient(pool: Pool): Promise<void> | undefined {
+    if ((pool.idleCount ?? 0) > 0) return undefined;
+    for (const recycling of this.recyclingClients.values())
+      if (recycling.pool === pool && Date.now() < recycling.until)
+        return recycling.done;
+    return undefined;
+  }
   private async acquirePoolClient(
     operation: PostgresPoolWaitOperation,
     pool: Pool,
@@ -2992,7 +3078,9 @@ export class PostgresDriver extends BaseDBDriver {
       ) {
         throw new Error("[RapiDB] PostgreSQL connection is not open");
       }
+      const recycled = this.nextRecycledClient(pool);
       if (
+        !recycled &&
         (pool.waitingCount ?? 0) === 0 &&
         ((pool.idleCount ?? 0) > 0 ||
           (pool.totalCount ?? 0) < POSTGRES_POOL_MAX)
@@ -3023,6 +3111,7 @@ export class PostgresDriver extends BaseDBDriver {
         };
         timer = setTimeout(wake, 25);
         operation.wakePoolWait = wake;
+        void recycled?.then(wake);
       });
     }
   }
@@ -3889,10 +3978,24 @@ export class PostgresDriver extends BaseDBDriver {
     throwIfTransactionCancelled(context);
     const waitOperation: PostgresPoolWaitOperation = { cancelled: false };
     let client: PoolClient | undefined;
+    let transactionPool: Pool | undefined;
     let transactionStarted = false;
     let commitAttempted = false;
     let rollbackConfirmed = false;
     let discardTransactionClient = false;
+    let resetting: Promise<boolean> | undefined;
+    // The table is read again right after an edit: send the reset without
+    // waiting for the answer, so that this session is free for that read.
+    const endTransaction = async (
+      owned: PoolClient,
+      sql: "COMMIT" | "ROLLBACK",
+    ) => {
+      const { readyForQuery } = owned as { readyForQuery?: unknown };
+      const ending = this.whileOwned(owned, owned.query(sql));
+      if (!resetting && readyForQuery === true && postgresWire(owned))
+        resetting = this.resetSession(owned, true);
+      await ending;
+    };
     const cancel = () => {
       waitOperation.cancelled = true;
       waitOperation.wakePoolWait?.();
@@ -3904,18 +4007,14 @@ export class PostgresDriver extends BaseDBDriver {
     context?.signal.addEventListener("abort", cancel, { once: true });
     try {
       throwIfTransactionCancelled(context);
-      const acquired = await this.acquirePoolClient(
-        waitOperation,
-        this.requirePool(scope?.database),
-        () => {
-          if (waitOperation.cancelled) {
-            throw new Error(
-              "PostgreSQL transaction cancelled before execution.",
-            );
-          }
-          throwIfTransactionCancelled(context);
-        },
-      );
+      const pool = this.requirePool(scope?.database);
+      transactionPool = pool;
+      const acquired = await this.acquirePoolClient(waitOperation, pool, () => {
+        if (waitOperation.cancelled) {
+          throw new Error("PostgreSQL transaction cancelled before execution.");
+        }
+        throwIfTransactionCancelled(context);
+      });
       if (waitOperation.cancelled) {
         acquired.release(true);
         throwIfTransactionCancelled(context);
@@ -3935,10 +4034,12 @@ export class PostgresDriver extends BaseDBDriver {
       };
       const queryTransaction = async (sql: string, params?: unknown[]) => {
         assertActive();
-        const result =
+        const result = await this.whileOwned(
+          transactionClient,
           params === undefined
-            ? await transactionClient.query(sql)
-            : await transactionClient.query(sql, params);
+            ? transactionClient.query(sql)
+            : transactionClient.query(sql, params),
+        );
         assertActive();
         return result;
       };
@@ -3981,8 +4082,10 @@ export class PostgresDriver extends BaseDBDriver {
         },
         context,
       );
+      assertActive();
       commitAttempted = true;
-      await queryTransaction("COMMIT");
+      // Once the server confirms it the edit is done, cancelled or not.
+      await endTransaction(transactionClient, "COMMIT");
     } catch (error) {
       if (
         client &&
@@ -3990,7 +4093,7 @@ export class PostgresDriver extends BaseDBDriver {
         this.activeTransactionClients.has(client)
       ) {
         try {
-          await client.query("ROLLBACK");
+          await endTransaction(client, "ROLLBACK");
           rollbackConfirmed = true;
         } catch (rollbackError) {
           discardTransactionClient = true;
@@ -4021,7 +4124,8 @@ export class PostgresDriver extends BaseDBDriver {
       context?.signal.removeEventListener("abort", cancel);
       if (client && this.activeTransactionClients.delete(client)) {
         if (discardTransactionClient) client.release(true);
-        else client.release();
+        else if (transactionPool)
+          this.recycleClient(transactionPool, client, resetting);
       }
     }
   }

@@ -200,6 +200,7 @@ export type MongoshChainOperation = {
   args: unknown[];
 };
 
+const MONGO_CLOSE_ANSWER_MS = 1_000;
 type MongoSdkOptions = { signal?: AbortSignal; timeoutMS?: number };
 
 const MONGO_ROW_MUTATION_ROUTER =
@@ -3660,7 +3661,21 @@ export class MongoDBDriver implements IDBDriver {
     const client = this.client;
     this.client = null;
     this.connected = false;
-    await client?.close();
+    if (!client) return;
+    // Running operations are interrupted at once, but close() also ends the
+    // server's sessions, which on a dead network takes until the SDK's connect
+    // timeout (30 s). It finishes that in the background.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        client.close(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, MONGO_CLOSE_ANSWER_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async recycleConnectionAfterTimeout(_context?: {

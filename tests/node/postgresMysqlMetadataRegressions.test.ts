@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runWithMetadataCancellation } from "../../src/extension/dbDrivers/metadataCancellation";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -16,6 +17,8 @@ type MockClient = {
 
 const harness = vi.hoisted(() => ({
   events: [] as string[],
+  holdTls: false,
+  silent: false,
   pools: [] as Array<{
     on: ReturnType<typeof vi.fn>;
     connect: ReturnType<typeof vi.fn>;
@@ -34,7 +37,11 @@ vi.mock("pg", async (importOriginal) => {
     };
     connect(port: number, host: string) {
       harness.events.push(`connect ${host}:${port}`);
-      queueMicrotask(() => this.emit("connect"));
+      if (!harness.silent) queueMicrotask(() => this.emit("connect"));
+    }
+    requestSsl() {
+      harness.events.push("tls");
+      if (!harness.holdTls) queueMicrotask(() => this.emit("sslconnect"));
     }
     cancel(processID: number, secretKey: number) {
       harness.events.push(`cancel ${processID}/${secretKey}`);
@@ -61,7 +68,7 @@ function createClient(processID?: number, secretKey?: number): MockClient {
 }
 
 const drivers: PostgresDriver[] = [];
-async function connectedDriver(client: MockClient) {
+async function connectedDriver(client: MockClient, tls = false) {
   const pool = {
     on: vi.fn(),
     connect: vi.fn(async () => client),
@@ -78,6 +85,7 @@ async function connectedDriver(client: MockClient) {
     host: "db.internal",
     port: 6543,
     database: "main",
+    ...(tls ? { tls: { mode: "requireTrustServerCertificate" } } : {}),
   });
   drivers.push(driver);
   await driver.connect();
@@ -93,6 +101,7 @@ function sqlOf(input: unknown): string {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.all(
     drivers
       .splice(0)
@@ -374,6 +383,112 @@ describe("PostgreSQL query abort signal", () => {
     );
     expect(client.query).not.toHaveBeenCalled();
     expect(harness.events).toEqual(["destroy"]);
+  });
+
+  // A client that knows, like the pg one, whether its statement still runs.
+  async function cancelBusyQuery(readyForQuery: boolean, tls = false) {
+    const client = Object.assign(new EventEmitter(), createClient(7, 8), {
+      readyForQuery,
+      end: vi.fn(async () => {
+        harness.events.push("end session");
+      }),
+    });
+    const { driver } = await connectedDriver(client, tls);
+    client.release.mockReset().mockImplementation((destroy) => {
+      harness.events.push(destroy ? "destroy" : "release");
+      // As pg-pool does: this is what closes a discarded client.
+      if (destroy) void client.end();
+    });
+    client.query.mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const running = driver.query("SELECT 1", [], { signal: controller.signal });
+    running.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort(new Error("stopped"));
+    await vi.advanceTimersByTimeAsync(0);
+    const cancels = () =>
+      harness.events.filter((event) => event === "cancel 7/8").length;
+    return { client, driver, running, cancels };
+  }
+
+  it("answers at once and repeats a cancel that came before the statement until it stops", async () => {
+    const { client, running, cancels } = await cancelBusyQuery(false);
+    await expect(running).rejects.toThrow("Connection terminated");
+    expect(client.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(cancels()).toBe(1);
+    // The session stays open, so its PID and key cannot belong to another.
+    expect(harness.events).not.toContain("end session");
+
+    await vi.advanceTimersByTimeAsync(200);
+    const repeated = cancels();
+    expect(repeated).toBeGreaterThan(1);
+    client.emit("drain");
+    expect(harness.events.at(-1)).toBe("end session");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cancels()).toBe(repeated);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives up on a statement that never stops, and at once on disconnect", async () => {
+    const stuck = await cancelBusyQuery(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(stuck.cancels()).toBeLessThan(12);
+    expect(harness.events.at(-1)).toBe("end session");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+
+    const closed = await cancelBusyQuery(false);
+    const disconnecting = closed.driver.disconnect();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await disconnecting;
+    expect(harness.events.at(-1)).toBe("end session");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("never sends a cancel unencrypted on a TLS connection, nor makes the caller wait for the handshake", async () => {
+    harness.holdTls = true;
+    const { client, running, cancels } = await cancelBusyQuery(false, true);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(running).rejects.toThrow("Connection terminated");
+    // The pool let the client go; its session is still open.
+    expect(harness.events).toEqual([
+      "connect db.internal:6543",
+      "tls",
+      "destroy",
+    ]);
+    harness.holdTls = false;
+    await vi.advanceTimersByTimeAsync(2_000 + 25);
+    expect(harness.events.slice(-2)).toEqual(["tls", "cancel 7/8"]);
+    expect(cancels()).toBe(1);
+    client.emit("drain");
+  });
+
+  it("disconnects within a second when the server answers neither the query nor the cancel", async () => {
+    const client = Object.assign(new EventEmitter(), createClient(9, 9), {
+      readyForQuery: false,
+      end: vi.fn(async () => undefined),
+    });
+    const { driver } = await connectedDriver(client);
+    client.query.mockReturnValueOnce(new Promise(() => {}));
+    vi.useFakeTimers();
+    driver.query("SELECT 1").catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    client.release.mockClear();
+    harness.silent = true;
+    const settled = vi.fn();
+    void driver.disconnect().then(settled);
+    await vi.advanceTimersByTimeAsync(1_000);
+    harness.silent = false;
+    expect(settled).toHaveBeenCalledOnce();
+    expect(client.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sends no cancel to a session that runs nothing", async () => {
+    const { client, cancels } = await cancelBusyQuery(true);
+    expect(client.release).toHaveBeenCalledExactlyOnceWith(true);
+    expect(cancels()).toBe(0);
   });
 
   it("removes the abort listener after a successful query", async () => {

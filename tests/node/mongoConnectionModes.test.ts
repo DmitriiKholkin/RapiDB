@@ -102,6 +102,22 @@ describe("MongoDB connection modes", () => {
     }
   });
 
+  it("does not wait for a server that does not answer when disconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = { close: vi.fn(() => new Promise<void>(() => {})) };
+      const driver = new MongoDBDriver(fields);
+      Object.assign(driver, { client, connected: true });
+      const settled = vi.fn();
+      void driver.disconnect().then(settled);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(client.close).toHaveBeenCalledOnce();
+      expect(settled).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("drops stale settings from both inactive editors", () => {
     const uriConfig = normalizeMongoConnectionConfig({
       ...fields,

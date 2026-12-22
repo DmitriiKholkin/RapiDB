@@ -1612,6 +1612,52 @@ const ORACLE_FILTER_DENYLIST = new Set([
   "anydata",
   "anytype",
 ]);
+/** The socket of a Thin session; internal to node-oracledb 6.10. */
+interface OracleTransport {
+  connected?: boolean;
+  forceDisconnect?(reason?: Error): void;
+}
+interface OracleLease {
+  pool: oracledb.Pool;
+  connection: oracledb.Connection;
+  /** The connection check of connect(): there is no statement to break. */
+  probe: boolean;
+  transport?: OracleTransport;
+  ended: Promise<void>;
+}
+// How long disconnect() lets running statements answer a break, how long it
+// waits for the operations whose socket it closed, and how long for the pool to
+// log its sessions off. The connection manager gives disconnect() 1.5 s.
+const ORACLE_DISCONNECT_BREAK_MS = 700;
+const ORACLE_FORCED_END_MS = 300;
+const ORACLE_POOL_CLOSE_MS = 400;
+const oracleClosedError = (cause?: unknown) =>
+  new Error("[RapiDB] The Oracle connection was closed by a disconnect.", {
+    cause,
+  });
+const oracleConnectCancelled = () =>
+  new DOMException("Oracle connection attempt was cancelled.", "AbortError");
+
+async function settlesWithin(
+  work: Promise<unknown>,
+  ms: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    work.then(() => true),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+    }),
+  ]);
+  clearTimeout(timer);
+  return settled;
+}
+function forceOracleDisconnect(transport: OracleTransport | undefined): void {
+  try {
+    if (transport?.connected) transport.forceDisconnect?.(oracleClosedError());
+  } catch {}
+}
+
 interface OracleQueryOperation {
   /** The table of a generated read, checked when its session is set up. */
   table?: TableSource;
@@ -1622,11 +1668,14 @@ interface OracleQueryOperation {
   deadline?: number;
   connection?: oracledb.Connection;
   cancelled: boolean;
+  /** Set by disconnect(): nothing more may be sent. */
+  disconnected?: boolean;
 }
 
 function checkOracleQueryOperation(operation: OracleQueryOperation): void {
   operation.signal?.throwIfAborted();
   if (operation.cancelled) throw new Error("Oracle query cancelled.");
+  if (operation.disconnected) throw oracleClosedError();
   if (operation.deadline !== undefined && Date.now() >= operation.deadline)
     throw new Error("Oracle query deadline exceeded.");
 }
@@ -1817,6 +1866,15 @@ export class OracleDriver extends BaseDBDriver {
   private publishedConnectionAttempt: Promise<void> | null = null;
   private readonly pendingPools = new Set<oracledb.Pool>();
   private readonly closingPools = new WeakMap<oracledb.Pool, Promise<void>>();
+  private readonly leases = new Set<OracleLease>();
+  private readonly waitingCheckouts = new Set<{
+    pool: oracledb.Pool;
+    close: () => void;
+  }>();
+  private readonly transports = new WeakMap<
+    oracledb.Pool,
+    Set<OracleTransport>
+  >();
   private readonly config: ConnectionConfig;
   private readonly activeQueryOperations = new Set<OracleQueryOperation>();
   constructor(
@@ -1842,10 +1900,7 @@ export class OracleDriver extends BaseDBDriver {
 
   private assertConnectionEpoch(epoch: number): void {
     if (epoch !== this.connectionEpoch) {
-      throw new DOMException(
-        "Oracle connection attempt was cancelled.",
-        "AbortError",
-      );
+      throw oracleConnectCancelled();
     }
   }
 
@@ -1879,7 +1934,7 @@ export class OracleDriver extends BaseDBDriver {
     this.pendingPools.add(pool);
     try {
       this.assertConnectionEpoch(epoch);
-      const conn = await pool.getConnection();
+      const conn = await this.checkout(pool, true);
       let probeFailed = false;
       let probeError: unknown;
       try {
@@ -1910,15 +1965,63 @@ export class OracleDriver extends BaseDBDriver {
   private closePool(pool: oracledb.Pool): Promise<void> {
     let closing = this.closingPools.get(pool);
     if (!closing) {
-      closing = Promise.resolve()
-        .then(() => pool.close(0))
-        .catch(() => undefined);
+      closing = this.endLeases(pool).then(async () => {
+        // On a dead network each logoff would wait for its call timeout.
+        const closed = await settlesWithin(
+          Promise.resolve()
+            .then(() => pool.close(0))
+            .catch(() => undefined),
+          ORACLE_POOL_CLOSE_MS,
+        );
+        if (!closed) this.transports.get(pool)?.forEach(forceOracleDisconnect);
+      });
       this.closingPools.set(pool, closing);
     }
     return closing;
   }
 
+  /**
+   * Settles every operation of a pool before it is closed: Thin sends its
+   * logoff over a socket that may still wait for a reply, and that reply is
+   * then never delivered, so the operation would hang for good. A break gives
+   * the server a chance to stop the statement and say so; it does not reach a
+   * row-lock wait or DBMS_SESSION.SLEEP, and after the wait only closing the
+   * socket is left.
+   */
+  private async endLeases(pool: oracledb.Pool): Promise<void> {
+    for (const waiting of this.waitingCheckouts) {
+      if (waiting.pool !== pool) continue;
+      this.waitingCheckouts.delete(waiting);
+      waiting.close();
+    }
+    const leases = [...this.leases].filter((lease) => lease.pool === pool);
+    const running = leases.filter((lease) => !lease.probe);
+    if (running.length > 0) {
+      for (const { connection } of running)
+        void Promise.resolve()
+          .then(() => connection.break())
+          .catch(() => undefined);
+      await settlesWithin(
+        Promise.all(running.map((lease) => lease.ended)),
+        ORACLE_DISCONNECT_BREAK_MS,
+      );
+    }
+    const silent = leases.filter(
+      (lease) => this.leases.has(lease) && lease.transport?.connected,
+    );
+    if (silent.length === 0) return;
+    for (const lease of silent) forceOracleDisconnect(lease.transport);
+    // The closed socket wakes its operation on a later tick. The pool must not
+    // use that session first, or the operation is never woken.
+    await settlesWithin(
+      Promise.all(silent.map((lease) => lease.ended)),
+      ORACLE_FORCED_END_MS,
+    );
+  }
+
   private async closeOwnedPools(): Promise<void> {
+    for (const operation of this.activeQueryOperations)
+      operation.disconnected = true;
     const pools = new Set(this.pendingPools);
     if (this.pool) pools.add(this.pool);
     this.pool = null;
@@ -2025,15 +2128,81 @@ export class OracleDriver extends BaseDBDriver {
 
   // The Thin pool opens sessions one by one and does not hand a released one
   // to a waiting request, so join a replacement that is still opening.
-  private checkout(pool: oracledb.Pool): Promise<oracledb.Connection> {
+  private checkout(
+    pool: oracledb.Pool,
+    probe = false,
+  ): Promise<oracledb.Connection> {
     const { replacement } = this;
+    let opening: Promise<oracledb.Connection>;
     if (
       replacement?.pool !== pool ||
       pool.connectionsOpen > pool.connectionsInUse
     )
-      return pool.getConnection();
-    this.replacement = null;
-    return replacement.opening;
+      opening = pool.getConnection();
+    else {
+      this.replacement = null;
+      opening = replacement.opening;
+    }
+    return new Promise((resolve, reject) => {
+      const waiting = {
+        pool,
+        close: () =>
+          reject(probe ? oracleConnectCancelled() : oracleClosedError()),
+      };
+      this.waitingCheckouts.add(waiting);
+      opening.then(
+        (connection) => {
+          if (this.waitingCheckouts.delete(waiting))
+            resolve(this.lease(pool, connection, probe));
+          else void dropOracleConnection(connection).catch(() => undefined);
+        },
+        (error) => {
+          this.waitingCheckouts.delete(waiting);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  /** Tracks a session from its checkout until its close() has finished. */
+  private lease(
+    pool: oracledb.Pool,
+    connection: oracledb.Connection,
+    probe: boolean,
+  ): oracledb.Connection {
+    const transport = (
+      connection as unknown as { _impl?: { nscon?: OracleTransport } }
+    )._impl?.nscon;
+    let end!: () => void;
+    const lease: OracleLease = {
+      pool,
+      connection,
+      probe,
+      transport,
+      ended: new Promise<void>((resolve) => {
+        end = resolve;
+      }),
+    };
+    this.leases.add(lease);
+    if (transport) {
+      const known = this.transports.get(pool) ?? new Set();
+      for (const old of known) if (!old.connected) known.delete(old);
+      known.add(transport);
+      this.transports.set(pool, known);
+    }
+    const { close } = connection;
+    const own = Object.hasOwn(connection, "close");
+    connection.close = (async (...args: Parameters<typeof close>) => {
+      if (own) connection.close = close;
+      else Reflect.deleteProperty(connection, "close");
+      try {
+        await Reflect.apply(close, connection, args);
+      } finally {
+        this.leases.delete(lease);
+        end();
+      }
+    }) as typeof close;
+    return connection;
   }
 
   // The loss may have killed the pool's free sessions too: try each of them
@@ -4303,7 +4472,11 @@ export class OracleDriver extends BaseDBDriver {
             : {}),
         };
       }
-      throw dispatched ? error : markQueryNotSent(error);
+      const failure =
+        operation.disconnected && classifyConnectionLoss(error)
+          ? oracleClosedError(error)
+          : error;
+      throw dispatched ? failure : markQueryNotSent(failure);
     } finally {
       signal?.removeEventListener("abort", abort);
       this.activeQueryOperations.delete(operation);
@@ -4811,6 +4984,10 @@ END;`,
       dropConnection = true;
       void conn.break().catch(() => undefined);
     };
+    const assertOpen = () => {
+      throwIfTransactionCancelled(context);
+      if (pool !== this.pool) throw oracleClosedError();
+    };
     let commitAttempted = false;
     let affectedRowsError: unknown;
     // A trigger can only have fired once a DML statement was sent, and a row
@@ -4831,7 +5008,7 @@ END;`,
       }
       const identities = new TransactionIdentityStore();
       for (const [index, op] of operations.entries()) {
-        throwIfTransactionCancelled(context);
+        assertOpen();
         willRunUserCode();
         if (op.oracleDeleteRowLock) {
           const lock = replacePositionalParams(
@@ -4928,7 +5105,7 @@ END;`,
         },
         context,
       );
-      throwIfTransactionCancelled(context);
+      assertOpen();
       commitAttempted = true;
       await conn.commit();
     } catch (e) {

@@ -5815,6 +5815,7 @@ export class MySQLDriver extends BaseDBDriver {
       throw error;
     }
     this.activeTransactionConnections.add(conn);
+    this.openReplacement(pool);
     let discardTransactionConnection = false;
     let writeAttempted = false;
     let commitAttempted = false;
@@ -6024,10 +6025,22 @@ export class MySQLDriver extends BaseDBDriver {
     } finally {
       context?.signal.removeEventListener("abort", cancel);
       if (this.activeTransactionConnections.delete(conn)) {
-        if (discardTransactionConnection) conn.destroy();
+        // A trigger can change session variables, also in a rolled back
+        // edit, and MySQL has no complete session reset.
+        if (writeAttempted || discardTransactionConnection) conn.destroy();
         else conn.release();
       }
     }
+  }
+  /**
+   * The table is read again right after an edit, whose own session is dropped:
+   * log in for that read while the edit runs. One attempt, nobody waits.
+   */
+  private openReplacement(pool: Pool): void {
+    void pool.getConnection().then(
+      (connection) => connection.release(),
+      () => undefined,
+    );
   }
   private async checkoutFreshMutationConnection(
     pool: Pool,

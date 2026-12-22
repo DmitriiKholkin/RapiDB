@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { DatabaseError } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
@@ -466,6 +467,7 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
       "BEGIN",
       expect.stringMatching(/^UPDATE /),
       "ROLLBACK",
+      ...(rollbackFails ? [] : ["DISCARD ALL"]),
     ]);
   });
 
@@ -595,6 +597,7 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
       expect.stringMatching(/^INSERT /),
       expect.stringMatching(/^UPDATE /),
       "ROLLBACK",
+      "DISCARD ALL",
     ]);
   });
 
@@ -1289,7 +1292,11 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
         });
       return [{ rows: [] }, { rows: [{ setting }] }];
     });
-    await (options.onConnect as (client: object) => Promise<void>)({ query });
+    const client = Object.assign(new EventEmitter(), { query });
+    await (options.onConnect as (client: object) => Promise<void>)(client);
+    // pg-pool listens only to idle clients: a socket that dies while no query
+    // waits for it, as during a background reset, would throw here.
+    expect(() => client.emit("error", new Error("closed"))).not.toThrow();
     expect(options.idleTimeoutMillis).toBe(expected);
     // One message per new session; the float digits survive a failed read.
     expect(sent[0]).toMatch(/^SET extra_float_digits = 3;/);

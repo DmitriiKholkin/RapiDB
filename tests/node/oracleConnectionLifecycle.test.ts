@@ -376,4 +376,92 @@ describe("Oracle pending connection lifecycle", () => {
     expect(current.pool.close).not.toHaveBeenCalled();
     await driver.disconnect();
   });
+
+  // A statement that ends only when `answer` (the server's reply to a break)
+  // or the closing of its socket settles it, as in node-oracledb Thin.
+  async function runStatement(answersBreak: boolean) {
+    const { pool, connection } = createPool();
+    const statement = deferred<never>();
+    const settle = (message: string) => statement.reject(new Error(message));
+    const transport = {
+      connected: true,
+      forceDisconnect: vi.fn((reason: Error) => {
+        transport.connected = false;
+        // As the "close" event of a socket: later than the call itself.
+        setTimeout(() =>
+          settle(`NJS-500: connection was broken: ${reason.message}`),
+        );
+      }),
+    };
+    Object.assign(connection, {
+      _impl: { nscon: transport },
+      break: vi.fn(async () => {
+        if (answersBreak) settle("ORA-01013: user requested cancel");
+      }),
+    });
+    connection.execute.mockImplementation((sql: string) =>
+      sql.includes("SLOW") ? statement.promise : Promise.resolve({}),
+    );
+    const driver = createDriver();
+    await driver.connect();
+    return { driver, pool, connection, transport };
+  }
+
+  it.each([
+    ["query", "ORA-01013"],
+    ["edit", "ORA-01013"],
+  ])("disconnect settles a running %s with the server's answer, then closes the pool", async (kind, message) => {
+    const { driver, pool, connection, transport } = await runStatement(true);
+    const running =
+      kind === "query"
+        ? driver.query("UPDATE T SET SLOW = 1; UPDATE T SET LATER = 1")
+        : driver.runTransaction([
+            { sql: "UPDATE T SET SLOW = 1" },
+            { sql: "UPDATE T SET LATER = 1" },
+          ]);
+    const rejected = expect(running).rejects.toThrow(message);
+    await flushMicrotasks();
+    await driver.disconnect();
+    await rejected;
+    expect(transport.forceDisconnect).not.toHaveBeenCalled();
+    expect(connection.rollback).toHaveBeenCalledBefore(pool.close);
+    expect(connection.close.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      pool.close.mock.invocationCallOrder[0],
+    );
+    expect(String(connection.execute.mock.calls)).not.toContain("LATER");
+  });
+
+  it("disconnect stays bounded and settles everything when the network is silent", async () => {
+    vi.useFakeTimers();
+    const { driver, pool, transport } = await runStatement(false);
+    pool.close.mockReturnValue(new Promise(() => {}));
+    // The user disconnected; the network did not "terminate unexpectedly".
+    const running = expect(driver.query("SELECT SLOW FROM T")).rejects.toThrow(
+      /^\[RapiDB\] The Oracle connection was closed by a disconnect/,
+    );
+    await flushMicrotasks();
+    pool.getConnection.mockReturnValue(new Promise(() => {}));
+    const waiting = expect(driver.query("SELECT 1 FROM T")).rejects.toThrow(
+      "closed",
+    );
+    await flushMicrotasks();
+    const disconnecting = driver.disconnect();
+    await waiting;
+    expect(transport.forceDisconnect).not.toHaveBeenCalled();
+    const settled = vi.fn();
+    void disconnecting.then(settled);
+    vi.advanceTimersByTime(700);
+    await flushMicrotasks();
+    expect(transport.forceDisconnect).toHaveBeenCalledOnce();
+    // Closed any earlier, the pool would take the socket's wake-up away.
+    expect(pool.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await running;
+    expect(pool.close).toHaveBeenCalledOnce();
+    // The connection manager waits 1.5 s for a disconnect.
+    await vi.advanceTimersByTimeAsync(400);
+    expect(settled).toHaveBeenCalledOnce();
+    await disconnecting;
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

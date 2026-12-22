@@ -88,7 +88,7 @@ export interface PostgresScriptStatement {
   prepared?: PostgresPreparedStatement;
 }
 
-interface PortalConnection {
+export interface PortalConnection {
   parse(options: { text: string; name: string; types: unknown[] }): void;
   bind(options: { portal: string; statement: string; values: unknown[] }): void;
   execute(options: { portal: string; rows: number }): void;
@@ -134,7 +134,7 @@ WHERE n.nspname = $1 AND c.relname = $2`;
 const StreamingQueryBase = Query as unknown as new (
   config: QueryArrayConfig,
   callback: Completion,
-) => Query<unknown[]> & {
+) => Omit<Query<unknown[]>, "submit"> & {
   _result: Result;
   _results: Result | Result[];
   _accumulateRows: boolean | Completion;
@@ -148,6 +148,7 @@ const StreamingQueryBase = Query as unknown as new (
   handleReadyForQuery(connection: object): void;
   handleRowDescription(message: unknown): void;
   handleDataRow(message: unknown): void;
+  submit(connection: object): Error | null;
 };
 
 const SUPPORTED_PG_VERSION = "8.21.0";
@@ -264,6 +265,44 @@ export class CheckedPostgresTableRead extends StreamingQueryBase {
     if (this.readCompleted) return;
     super.handleCommandComplete(message, connection);
     this.readCompleted = true;
+  }
+}
+
+/**
+ * DISCARD ALL and `setting` before one Sync, so in one round trip. DISCARD ALL
+ * comes first because the server refuses it inside a transaction.
+ */
+export class PostgresSessionReset extends StreamingQueryBase {
+  private sent = false;
+
+  constructor(
+    private readonly setting: string,
+    complete: Completion,
+  ) {
+    super({ text: "DISCARD ALL", rowMode: "array" }, complete);
+    this.queryMode = "extended";
+  }
+
+  /**
+   * Sends it now, behind a statement the server has not answered yet. The
+   * client must still queue this query, to receive the answer. The server
+   * answers the earlier statement by itself, whatever becomes of this one.
+   */
+  sendAhead(connection: PortalConnection): void {
+    super.submit(connection);
+    this.sent = true;
+  }
+
+  override submit(connection: object): Error | null {
+    return this.sent ? null : super.submit(connection);
+  }
+
+  override _getRows(connection: PortalConnection): void {
+    connection.execute({ portal: "", rows: 0 });
+    connection.parse({ text: this.setting, name: "", types: [] });
+    connection.bind({ portal: "", statement: "", values: [] });
+    connection.execute({ portal: "", rows: 0 });
+    connection.sync();
   }
 }
 

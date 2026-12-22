@@ -523,6 +523,31 @@ describe("Elasticsearch PIT paging and full export (B11)", () => {
     await expect(second.next()).rejects.toMatchObject({ name: "AbortError" });
   });
 
+  it("ends a request the server does not answer when disconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      const { driver, client } = createElasticsearchPitMock(9);
+      const pool = { destroy: vi.fn(async () => undefined) };
+      const agent = { destroy: vi.fn() };
+      // The SDK empties its list at the start of close().
+      const connectionPool = {
+        connections: [{ pool }, { agent }] as unknown[],
+      };
+      Object.assign(client, { connectionPool });
+      client.close.mockImplementation(() => {
+        connectionPool.connections = [];
+        return new Promise(() => {});
+      });
+      const disconnecting = driver.disconnect();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await disconnecting;
+      expect(pool.destroy).toHaveBeenCalledOnce();
+      expect(agent.destroy).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not open a PIT for an already-cancelled export", async () => {
     const { driver, client } = createElasticsearchPitMock(9);
     const controller = new AbortController();
