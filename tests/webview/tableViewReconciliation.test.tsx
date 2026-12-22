@@ -4,6 +4,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -417,6 +418,16 @@ describe("TableView", () => {
         .getByRole("button", { name: "Delete (0)" })
         .hasAttribute("disabled"),
     ).toBe(true);
+    // No drafts are left, so only the dismiss button can clear the warning,
+    // and only after an explicit Refresh has succeeded.
+    const dismissWarning = () =>
+      user.click(
+        within(
+          screen.getByText(/first refresh may precede a late write/)
+            .parentElement as HTMLElement,
+        ).getByTitle("Dismiss"),
+      );
+    await dismissWarning();
     expect(
       screen.getByText(/first refresh may precede a late write/),
     ).toBeTruthy();
@@ -443,6 +454,15 @@ describe("TableView", () => {
         .disabled,
     ).toBe(false);
     expect(postedMessagesOfType("applyChanges")).toHaveLength(0);
+    // The saved draft restores the warning after a reload: it must go too.
+    const savedDraft = () =>
+      vi.mocked(window.__vscode as VSCodeAPI).setState.mock.lastCall?.[0];
+    expect(savedDraft()).toHaveProperty("tableDraft");
+    await dismissWarning();
+    expect(
+      screen.queryByText(/first refresh may precede a late write/),
+    ).toBeNull();
+    expect(savedDraft()).not.toHaveProperty("tableDraft");
   });
   it("does not permit editing new persisted columns against an unread old-row snapshot", async () => {
     const user = await stageMetadataWork();

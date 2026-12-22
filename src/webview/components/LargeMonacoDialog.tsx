@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useRef,
+  useState,
 } from "react";
 import { createPortal } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
@@ -49,35 +50,23 @@ export const dialogCloseButtonStyle: CSSProperties = {
   opacity: 0.8,
 };
 
-// The dialog mounts once the editor chunk has loaded (at once after the first
-// time), so its focus handling runs with the editor in place. A dialog that
-// shows a message instead of the editor does not wait for (or need) it.
+// The dialog opens at once; until the editor chunk has loaded (at once after
+// the first time) it shows a loading or failure state in the same frame. A
+// dialog that shows a message instead of the editor does not wait for it.
 export function LargeMonacoDialog(props: LargeMonacoDialogProps) {
   const { module, retry } = useChunk(monacoEditorChunk);
-  const MonacoEditor = module?.MonacoEditor;
-  if (MonacoEditor || props.unavailableMessage) {
-    return <LargeMonacoDialogContent {...props} MonacoEditor={MonacoEditor} />;
-  }
-  if (!retry) return null;
-  // Never confirm a value the user could not see: only Retry or Cancel.
   return (
     <LargeMonacoDialogContent
       {...props}
-      loadFailed
-      unavailableMessage="Failed to load the editor."
-      confirmLabel="Retry"
-      confirmDisabled={false}
-      onConfirm={retry}
-      extraActions={null}
-      belowEditor={null}
-      validationMessage={null}
-      hideCancelAction={false}
+      MonacoEditor={module?.MonacoEditor}
+      retry={retry}
     />
   );
 }
 
 function LargeMonacoDialogContent({
   MonacoEditor,
+  retry,
   title,
   description,
   value,
@@ -99,34 +88,59 @@ function LargeMonacoDialogContent({
   fullWindow = false,
   fillPanel = false,
   unavailableMessage,
-  loadFailed = false,
 }: LargeMonacoDialogProps & {
   MonacoEditor?: typeof MonacoEditorComponent;
-  loadFailed?: boolean;
+  retry?: () => void;
 }) {
   const titleId = useId();
   const descriptionId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const editorRef = useRef<MonacoEditorHandle>(null);
+  // Creating the first editor takes a while after its chunk arrives. With the
+  // chunk already loaded this starts true, so nothing renders twice.
+  const [textVisible, setTextVisible] = useState(MonacoEditor !== undefined);
+  const editorState = unavailableMessage
+    ? "unused"
+    : MonacoEditor
+      ? "ready"
+      : retry
+        ? "failed"
+        : "loading";
+  // Never confirm a value the user could not see. The confirm button is there
+  // but disabled until then, so it cannot appear under a click aimed at Cancel
+  // or Retry. With hideCancelAction it only closes the dialog and stays usable.
+  const waiting = editorState !== "unused" && !textVisible;
+  const confirmBlocked = waiting ? !hideCancelAction : confirmDisabled;
   const shouldFocusEditor = focusEditorOnOpen && !unavailableMessage;
   const handleDialogKeyDown = useDialogFocusTrap({
     dialogRef,
-    initialFocusRef: fillPanel
-      ? dialogRef
-      : shouldFocusEditor
-        ? undefined
-        : closeButtonRef,
+    // The dialog holds focus (and keys) until the editor takes it.
+    initialFocusRef:
+      fillPanel || shouldFocusEditor ? dialogRef : closeButtonRef,
     onEscape: onCancel,
   });
 
   useEffect(() => {
-    if (!shouldFocusEditor) return;
-    const frameId = requestAnimationFrame(() => {
+    if (!shouldFocusEditor || !MonacoEditor) return;
+    const focusEditor = () => {
+      const dialog = dialogRef.current;
+      const active = document.activeElement;
+      // Keep a control the user moved to while the editor loaded.
+      if (active !== dialog && dialog?.contains(active)) return;
       editorRef.current?.selectAllKeepCursorEndScrollTop();
+    };
+    const frameId = requestAnimationFrame(() => {
+      // Focusing the editor would pull the user back from another part of
+      // VS Code: wait until they return to this panel.
+      if (document.hasFocus()) focusEditor();
+      else window.addEventListener("focus", focusEditor, { once: true });
     });
-    return () => cancelAnimationFrame(frameId);
-  }, [shouldFocusEditor]);
+    return () => {
+      cancelAnimationFrame(frameId);
+      window.removeEventListener("focus", focusEditor);
+    };
+  }, [shouldFocusEditor, MonacoEditor]);
 
   const header = (
     <div
@@ -179,7 +193,7 @@ function LargeMonacoDialogContent({
         }),
       }}
     >
-      {extraActions}
+      {!waiting && extraActions}
       {!hideCancelAction && (
         <button
           type="button"
@@ -193,15 +207,40 @@ function LargeMonacoDialogContent({
         type="button"
         style={buildButtonStyle("primary", {
           size: "sm",
-          disabled: confirmDisabled,
+          disabled: confirmBlocked,
         })}
-        disabled={confirmDisabled}
-        onClick={onConfirm}
+        disabled={confirmBlocked}
+        onClick={waiting ? onCancel : onConfirm}
       >
         {confirmLabel}
       </button>
     </div>
   );
+  const editorHeight = fillPanel
+    ? "100%"
+    : fullWindow
+      ? "60vh"
+      : "min(42vh, 360px)";
+  const editorFrameStyle: CSSProperties = {
+    height: editorHeight,
+    border: "1px solid var(--vscode-panel-border)",
+    borderRadius: 4,
+    overflow: "hidden",
+  };
+  // The editor's frame, so the dialog keeps its size when the editor loads.
+  const placeholderStyle: CSSProperties = {
+    ...editorFrameStyle,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 12,
+  };
+  const messageStyle: CSSProperties = {
+    margin: 0,
+    fontSize: 13,
+    lineHeight: 1.5,
+  };
   const dialog = (
     <div
       role="dialog"
@@ -216,7 +255,8 @@ function LargeMonacoDialogContent({
           fullWindow || fillPanel ? "100%" : "min(920px, calc(100vw - 48px))",
         minWidth: 0,
         height: fillPanel ? "100%" : undefined,
-        outline: fillPanel ? "none" : undefined,
+        // Focus only rests here until a control or the editor takes it.
+        outline: "none",
         maxHeight: fillPanel ? undefined : "calc(100vh - 48px)",
         display: "flex",
         flexDirection: "column",
@@ -250,26 +290,27 @@ function LargeMonacoDialogContent({
                 : undefined
           }
         >
-          {unavailableMessage || !MonacoEditor ? (
-            <p
-              role={loadFailed ? "alert" : undefined}
-              style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}
-            >
-              {unavailableMessage}
-            </p>
-          ) : (
-            <div
-              style={{
-                height: fillPanel
-                  ? "100%"
-                  : fullWindow
-                    ? "60vh"
-                    : "min(42vh, 360px)",
-                border: "1px solid var(--vscode-panel-border)",
-                borderRadius: 4,
-                overflow: "hidden",
-              }}
-            >
+          {editorState === "unused" ? (
+            <p style={messageStyle}>{unavailableMessage}</p>
+          ) : editorState === "failed" ? (
+            <div style={placeholderStyle}>
+              <p role="alert" style={messageStyle}>
+                Failed to load the editor.
+              </p>
+              <button
+                type="button"
+                style={buildButtonStyle("primary", { size: "sm" })}
+                onClick={() => {
+                  // This button unmounts: keep focus and keys in the dialog.
+                  dialogRef.current?.focus();
+                  retry?.();
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          ) : MonacoEditor ? (
+            <div style={editorFrameStyle}>
               <MonacoEditor
                 ref={editorRef}
                 initialValue={value}
@@ -278,13 +319,22 @@ function LargeMonacoDialogContent({
                 language={language}
                 ariaLabel={ariaLabel}
                 onChange={onChange}
-                onReady={onEditorReady}
+                onReady={() => {
+                  setTextVisible(true);
+                  onEditorReady?.();
+                }}
               />
+            </div>
+          ) : (
+            <div style={placeholderStyle}>
+              <p role="status" style={{ ...messageStyle, opacity: 0.75 }}>
+                Loading editor…
+              </p>
             </div>
           )}
         </div>
-        {belowEditor}
-        {validationMessage && (
+        {!waiting && belowEditor}
+        {!waiting && validationMessage && (
           <div
             role="alert"
             aria-live="polite"

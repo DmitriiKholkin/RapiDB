@@ -7,6 +7,7 @@ import {
 } from "../../shared/safetyContracts";
 import type { FilterOperator } from "../../shared/tableTypes";
 import { logger } from "../utils/logger";
+import { MCP_SERVER_NAME } from "./mcpEndpoint";
 import { WRITE_CONFIRMATION_BUSY } from "./mcpErrors";
 import { MCP_LIMITS, maxReadOffset } from "./mcpLimits";
 import { formatBytes } from "./mcpResultShaping";
@@ -15,8 +16,6 @@ import type {
   McpToolService,
   McpWriteAuthority,
 } from "./mcpTools";
-
-export const MCP_SERVER_NAME = "rapidb";
 
 const FILTER_OPERATORS = [
   "eq",

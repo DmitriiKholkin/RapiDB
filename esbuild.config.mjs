@@ -70,6 +70,17 @@ const vendors = {
   archive: ["tar-stream"],
 };
 
+// Packages that other packages import too, mapped to the importers that share
+// our vendor copy: iconv between SQL clients, and Mongo's URL and AWS
+// providers with the standalone validator and DynamoDB respectively. They are
+// matched by bare name, so each must have one installed copy
+// (esbuildConfig.test checks package-lock.json).
+export const vendorSiblings = new Map([
+  ["iconv-lite", /./],
+  ["mongodb-connection-string-url", /./],
+  ["@aws-sdk/credential-providers", /[/\\]mongodb[/\\]/],
+]);
+
 const vendorPlugin = {
   name: "rapidb-vendors",
   setup(build) {
@@ -97,19 +108,8 @@ const vendorPlugin = {
     }));
     const filter = new RegExp(`^(${[...files.keys()].join("|")})$`);
     build.onResolve({ filter, namespace: "file" }, ({ path, importer }) => {
-      // Also share iconv between SQL clients, and Mongo's URL and AWS
-      // providers with the standalone validator and DynamoDB respectively.
       const sibling = /[/\\]node_modules[/\\]/.test(importer);
-      if (
-        sibling &&
-        path !== "iconv-lite" &&
-        path !== "mongodb-connection-string-url" &&
-        !(
-          path === "@aws-sdk/credential-providers" &&
-          /[/\\]mongodb[/\\]/.test(importer)
-        )
-      )
-        return;
+      if (sibling && !vendorSiblings.get(path)?.test(importer)) return;
       return { path, namespace: sibling ? "vendor-sibling" : "vendor-ref" };
     });
     for (const [namespace, prefix] of [

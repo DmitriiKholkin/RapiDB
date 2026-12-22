@@ -5,8 +5,12 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
-import { extensionConfig, webviewConfig } from "../../esbuild.config.mjs";
+import { describe, expect, it, vi } from "vitest";
+import {
+  extensionConfig,
+  vendorSiblings,
+  webviewConfig,
+} from "../../esbuild.config.mjs";
 
 function readEsbuildConfigSource(): string {
   return readFileSync(
@@ -15,7 +19,12 @@ function readEsbuildConfigSource(): string {
   );
 }
 
-function evaluateHost(source: string, load: NodeJS.Require, loaded: string[]) {
+function evaluateHost(
+  source: string,
+  load: (name: string) => unknown,
+  loaded: string[],
+  vscode: object = {},
+) {
   const target = { exports: {} };
   runInNewContext(source, {
     module: target,
@@ -29,7 +38,10 @@ function evaluateHost(source: string, load: NodeJS.Require, loaded: string[]) {
     require: (name: string) => {
       loaded.push(name);
       return name === "vscode"
-        ? Object.create(new Proxy({}, { get: () => class {} }))
+        ? Object.assign(
+            Object.create(new Proxy({}, { get: () => class {} })),
+            vscode,
+          )
         : load(name);
     },
   });
@@ -96,15 +108,30 @@ describe("esbuild config", () => {
     expect([...copied]).toEqual([]);
   });
 
+  it("installs one copy of each package shared by bare name", () => {
+    // A nested copy (another version) would be silently replaced by ours.
+    const { packages } = JSON.parse(
+      readFileSync(new URL("../../package-lock.json", import.meta.url), "utf8"),
+    ) as { packages: Record<string, unknown> };
+    for (const name of vendorSiblings.keys()) {
+      expect(
+        Object.keys(packages).filter((path) =>
+          `/${path}`.endsWith(`/node_modules/${name}`),
+        ),
+        name,
+      ).toEqual([`node_modules/${name}`]);
+    }
+  });
+
   it("recognizes foreign DynamoDB errors with a minified SDK", async () => {
     const result = await build({
       ...extensionConfig,
       stdin: {
         contents: `
           export { isServerReportedQueryError } from "./src/extension/dbDrivers/queryErrorOutcome";
-          export { ResourceNotFoundException } from "./src/extension/dbDrivers/clients/dynamodb";
           export { isDynamoDBError } from "./src/extension/dbDrivers/clientModules";
           export { ResourceNotFoundException as SsoNotFound } from "@aws-sdk/nested-clients/sso";
+          export const loadDynamo = () => require("./src/extension/dbDrivers/clients/dynamodb");
         `,
         resolveDir: process.cwd(),
       },
@@ -121,27 +148,35 @@ describe("esbuild config", () => {
       load,
       [],
     ) as typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
-      typeof import("../../src/extension/dbDrivers/clientModules") &
-      typeof import("@aws-sdk/client-dynamodb") & {
+      typeof import("../../src/extension/dbDrivers/clientModules") & {
         SsoNotFound: typeof import("@aws-sdk/nested-clients/sso").ResourceNotFoundException;
+        loadDynamo: () => typeof import("@aws-sdk/client-dynamodb");
       };
     const foreign = load(
       "@aws-sdk/client-dynamodb",
     ) as typeof import("@aws-sdk/client-dynamodb");
     const options = { $metadata: { httpStatusCode: 400 }, message: "missing" };
-    expect(
-      host.isServerReportedQueryError(
-        new host.ResourceNotFoundException(options),
-      ),
-    ).toBe(true);
     const shape = {
       ...options,
       $fault: "client",
       name: "ResourceNotFoundException",
     };
+    // MongoDB's MONGODB-AWS loads our credential providers (SSO, STS, Cognito
+    // clients) without the DynamoDB client: no DynamoDB error exists yet.
+    const sso = new host.SsoNotFound(options);
+    for (const error of [sso, shape]) {
+      expect(host.isDynamoDBError(error)).toBe(false);
+      expect(host.isServerReportedQueryError({ cause: error })).toBe(false);
+    }
+    const ours = host.loadDynamo();
+    expect(
+      host.isServerReportedQueryError(
+        new ours.ResourceNotFoundException(options),
+      ),
+    ).toBe(true);
     for (const error of [
       // Same name from our own SSO client (credential providers).
-      new host.SsoNotFound(options),
+      sso,
       Object.assign(new Error(), { name: shape.name }),
       { ...shape, $metadata: undefined },
       { ...shape, $fault: "unknown" },
@@ -189,6 +224,7 @@ describe("esbuild config", () => {
           export { isServerReportedQueryError } from "./src/extension/dbDrivers/queryErrorOutcome";
           export { isPostgresStatementRejection } from "./src/extension/dbDrivers/postgresStatementRejection";
           export { describeDatabaseReportedError, describeConnectionFailure, isDatabaseTimeLimit } from "./src/extension/mcp/mcpErrors";
+          export { McpService } from "./src/extension/mcp/mcpService";
         `,
         resolveDir: process.cwd(),
       },
@@ -201,14 +237,21 @@ describe("esbuild config", () => {
     });
     const loaded: string[] = [];
     const load = createRequire(import.meta.url);
-    const host = evaluateHost(
-      result.outputFiles[0].text,
-      load,
-      loaded,
-    ) as typeof import("../../src/extension/connectionManager") &
+    let clipboard = "";
+    const host = evaluateHost(result.outputFiles[0].text, load, loaded, {
+      env: {
+        clipboard: {
+          writeText: async (text: string) => {
+            clipboard = text;
+          },
+        },
+      },
+      window: { showInformationMessage: async () => undefined },
+    }) as typeof import("../../src/extension/connectionManager") &
       typeof import("../../src/extension/dbDrivers/queryErrorOutcome") &
       typeof import("../../src/extension/dbDrivers/postgresStatementRejection") &
-      typeof import("../../src/extension/mcp/mcpErrors");
+      typeof import("../../src/extension/mcp/mcpErrors") &
+      typeof import("../../src/extension/mcp/mcpService");
     const { ConnectionManager } = host;
     const manager = Object.create(ConnectionManager.prototype);
     const heavy =
@@ -229,6 +272,13 @@ describe("esbuild config", () => {
       expect(host.isDatabaseTimeLimit(error)).toBe(false);
       expect(host.isPostgresStatementRejection(error)).toBe(false);
     }
+    // Another window may serve MCP: copying its config needs no MCP SDK here.
+    await Object.assign(Object.create(host.McpService.prototype), {
+      token: "token",
+      refresh: async () => {},
+      getStatus: () => ({ state: "servedElsewhere", port: 1, url: "url" }),
+    }).copyClientConfig();
+    expect(JSON.parse(clipboard).mcpServers.rapidb.url).toBe("url");
     expect(loaded.filter((name) => heavy.test(name))).toEqual([]);
     manager.createDriver({ type: "pg" });
     expect(loaded).toContain("pg");
@@ -247,15 +297,62 @@ describe("esbuild config", () => {
     manager.createDriver({ type: "pg" });
     expect(loaded).toHaveLength(firstLoad);
     expect(loaded).not.toContain("oracledb");
-    // A compatible service error must not trigger the first SDK load.
+    // Before the DynamoDB driver loads, no DynamoDB error exists: a
+    // compatible shape is not one and must not trigger the first SDK load.
     expect(
       host.isServerReportedQueryError({
         name: "DynamoDBServiceException",
         $fault: "client",
         $metadata: { httpStatusCode: 400 },
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(loaded).not.toContain("@aws-sdk/client-dynamodb");
+  });
+
+  it("does not blame or block the user when a lazy module is missing", async () => {
+    const result = await build({
+      ...extensionConfig,
+      stdin: {
+        contents: `
+          export { buildMongoConnectionValidationIssues } from "./src/shared/connectionValidation";
+          export { formatMutationPreviewSql } from "./src/extension/utils/mutationPreview";
+          export { installLoggerSink } from "./src/extension/utils/logger";
+        `,
+        resolveDir: process.cwd(),
+      },
+      entryPoints: [],
+      plugins: [],
+      packages: "external",
+      sourcemap: false,
+      write: false,
+      logLevel: "silent",
+    });
+    const host = evaluateHost(
+      result.outputFiles[0].text,
+      (name) => {
+        throw new Error(`Cannot find module ${name}`);
+      },
+      [],
+    ) as typeof import("../../src/shared/connectionValidation") &
+      typeof import("../../src/extension/utils/mutationPreview") &
+      typeof import("../../src/extension/utils/logger");
+    const logged = vi.fn();
+    host.installLoggerSink(logged);
+    expect(() =>
+      host.buildMongoConnectionValidationIssues({
+        type: "mongodb",
+        connectionUri: "mongodb://127.0.0.1/db",
+      }),
+    ).toThrow("Cannot find module mongodb-connection-string-url");
+    // Formatting is cosmetic: the raw SQL still lets the user apply edits.
+    expect(host.formatMutationPreviewSql(["select 1"], undefined)).toBe(
+      "select 1;",
+    );
+    expect(logged).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining("Cannot find module sql-formatter"),
+      }),
+    );
   });
 
   it("keeps the extension bundle configured for the VS Code host runtime", () => {

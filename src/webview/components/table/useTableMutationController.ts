@@ -492,13 +492,17 @@ export function useTableMutationController({
   }, [setReconciliation]);
   const dismissApplyStatus = useCallback(() => {
     const recovery = reconciliationRef.current;
-    if (
-      recovery?.kind === "apply" &&
-      (recovery.unknown || recovery.applyConflict)
-    )
-      return;
+    if (recovery?.kind === "apply") {
+      if (recovery.applyConflict) return;
+      if (recovery.unknown) {
+        // With no drafts left Revert All is hidden: this is then the only way
+        // to clear the warning, once the user's own Refresh has succeeded.
+        if (!recovery.verified || !recovery.explicitReadRequested) return;
+        resolveReconciliation();
+      }
+    }
     setApplyStatus(null);
-  }, []);
+  }, [resolveReconciliation]);
   const setLocalMutationError = useCallback(
     (message: string | null, untilRowsCommit = false) => {
       const recovery = reconciliationRef.current;

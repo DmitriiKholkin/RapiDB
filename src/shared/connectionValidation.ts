@@ -805,8 +805,9 @@ export function buildMongoConnectionValidationIssues(
     const uri = (getMongoConnectionUri(config) ?? "").trim();
     const isSrvUri = /^mongodb\+srv:\/\//i.test(uri);
     let parsedUri: ConnectionString | undefined;
+    // Outside the try: a missing module is a broken install, not a bad URI.
+    const { ConnectionString } = require("mongodb-connection-string-url");
     try {
-      const { ConnectionString } = require("mongodb-connection-string-url");
       parsedUri = new ConnectionString(uri);
     } catch {
       invalid(

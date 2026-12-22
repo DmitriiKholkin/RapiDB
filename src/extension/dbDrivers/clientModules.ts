@@ -67,14 +67,17 @@ export function isDynamoDBError(
   // Bypass Smithy's Symbol.hasInstance: its name comparison can even
   // accept an unrelated error named like the minified constructor.
   const prototype = clients.aws?.DynamoDBServiceException.prototype;
-  if (prototype) {
-    if (Object.prototype.isPrototypeOf.call(prototype, value)) return true;
-    // Other clients of our SDK (SSO and Signin in the credential providers)
-    // reuse names such as ResourceNotFoundException.
-    const serviceException = Object.getPrototypeOf(prototype) as object;
-    if (Object.prototype.isPrototypeOf.call(serviceException, value))
-      return false;
-  }
+  // No DynamoDB query runs before the driver loads our client. Errors that
+  // exist before it come from other clients of our SDK (MongoDB's AWS
+  // credential providers: SSO, STS, Cognito), which the check below can only
+  // tell apart once the client is loaded.
+  if (!prototype) return false;
+  if (Object.prototype.isPrototypeOf.call(prototype, value)) return true;
+  // Other clients of our SDK (SSO and Signin in the credential providers)
+  // reuse names such as ResourceNotFoundException.
+  const serviceException = Object.getPrototypeOf(prototype) as object;
+  if (Object.prototype.isPrototypeOf.call(serviceException, value))
+    return false;
   const candidate = value as Partial<DynamoDBServiceException>;
   return (
     (candidate.$fault === "client" || candidate.$fault === "server") &&

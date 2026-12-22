@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +14,10 @@ import {
   MonacoEditor,
   type MonacoEditorHandle,
 } from "../../src/webview/components/MonacoEditor";
-import { monacoEditorChunk } from "../../src/webview/components/monacoEditorChunk";
+import {
+  createMonacoEditorChunk,
+  monacoEditorChunk,
+} from "../../src/webview/components/monacoEditorChunk";
 import { lazyChunk } from "../../src/webview/utils/lazyChunk";
 import {
   __resetMockMonacoState,
@@ -53,39 +57,202 @@ function clipboardMessages() {
   );
 }
 
+// The editor chunk resolves or fails only when the test says so.
+async function deferEditorChunk() {
+  const editor = await import("../../src/webview/components/MonacoEditor");
+  const attempts: {
+    resolve: (module: typeof editor) => void;
+    reject: (error: Error) => void;
+  }[] = [];
+  const load = vi.fn(
+    () =>
+      new Promise<typeof editor>((resolve, reject) => {
+        attempts.push({ resolve, reject });
+      }),
+  );
+  const chunk = lazyChunk(load);
+  vi.spyOn(monacoEditorChunk, "load").mockImplementation(chunk.load);
+  vi.spyOn(monacoEditorChunk, "loaded").mockImplementation(chunk.loaded);
+  return {
+    load,
+    resolve: () => act(async () => attempts.at(-1)?.resolve(editor)),
+    reject: () =>
+      act(async () => attempts.at(-1)?.reject(new Error("offline"))),
+  };
+}
+
+function dialogButtons() {
+  return within(screen.getByRole("dialog"))
+    .getAllByRole("button")
+    .map(
+      (button) =>
+        `${button.textContent}${button.matches(":disabled") ? " (disabled)" : ""}`,
+    );
+}
+
+function CellDialog(props: { onCancel?: () => void; onConfirm?: () => void }) {
+  return (
+    <LargeMonacoDialog
+      title="Cell data"
+      description="notes"
+      ariaLabel="Cell value"
+      language="plaintext"
+      value="staged"
+      confirmLabel="Apply"
+      focusEditorOnOpen
+      extraActions={<button type="button">NULL</button>}
+      onCancel={props.onCancel ?? vi.fn()}
+      onConfirm={props.onConfirm ?? vi.fn()}
+    />
+  );
+}
+
 describe("MonacoEditor", () => {
-  it("keeps the cell dialog open and retries a failed import with the original value", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const editor = await import("../../src/webview/components/MonacoEditor");
-    const load = vi
-      .fn(async () => editor)
-      .mockRejectedValueOnce(new Error("offline"));
-    const chunk = lazyChunk(load);
-    vi.spyOn(monacoEditorChunk, "load").mockImplementation(chunk.load);
-    vi.spyOn(monacoEditorChunk, "loaded").mockImplementation(chunk.loaded);
-    const instance = spyOnEditorInstance(() => {});
-    await act(async () => {
-      render(
-        <LargeMonacoDialog
-          title="Cell data"
-          description="notes"
-          ariaLabel="Cell value"
-          language="plaintext"
-          value="staged"
-          confirmLabel="Apply"
-          onCancel={vi.fn()}
-          onConfirm={vi.fn()}
-        />,
+  it("opens the cell dialog at once while the editor loads, with Apply disabled and focus inside", async () => {
+    const chunk = await deferEditorChunk();
+    const applyDuringCreate: boolean[] = [];
+    const instance = spyOnEditorInstance(() => {
+      applyDuringCreate.push(
+        !screen.getByRole("button", { name: "Apply" }).matches(":disabled"),
       );
     });
-    expect(screen.getByRole("dialog").textContent).toMatch(/failed to load/i);
-    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const grid = document.createElement("button");
+    document.body.append(grid);
+    grid.focus();
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+    try {
+      const { unmount } = render(
+        <CellDialog onCancel={onCancel} onConfirm={onConfirm} />,
+      );
+      const dialog = screen.getByRole("dialog", { name: "Cell data" });
+      // aria-busy would let screen readers skip the status and Cancel.
+      expect(dialog.closest("[aria-busy]")).toBeNull();
+      expect(screen.getByRole("status").textContent).toBe("Loading editor…");
+      // Apply keeps its place, so a click aimed at Cancel cannot land on it.
+      expect(dialogButtons()).toEqual(["", "Cancel", "Apply (disabled)"]);
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      const apply = screen.getByRole("button", { name: "Apply" });
+      fireEvent.click(apply);
+      expect(onConfirm).not.toHaveBeenCalled();
+      expect(onCancel).not.toHaveBeenCalled();
+      // Keys typed meanwhile stay in the dialog, not in the grid behind it.
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape" });
+      expect(onCancel).toHaveBeenCalledOnce();
+
+      await chunk.resolve();
+      expect(screen.getByRole("dialog")).toBe(dialog);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(instance().getValue()).toBe("staged");
+      expect(screen.getByRole("button", { name: "Cancel" })).toBe(cancel);
+      expect(screen.getByRole("button", { name: "Apply" })).toBe(apply);
+      expect(dialogButtons()).toEqual(["", "NULL", "Cancel", "Apply"]);
+      unmount();
+      expect(document.activeElement).toBe(grid);
+
+      // A loaded editor shows at once, without a loading state. The first one
+      // enables Apply only when its text is there, not when the chunk arrives.
+      render(<CellDialog />);
+      expect(applyDuringCreate).toEqual([false, true]);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByRole("button", { name: "Apply" })).toBeTruthy();
+    } finally {
+      grid.remove();
+    }
+  });
+
+  it("gives the loaded editor focus only if the user has not moved it", async () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
+      run(0);
+      return 0;
     });
+    const focused = vi.fn();
+    spyOnEditorInstance((instance) => {
+      vi.spyOn(instance, "focus").mockImplementation(focused);
+    });
+    const open = async (moveFocus: () => void) => {
+      vi.mocked(monacoEditorChunk.load).mockRestore?.();
+      vi.mocked(monacoEditorChunk.loaded).mockRestore?.();
+      const chunk = await deferEditorChunk();
+      const { unmount } = render(<CellDialog />);
+      moveFocus();
+      await chunk.resolve();
+      return unmount;
+    };
+    (await open(() => {}))();
+    expect(focused).toHaveBeenCalledOnce();
+    // To a control in the dialog.
+    (
+      await open(() => screen.getByRole("button", { name: "Cancel" }).focus())
+    )();
+    expect(focused).toHaveBeenCalledOnce();
+    // To another part of VS Code: the editor waits until the user is back.
+    const hasFocus = vi.spyOn(document, "hasFocus");
+    const close = await open(() => hasFocus.mockReturnValue(false));
+    expect(focused).toHaveBeenCalledOnce();
+    fireEvent.focus(window);
+    expect(focused).toHaveBeenCalledTimes(2);
+    close();
+  });
+
+  it("closes a read-only dialog with the same Close button before and after the editor loads", async () => {
+    const chunk = await deferEditorChunk();
+    const create = vi.spyOn(mockEditor, "create");
+    const onCancel = vi.fn();
+    const dialog = (
+      <LargeMonacoDialog
+        title="Cell data"
+        description="notes"
+        ariaLabel="Cell value"
+        language="plaintext"
+        value="staged"
+        readOnly
+        hideCancelAction
+        confirmLabel="Close"
+        onCancel={onCancel}
+        onConfirm={vi.fn()}
+      />
+    );
+    const first = render(dialog);
+    expect(dialogButtons()).toEqual(["", "Close"]);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onCancel).toHaveBeenCalledOnce();
+    first.unmount();
+    // Closed while loading: nothing mounts later, and it opens again.
+    await chunk.resolve();
+    expect(create).not.toHaveBeenCalled();
+    render(dialog);
+    expect(create).toHaveBeenCalledOnce();
+    expect(dialogButtons()).toEqual(["", "Close"]);
+  });
+
+  it("keeps the cell dialog open and retries a failed import with the original value", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const chunk = await deferEditorChunk();
+    const instance = spyOnEditorInstance(() => {});
+    render(<CellDialog />);
+    const dialog = screen.getByRole("dialog");
+    await chunk.reject();
+    expect(dialog.textContent).toMatch(/failed to load/i);
+    // Retry is not where Apply will be: a double click must not confirm.
+    expect(dialogButtons()).toEqual([
+      "",
+      "Retry",
+      "Cancel",
+      "Apply (disabled)",
+    ]);
+    const retry = screen.getByRole("button", { name: "Retry" });
+    retry.focus();
+    fireEvent.click(retry);
+    // The same dialog shows the new attempt, with focus still inside.
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(screen.getByRole("status").textContent).toBe("Loading editor…");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await chunk.resolve();
     expect(instance().getValue()).toBe("staged");
-    expect(load).toHaveBeenCalledTimes(2);
+    expect(chunk.load).toHaveBeenCalledTimes(2);
   });
 
   it("confirms a dialog that shows no editor while the editor chunk fails", async () => {
@@ -542,7 +709,59 @@ describe("monacoEditorChunk", () => {
       );
       expect(errorLog).toHaveBeenCalledTimes(logs ? 1 : 0);
     } finally {
-      link.remove();
+      // An error replaces the link with a fresh inert one.
+      for (const deferred of document.head.querySelectorAll(
+        "link[data-monaco-href]",
+      )) {
+        deferred.remove();
+      }
+    }
+  });
+
+  it("retries a failed stylesheet on the next load and keeps a loaded one", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const href = "vscode-webview-resource:/dist/webview/MonacoEditor.css";
+    const failed = document.createElement("link");
+    failed.dataset.monacoHref = href;
+    const main = document.createElement("link");
+    document.head.append(failed, main);
+    const deferred = () =>
+      document.head.querySelector<HTMLLinkElement>("link[data-monaco-href]");
+    try {
+      const editor = await import("../../src/webview/components/MonacoEditor");
+      const importEditor = vi
+        .fn(async () => editor)
+        .mockRejectedValueOnce(new Error("offline"));
+      const chunk = createMonacoEditorChunk(importEditor);
+      const fresh = (previous: HTMLLinkElement | null) => {
+        const link = deferred();
+        expect(link).not.toBe(previous);
+        expect(link?.nextElementSibling).toBe(main);
+        expect(link?.rel).toBe("");
+        return link;
+      };
+      // Both fail: Retry fetches the stylesheet again, in its place.
+      await expect(chunk.load()).rejects.toThrow("offline");
+      failed.dispatchEvent(new Event("error"));
+      const second = fresh(failed);
+      const retry = chunk.load();
+      expect(second?.getAttribute("href")).toBe(href);
+      expect(second?.rel).toBe("stylesheet");
+      // Only the stylesheet fails: the editor still opens, unstyled.
+      second?.dispatchEvent(new Event("error"));
+      await expect(retry).resolves.toBe(editor);
+      const third = fresh(second);
+      // The next dialog fetches the stylesheet again, but not the editor.
+      await expect(chunk.load()).resolves.toBe(editor);
+      expect(third?.rel).toBe("stylesheet");
+      third?.dispatchEvent(new Event("load"));
+      await chunk.load();
+      expect(deferred()).toBe(third);
+      expect(importEditor).toHaveBeenCalledTimes(2);
+    } finally {
+      deferred()?.remove();
+      failed.remove();
+      main.remove();
     }
   });
 });

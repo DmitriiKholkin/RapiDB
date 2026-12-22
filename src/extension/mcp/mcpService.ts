@@ -3,7 +3,7 @@ import * as vscode from "vscode";
 import type { ConnectionManager } from "../connectionManager";
 import { writeClipboardText } from "../utils/clipboard";
 import { logger } from "../utils/logger";
-import { mcpEndpointUrl } from "./mcpEndpoint";
+import { MCP_SERVER_NAME, mcpEndpointUrl } from "./mcpEndpoint";
 import type { McpHttpServer, McpPortProblem } from "./mcpHttpServer";
 import { isRapiDbMcpServerOn } from "./mcpIdentity";
 import { MCP_LIMITS } from "./mcpLimits";
@@ -209,7 +209,7 @@ export class McpService {
       `${JSON.stringify(
         {
           mcpServers: {
-            [mcpServer().MCP_SERVER_NAME]: {
+            [MCP_SERVER_NAME]: {
               type: "http",
               url: status.url,
               headers: { Authorization: `Bearer ${this.token}` },
