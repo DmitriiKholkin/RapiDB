@@ -21,7 +21,31 @@ import {
 } from "./schemaHelpers";
 
 // Host-only projection: don't serialize key flags or driver metadata to completion.
-export const snapshotErdColumns = new WeakMap<object, ErdColumn[]>();
+// `readMark` orders the catalog read against later consumers: a mark above
+// `currentSchemaReadMark()` taken by a consumer means the read started after it.
+export const snapshotErdColumns = new WeakMap<
+  object,
+  { columns: ErdColumn[]; readMark: number }
+>();
+let schemaReadMark = 0;
+
+export function currentSchemaReadMark(): number {
+  return schemaReadMark;
+}
+
+export function toErdColumns(
+  driver: IDBDriver,
+  columns: readonly ColumnMeta[],
+): ErdColumn[] {
+  return columns.map((column) => ({
+    name: column.name,
+    nativeType: driver.columnNativeType?.(column) ?? column.type,
+    nullable: column.nullable,
+    isPrimaryKey: column.isPrimaryKey,
+    primaryKeyRole: column.primaryKeyRole,
+    isForeignKey: column.isForeignKey,
+  }));
+}
 
 export interface DatabaseScopeLoadResult {
   database: {
@@ -197,6 +221,7 @@ export async function loadSchemaScope(
   const batchSize = 1000;
   for (let offset = 0; offset < tables.length; offset += batchSize) {
     const batch = tables.slice(offset, offset + batchSize);
+    const readMark = ++schemaReadMark;
     let bulk: Map<string, ColumnMeta[]> | undefined;
     if (driver.describeTables && batch.length > 1) {
       try {
@@ -221,17 +246,10 @@ export async function loadSchemaScope(
           object.type === "table" &&
           columns.length
         ) {
-          snapshotErdColumns.set(
-            object.columns,
-            columns.map((column) => ({
-              name: column.name,
-              nativeType: driver.columnNativeType?.(column) ?? column.type,
-              nullable: column.nullable,
-              isPrimaryKey: column.isPrimaryKey,
-              primaryKeyRole: column.primaryKeyRole,
-              isForeignKey: column.isForeignKey,
-            })),
-          );
+          snapshotErdColumns.set(object.columns, {
+            columns: toErdColumns(driver, columns),
+            readMark,
+          });
         }
       } catch (error) {
         failedObjects.add(object.name);

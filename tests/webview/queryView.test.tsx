@@ -988,6 +988,48 @@ describe("QueryView", () => {
     });
   });
 
+  it("asks for the schema of the target the host reports after a webview reload", () => {
+    const binding = (id: string) => ({
+      connectionId: id,
+      sessionKey: id.repeat(64),
+    });
+    // The reloaded HTML still carries A; the host moved the tab to B earlier.
+    render(
+      <QueryView
+        connectionId="a"
+        targetBinding={binding("a")}
+        initialQueryText="select 1"
+      />,
+    );
+    const asked = () =>
+      getPostedMessages()
+        .filter(({ type }) => type === "getSchema")
+        .map(
+          ({ payload }) => (payload as { connectionId: string }).connectionId,
+        );
+    expect(asked()).toEqual(["a"]);
+
+    act(() => {
+      dispatchIncomingMessage("queryTargetBinding", binding("b"));
+      dispatchIncomingMessage(
+        "connections",
+        ["a", "b"].map((id) => ({
+          id,
+          name: id,
+          type: "pg",
+          targetSessionKey: id.repeat(64),
+        })),
+      );
+    });
+    expect(
+      screen.getByLabelText<HTMLSelectElement>("Active connection").value,
+    ).toBe("b");
+    expect(asked()).toEqual(["a", "b"]);
+    // The same binding again is not a change and asks for nothing.
+    act(() => dispatchIncomingMessage("queryTargetBinding", binding("b")));
+    expect(asked()).toEqual(["a", "b"]);
+  });
+
   it.each([
     "b",
   ])("restores the host's confirmed target %s and preserves the draft after a refusal", (confirmedId) => {

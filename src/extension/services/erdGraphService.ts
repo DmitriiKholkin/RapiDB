@@ -19,7 +19,11 @@ import type {
   ForeignKeyMeta,
   IDBDriver,
 } from "../dbDrivers/types";
-import { snapshotErdColumns } from "../schema/schemaLoaders";
+import {
+  currentSchemaReadMark,
+  snapshotErdColumns,
+  toErdColumns,
+} from "../schema/schemaLoaders";
 import { pMapWithLimit } from "../utils/concurrency";
 
 export interface ErdGraphRequest {
@@ -206,6 +210,9 @@ export class ErdGraphService {
     }
     const requestGeneration = (this.requestGenerations.get(cacheKey) ?? 0) + 1;
     this.requestGenerations.set(cacheKey, requestGeneration);
+    // Snapshot columns read before this point may predate DDL from another
+    // client; they are read again next to the relations.
+    const schemaReadMark = currentSchemaReadMark();
 
     const connectionLifecycleGeneration =
       this.connectionLifecycleGenerations.get(normalized.connectionId) ?? 0;
@@ -234,6 +241,7 @@ export class ErdGraphService {
       normalized,
       driver,
       snapshot,
+      schemaReadMark,
       warmup.unloadedSchemas,
       signal,
     );
@@ -324,12 +332,14 @@ export class ErdGraphService {
     request: ErdGraphRequest,
     driver: IDBDriver,
     snapshot: SchemaSnapshotResult,
+    schemaReadMark: number,
     unloadedSchemas: string[],
     signal?: AbortSignal,
   ): Promise<{ graph: ErdGraph; partial: boolean }> {
     const { objects: snapshotObjects, truncatedSchemas } = this.collectObjects(
       snapshot,
       request,
+      schemaReadMark,
     );
     let objects = snapshotObjects;
     let partial = false;
@@ -398,6 +408,21 @@ export class ErdGraphService {
         groups.set(key, group);
       }
       const fetch = driver.getErdRelations.bind(driver);
+      // SQLite returns the columns with the relations.
+      const describe =
+        connectionType === "sqlite"
+          ? undefined
+          : driver.describeTables?.bind(driver);
+      // A failed batch is retried individually below, preserving partial
+      // diagrams and diagnostics.
+      const attempt = async <T>(read: () => Promise<T>) => {
+        try {
+          return await read();
+        } catch (error) {
+          if (isAbortError(error) || signal?.aborted) throw error;
+          return undefined;
+        }
+      };
       await pMapWithLimit(
         [...groups.values()],
         3,
@@ -406,22 +431,40 @@ export class ErdGraphService {
           for (let offset = 0; offset < group.length; offset += 1000) {
             signal?.throwIfAborted();
             const batch = group.slice(offset, offset + 1000);
-            try {
-              const relations = await fetch(
-                database,
-                schema,
-                batch.map((o) => o.table),
-              );
-              for (const object of batch)
-                object.relations = relations.get(object.table);
-            } catch (error) {
-              if (isAbortError(error) || signal?.aborted) throw error;
-              // Retry individually below, preserving partial diagrams and diagnostics.
+            const unread = describe ? batch.filter((o) => !o.columns) : [];
+            const [relations, described] = await Promise.all([
+              attempt(() =>
+                fetch(
+                  database,
+                  schema,
+                  batch.map((o) => o.table),
+                ),
+              ),
+              describe && unread.length > 0
+                ? attempt(() =>
+                    describe(
+                      database,
+                      schema,
+                      unread.map((o) => o.table),
+                    ),
+                  )
+                : undefined,
+            ]);
+            for (const object of batch)
+              object.relations = relations?.get(object.table);
+            for (const object of unread) {
+              const columns = described?.get(object.table);
+              if (columns?.length)
+                object.columns = toErdColumns(driver, columns);
+              // Dropped or renamed between the reads.
+              else if (described) object.relations = undefined;
             }
           }
         },
         signal,
       );
+      if (connectionType !== "sqlite")
+        this.discardMismatchedReads(objects, connectionType === "mysql");
     }
     const failures: Array<{ object: GraphSourceObject; error: unknown }> = [];
     const loaded = await pMapWithLimit(
@@ -537,24 +580,59 @@ export class ErdGraphService {
     };
   }
 
-  /** Snapshot columns only next to relations read now: a table missing from
-   * the batch (dropped, hidden, batch failed) or an FK on a column the snapshot
-   * lacks (DDL since the load) takes the live per-table path. */
+  /** Columns read for this request (snapshot or batch) only next to relations
+   * read now: a table missing from the batch (dropped, hidden, batch failed)
+   * takes the live per-table path. */
   private currentSnapshotColumns(
     object: GraphSourceObject,
     connectionType: string | undefined,
   ): ErdColumn[] | undefined {
-    const { columns, relations } = object;
-    if (!columns || !relations || connectionType === "sqlite") return;
-    const names = new Set(columns.map((column) => column.name));
-    return relations.foreignKeys.every((key) => names.has(key.column))
-      ? columns
+    return object.relations && connectionType !== "sqlite"
+      ? object.columns
       : undefined;
+  }
+
+  /** Columns and relations are separate reads. A foreign key on a table or
+   * column that the other read lacks means DDL landed between them, and either
+   * one may be the older: read the tables involved again one by one. */
+  private discardMismatchedReads(
+    objects: GraphSourceObject[],
+    schemaIsDatabase: boolean,
+  ): void {
+    const byId = new Map(
+      objects.map((object) => [
+        this.tableId(object.database, object.schema, object.table),
+        object,
+      ]),
+    );
+    const lacks = ({ columns, relations }: GraphSourceObject, name: string) =>
+      columns ? columns.every((column) => column.name !== name) : !relations;
+    const mismatched = new Set<GraphSourceObject>();
+    for (const object of objects) {
+      for (const key of object.relations?.foreignKeys ?? []) {
+        const schema = key.referencedSchema || object.schema;
+        const target = byId.get(
+          this.tableId(
+            schemaIsDatabase ? schema : object.database,
+            schema,
+            key.referencedTable,
+          ),
+        );
+        if (lacks(object, key.column)) mismatched.add(object);
+        if (target && lacks(target, key.referencedColumn))
+          mismatched.add(object).add(target);
+      }
+    }
+    for (const object of mismatched) {
+      object.columns = undefined;
+      object.relations = undefined;
+    }
   }
 
   private collectObjects(
     snapshot: SchemaSnapshotResult,
     request: ErdGraphRequest,
+    schemaReadMark: number,
   ): {
     objects: GraphSourceObject[];
     truncatedSchemas: Set<string>;
@@ -579,11 +657,15 @@ export class ErdGraphService {
           if (objectEntry.type !== "table") {
             continue;
           }
+          const projection = snapshotErdColumns.get(objectEntry.columns);
           objects.push({
             database: databaseEntry.name,
             schema: schemaEntry.name,
             table: objectEntry.name,
-            columns: snapshotErdColumns.get(objectEntry.columns),
+            columns:
+              projection && projection.readMark > schemaReadMark
+                ? projection.columns
+                : undefined,
             isView: false,
           });
         }

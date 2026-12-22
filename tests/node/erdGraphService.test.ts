@@ -116,18 +116,20 @@ describe("ErdGraphService", () => {
           ],
         ]),
     };
-    let schema = await loadSchemaScope(
-      driver as unknown as IDBDriver,
-      "app",
-      "public",
-    );
+    let schema: Awaited<ReturnType<typeof loadSchemaScope>> | undefined;
     const service = new ErdGraphService(
       createFakeConnectionManager({
         getConnection: () => ({ type: "postgres" }),
         getDriver: () => driver,
-        getSchemaSnapshotAsync: async () => ({
-          databases: [{ name: "app", schemas: [schema] }],
-        }),
+        // Read for this request, as a cold ERD does.
+        getSchemaSnapshotAsync: async () => {
+          schema ??= await loadSchemaScope(
+            driver as unknown as IDBDriver,
+            "app",
+            "public",
+          );
+          return { databases: [{ name: "app", schemas: [schema] }] };
+        },
         onDidDisconnect: createEventSource<string>().event,
         onDidRefreshSchemas: createEventSource<void>().event,
       }),
@@ -153,15 +155,15 @@ describe("ErdGraphService", () => {
         "orders",
       );
       expect(driver.describeColumns).toHaveBeenCalledTimes(2);
-      expect(driver.getIndexes).toHaveBeenCalledTimes(1);
-      expect(driver.getForeignKeys).toHaveBeenCalledExactlyOnceWith(
-        "app",
-        "public",
-        "orders",
-      );
-      schema = new PartialSchemaLoadError(schema, new Set(["users"]), [
+      expect(driver.getIndexes).toHaveBeenCalledTimes(2);
+      expect(driver.getForeignKeys.mock.calls).toEqual([
+        ["app", "public", "items"],
+        ["app", "public", "orders"],
+      ]);
+      const loaded = schema as NonNullable<typeof schema>;
+      schema = new PartialSchemaLoadError(loaded, new Set(["users"]), [
         "offline",
-      ]).withCachedColumns(schema);
+      ]).withCachedColumns(loaded);
       const refreshed = await service.getGraph(
         { connectionId: "db", database: "app" },
         true,
@@ -170,6 +172,210 @@ describe("ErdGraphService", () => {
         refreshed.graph.nodes.find((n) => n.table === "users")?.columns[0]
           ?.name,
       ).toBe("fresh");
+    } finally {
+      service.dispose();
+    }
+  });
+  it("re-reads in one batch the columns of a snapshot read before the request", async () => {
+    // Another client changes the table after the tree loaded the schema.
+    let version = "before";
+    const current = () => [
+      {
+        name: version,
+        type: `${version}_t`,
+        nullable: version === "before",
+        isPrimaryKey: false,
+        isForeignKey: false,
+      },
+    ];
+    const driver = {
+      ...redisMetadataDriver(),
+      listObjects: async () => redisDiscovery(["a", "b"]),
+      describeTable: vi.fn(async () => current()),
+      describeTables: vi.fn(
+        async (_database: string, _schema: string, tables: readonly string[]) =>
+          // "b" is missing from the batch and is read alone.
+          new Map(tables.filter((t) => t !== "b").map((t) => [t, current()])),
+      ),
+      columnNativeType: (column: { type: string }) => `native ${column.type}`,
+      describeColumns: vi.fn(async () =>
+        current().map(({ type, ...column }) => ({
+          ...column,
+          nativeType: `native ${type}`,
+        })),
+      ),
+      getErdRelations: vi.fn(
+        async (_database: string, _schema: string, tables: readonly string[]) =>
+          new Map(
+            tables.map((t) => [t, { uniqueColumnSets: [], foreignKeys: [] }]),
+          ),
+      ),
+    };
+    const schema = await loadSchemaScope(
+      driver as unknown as IDBDriver,
+      "app",
+      "public",
+    );
+    version = "after";
+    driver.describeTables.mockClear();
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: () => ({ type: "postgres" }),
+        getDriver: () => driver,
+        getSchemaSnapshotAsync: async () => ({
+          databases: [{ name: "app", schemas: [schema] }],
+        }),
+        onDidDisconnect: createEventSource<string>().event,
+        onDidRefreshSchemas: createEventSource<void>().event,
+      }),
+    );
+    try {
+      const { graph } = await service.getGraph({
+        connectionId: "db",
+        database: "app",
+      });
+      expect(graph.nodes.map((node) => node.columns)).toEqual(
+        ["a", "b"].map(() => [
+          {
+            name: "after",
+            type: "native after_t",
+            nullable: false,
+            isPrimaryKey: false,
+            primaryKeyRole: undefined,
+            isForeignKey: false,
+          },
+        ]),
+      );
+      expect(driver.describeTables).toHaveBeenCalledExactlyOnceWith(
+        "app",
+        "public",
+        ["a", "b"],
+      );
+      expect(driver.describeColumns).toHaveBeenCalledExactlyOnceWith(
+        "app",
+        "public",
+        "b",
+      );
+      expect(driver.getErdRelations).toHaveBeenCalledOnce();
+    } finally {
+      service.dispose();
+    }
+  });
+  it.each([
+    {
+      renamed: "source column",
+      target: "users",
+      stale: { column: "old" },
+      reread: ["items"],
+    },
+    {
+      renamed: "target column",
+      target: "users",
+      stale: { referencedColumn: "old" },
+      reread: ["items", "users"],
+    },
+    {
+      renamed: "target table",
+      target: "people",
+      stale: { referencedTable: "users" },
+      reread: ["items", "users"],
+    },
+  ])("re-reads the tables of a foreign key whose $renamed was renamed between the batch reads", async ({
+    reread,
+    stale,
+    target,
+  }) => {
+    const columns = (table: string) => [
+      {
+        name: table === "users" ? "id" : "user_id",
+        type: "int",
+        nativeType: "int",
+        nullable: false,
+        isPrimaryKey: false,
+        isForeignKey: false,
+      },
+    ];
+    const foreignKeys = (table: string, names = {}) =>
+      table === "users"
+        ? []
+        : [
+            {
+              constraintName: "fk",
+              column: "user_id",
+              referencedSchema: "public",
+              referencedTable: target,
+              referencedColumn: "id",
+              ...names,
+            },
+          ];
+    const driver = {
+      ...redisMetadataDriver(),
+      listObjects: async () => redisDiscovery(["audit", "items", "users"]),
+      describeTables: async (_database: string, _schema: string, t: string[]) =>
+        new Map(
+          t
+            .filter((name) => name !== "users" || target === "users")
+            .map((name) => [name, columns(name)]),
+        ),
+      describeColumns: vi.fn(async (_database: string, _schema: string, t) =>
+        columns(t),
+      ),
+      getForeignKeys: async (_database: string, _schema: string, t: string) =>
+        foreignKeys(t === "items" ? t : "users"),
+      getErdRelations: async (
+        _database: string,
+        _schema: string,
+        t: string[],
+      ) =>
+        new Map(
+          t.map((name) => [
+            name,
+            {
+              uniqueColumnSets: [],
+              foreignKeys: foreignKeys(
+                name === "items" ? name : "users",
+                stale,
+              ),
+            },
+          ]),
+        ),
+    };
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: () => ({ type: "pg" }),
+        getDriver: () => driver,
+        getSchemaSnapshotAsync: async () => ({
+          databases: [
+            {
+              name: "app",
+              schemas: [
+                await loadSchemaScope(
+                  driver as unknown as IDBDriver,
+                  "app",
+                  "public",
+                ),
+              ],
+            },
+          ],
+        }),
+        onDidDisconnect: createEventSource<string>().event,
+        onDidRefreshSchemas: createEventSource<void>().event,
+      }),
+    );
+    try {
+      const { graph } = await service.getGraph({
+        connectionId: "db",
+        database: "app",
+      });
+      const edge = { fromColumn: "user_id", toColumn: "id" };
+      expect(graph.edges).toMatchObject(target === "users" ? [edge] : []);
+      expect(graph.externalReferences?.map(({ table }) => table)).toEqual(
+        target === "users" ? undefined : [target],
+      );
+      // Other tables keep their batch read.
+      expect(driver.describeColumns.mock.calls.map(([, , t]) => t)).toEqual(
+        reread,
+      );
     } finally {
       service.dispose();
     }
@@ -201,7 +407,7 @@ describe("ErdGraphService", () => {
     expect(
       snapshotErdColumns
         .get(schema.objects[0].columns)
-        ?.map((column) => column.nativeType),
+        ?.columns.map((column) => column.nativeType),
     ).toEqual(described.map((column) => column.nativeType));
     expect(described.map((column) => column.nativeType)).toEqual([
       "varchar(20)",

@@ -395,6 +395,17 @@ function splitRootConnectionsByFolder(
   };
 }
 
+function sameNames(
+  before: readonly { name: string }[] | undefined,
+  after: readonly { name: string }[] | undefined,
+): boolean {
+  return (
+    !!before?.length &&
+    before.length === after?.length &&
+    before.every(({ name }, index) => name === after[index].name)
+  );
+}
+
 function findSnapshotDatabase(
   state: SchemaSnapshotState,
   databaseName: string,
@@ -451,7 +462,11 @@ export class ConnectionProvider
   private readonly _expandedConnectionRoots = new Set<string>();
   // The temporary table loader removes section nodes from VS Code's tree.
   // Remember expansion across that gap, never the old metadata or elements.
-  private readonly _expandedSections = new Map<string, Set<string>>();
+  // Keyed by section id; the table lets a rebuilt object list drop it.
+  private readonly _expandedSections = new Map<
+    string,
+    Map<string, TableDetailRequest>
+  >();
   private readonly _expandedDescendantNodes = new Map<
     string,
     Map<string, RapiDBNode>
@@ -597,12 +612,14 @@ export class ConnectionProvider
 
   markExplorerNodeExpanded(node: RapiDBNode): void {
     if (node.id && this.isTableSectionKind(node.kind)) {
+      const table = this.toTableDetailRequest(node);
+      if (!table) return;
       let sections = this._expandedSections.get(node.connectionId);
       if (!sections) {
-        sections = new Set();
+        sections = new Map();
         this._expandedSections.set(node.connectionId, sections);
       }
-      sections.add(node.id);
+      sections.set(node.id, table);
       return;
     }
     // An expansion can reuse cached children after a load finished hidden.
@@ -706,23 +723,7 @@ export class ConnectionProvider
           node.connectionId,
           scope,
         );
-        if (
-          node.kind === "schema" &&
-          scope?.kind === "schema" &&
-          state.status === "loading" &&
-          state.isPartial &&
-          next.status === "loaded" &&
-          !next.isPartial &&
-          sameObjectList(
-            findSnapshotSchema(state, scope.database, scope.schema),
-            findSnapshotSchema(next, scope.database, scope.schema),
-          ) &&
-          ![
-            ...(this._expandedDescendantNodes
-              .get(node.connectionId)
-              ?.values() ?? []),
-          ].some((child) => coversBranch(node, child))
-        ) {
+        if (this.rendersSame(node, scope, state, next)) {
           rendered.state = next;
           return false;
         }
@@ -733,6 +734,48 @@ export class ConnectionProvider
           next.isPartial !== state.isPartial
         );
       }) ?? false
+    );
+  }
+
+  /** True when a state change cannot alter the rows built from this scope.
+   * An idle or failed state always rebuilds: rendering starts its load or
+   * shows its error. */
+  private rendersSame(
+    node: RapiDBNode,
+    scope: ExplorerSchemaScope | undefined,
+    before: SchemaSnapshotState,
+    next: SchemaSnapshotState,
+  ): boolean {
+    if (
+      before.status === "error" ||
+      (next.status !== "loading" && next.status !== "loaded")
+    )
+      return false;
+    if (scope?.kind === "connectionRoot")
+      return sameNames(before.snapshot.databases, next.snapshot.databases);
+    // Other nodes that read a database scope also show its objects (DynamoDB).
+    if (scope?.kind === "database")
+      return (
+        node.kind === "database" &&
+        sameNames(
+          findSnapshotDatabase(before, scope.database)?.schemas,
+          findSnapshotDatabase(next, scope.database)?.schemas,
+        )
+      );
+    return (
+      scope?.kind === "schema" &&
+      before.status === "loading" &&
+      before.isPartial &&
+      next.status === "loaded" &&
+      !next.isPartial &&
+      sameObjectList(
+        findSnapshotSchema(before, scope.database, scope.schema),
+        findSnapshotSchema(next, scope.database, scope.schema),
+      ) &&
+      ![
+        ...(this._expandedDescendantNodes.get(node.connectionId)?.values() ??
+          []),
+      ].some((child) => coversBranch(node, child))
     );
   }
 
@@ -1029,7 +1072,11 @@ export class ConnectionProvider
       });
       return this.appendStateNodes(
         element,
-        this.firstSchemaCategoryNodes(element.connectionId, databaseState),
+        // The published catalog has no tables yet and would read "0 items".
+        databaseState.status === "loading" &&
+          !databaseState.snapshot.databases[0]?.schemas[0]?.objects.length
+          ? []
+          : this.firstSchemaCategoryNodes(element.connectionId, databaseState),
         state.status === "error" ? state : databaseState,
         "Loading tables…",
       );
@@ -1089,14 +1136,21 @@ export class ConnectionProvider
         database: databaseName,
         schema: schemas[0].name,
       });
+      const schema = findSnapshotSchema(
+        schemaState,
+        databaseName,
+        schemas[0].name,
+      );
       return this.appendStateNodes(
         element,
-        this.categoryNodes(
-          element.connectionId,
-          databaseName,
-          findSnapshotSchema(schemaState, databaseName, schemas[0].name) ??
-            schemas[0],
-        ),
+        // Until the names arrive, the empty catalog entry would read "0 items".
+        !schema && schemaState.status === "loading"
+          ? []
+          : this.categoryNodes(
+              element.connectionId,
+              databaseName,
+              schema ?? schemas[0],
+            ),
         state.status === "error" ? state : schemaState,
         `Loading ${databaseName}…`,
       );
@@ -1166,6 +1220,12 @@ export class ConnectionProvider
         if (cached && cached.type === type && cached.manifest === manifest) {
           return cached.nodes.slice();
         }
+        this.forgetMissingSections(
+          element.connectionId,
+          databaseName,
+          schemaName,
+          schema,
+        );
         const filteredObjects = schema.objects.filter((object) =>
           this.objectMatchesCategory(kind, object, type),
         );
@@ -1197,6 +1257,28 @@ export class ConnectionProvider
         return objectNodes;
       },
     );
+  }
+
+  /** Drops remembered sections of tables a complete object list no longer has. */
+  private forgetMissingSections(
+    connectionId: string,
+    database: string,
+    schemaName: string,
+    schema: SchemaSnapshotSchemaEntry,
+  ): void {
+    const sections = this._expandedSections.get(connectionId);
+    if (!sections?.size || schema.objectsTruncated) return;
+    for (const [id, table] of sections) {
+      if (
+        table.database === database &&
+        table.schema === schemaName &&
+        !schema.objects.some(
+          (object) =>
+            object.name === table.table && object.type === table.objectKind,
+        )
+      )
+        sections.delete(id);
+    }
   }
 
   private isOraclePackageRoutine(

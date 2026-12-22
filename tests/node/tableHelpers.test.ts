@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import {
@@ -24,6 +25,7 @@ import { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
+import { runGeneratedRead } from "../support/runGeneratedRead";
 import {
   applyChangesTransactional,
   deleteTableRows,
@@ -689,9 +691,35 @@ describe("table helpers", () => {
     expect(verifications.map((v) => v.batch?.length ?? 1)).toEqual([
       32, 2, 1, 1,
     ]);
-    expect(verifications[0].params).toHaveLength(32);
-    expect(verifications[0].sql).toMatch(/ ORDER BY 2$/);
-    expect(verifications[2].sql).not.toContain("UNION");
+    // Without an explicit order a driver's row cap could hide a duplicate;
+    // SQLite below keeps the UNION order either way.
+    expect(verifications[0].sql).toContain("ORDER BY");
+    // Run the generated reads: every row must come back under its position.
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec(
+        "ATTACH ':memory:' AS public; CREATE TABLE public.fixture_rows (id INTEGER, display_name TEXT, amount TEXT)",
+      );
+      const insert = database.prepare(
+        "INSERT INTO public.fixture_rows VALUES (?, ?, ?)",
+      );
+      for (let id = 40; id > 0; id--) insert.run(id, `name ${id}`, `${id}.25`);
+      const read = ({ sql, params }: TransactionVerification) =>
+        runGeneratedRead(database, sql, params).map((row) =>
+          Object.values(row),
+        );
+      expect(verifications.map(read)).toEqual([
+        Array.from({ length: 32 }, (_, index) => [`${index + 1}.25`, index]),
+        [
+          ["33.25", 0],
+          ["34.25", 1],
+        ],
+        [["name 35"]],
+        [["name 36"]],
+      ]);
+    } finally {
+      database.close();
+    }
     const batch = Array.from({ length: 32 }, (_, index) => index);
     expect(result).toMatchObject({
       success: false,

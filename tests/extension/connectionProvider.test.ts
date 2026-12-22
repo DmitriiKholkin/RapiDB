@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import {
   REDIS_ALL_KEYS_TABLE,
   REDIS_UNPREFIXED_KEYS_TABLE,
@@ -795,6 +795,89 @@ describe("ConnectionProvider", () => {
       expect(changes.mock.calls[2][0]).toBe(schema);
       expect((await provider.getChildren(schema))[0].kind).toBe("status_error");
       expect(changes).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { schemas: ["app", "audit"], type: "pg" },
+    { schemas: ["db"], type: "mysql" },
+  ])("rebuilds an expanded $type database only when its displayed names change", async ({
+    schemas,
+    type,
+  }) => {
+    vi.useFakeTimers();
+    try {
+      const { connectionManager, schemaState } = createConnectionStateManager({
+        isConnected: () => true,
+      });
+      const snapshot = (names: string[], tables: string[]) => ({
+        databases: [
+          {
+            name: "db",
+            schemas: names.map((name) => ({
+              name,
+              objects: tables.map((table) => ({
+                name: table,
+                type: "table",
+                columns: [],
+              })),
+            })),
+          },
+        ],
+      });
+      const states = {
+        connectionRoot: loadedState(snapshot([], [])),
+        database: { ...loadedState(snapshot(schemas, [])), isPartial: true },
+        schema: loadingState(snapshot(schemas, ["users"]), true),
+      };
+      Object.assign(connectionManager, {
+        getConnections: () => [{ id: "conn-1", name: "Primary", type }],
+        getConnection: () => ({ id: "conn-1", name: "Primary", type }),
+        getSchemaSnapshotState: (
+          _id: string,
+          scope: { kind: keyof typeof states },
+        ) => states[scope.kind],
+      });
+      const { ConnectionProvider } = await import(
+        "../../src/extension/providers/connectionProvider"
+      );
+      const provider = new ConnectionProvider(connectionManager);
+      const [root] = await provider.getChildren();
+      const [db] = await provider.getChildren(root);
+      await provider.getChildren(db);
+      const changes = vi.fn();
+      provider.onDidChangeTreeData(changes);
+      const settle = () => {
+        schemaState.fire("conn-1");
+        vi.advanceTimersByTime(50);
+        return changes.mock.calls.splice(0).map(([node]) => node);
+      };
+
+      // A query tab asks for columns: the same names load again.
+      states.connectionRoot = loadingState(snapshot([], []), true);
+      states.database = loadingState(snapshot(schemas, []), true);
+      expect(settle()).toEqual([]);
+      states.connectionRoot = loadedState(snapshot([], []));
+      states.database = loadedState(snapshot(schemas, ["users"]));
+      states.schema = loadedState(snapshot(schemas, ["users"]));
+      expect(settle()).toEqual([]);
+
+      states.database = loadedState(snapshot([...schemas, "added"], []));
+      expect(settle()).toEqual([db]);
+      await provider.getChildren(db);
+      // A failed reload keeps the old names but adds or removes an error row.
+      const kept = snapshot([...schemas, "added"], []);
+      states.database = { ...errorState("permission denied"), snapshot: kept };
+      expect(settle()).toEqual([db]);
+      await provider.getChildren(db);
+      states.database = loadingState(kept, true);
+      expect(settle()).toEqual([db]);
+      states.connectionRoot = loadedState({
+        databases: [{ name: "other", schemas: [] }],
+      });
+      expect(settle()).toEqual([root]);
     } finally {
       vi.useRealTimers();
     }
@@ -2352,6 +2435,62 @@ describe("ConnectionProvider", () => {
     });
   });
 
+  it.each([
+    "mysql",
+    "dynamodb",
+  ])("shows a loading row, not empty categories, while a flattened %s branch lists its objects", async (type) => {
+    const snapshot = (objects: unknown[]) => ({
+      databases: [{ name: "app_db", schemas: [{ name: "app_db", objects }] }],
+    });
+    // DynamoDB reads the published catalog, MySQL a schema scope without one.
+    let state = loadingState(
+      type === "dynamodb" ? snapshot([]) : { databases: [] },
+    );
+    const { connectionManager, schemaState } = createConnectionStateManager({
+      isConnected: () => true,
+    });
+    Object.assign(connectionManager, {
+      getConnections: () => [{ id: "conn-1", name: "Primary", type }],
+      getConnection: () => ({ id: "conn-1", name: "Primary", type }),
+      getSchemaSnapshotState: (_id: string, scope: { kind: string }) =>
+        scope.kind === (type === "dynamodb" ? "database" : "schema")
+          ? state
+          : loadedState(snapshot([])),
+    });
+    const { ConnectionProvider } = await import(
+      "../../src/extension/providers/connectionProvider"
+    );
+    const provider = new ConnectionProvider(connectionManager);
+    const [root] = await provider.getChildren();
+    const branch =
+      type === "dynamodb" ? root : (await provider.getChildren(root))[0];
+
+    expect((await provider.getChildren(branch)).map((n) => n.kind)).toEqual([
+      "status_loading",
+    ]);
+    state = loadingState(
+      snapshot([{ name: "users", type: "table", columns: [] }]),
+      true,
+    );
+    expect((await provider.getChildren(branch))[0]).toMatchObject({
+      label: "Tables",
+      description: "(1)",
+    });
+    // A database that really is empty still says so.
+    state = loadedState(snapshot([]));
+    vi.useFakeTimers();
+    try {
+      const changes = vi.fn();
+      provider.onDidChangeTreeData(changes);
+      schemaState.fire("conn-1");
+      vi.advanceTimersByTime(50);
+      expect(changes).toHaveBeenCalledExactlyOnceWith(branch);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await provider.getChildren(branch))[0].description).toBe("(0)");
+  });
+
   it("returns an error node when loading connection children fails", async () => {
     const connectionManager = createFakeConnectionManager({
       getConnections: vi.fn(() => [
@@ -2428,7 +2567,7 @@ describe("ConnectionProvider", () => {
       onDidRefreshSchemas: vi.fn(() => ({ dispose: vi.fn() })),
     });
 
-    const { ConnectionProvider } = await import(
+    const { ConnectionProvider, RapiDBNode } = await import(
       "../../src/extension/providers/connectionProvider"
     );
 
@@ -2519,6 +2658,42 @@ describe("ConnectionProvider", () => {
     ).toEqual(["id", "added"]);
     provider.markExplorerNodeCollapsed(columns);
     expect((await provider.getChildren(tableNode))[0].collapsibleState).toBe(1);
+
+    // Only a complete list of its own schema makes a table forget its sections.
+    provider.markExplorerNodeExpanded(columns);
+    const snapshotState = connectionManager.getSchemaSnapshotState as Mock<
+      () => ReturnType<typeof loadedState>
+    >;
+    const listed = snapshotState();
+    for (const { name, objectsTruncated, state } of [
+      { name: "app_db", objectsTruncated: true, state: 2 },
+      { name: "other", objectsTruncated: false, state: 2 },
+      { name: "app_db", objectsTruncated: false, state: 1 },
+    ]) {
+      snapshotState.mockReturnValueOnce(
+        loadedState({
+          databases: [
+            {
+              name: "app_db",
+              schemas: [{ name, objects: [], objectsTruncated }],
+            },
+          ],
+        }),
+      );
+      const category = new RapiDBNode(
+        "Tables",
+        "category_tables",
+        1,
+        "conn-1",
+        "app_db",
+        name,
+      );
+      expect(await provider.getChildren(category)).toEqual([]);
+      snapshotState.mockReturnValue(listed);
+      const [table] = await provider.getChildren(categories[0]);
+      const [section] = await provider.getChildren(table);
+      expect(section.collapsibleState).toBe(state);
+    }
   });
 
   it("shows a single table-level loader until all table detail sections are ready", async () => {

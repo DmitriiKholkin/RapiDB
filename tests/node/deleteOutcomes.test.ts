@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { ObjectId } from "mongodb";
 import { DatabaseError } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +30,7 @@ import {
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
+import { runGeneratedRead } from "../support/runGeneratedRead";
 
 const engines = ["redis", "dynamodb", "elasticsearch", "mongodb"] as const;
 type Engine = (typeof engines)[number];
@@ -583,7 +585,14 @@ describe("B12 service and preview results", () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps SQL-verified preview deletes successful with explicit row outcomes", async () => {
+  it.each([
+    { survivors: [3], status: "deleted" },
+    { survivors: [1, 3], status: "unknown" },
+    { survivors: [2, 3], status: "unknown" },
+  ])("verifies a SQL preview delete with one read of every deleted key (still present: $survivors)", async ({
+    survivors,
+    status,
+  }) => {
     const identities = [{ id: 1 }, { id: 2 }];
     const driver = new PostgresDriver({
       id: config.id,
@@ -594,12 +603,29 @@ describe("B12 service and preview results", () => {
     const runTransaction = vi
       .spyOn(driver, "runTransaction")
       .mockResolvedValue();
-    const query = vi.spyOn(driver, "query").mockResolvedValue({
-      columns: [],
-      rows: [],
-      rowCount: 0,
-      executionTimeMs: 0,
-    });
+    const query = vi
+      .spyOn(driver, "query")
+      .mockImplementation(async (sql, params = []) => {
+        const database = new DatabaseSync(":memory:");
+        try {
+          database.exec(
+            `CREATE TABLE items (id INTEGER); INSERT INTO items VALUES ${survivors.map((id) => `(${id})`).join(", ")}`,
+          );
+          const rows = runGeneratedRead(
+            database,
+            sql.replace(driver.qualifiedTableName("db", "", "items"), "items"),
+            params,
+          );
+          return {
+            columns: [],
+            rows,
+            rowCount: rows.length,
+            executionTimeMs: 0,
+          };
+        } finally {
+          database.close();
+        }
+      });
     const manager = createFakeConnectionManager({
       getDriver: () => driver,
       getConnection: () => ({ ...config, type: "pg" }),
@@ -631,25 +657,23 @@ describe("B12 service and preview results", () => {
     ).toMatchObject({
       type: "deleteResult",
       payload: {
-        success: true,
-        affectedRows: identities.length,
-        outcomeUnknown: false,
-        rowOutcomes: [
-          { rowIndex: 0, primaryKeys: identities[0], status: "deleted" },
-          { rowIndex: 1, primaryKeys: identities[1], status: "deleted" },
-        ],
+        success: status === "deleted",
+        ...(status === "deleted"
+          ? { affectedRows: identities.length, outcomeUnknown: false }
+          : {}),
+        rowOutcomes: identities.map((primaryKeys, rowIndex) => ({
+          rowIndex,
+          primaryKeys,
+          status,
+        })),
       },
     });
     expect(runTransaction).toHaveBeenCalledOnce();
     expect(query).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledWith(
-      `SELECT 1 FROM ONLY ${driver.qualifiedTableName("db", "", "items")} WHERE ("id" = $1) OR ("id" = $2)`,
+    expect(query.mock.calls[0].slice(1)).toEqual([
       identities.map(({ id }) => id),
-      {
-        [TABLE_PROJECTION]: "number",
-        database: "db",
-      },
-    );
+      { [TABLE_PROJECTION]: "number", database: "db" },
+    ]);
   });
 
   it("preserves SQL expected-count guards and treats a transaction error as unknown", async () => {

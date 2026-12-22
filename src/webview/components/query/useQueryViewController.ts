@@ -485,7 +485,11 @@ export function useQueryViewController({
       (payload) => {
         if (requestedTargetChangeRef.current) return;
         const binding = parseQueryTargetBinding(payload);
-        if (binding) applyTargetBinding(binding);
+        // The host does not push a schema with this message (e.g. after a
+        // webview reload, whose HTML still carries the first binding).
+        if (binding && applyTargetBinding(binding)) {
+          postMessage("getSchema", { connectionId: binding.connectionId });
+        }
       },
     );
     const unsubscribeTargetChange = onMessage<unknown>(
