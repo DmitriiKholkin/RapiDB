@@ -2,8 +2,44 @@
 
 ## Unreleased
 
+### Performance
+
+Times were measured on local test databases. Over a slow network, fewer requests matter more.
+
+- When VS Code starts, RapiDB loads in about 40 ms instead of about 370 ms. Database clients load when you first use them.
+- Table Viewer, ERD and connection form tabs open in about 40 ms instead of about 250 ms, and the query editor in about 180 ms instead of about 290 ms.
+- Tabs in the background use less memory: 10 Table Viewers and 5 query tabs together took less than half as much as before.
+- Table Viewer: the next page of a table takes one SQL statement instead of 6 on PostgreSQL and 8 on MySQL. SQL Server and Oracle also need fewer requests to open a table, change pages, sort and filter.
+- Table Viewer: applying many edits to integer and decimal columns at once is faster on SQL databases, because RapiDB checks the saved rows in groups. An update of 1,000 rows took about half the time on PostgreSQL, MySQL and SQL Server, and about a third of the time on Oracle.
+- Explorer: expanding a connection or a schema on a SQL database shows the names first and loads the columns after them. In a schema with 1,000 tables the names appeared in under 0.1 seconds instead of 0.2 to 0.9 seconds, depending on the database.
+- ERD: a diagram of 300 tables loaded 4 to 8 times faster on PostgreSQL, MySQL, SQL Server and Oracle. Layout and search are faster in schemas with many unconnected tables.
+- Query editor: a plain `SELECT * FROM table` on a big table can stop at the row limit instead of reading the whole table. See **Changed** for where this applies.
+- Query results and the Table Viewer respond faster when you select cells or resize columns, most of all with hundreds of columns.
+- SQL autocomplete is faster in schemas with thousands of tables.
+- PostgreSQL and SQL Server: idle connections stay open for 2 minutes instead of 30 seconds, so the first click after a short pause does not wait for a new one.
+
+### Changed
+
+- Table Viewer: on SQL databases and MongoDB, changing pages keeps the total from the last count. If another client adds or removes rows meanwhile, the total can be out of date until you use **Refresh**. RapiDB counts again after a new sort, filter or page size, and after your own changes.
+- When a plain read of a whole table stops at the row limit, the total number of rows is not known. PostgreSQL results showed it before; use `SELECT COUNT(*)` when you need it. On Oracle and SQL Server the query editor stops early only on read-only connections. MCP `run_query` can stop early on every SQL database. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#results-and-exports).
+- Oracle: RapiDB opens a new session after your own SQL, a table edit or a read of a view. Settings from `ALTER SESSION`, roles, package variables and rows in session temporary tables no longer carry over to the next run, so put statements that need them in one script. The database sees more logons than before.
+- Table Viewer: the text editor in a cell or confirmation dialog loads when you first need it. The dialog opens at once, and offers **Retry** if the editor cannot be loaded.
+
 ### Fixes
 
+- PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
+- PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
+- Oracle: a table edit that was waiting for a locked row could still be saved after you disconnected. It is now rolled back. RapiDB shows its outcome as unknown, so check the data after you reconnect.
+- Oracle, PostgreSQL and Elasticsearch: disconnecting ends operations that are still running within about a second. Some, such as an Oracle query or loading PostgreSQL metadata, kept waiting until the operation time limit.
+- Oracle: settings changed by your SQL, or by a procedure, function or trigger it ran, no longer affect later queries and tables. Before, a changed date format could show up in the next result.
+- PostgreSQL, MySQL, MariaDB and SQL Server: settings, variables and locks that a trigger leaves behind during a table edit no longer reach later queries.
+- Oracle: when the database refused connections after a session was lost, RapiDB could try to reconnect over and over without a pause. It no longer does.
+- PostgreSQL: when the server closes an idle session, RapiDB no longer treats the whole connection as lost.
+- Oracle: **Show DDL** no longer changes the output of your own `DBMS_METADATA.GET_DDL` calls.
+- Table Viewer: when a delete was committed but the check after it failed, the message says how many rows the database reported as deleted, or that the number is unknown.
+- Table Viewer: the warning about a write with an unknown outcome could stay for good after **Revert All**. You can now close it after a successful **Refresh**.
+- Explorer: the expanded columns, constraints, indexes and triggers of a table stay open after a refresh or a schema change.
+- Selecting cells by dragging stops when you switch to another window. The grid could keep scrolling before.
 - MySQL: a table with 4,096 columns and a primary key now shows its rows in the Table Viewer. It opened as an empty grid before.
 - MySQL and MariaDB: an executable comment (`/*!...*/`, `/*M!...*/`) placed after a lone carriage return inside a `--` or `#` comment is now refused like any other. The server ends such a comment only at a line feed, so it would have run the comment's contents.
 - MySQL and MariaDB: the driver itself now refuses a script with an executable comment before it opens a connection, so no statement of that script is sent.

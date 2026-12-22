@@ -902,7 +902,7 @@ function describeWriteTarget(
     case "oracle":
       return `${
         connection.serviceName ? `service "${connection.serviceName}", ` : ""
-      }the current schema of the pooled session: the user's own, unless a statement run earlier on that session changed it with ALTER SESSION`;
+      }the user's own schema, unless a logon trigger changes it; statements such as ALTER SESSION or procedures can change the session context`;
     case "redis": {
       const index = getConfiguredRedisDatabaseName(connection).replace(
         /^db/,

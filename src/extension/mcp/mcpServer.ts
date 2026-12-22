@@ -90,7 +90,7 @@ Per engine (a transaction left open at the end of a script):
 - MySQL/MariaDB: in the connection's default database. Left open: rolled back. affectedRows counts rows matched (found), not only changed. A failed DDL statement changed nothing on MySQL 8.
 - SQLite file: a fresh worker for the reviewed file, without the editor's temporary tables, attachments or settings. Left open: rolled back. In-memory SQLite is refused.
 - SQL Server: in the connection's database or the login's default. Left open: rolled back. Writes run with XACT_ABORT ON: a run-time error ends the batch and rolls back its open transaction, a syntax error stops it before it runs, RAISERROR does not stop it (THROW does); a script that sets XACT_ABORT OFF goes on after errors. No count under NOCOUNT or EXEC.
-- Oracle: a pooled session: name the schema. Left open: committed, as RapiDB commits every Oracle script at its end (a note says so); DDL commits on its own.
+- Oracle: in the user's schema by default: name the schema. Left open: committed, as RapiDB commits every Oracle script at its end (a note says so); DDL commits on its own.
 - Redis: its own client on the connection's logical database. Replies are values, not counts. KEYS only reads and is refused: use SCAN with run_query.
 - MongoDB: db.<collection>.<operation>(…) statements; counts are documents modified, inserted or deleted.
 - Elasticsearch: index create and delete, _mapping and _settings, _doc, _update and _aliases requests, one or several in a row (no _bulk, _refresh or *_by_query; add ?refresh=wait_for to a write to make it searchable at once).

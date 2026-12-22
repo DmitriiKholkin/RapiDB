@@ -177,7 +177,7 @@ Editing support depends on the database engine and column types. Review importan
 | Setting | Default | What it does |
 |---|---|---|
 | `rapidb.connectionTimeoutSeconds` | `15` | Connection timeout in seconds |
-| `rapidb.dbOperationTimeoutSeconds` | `180` | Query and database operation timeout in seconds |
+| `rapidb.dbOperationTimeoutSeconds` | `180` | Timeout in seconds for each query, table read, table edit or other database operation |
 | `rapidb.queryRowLimit` | `10000` | Displayed rows per query, up to 10,000 |
 | `rapidb.queryHistoryLimit` | `100` | Saved history entries; `0` disables history |
 | `rapidb.defaultPageSize` | `25` | Default rows per page in the Table Data Viewer |
