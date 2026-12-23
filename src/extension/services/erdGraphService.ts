@@ -1252,14 +1252,12 @@ export class ErdGraphService {
       if (
         (!index.unique && !index.primary) ||
         index.partial ||
+        index.unenforced ||
         index.expression
       ) {
         continue;
       }
-      if (
-        index.columns.length === 0 ||
-        index.columns.some((column) => !column)
-      ) {
+      if (index.columns.length === 0) {
         continue;
       }
       columnSets.push(index.columns);

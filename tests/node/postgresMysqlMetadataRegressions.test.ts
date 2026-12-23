@@ -141,6 +141,14 @@ describe("PostgreSQL metadata fixes", () => {
               partial: true,
               column: "b",
             },
+            {
+              name: "x_invalid",
+              unique: false,
+              primary: false,
+              partial: false,
+              unenforced: true,
+              column: "c",
+            },
           ],
         };
       }
@@ -163,6 +171,13 @@ describe("PostgreSQL metadata fixes", () => {
         unique: true,
         primary: false,
         partial: true,
+      },
+      {
+        name: "x_invalid",
+        columns: ["c"],
+        unique: false,
+        primary: false,
+        unenforced: true,
       },
     ]);
 

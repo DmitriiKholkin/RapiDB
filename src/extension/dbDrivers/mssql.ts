@@ -727,6 +727,7 @@ interface IndexRow {
   is_pk: boolean | number;
   is_uq?: boolean | number | null;
   has_filter?: boolean | number | null;
+  unenforced?: boolean | number | null;
   index_type?: number;
   type_desc?: string | null;
 }
@@ -3713,6 +3714,7 @@ export class MSSQLDriver extends BaseDBDriver {
       JOIN ${sys}.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
       JOIN ${sys}.columns c ON c.object_id=t.object_id AND c.column_id=ic.column_id
       WHERE (i.is_unique=1 OR i.is_primary_key=1) AND i.has_filter=0
+        AND i.is_disabled=0 AND i.is_hypothetical=0
         AND (ic.key_ordinal>0 OR i.type IN (3,4,5,6))
       UNION ALL
       SELECT t.name,'F',f.name,c.name,s.name,r.name,b.name,k.constraint_column_id
@@ -3736,6 +3738,7 @@ export class MSSQLDriver extends BaseDBDriver {
                 i.is_unique AS is_unique, i.is_primary_key AS is_pk,
                 i.is_unique_constraint AS is_uq,
                 i.has_filter AS has_filter,
+                i.is_disabled | i.is_hypothetical AS unenforced,
                 i.type AS index_type, i.type_desc AS type_desc
          FROM [${escapeMssqlId(database)}].sys.indexes i
          JOIN [${escapeMssqlId(database)}].sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
@@ -3762,6 +3765,7 @@ export class MSSQLDriver extends BaseDBDriver {
           unique,
           primary,
           ...(isSetFlag(row.has_filter) ? { partial: true } : {}),
+          ...(isSetFlag(row.unenforced) ? { unenforced: true } : {}),
           ...(kind ? { kind } : {}),
           ...(unique && !primary
             ? { uniqueConstraint: isSetFlag(row.is_uq) }

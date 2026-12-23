@@ -353,6 +353,8 @@ export interface IndexMeta {
   unique: boolean;
   primary: boolean;
   partial?: boolean;
+  /** Invalid (PostgreSQL) or disabled (SQL Server): duplicates are possible. */
+  unenforced?: boolean;
   expression?: boolean;
   predicate?: string;
   kind?: string;

@@ -3229,12 +3229,12 @@ export class PostgresDriver extends BaseDBDriver {
       SELECT relname AS tbl, 'T' AS kind, NULL AS key_name, NULL AS col,
              NULL AS ref_schema, NULL AS ref_table, NULL AS ref_col, 0 AS pos FROM targets
       UNION ALL
-      SELECT t.relname, 'I', i.relname, COALESCE(a.attname::text, pg_get_indexdef(i.oid,k.pos::int,true)),
+      SELECT t.relname, 'I', i.relname, a.attname,
              NULL,NULL,NULL,k.pos
       FROM targets t JOIN pg_index ix ON ix.indrelid=t.oid JOIN pg_class i ON i.oid=ix.indexrelid
       CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY k(num,pos)
       LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.num AND k.num>0
-      WHERE (ix.indisunique OR ix.indisprimary) AND ix.indpred IS NULL
+      WHERE (ix.indisunique OR ix.indisprimary) AND ix.indisvalid AND ix.indpred IS NULL
         AND k.pos <= COALESCE((to_jsonb(ix)->>'indnkeyatts')::int,ix.indnatts)
       UNION ALL
       SELECT t.relname,'F',f.conname,a.attname,n.nspname,r.relname,b.attname,k.pos
@@ -3259,6 +3259,7 @@ export class PostgresDriver extends BaseDBDriver {
       unique: boolean | number | string;
       primary: boolean | number | string;
       partial: boolean | number | string;
+      unenforced: boolean | number | string;
       column: string;
     };
     const res = await this.requirePool(database).query<IndexRow>(
@@ -3266,6 +3267,7 @@ export class PostgresDriver extends BaseDBDriver {
               ix.indisunique AS unique,
               ix.indisprimary AS primary,
               ix.indpred IS NOT NULL AS partial,
+              NOT ix.indisvalid AS unenforced,
               COALESCE(
                 a.attname,
                 pg_get_indexdef(i.oid, idx.key_ordinal::int, true)
@@ -3294,6 +3296,7 @@ export class PostgresDriver extends BaseDBDriver {
           unique: isPgTrue(r.unique),
           primary: isPgTrue(r.primary),
           ...(isPgTrue(r.partial) ? { partial: true } : {}),
+          ...(isPgTrue(r.unenforced) ? { unenforced: true } : {}),
         });
       }
       const index = map.get(r.name);

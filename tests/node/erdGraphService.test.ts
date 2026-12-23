@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SchemaSnapshot } from "../../src/extension/connectionManager";
+import { groupErdRelations } from "../../src/extension/dbDrivers/erdRelations";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
+import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
 import type {
   IDBDriver,
   TableInfoList,
@@ -2349,7 +2351,10 @@ describe("ErdGraphService", () => {
     service.dispose();
   });
 
-  it("does not treat partial unique indexes as one-to-one", async () => {
+  it.each([
+    "partial",
+    "unenforced",
+  ])("does not treat %s unique indexes as one-to-one", async (flag) => {
     const driver = {
       describeColumns: vi.fn(async () => []),
       getForeignKeys: vi.fn(async (_database, _schema, table) =>
@@ -2373,7 +2378,7 @@ describe("ErdGraphService", () => {
                 columns: ["account_id"],
                 unique: true,
                 primary: false,
-                partial: true,
+                [flag]: true,
               },
             ]
           : [],
@@ -2413,5 +2418,90 @@ describe("ErdGraphService", () => {
       "many-to-one",
     ]);
     service.dispose();
+  });
+
+  it.each([
+    "batched",
+    "per-table",
+  ])("keeps columns with an empty name in %s keys and references", async (read) => {
+    const config = {
+      id: "erd-empty-name",
+      name: "erd-empty-name",
+      type: "sqlite",
+      filePath: ":memory:",
+    } as const;
+    const driver = new SQLiteCoreDriver(config);
+    if (read === "per-table") {
+      driver.getErdRelations = async () => {
+        throw new Error("batch failed");
+      };
+    }
+    await driver.connect();
+    const service = new ErdGraphService(
+      createFakeConnectionManager({
+        getConnection: () => config,
+        getDriver: () => driver,
+        getSchemaSnapshotAsync: async () => ({
+          databases: [
+            {
+              name: "main",
+              schemas: [await loadSchemaScope(driver, "main", "main")],
+            },
+          ],
+        }),
+        onDidDisconnect: createEventSource<string>().event,
+        onDidRefreshSchemas: createEventSource<void>().event,
+      }) as never,
+    );
+    try {
+      await driver.query(`
+          CREATE TABLE parent ("" INTEGER PRIMARY KEY);
+          CREATE TABLE composite (pid REFERENCES parent, "" TEXT, UNIQUE (pid, ""));
+          CREATE TABLE expression (pid REFERENCES parent(""), "" TEXT);
+          CREATE UNIQUE INDEX expression_key ON expression (pid, lower(""));
+          CREATE TABLE single ("" INTEGER UNIQUE REFERENCES parent(""));`);
+      const { graph } = await service.getGraph({
+        connectionId: config.id,
+        database: "main",
+      });
+      expect(
+        graph.edges
+          .map((edge) => [
+            edge.constraintName,
+            edge.fromColumn,
+            edge.toColumn,
+            edge.cardinality,
+          ])
+          .sort(),
+      ).toEqual([
+        ["fk_composite_0", "pid", "", "many-to-one"],
+        ["fk_expression_0", "pid", "", "many-to-one"],
+        ["fk_single_0", "", "", "one-to-one"],
+      ]);
+    } finally {
+      service.dispose();
+      await driver.disconnect();
+    }
+  });
+
+  it("leaves out a unique index with an unknown part instead of shortening it", () => {
+    const part = (key_name: string, col: string | null) => ({
+      tbl: "child",
+      kind: "I" as const,
+      key_name,
+      col,
+      ref_schema: "",
+      ref_table: "",
+      ref_col: "",
+    });
+    const relations = groupErdRelations([
+      part("unknown_last", "pid"),
+      part("unknown_last", null),
+      part("unknown_first", null),
+      part("unknown_first", "pid"),
+      part("known", "pid"),
+      part("known", "code"),
+    ]);
+    expect(relations.get("child")?.uniqueColumnSets).toEqual([["pid", "code"]]);
   });
 });

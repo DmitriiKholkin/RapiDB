@@ -290,6 +290,54 @@ export function registerLiveDriverConformanceTests(
 
   if (
     transport === "direct" &&
+    (engineId === "postgres" || engineId === "mssql")
+  ) {
+    it(`${engineId} keeps invalid and disabled unique indexes out of ERD keys`, async () => {
+      const config = await resolveConnectionSeed(engineId);
+      const driver = createDriver(engineId, config, steadyLiveTimeouts);
+      const ns = resolveFixtureNamespace(engineId);
+      const database = ns.physicalDatabaseName ?? config.database;
+      if (!database) throw new Error("Expected a fixture database");
+      const schema = ns.physicalSchemaName;
+      const table = `qa_erd_keys_${process.pid}`;
+      const cleanup = `DROP TABLE IF EXISTS ${schema}.${table}`;
+      await driver.connect();
+      try {
+        const setup = await driver.query(
+          engineId === "postgres"
+            ? `CREATE TABLE ${schema}.${table} (pid int, code int, UNIQUE (code, pid)) PARTITION BY RANGE (pid);
+               CREATE TABLE ${schema}.${table}_1 PARTITION OF ${schema}.${table} DEFAULT;
+               CREATE UNIQUE INDEX ${table}_off ON ONLY ${schema}.${table} (pid)`
+            : `CREATE TABLE ${schema}.${table} (pid int, code int, UNIQUE (code, pid));
+               CREATE UNIQUE INDEX ${table}_off ON ${schema}.${table} (pid);
+               ALTER INDEX ${table}_off ON ${schema}.${table} DISABLE`,
+          [],
+          { database },
+        );
+        expect(setup.error).toBeUndefined();
+        const relations = await driver.getErdRelations?.(database, schema, [
+          table,
+        ]);
+        expect(relations?.get(table)?.uniqueColumnSets).toEqual([
+          ["code", "pid"],
+        ]);
+        const indexes = await driver.getIndexes(database, schema, table);
+        expect(
+          indexes
+            .filter((index) => index.unenforced)
+            .map((index) => index.name),
+        ).toEqual([`${table}_off`]);
+        expect(indexes).toHaveLength(2);
+      } finally {
+        await driver
+          .query(cleanup, [], { database })
+          .finally(() => driver.disconnect());
+      }
+    });
+  }
+
+  if (
+    transport === "direct" &&
     (engineId === "postgres" || engineId === "mysql")
   ) {
     it(`${engineId} reuses clean table reads but isolates user sessions and discards cancelled reads`, async () => {
