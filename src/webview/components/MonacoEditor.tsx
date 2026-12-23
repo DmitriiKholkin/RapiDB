@@ -229,8 +229,9 @@ export interface MonacoEditorHandle {
    * undefined when no paste or cut waits for the clipboard. Otherwise resolves
    * to null once the text includes them all, or to a sentence that says why the
    * text is not the one the user meant: one failed, the host did not answer, or
-   * the user changed the text or selection meanwhile. onSlow runs when the wait
-   * is long enough to show. Never resolves after an unmount.
+   * the user changed the text or selection, or asked for another paste or cut,
+   * meanwhile. onSlow runs when the wait is long enough to show. Never resolves
+   * after an unmount.
    */
   finishClipboard(onSlow: () => void): Promise<string | null> | undefined;
 
@@ -409,6 +410,13 @@ function formatEditorValueOrError(options: {
   return null;
 }
 
+/** What changed the text. The model already holds the new text. */
+export interface TextEdit {
+  event: monaco.editor.IModelContentChangedEvent;
+  model: monaco.editor.ITextModel;
+  previous: string;
+}
+
 interface Props {
   /**
    * The editor owns its text. A changed initialValue replaces that text, the
@@ -419,7 +427,7 @@ interface Props {
   schema?: SchemaObject[];
   dialect?: string;
   language?: string;
-  onChange?: (value: string) => void;
+  onChange?: (value: string, edit: TextEdit) => void;
   onReady?: () => void;
   onSelectionChange?: () => void;
   onExecute?: (value: string | null) => void;
@@ -852,16 +860,20 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         wait?.end(problem);
         wait = null;
       };
-      const userChangedEditor = () => {
-        for (const pending of pendingEdits) pending.cursorMoved = true;
+      const endWaitForChange = () =>
         endWait(
           "The text or selection changed while RapiDB waited for the clipboard.",
         );
+      const userChangedEditor = () => {
+        for (const pending of pendingEdits) pending.cursorMoved = true;
+        endWaitForChange();
       };
       const awaitClipboard = (
         action: PendingClipboardEdit["action"],
         ranges: monaco.IRange[],
       ) => {
+        // Asked for after Apply or Run, so not part of what they act on.
+        endWaitForChange();
         const model = editor.getModel();
         const requestId = crypto.randomUUID();
         const offsetAt = (lineNumber: number, column: number) =>
@@ -1186,6 +1198,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         }),
       );
 
+      let text = editor.getValue();
       const changeDisposable = editor.onDidChangeModelContent((event) => {
         // Our own edit comes before those the user asked for later, and leaves
         // the cursor after those asked for earlier.
@@ -1199,8 +1212,11 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           pending.ranges &&= followEdit(pending.ranges, event, editIsBefore);
         }
         if (!applyingEdit) userChangedEditor();
-        if (suppressChangeEventRef.current) return;
-        onChangeRef.current?.(editor.getValue());
+        const previous = text;
+        text = editor.getValue();
+        const model = editor.getModel();
+        if (suppressChangeEventRef.current || !model) return;
+        onChangeRef.current?.(text, { event, model, previous });
       });
       const selectionDisposable = editor.onDidChangeCursorSelection(() => {
         if (!applyingEdit) userChangedEditor();

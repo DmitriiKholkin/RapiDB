@@ -259,7 +259,12 @@ describe("MonacoEditor", () => {
       "a\nbX\r\nc\nnew\nd\r\nf",
     ],
     ["lone CRs", "a\rb\rc", "a\r\nbX\r\nc\r\nd", "a\rbX\rc\rd"],
-    ["a BOM", "\uFEFFa\nb\r\nc", "a\nb\ncX", "\uFEFFa\nb\r\ncX"],
+    [
+      "two BOMs, of which Monaco drops one,",
+      "\uFEFF\uFEFFa\nb\r\nc",
+      "\uFEFF\uFEFFa\nb\ncX",
+      "\uFEFF\uFEFFa\nb\r\ncX",
+    ],
     [
       "a line that ends in CR joined to an LF",
       "a\rb\n\nc",
@@ -289,8 +294,60 @@ describe("MonacoEditor", () => {
     };
     expect(apply(typed)).toBe(applied);
     // Everything undone, in the form Monaco has it: no change to apply.
-    const undone = original.replace("\uFEFF", "").replace(/\r\n?|\n/g, "\n");
+    const undone = original.replace(/\r\n?|\n/g, "\n");
     expect(apply(undone)).toBe(original);
+  });
+
+  type Edit = [start: number, end: number, text: string];
+  it.each<[string, string, Edit[][], string]>([
+    ["the first of two equal lines goes", "a\r\na\nb", [[[0, 2, ""]]], "a\nb"],
+    [
+      "a line moves down",
+      "a\r\nb\nc",
+      [
+        [
+          [0, 0, "b\n"],
+          [1, 3, ""],
+        ],
+      ],
+      "b\na\r\nc",
+    ],
+    [
+      "a line is cut and pasted",
+      "a\r\nb\nc\nd",
+      [[[0, 2, ""]], [[2, 2, "a\n"]]],
+      "b\na\r\nc\nd",
+    ],
+    ["lines are sorted", "b\r\na\nb\nc", [[[0, 5, "a\nb\nb"]]], "a\nb\r\nb\nc"],
+    ["it is one CR", "\r", [[[0, 0, "x"]]], "x\r\r"],
+    ["it is one BOM", "\uFEFF", [[[0, 0, "x"]]], "\uFEFFx"],
+  ])("applies the lines that stay with their own breaks when %s", (_, original, steps, applied) => {
+    const instance = spyOnEditorInstance(() => {});
+    const onChange = vi.fn();
+    render(
+      <LargeMonacoDialog
+        title="Cell data"
+        description="notes"
+        ariaLabel="Cell value"
+        language="plaintext"
+        initialValue={original}
+        confirmLabel="Apply"
+        onChange={onChange}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    const applyAfter = (edit: () => void) => {
+      act(edit);
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      return onChange.mock.lastCall?.[0];
+    };
+    const typeSteps = () => {
+      for (const edits of steps) instance().type(...edits);
+    };
+    expect(applyAfter(typeSteps)).toBe(applied);
+    expect(applyAfter(() => instance().undo(steps.length))).toBe(original);
+    expect(applyAfter(() => instance().redo(steps.length))).toBe(applied);
   });
 
   it("applies a paste or cut asked for before Apply, once the clipboard answers", async () => {
@@ -652,7 +709,7 @@ describe("MonacoEditor", () => {
     expect(instance().getValue()).toBe("");
     expect(handleChange).not.toHaveBeenCalled();
     instance().setValue("typed");
-    expect(handleChange).toHaveBeenCalledExactlyOnceWith("typed");
+    expect(handleChange.mock.calls.map(([text]) => text)).toEqual(["typed"]);
   });
 
   it("shows a custom context menu and copies selected Monaco text", async () => {

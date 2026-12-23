@@ -50,7 +50,7 @@ const monacoState = vi.hoisted(() => ({
 vi.mock("monaco-editor", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../mocks/monaco-editor")>();
-  const { contentChanged } = actual;
+  const { contentChanged, editText } = actual;
   return {
     ...actual,
     editor: {
@@ -72,17 +72,16 @@ vi.mock("monaco-editor", async (importOriginal) => {
         const replace = (
           edits: { start: number; end: number; text: string }[],
         ) => {
-          const ordered = [...edits].sort((a, b) => b.start - a.start);
-          for (const { start, end, text } of ordered) {
-            value = value.slice(0, start) + text + value.slice(end);
-          }
-          const event = contentChanged(
-            ordered.map(({ start, end, text }) => ({
-              rangeOffset: start,
-              rangeLength: end - start,
-              text,
-            })),
+          const { text, changes } = editText(
+            value,
+            edits.map(({ start, end, text: inserted }) => [
+              start,
+              end,
+              inserted,
+            ]),
           );
+          value = text;
+          const event = contentChanged(changes);
           for (const listener of listeners) listener(event);
         };
         const lines = () => value.split(eol);
@@ -405,6 +404,27 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     }
     expect(editor().getValue()).toBe("PPone two!");
     expect(ref.current?.finishClipboard(() => {})).toBeUndefined();
+  });
+
+  it.each([
+    "rapidb.paste",
+    "rapidb.cut",
+  ])("ends the wait when the user asks for another %s, which still happens", async (another) => {
+    const ref = createRef<MonacoEditorHandle>();
+    render(<MonacoEditor ref={ref} initialValue="WHERE id=1" />);
+    editor().setSelections([range(1, 11)]);
+    runAction("rapidb.paste");
+    const first = lastPayload<object>("readClipboard");
+    const finished = ref.current?.finishClipboard(() => {});
+    runAction(another);
+    answerPaste("0", first);
+    if (another === "rapidb.cut") acknowledgeCut(true);
+    else answerPaste("0");
+    expect(await finished).toMatch(/text or selection changed/);
+    expect(editor().getValue()).toBe(
+      another === "rapidb.cut" ? "0" : "WHERE id=100",
+    );
+    expect(mockShowMessage).not.toHaveBeenCalled();
   });
 
   it("takes the text of a paste event without asking the host", () => {

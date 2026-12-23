@@ -4,13 +4,14 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
 import { useChunk } from "../utils/lazyChunk";
-import { restoreLineBreaks } from "../utils/lineBreaks";
+import { trackLineBreaks } from "../utils/lineBreaks";
 import { Icon } from "./Icon";
 import type {
   MonacoEditor as MonacoEditorComponent,
@@ -119,6 +120,10 @@ function LargeMonacoDialogContent({
   const waiting = editorState !== "unused" && !textVisible;
   const confirmBlocked = waiting ? !hideCancelAction : confirmDisabled;
   const typedRef = useRef<string>(undefined);
+  const lineBreaks = useMemo(
+    () => trackLineBreaks(initialValue),
+    [initialValue],
+  );
   const waitingForClipboardRef = useRef(false);
   const [clipboardNotice, setClipboardNotice] = useState<{
     role: "status" | "alert";
@@ -157,12 +162,10 @@ function LargeMonacoDialogContent({
     }
     // The click can overtake the render of the last keys: render them first,
     // or the owner would confirm (and validate) the text without them. The line
-    // breaks Monaco changed come back here, so typing does not pay for them.
+    // breaks Monaco changed come back here.
     const typed = typedRef.current;
     if (typed !== undefined)
-      flushSync(() =>
-        confirmRef.current.onChange?.(restoreLineBreaks(initialValue, typed)),
-      );
+      flushSync(() => confirmRef.current.onChange?.(lineBreaks.restore(typed)));
     if (!confirmRef.current.confirmBlocked) confirmRef.current.onConfirm();
   };
   const shouldFocusEditor = focusEditorOnOpen && !unavailableMessage;
@@ -385,8 +388,9 @@ function LargeMonacoDialogContent({
                 readOnly={readOnly}
                 language={language}
                 ariaLabel={ariaLabel}
-                onChange={(text) => {
+                onChange={(text, edit) => {
                   typedRef.current = text;
+                  lineBreaks.follow(edit);
                   onChange?.(text);
                 }}
                 onReady={() => {

@@ -1,6 +1,12 @@
 import { vi } from "vitest";
 
 interface ContentChange {
+  range: {
+    startLineNumber: number;
+    startColumn: number;
+    endLineNumber: number;
+    endColumn: number;
+  };
   rangeOffset: number;
   rangeLength: number;
   text: string;
@@ -27,6 +33,43 @@ export function contentChanged(
   };
 }
 
+type TextEdit = readonly [start: number, end: number, text: string];
+
+/** Applies edits given as offsets into the text, all from before the edit. */
+export function editText(value: string, edits: readonly TextEdit[]) {
+  let text = value;
+  const changes = [...edits]
+    .sort((a, b) => b[0] - a[0])
+    .map(([start, end, inserted]): ContentChange => {
+      const positionAt = (offset: number) => {
+        const lines = value.slice(0, offset).split(/\r\n|\n/);
+        return [lines.length, (lines.at(-1) ?? "").length + 1] as const;
+      };
+      const [startLineNumber, startColumn] = positionAt(start);
+      const [endLineNumber, endColumn] = positionAt(end);
+      text = text.slice(0, start) + inserted + text.slice(end);
+      return {
+        range: { startLineNumber, startColumn, endLineNumber, endColumn },
+        rangeOffset: start,
+        rangeLength: end - start,
+        text: inserted,
+      };
+    });
+  return { text, changes };
+}
+
+/** As a Monaco model holds a text: one line break, and no leading BOM. */
+function modelText(value: string) {
+  let text = value.replace(/^\uFEFF/, "");
+  // Monaco's own bug: it doubles a CR that is the whole text.
+  if (text === "\r") text = "\r\r";
+  const breaks = text.match(/\r\n|\r|\n/g) ?? [];
+  if (new Set(breaks).size < 2 && breaks[0] !== "\r") return text;
+  const withCr = breaks.filter((lineBreak) => lineBreak !== "\n").length;
+  const eol = withCr > breaks.length / 2 ? "\r\n" : "\n";
+  return text.replace(/\r\n|\r|\n/g, eol);
+}
+
 type ChangeListener = (event: ContentChangedEvent) => void;
 
 interface MockEdit {
@@ -50,7 +93,7 @@ export function __resetMockMonacoState() {
 }
 
 function createMockEditor(container: HTMLElement, initialValue: string) {
-  let value = initialValue;
+  let value = modelText(initialValue);
   const changeListeners = new Set<ChangeListener>();
   const domNode = document.createElement("div");
   let scrollTop = 0;
@@ -77,6 +120,35 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
   };
   selectionEmitters.add(emitSelection);
   let versionId = 1;
+  let alternativeVersionId = 1;
+  type Version = [value: string, alternativeVersionId: number];
+  const undoStack: Version[] = [];
+  const redoStack: Version[] = [];
+  /** One undo or redo of several edits, as Monaco groups typing. */
+  const goBack = (
+    from: Version[],
+    to: Version[],
+    steps: number,
+    flags: { isUndoing: true } | { isRedoing: true },
+  ) => {
+    for (let i = 0; i < steps; i++) {
+      const version = from.pop();
+      if (!version) break;
+      to.push([value, alternativeVersionId]);
+      [value, alternativeVersionId] = version;
+    }
+    versionId++;
+    for (const listener of changeListeners) listener(contentChanged([], flags));
+  };
+  const edit = (edits: readonly TextEdit[], isFlush = false) => {
+    undoStack.push([value, alternativeVersionId]);
+    redoStack.length = 0;
+    const { text, changes } = editText(value, edits);
+    value = text;
+    alternativeVersionId = ++versionId;
+    for (const listener of changeListeners)
+      listener(contentChanged(changes, { isFlush }));
+  };
   const model = {
     getFullModelRange: () => ({
       startLineNumber: 1,
@@ -97,17 +169,19 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
     getOffsetAt: (position: { column: number }) => position.column - 1,
     getValueInRange: () => mockSelectionText || value,
     getVersionId: () => versionId,
+    getAlternativeVersionId: () => alternativeVersionId,
   };
 
   return {
     getValue: () => value,
-    setValue: (nextValue: string) => {
-      value = nextValue;
-      versionId++;
-      for (const listener of changeListeners) {
-        listener(contentChanged());
-      }
-    },
+    setValue: (nextValue: string) =>
+      edit([[0, value.length, modelText(nextValue)]], true),
+    /** Edits from the keyboard, in one step. */
+    type: (...edits: TextEdit[]) => edit(edits),
+    undo: (steps = 1) =>
+      goBack(undoStack, redoStack, steps, { isUndoing: true }),
+    redo: (steps = 1) =>
+      goBack(redoStack, undoStack, steps, { isRedoing: true }),
     updateOptions: () => {},
     getModel: () => model,
     getSelection,
@@ -169,11 +243,11 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
         return;
       }
 
-      value = mockSelectionText
-        ? value.replace(mockSelectionText, nextText)
-        : nextText;
-      versionId++;
-      for (const listener of changeListeners) listener(contentChanged([]));
+      const start = mockSelectionText ? value.indexOf(mockSelectionText) : 0;
+      const end = mockSelectionText
+        ? start + mockSelectionText.length
+        : value.length;
+      edit([[start, end, nextText]]);
     },
     pushUndoStop: () => {},
     onDidChangeModelContent: (listener: ChangeListener) => {
