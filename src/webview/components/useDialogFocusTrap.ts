@@ -5,6 +5,7 @@ import {
   useEffect,
 } from "react";
 import { isImeComposing } from "../utils/ime";
+import "../utils/clickSeries";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';

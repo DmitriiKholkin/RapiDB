@@ -25,11 +25,13 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
       language?: string;
     },
     ref: React.ForwardedRef<{
+      finishClipboard: () => undefined;
       selectAllKeepCursorEndScrollTop: () => void;
     }>,
   ) {
     const textAreaRef = React.useRef<HTMLTextAreaElement>(null);
     React.useImperativeHandle(ref, () => ({
+      finishClipboard: () => undefined,
       selectAllKeepCursorEndScrollTop: () => textAreaRef.current?.focus(),
     }));
     return (

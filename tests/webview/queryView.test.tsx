@@ -17,11 +17,15 @@ const formatMock = vi.hoisted(() => vi.fn((_dialect?: string) => null));
 const selectionOverride = vi.hoisted(() => ({
   current: undefined as string | null | undefined,
 }));
+const clipboard = vi.hoisted(() => ({
+  current: undefined as Promise<string | null> | undefined,
+}));
 
 vi.mock("../../src/webview/components/MonacoEditor", async () => {
   const React = await import("react");
 
   interface MockMonacoEditorHandle {
+    finishClipboard(onSlow: () => void): Promise<string | null> | undefined;
     getSelectionOrValue(): string | null;
     getValue(): string;
     setValue(value: string): void;
@@ -58,6 +62,10 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
     React.useImperativeHandle(
       ref,
       () => ({
+        finishClipboard: (onSlow) => {
+          if (clipboard.current) onSlow();
+          return clipboard.current;
+        },
         getSelectionOrValue: () => {
           if (selectionOverride.current !== undefined) {
             return selectionOverride.current;
@@ -219,6 +227,7 @@ describe("QueryView", () => {
     clearPostedMessages();
     formatMock.mockClear();
     selectionOverride.current = undefined;
+    clipboard.current = undefined;
     useQueryStore.setState({
       status: "idle",
       result: null,
@@ -1424,6 +1433,55 @@ describe("QueryView", () => {
           "Multiple selections cannot be run together. Select a single query to run.",
       },
     });
+  });
+
+  it("runs after a pending paste or cut is done, and not when it fails or the connection changes", async () => {
+    render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
+    dispatchIncomingMessage("connections", [
+      { id: "conn-1", name: "First", type: "pg" },
+      { id: "conn-2", name: "Second", type: "pg" },
+    ]);
+    const executed = () =>
+      getPostedMessages()
+        .filter(({ type }) => type === "executeQuery")
+        .map(({ payload }) => (payload as { queryText: string }).queryText);
+    const runWhileWaiting = async (
+      problem: string | null,
+      meanwhile = () => {},
+    ) => {
+      let answer: (problem: string | null) => void = () => {};
+      clipboard.current = new Promise((resolve) => {
+        answer = resolve;
+      });
+      const run = screen.getByRole("button", { name: "Run" });
+      fireEvent.click(run);
+      fireEvent.click(run);
+      expect(executed()).toEqual([]);
+      expect(screen.getByRole("status").textContent).toBe(
+        "Waiting for the clipboard…",
+      );
+      meanwhile();
+      clipboard.current = undefined;
+      selectionOverride.current = "select 1 -- pasted";
+      await act(async () => answer(problem));
+      expect(screen.queryByText("Waiting for the clipboard…")).toBeNull();
+    };
+    await runWhileWaiting("Nothing was pasted.");
+    expect(executed()).toEqual([]);
+    expect(useQueryStore.getState().result?.error).toBe(
+      "Nothing was pasted. The query did not run.",
+    );
+    await runWhileWaiting(null, () =>
+      fireEvent.change(screen.getByLabelText("Active connection"), {
+        target: { value: "conn-2" },
+      }),
+    );
+    expect(executed()).toEqual([]);
+    expect(useQueryStore.getState().result?.error).toMatch(
+      /^The connection changed .* The query did not run\.$/,
+    );
+    await runWhileWaiting(null);
+    expect(executed()).toEqual(["select 1 -- pasted"]);
   });
 
   it("keeps a running query controllable after the view remounts", async () => {

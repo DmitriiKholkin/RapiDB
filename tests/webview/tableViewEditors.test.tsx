@@ -59,6 +59,7 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
   const MonacoEditor = React.forwardRef(function MonacoEditor(
     props: MockMonacoEditorProps,
     ref: React.ForwardedRef<{
+      finishClipboard: () => undefined;
       placeCursor: (options?: {
         reveal?: boolean;
         preserveViewport?: boolean;
@@ -74,6 +75,7 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
     }, [props.initialValue]);
 
     React.useImperativeHandle(ref, () => ({
+      finishClipboard: () => undefined,
       placeCursor: () => {
         const textArea = textAreaRef.current;
         if (!textArea) {
@@ -811,6 +813,51 @@ describe("TableView", () => {
       type: "confirmMutationPreview",
       payload: { previewToken: "delete-preview-1" },
     });
+  });
+  it("keeps a double click on the dialog or page where it began", async () => {
+    // The browser counts presses at one place, also when a dialog closes or
+    // opens between them: the second one has detail 2 on another element.
+    const press = (target: Element, detail: 1 | 2) => {
+      fireEvent.mouseDown(target, { detail });
+      fireEvent.mouseUp(target, { detail });
+      fireEvent.click(target, { detail });
+      if (detail === 2) fireEvent.doubleClick(target, { detail });
+    };
+    const inDialog = (name: string) =>
+      within(screen.getByRole("dialog")).getByRole("button", { name });
+    await initializeCommittedTableData();
+    const name = () => getBodyCell("name");
+    // A normal double click opens the cell, also right after a dialog closed.
+    for (const button of ["Close cell data", "Cancel", "Apply"]) {
+      press(name(), 1);
+      press(name(), 2);
+      fireEvent.change(screen.getByLabelText("Cell data"), {
+        target: { value: "typed" },
+      });
+      press(inDialog(button), 1);
+      press(name(), 2);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+
+    // The first press asks for the review, the second lands on its button.
+    const preview = () =>
+      dispatchIncomingMessage("tableMutationPreview", {
+        previewToken: "double-click",
+        kind: "applyChanges",
+        title: "Apply changes to users",
+        text: "UPDATE users",
+        contentType: "application/sql",
+        sql: "UPDATE users",
+        statementCount: 1,
+      });
+    press(screen.getByRole("button", { name: "Apply Changes" }), 1);
+    act(preview);
+    press(inDialog("Apply Changes"), 2);
+    expect(postedMessagesOfType("confirmMutationPreview")).toEqual([]);
+    press(inDialog("Apply Changes"), 1);
+    press(name(), 2);
+    expect(postedMessagesOfType("confirmMutationPreview")).toHaveLength(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
   it("sends MongoDB _id types from the selected rows, not the sampled column type", async () => {
     const user = userEvent.setup({ delay: null });

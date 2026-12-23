@@ -29,6 +29,8 @@ import {
   buildClipboardData,
   buildPasteEdits,
   type EditorClipboardData,
+  followEdit,
+  type OffsetRange,
   rememberClipboardData,
   toPlainRange,
 } from "./monacoClipboard";
@@ -52,6 +54,11 @@ interface TrackedPasteOperation
 type IdentifiedInverseEdit = monaco.editor.IValidEditOperation & {
   identifier?: TrackedPasteOperation["identifier"] | null;
 };
+
+/** Monaco's own notice at the cursor, which it also announces. */
+interface MessageContribution extends monaco.editor.IEditorContribution {
+  showMessage(message: string, position: monaco.IPosition): void;
+}
 
 type SqlFormatterOptions = NonNullable<
   Parameters<typeof sqlFormatterFormat>[1]
@@ -198,11 +205,34 @@ function getSelectionOrValueFromEditor(
   return model.getValueInRange(selections[0]);
 }
 
+/** A paste or cut that waits for the clipboard, which only the host can use. */
+interface PendingClipboardEdit {
+  action: "paste" | "cut";
+  requestId: string;
+  model: monaco.editor.ITextModel | null;
+  /** Kept in place while the text changes; null once that place is gone. */
+  ranges: OffsetRange[] | null;
+  /** The user typed or selected something since, so the cursor is theirs. */
+  cursorMoved: boolean;
+}
+
+// How long Apply or Run waits for the host, and when it says that it waits.
+const CLIPBOARD_TIMEOUT_MS = 5000;
+const CLIPBOARD_SLOW_MS = 300;
+
 export interface MonacoEditorHandle {
   getValue(): string;
   getSelectionOrValue(): string | null;
   setValue(v: string): void;
   clearValue(): void;
+  /**
+   * undefined when no paste or cut waits for the clipboard. Otherwise resolves
+   * to null once the text includes them all, or to a sentence that says why the
+   * text is not the one the user meant: one failed, the host did not answer, or
+   * the user changed the text or selection meanwhile. onSlow runs when the wait
+   * is long enough to show. Never resolves after an unmount.
+   */
+  finishClipboard(onSlow: () => void): Promise<string | null> | undefined;
 
   format(dialect?: string): string | null;
   focus(): void;
@@ -441,6 +471,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
     const copySelectionRef = useRef<() => void>(() => {});
     const cutSelectionRef = useRef<() => void>(() => {});
     const pasteClipboardRef = useRef<() => void>(() => {});
+    const finishClipboardRef = useRef<MonacoEditorHandle["finishClipboard"]>(
+      () => undefined,
+    );
     const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(
       null,
     );
@@ -553,6 +586,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         ]);
         editor.pushUndoStop();
       },
+      finishClipboard: (onSlow) => finishClipboardRef.current(onSlow),
       format: (requestedDialect?: string) => {
         const editor = editorRef.current;
         if (
@@ -691,6 +725,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         cursorBlinking: "smooth",
         smoothScrolling: true,
         contextmenu: false,
+        // Monaco's own paste handler sees a paste event before nativePaste does
+        // and inserts the text later, where finishClipboard cannot wait for it.
+        pasteAs: { enabled: false },
         folding: true,
         scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
         overviewRulerLanes: 0,
@@ -744,10 +781,11 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         return buildClipboardData(model, selections.map(toPlainRange));
       };
 
-      const insertText = (text: string, ranges: monaco.IRange[]) => {
-        if (readOnlyRef.current) {
-          return;
-        }
+      const insertText = (
+        text: string,
+        ranges: monaco.IRange[],
+        keepCursor: boolean,
+      ) => {
         const model = editor.getModel();
         if (!model) {
           editor.trigger("keyboard", "type", { text });
@@ -764,7 +802,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           }),
         );
         editor.pushUndoStop();
-        editor.executeEdits("paste", operations, (inverseEdits) => {
+        const cursorAfterPaste = (
+          inverseEdits: monaco.editor.IValidEditOperation[],
+        ) => {
           const insertedRanges = new Map<number, monaco.Range>();
           for (const edit of inverseEdits as IdentifiedInverseEdit[]) {
             if (edit.identifier?.minor === 0) {
@@ -786,96 +826,184 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             );
           }
           return selections;
-        });
+        };
+        editor.executeEdits(
+          "paste",
+          operations,
+          keepCursor ? undefined : cursorAfterPaste,
+        );
         editor.pushUndoStop();
         const newPos = editor.getPosition();
-        if (newPos) {
+        if (newPos && !keepCursor) {
           editor.revealPosition(newPos);
         }
       };
 
       const clipboardRecipient = `monaco:${crypto.randomUUID()}`;
-      let pendingClipboardRequest: {
-        requestId: string;
-        model: monaco.editor.ITextModel | null;
-        versionId: number | null;
-        ranges: monaco.IRange[];
+      // In the order the user asked for them.
+      const pendingEdits: PendingClipboardEdit[] = [];
+      let applyingEdit: PendingClipboardEdit | null = null;
+      let wait: {
+        end: (problem: string | null) => void;
+        timers: ReturnType<typeof setTimeout>[];
       } | null = null;
-      const requestClipboard = () => {
-        const requestId = crypto.randomUUID();
+      const endWait = (problem: string | null) => {
+        for (const timer of wait?.timers ?? []) clearTimeout(timer);
+        wait?.end(problem);
+        wait = null;
+      };
+      const userChangedEditor = () => {
+        for (const pending of pendingEdits) pending.cursorMoved = true;
+        endWait(
+          "The text or selection changed while RapiDB waited for the clipboard.",
+        );
+      };
+      const awaitClipboard = (
+        action: PendingClipboardEdit["action"],
+        ranges: monaco.IRange[],
+      ) => {
         const model = editor.getModel();
-        pendingClipboardRequest = {
+        const requestId = crypto.randomUUID();
+        const offsetAt = (lineNumber: number, column: number) =>
+          model?.getOffsetAt({ lineNumber, column }) ?? 0;
+        pendingEdits.push({
+          action,
           requestId,
           model,
-          versionId: model?.getVersionId() ?? null,
-          ranges: getInsertRanges(),
-        };
-        postMessage("readClipboard", {
-          requestId,
-          recipient: clipboardRecipient,
+          ranges: ranges.map((range) => [
+            offsetAt(range.startLineNumber, range.startColumn),
+            offsetAt(range.endLineNumber, range.endColumn),
+          ]),
+          cursorMoved: false,
         });
+        return { requestId, recipient: clipboardRecipient };
+      };
+      /**
+       * Ends one paste or cut: `apply` does it where it belongs now, unless
+       * `failure` or a change of the text says that it cannot be done.
+       */
+      const settleClipboard = (
+        action: PendingClipboardEdit["action"],
+        payload: { requestId?: string; recipient?: string },
+        failure: string | null,
+        apply: (ranges: monaco.IRange[], cursorMoved: boolean) => void,
+      ) => {
+        const pending = pendingEdits.find(
+          (edit) =>
+            edit.action === action && edit.requestId === payload.requestId,
+        );
+        if (!pending || payload.recipient !== clipboardRecipient) return;
+        const model = editor.getModel();
+        const ranges =
+          model && model === pending.model && !readOnlyRef.current
+            ? pending.ranges
+            : null;
+        if (model && ranges && !failure) {
+          applyingEdit = pending;
+          try {
+            apply(
+              ranges.map(([start, end]) => {
+                const from = model.getPositionAt(start);
+                const to = model.getPositionAt(end);
+                return {
+                  startLineNumber: from.lineNumber,
+                  startColumn: from.column,
+                  endLineNumber: to.lineNumber,
+                  endColumn: to.column,
+                };
+              }),
+              pending.cursorMoved,
+            );
+          } finally {
+            applyingEdit = null;
+          }
+        }
+        pendingEdits.splice(pendingEdits.indexOf(pending), 1);
+        const problem =
+          failure ??
+          (ranges
+            ? null
+            : action === "paste"
+              ? "The text changed before the paste arrived, so nothing was pasted."
+              : "The text changed before it was cut, so it was copied but not removed.");
+        if (!problem) {
+          if (pendingEdits.length === 0) endWait(null);
+        } else if (wait) {
+          endWait(problem);
+        } else if (!failure) {
+          const position = editor.getPosition();
+          if (position)
+            editor
+              .getContribution<MessageContribution>(
+                "editor.contrib.messageController",
+              )
+              ?.showMessage(problem, position);
+        }
+      };
+      const requestClipboard = () => {
+        postMessage(
+          "readClipboard",
+          awaitClipboard("paste", getInsertRanges()),
+        );
       };
       const unsubClipboard = onMessage<ClipboardTextPayload>(
         "clipboardText",
         (payload) => {
-          const pending = pendingClipboardRequest;
-          if (
-            payload.recipient !== clipboardRecipient ||
-            payload.requestId !== pending?.requestId
-          )
-            return;
-          pendingClipboardRequest = null;
-          if (payload.text === "") {
-            return;
-          }
-          const model = editor.getModel();
-          if (
-            model !== pending.model ||
-            (model && model.getVersionId() !== pending.versionId)
-          ) {
-            return;
-          }
-          insertText(payload.text, pending.ranges);
-          editor.focus();
+          settleClipboard(
+            "paste",
+            payload,
+            payload.text === ""
+              ? "The clipboard is empty or could not be read, so nothing was pasted."
+              : null,
+            (ranges, cursorMoved) => {
+              insertText(payload.text, ranges, cursorMoved);
+              editor.focus();
+            },
+          );
         },
       );
-      let pendingCutRequest: {
-        requestId: string;
-        model: monaco.editor.ITextModel | null;
-        versionId: number | null;
-        ranges: monaco.IRange[];
-      } | null = null;
       const unsubClipboardWritten = onMessage<ClipboardWrittenPayload>(
         "clipboardWritten",
         (payload) => {
-          const pending = pendingCutRequest;
-          if (
-            payload.recipient !== clipboardRecipient ||
-            payload.requestId !== pending?.requestId
-          )
-            return;
-          pendingCutRequest = null;
-          const model = editor.getModel();
-          if (
-            !payload.success ||
-            readOnlyRef.current ||
-            model !== pending.model ||
-            (model && model.getVersionId() !== pending.versionId)
-          ) {
-            return;
-          }
-          editor.pushUndoStop();
-          editor.executeEdits(
-            "native-cut",
-            pending.ranges.map((range) => ({
-              range,
-              text: "",
-              forceMoveMarkers: true,
-            })),
+          settleClipboard(
+            "cut",
+            payload,
+            payload.success
+              ? null
+              : "The clipboard could not be written, so nothing was cut.",
+            (ranges) => {
+              editor.pushUndoStop();
+              editor.executeEdits(
+                "native-cut",
+                ranges.map((range) => ({
+                  range,
+                  text: "",
+                  forceMoveMarkers: true,
+                })),
+              );
+              editor.pushUndoStop();
+            },
           );
-          editor.pushUndoStop();
         },
       );
+      finishClipboardRef.current = (onSlow) => {
+        if (pendingEdits.length === 0) return undefined;
+        return new Promise((end) => {
+          wait = {
+            end,
+            timers: [
+              setTimeout(onSlow, CLIPBOARD_SLOW_MS),
+              setTimeout(() => {
+                // A later answer must not change the text behind the user's back.
+                pendingEdits.length = 0;
+                endWait(
+                  `VS Code did not answer within ${CLIPBOARD_TIMEOUT_MS / 1000} seconds, so nothing was pasted or cut.`,
+                );
+              }, CLIPBOARD_TIMEOUT_MS),
+            ],
+          };
+        });
+      };
 
       const domNode = editor.getDomNode();
       const isWidgetClipboardTarget = (target: EventTarget | null) =>
@@ -890,26 +1018,21 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         }
         e.preventDefault();
         e.stopImmediatePropagation();
-        requestClipboard();
+        // The event has the text (on Linux also that of a middle click, which
+        // the host cannot read): no need to wait for the host.
+        const text = e.clipboardData?.getData("text/plain");
+        if (text) insertText(text, getInsertRanges(), false);
+        else requestClipboard();
       };
 
       const getExecText = () => getSelectionOrValueFromEditor(editor);
       const hasSelection = () =>
         getEditorSelections().some((selection) => !selection.isEmpty());
       const writeClipboardThenDelete = (data: EditorClipboardData) => {
-        const requestId = crypto.randomUUID();
-        const model = editor.getModel();
-        pendingCutRequest = {
-          requestId,
-          model,
-          versionId: model?.getVersionId() ?? null,
-          ranges: data.cutRanges,
-        };
         rememberClipboardData(data);
         postMessage("writeClipboard", {
           text: data.text,
-          requestId,
-          recipient: clipboardRecipient,
+          ...awaitClipboard("cut", data.cutRanges),
         });
       };
       const copySelection = () => {
@@ -1063,11 +1186,24 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         }),
       );
 
-      const changeDisposable = editor.onDidChangeModelContent(() => {
+      const changeDisposable = editor.onDidChangeModelContent((event) => {
+        // Our own edit comes before those the user asked for later, and leaves
+        // the cursor after those asked for earlier.
+        let editIsBefore = false;
+        for (const pending of pendingEdits) {
+          if (pending === applyingEdit) {
+            editIsBefore = true;
+            continue;
+          }
+          pending.cursorMoved ||= !editIsBefore;
+          pending.ranges &&= followEdit(pending.ranges, event, editIsBefore);
+        }
+        if (!applyingEdit) userChangedEditor();
         if (suppressChangeEventRef.current) return;
         onChangeRef.current?.(editor.getValue());
       });
       const selectionDisposable = editor.onDidChangeCursorSelection(() => {
+        if (!applyingEdit) userChangedEditor();
         onSelectionChangeRef.current?.();
       });
 
@@ -1087,6 +1223,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         selectionDisposable.dispose();
         unsubClipboard();
         unsubClipboardWritten();
+        for (const timer of wait?.timers ?? []) clearTimeout(timer);
+        finishClipboardRef.current = () => undefined;
         domNode?.removeEventListener("copy", nativeCopy, true);
         domNode?.removeEventListener("cut", nativeCut, true);
         domNode?.removeEventListener("paste", nativePaste, true);

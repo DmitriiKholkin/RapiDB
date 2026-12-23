@@ -59,6 +59,7 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
   const MonacoEditor = React.forwardRef(function MonacoEditor(
     props: MockMonacoEditorProps,
     ref: React.ForwardedRef<{
+      finishClipboard: () => undefined;
       placeCursor: (options?: {
         reveal?: boolean;
         preserveViewport?: boolean;
@@ -74,6 +75,7 @@ vi.mock("../../src/webview/components/MonacoEditor", async () => {
     }, [props.initialValue]);
 
     React.useImperativeHandle(ref, () => ({
+      finishClipboard: () => undefined,
       placeCursor: () => {
         const textArea = textAreaRef.current;
         if (!textArea) {

@@ -28,6 +28,10 @@ Times were measured on local test databases. Over a slow network, fewer requests
 ### Fixes
 
 - Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
+- Table Viewer: a double click on a button of a dialog or menu no longer also opens the cell under it, and can no longer confirm a dialog that has just opened.
+- Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection meanwhile, RapiDB says so and does not apply or run anything.
+- Cell dialog and query editor: text typed right after a paste no longer cancels the paste, and two quick pastes are both inserted.
+- Cell dialog: editing a text value with mixed line breaks, lone CRs or a byte order mark no longer changes the parts you did not edit.
 - Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.

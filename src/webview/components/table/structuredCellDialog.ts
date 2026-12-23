@@ -129,7 +129,8 @@ export function getStructuredCellDraftValidationError(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(draftText) as unknown;
+    // The text that is stored: a BOM, which the editor hides, is trimmed too.
+    parsed = JSON.parse(trimmed) as unknown;
   } catch {
     return requiresObjectRoot
       ? "Enter a valid JSON object before applying this DynamoDB Map value."

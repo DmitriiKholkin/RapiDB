@@ -397,6 +397,15 @@ describe("getStructuredCellDraftValidationError", () => {
     );
   });
 
+  it("accepts valid JSON after a BOM, which is trimmed before it is stored", () => {
+    const column = { category: "json", nativeType: "json" } as const;
+    expect(
+      getStructuredCellDraftValidationError('\uFEFF{"a": 1}', column),
+    ).toBeNull();
+    expect(serializeStructuredCellDialogDraft('\uFEFF{"a": 1}', column)).toBe(
+      '{"a": 1}',
+    );
+  });
   it("blocks invalid JSON drafts while preserving valid raw JSON tokens", () => {
     const mongoObject = { category: "json", nativeType: "object" } as const;
 

@@ -35,6 +35,7 @@ import {
 
 afterEach(() => {
   __resetMockMonacoState();
+  clearPostedMessages();
   vi.restoreAllMocks();
 });
 
@@ -247,6 +248,124 @@ describe("MonacoEditor", () => {
     onConfirm.mockClear();
     typeAndClick("not valid");
     expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  // Monaco holds one line break for the whole text and drops a leading BOM.
+  it.each([
+    [
+      "a changed, an added and a removed line",
+      "a\nb\r\nc\nd\r\ne\nf",
+      "a\nbX\nc\nnew\nd\nf",
+      "a\nbX\r\nc\nnew\nd\r\nf",
+    ],
+    ["lone CRs", "a\rb\rc", "a\r\nbX\r\nc\r\nd", "a\rbX\rc\rd"],
+    ["a BOM", "\uFEFFa\nb\r\nc", "a\nb\ncX", "\uFEFFa\nb\r\ncX"],
+    [
+      "a line that ends in CR joined to an LF",
+      "a\rb\n\nc",
+      "a\n\nc",
+      "a\r\r\nc",
+    ],
+  ])("applies %s without changing the other line breaks", (_, original, typed, applied) => {
+    const instance = spyOnEditorInstance(() => {});
+    const onChange = vi.fn();
+    render(
+      <LargeMonacoDialog
+        title="Cell data"
+        description="notes"
+        ariaLabel="Cell value"
+        language="plaintext"
+        initialValue={original}
+        confirmLabel="Apply"
+        onChange={onChange}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    const apply = (text: string) => {
+      act(() => instance().setValue(text));
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      return onChange.mock.lastCall?.[0];
+    };
+    expect(apply(typed)).toBe(applied);
+    // Everything undone, in the form Monaco has it: no change to apply.
+    const undone = original.replace("\uFEFF", "").replace(/\r\n?|\n/g, "\n");
+    expect(apply(undone)).toBe(original);
+  });
+
+  it("applies a paste or cut asked for before Apply, once the clipboard answers", async () => {
+    const instance = spyOnEditorInstance(() => {});
+    const onConfirm = vi.fn();
+    const onChange = vi.fn();
+    const onCancel = vi.fn();
+    render(
+      <LargeMonacoDialog
+        title="Cell data"
+        description="notes"
+        ariaLabel="Cell value"
+        language="plaintext"
+        initialValue="old"
+        confirmLabel="Apply"
+        onChange={onChange}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />,
+    );
+    const menuItem = (name: string) => {
+      fireEvent.contextMenu(screen.getByTestId("mock-monaco-dom"));
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+      return clipboardMessages().at(-1)?.payload as object;
+    };
+    const apply = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const answer = (type: string, payload: object) =>
+      act(async () => dispatchIncomingMessage(type, payload));
+
+    const paste = menuItem("Paste");
+    apply();
+    apply();
+    expect(onConfirm).not.toHaveBeenCalled();
+    await answer("clipboardText", { ...paste, text: "pasted" });
+    expect(onChange).toHaveBeenLastCalledWith("pasted");
+    expect(onConfirm).toHaveBeenCalledOnce();
+
+    // Not cut: the dialog stays open and says so. Apply then takes the text.
+    __setMockSelectionText("pasted");
+    const cut = menuItem("Cut");
+    apply();
+    await answer("clipboardWritten", { ...cut, success: false });
+    expect(screen.getByRole("alert").textContent).toMatch(/nothing was cut/);
+    expect(onConfirm).toHaveBeenCalledOnce();
+    apply();
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+
+    // No answer at all: Cancel works meanwhile, and a late answer is ignored.
+    vi.useFakeTimers();
+    try {
+      __setMockSelectionText("");
+      const lost = menuItem("Paste");
+      apply();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(onCancel).toHaveBeenCalledOnce();
+      // Shown only when the wait is long enough to notice.
+      expect(screen.queryByRole("status")).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(screen.getByRole("status").textContent).toBe(
+        "Waiting for the clipboard…",
+      );
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.getByRole("alert").textContent).toMatch(/did not answer/);
+      expect(onConfirm).toHaveBeenCalledTimes(2);
+      await answer("clipboardText", { ...lost, text: "late" });
+      expect(instance().getValue()).toBe("pasted");
+      act(() => instance().setValue("typed"));
+      apply();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(onChange).toHaveBeenLastCalledWith("typed");
+      expect(onConfirm).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows another cell opened in the cell dialog, also one with the same original text", () => {

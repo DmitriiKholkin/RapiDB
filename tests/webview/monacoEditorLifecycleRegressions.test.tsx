@@ -244,28 +244,25 @@ describe("MonacoEditor lifecycle regressions", () => {
     expect(editor.instance.executeEdits).not.toHaveBeenCalled();
   });
 
-  it("ignores a response for a superseded paste request and inserts only the latest one", () => {
+  it("inserts each of two quick pastes once, also when an answer comes twice", () => {
     const { container } = render(<MonacoEditor initialValue="select 1" />);
     const [editor] = monacoState.editors;
     const root = container.firstChild as HTMLElement;
     const first = requestPaste(root);
     const second = requestPaste(root);
-    expect(second.requestId).not.toBe(first.requestId);
 
-    act(() =>
-      dispatchIncomingMessage("clipboardText", { ...first, text: "old" }),
-    );
-    expect(editor.instance.executeEdits).not.toHaveBeenCalled();
-
-    act(() =>
-      dispatchIncomingMessage("clipboardText", { ...second, text: "new" }),
-    );
-    act(() =>
-      dispatchIncomingMessage("clipboardText", { ...first, text: "old" }),
-    );
-    expect(editor.instance.executeEdits).toHaveBeenCalledTimes(1);
-    expect(editor.instance.executeEdits.mock.calls[0][1]).toEqual([
-      expect.objectContaining({ text: "new" }),
+    for (const [request, text] of [
+      [first, "one"],
+      [second, "two"],
+      [first, "one"],
+    ] as const) {
+      act(() => dispatchIncomingMessage("clipboardText", { ...request, text }));
+    }
+    expect(
+      editor.instance.executeEdits.mock.calls.map(([, edits]) => edits),
+    ).toEqual([
+      [expect.objectContaining({ text: "one" })],
+      [expect.objectContaining({ text: "two" })],
     ]);
   });
 

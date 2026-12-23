@@ -127,6 +127,11 @@ export function QueryView({
         </div>
       )}
 
+      {view.runWaitsForClipboard && (
+        <div role="status" style={{ padding: "6px 12px", flexShrink: 0 }}>
+          Waiting for the clipboard…
+        </div>
+      )}
       {view.targetChangePending && (
         <div role="status" style={{ padding: "6px 12px", flexShrink: 0 }}>
           Verifying selected target…

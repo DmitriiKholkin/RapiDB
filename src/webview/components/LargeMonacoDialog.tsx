@@ -10,6 +10,7 @@ import {
 import { createPortal, flushSync } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
 import { useChunk } from "../utils/lazyChunk";
+import { restoreLineBreaks } from "../utils/lineBreaks";
 import { Icon } from "./Icon";
 import type {
   MonacoEditor as MonacoEditorComponent,
@@ -118,15 +119,50 @@ function LargeMonacoDialogContent({
   const waiting = editorState !== "unused" && !textVisible;
   const confirmBlocked = waiting ? !hideCancelAction : confirmDisabled;
   const typedRef = useRef<string>(undefined);
-  const confirmRef = useRef({ confirmBlocked, onConfirm });
+  const waitingForClipboardRef = useRef(false);
+  const [clipboardNotice, setClipboardNotice] = useState<{
+    role: "status" | "alert";
+    text: string;
+  } | null>(null);
+  const confirmRef = useRef({ confirmBlocked, onChange, onConfirm });
   useLayoutEffect(() => {
-    confirmRef.current = { confirmBlocked, onConfirm };
+    confirmRef.current = { confirmBlocked, onChange, onConfirm };
   });
   const confirm = () => {
+    if (waitingForClipboardRef.current) return;
+    setClipboardNotice(null);
+    // A paste or cut asked for before the click belongs to the text. If it
+    // fails, the dialog stays open and says so.
+    const clipboard = editorRef.current?.finishClipboard(() =>
+      setClipboardNotice({
+        role: "status",
+        text: "Waiting for the clipboard…",
+      }),
+    );
+    if (clipboard) {
+      waitingForClipboardRef.current = true;
+      void clipboard.then((problem) => {
+        waitingForClipboardRef.current = false;
+        setClipboardNotice(
+          problem
+            ? {
+                role: "alert",
+                text: `${problem} Check the text, then select ${confirmLabel} again.`,
+              }
+            : null,
+        );
+        if (!problem) confirm();
+      });
+      return;
+    }
     // The click can overtake the render of the last keys: render them first,
-    // or the owner would confirm (and validate) the text without them.
+    // or the owner would confirm (and validate) the text without them. The line
+    // breaks Monaco changed come back here, so typing does not pay for them.
     const typed = typedRef.current;
-    if (typed !== undefined) flushSync(() => onChange?.(typed));
+    if (typed !== undefined)
+      flushSync(() =>
+        confirmRef.current.onChange?.(restoreLineBreaks(initialValue, typed)),
+      );
     if (!confirmRef.current.confirmBlocked) confirmRef.current.onConfirm();
   };
   const shouldFocusEditor = focusEditorOnOpen && !unavailableMessage;
@@ -210,6 +246,20 @@ function LargeMonacoDialogContent({
         }),
       }}
     >
+      {clipboardNotice && (
+        <div
+          role={clipboardNotice.role}
+          style={{
+            flex: "1 1 200px",
+            fontSize: 12,
+            ...(clipboardNotice.role === "alert" && {
+              color: "var(--vscode-errorForeground)",
+            }),
+          }}
+        >
+          {clipboardNotice.text}
+        </div>
+      )}
       {!waiting && extraActions}
       {!hideCancelAction && (
         <button

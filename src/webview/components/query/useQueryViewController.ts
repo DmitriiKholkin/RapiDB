@@ -778,7 +778,11 @@ export function useQueryViewController({
     [connectionsLoaded, pinnedTargetUnavailable],
   );
 
+  const runWaitsForClipboardRef = useRef(false);
+  const [runWaitsForClipboard, setRunWaitsForClipboard] = useState(false);
+  const latestRef = useRef({ canUseTarget, executeQuery: () => {} });
   const executeQuery = useCallback(() => {
+    if (runWaitsForClipboardRef.current) return;
     const binding = targetBindingRef.current;
     if (
       markerRef.current ||
@@ -792,6 +796,37 @@ export function useQueryViewController({
         ? connectionId
         : useConnectionStore.getState().activeConnectionId);
     if (!queryConnectionId) return;
+    // A paste or cut asked for before Run belongs to the statement. If it
+    // fails, or the text, the selection or the target changes meanwhile,
+    // nothing runs.
+    const clipboard = editorRef.current?.finishClipboard(() =>
+      setRunWaitsForClipboard(true),
+    );
+    if (clipboard) {
+      runWaitsForClipboardRef.current = true;
+      const activeConnectionId =
+        useConnectionStore.getState().activeConnectionId;
+      void clipboard.then((problem) => {
+        runWaitsForClipboardRef.current = false;
+        setRunWaitsForClipboard(false);
+        const target = targetBindingRef.current;
+        const sameTarget =
+          target?.connectionId === binding?.connectionId &&
+          target?.sessionKey === binding?.sessionKey &&
+          useConnectionStore.getState().activeConnectionId ===
+            activeConnectionId &&
+          latestRef.current.canUseTarget(target);
+        if (!problem && sameTarget) {
+          latestRef.current.executeQuery();
+          return;
+        }
+        blankQueryValidationRef.current = false;
+        setError(
+          `${problem ?? "The connection changed or became unavailable before the paste or cut was done."} The query did not run.`,
+        );
+      });
+      return;
+    }
     const selectedText = editorRef.current?.getSelectionOrValue();
     if (selectedText === null) {
       blankQueryValidationRef.current = false;
@@ -873,6 +908,10 @@ export function useQueryViewController({
     setError,
     setRunning,
   ]);
+
+  useEffect(() => {
+    latestRef.current = { canUseTarget, executeQuery };
+  }, [canUseTarget, executeQuery]);
 
   const cancelQuery = useCallback(() => {
     const current = markerRef.current;
@@ -1064,6 +1103,7 @@ export function useQueryViewController({
         : null,
     connectionsLoaded,
     runNotice,
+    runWaitsForClipboard,
     acknowledgeUnknown,
     clearQuery,
     cancelQuery,

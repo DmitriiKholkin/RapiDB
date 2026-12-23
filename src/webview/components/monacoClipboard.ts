@@ -207,3 +207,49 @@ export function buildPasteEdits(
     return { range, text: texts[index] };
   });
 }
+
+/** The offsets a paste or cut was asked for. */
+export type OffsetRange = readonly [start: number, end: number];
+
+/**
+ * Where the ranges are after an edit made while the clipboard answer is on its
+ * way, or null when the place they name is gone. As if the paste or cut had
+ * been done at once: text typed at the cursor comes after it, and text typed
+ * over the selection leaves nothing more to replace. `editIsBefore` is for a
+ * paste or cut that was asked for earlier: these ranges come after its text.
+ */
+export function followEdit(
+  ranges: OffsetRange[],
+  event: Pick<
+    monaco.editor.IModelContentChangedEvent,
+    "changes" | "isFlush" | "isRedoing" | "isUndoing"
+  >,
+  editIsBefore = false,
+): OffsetRange[] | null {
+  if (event.isFlush || event.isUndoing || event.isRedoing) return null;
+  // All offsets are from before the edit, so apply the last change first.
+  const changes = [...event.changes].sort(
+    (a, b) => b.rangeOffset - a.rangeOffset,
+  );
+  const moved: OffsetRange[] = [];
+  for (let [start, end] of ranges) {
+    for (const { rangeOffset, rangeLength, text } of changes) {
+      const changeEnd = rangeOffset + rangeLength;
+      if (editIsBefore && rangeOffset <= start && changeEnd >= end) {
+        start = end = rangeOffset + text.length;
+        continue;
+      }
+      if (rangeOffset >= end) continue;
+      if (rangeOffset === start && changeEnd === end) end = start;
+      else if (
+        changeEnd < start ||
+        (rangeLength === 0 && changeEnd === start)
+      ) {
+        start += text.length - rangeLength;
+        end += text.length - rangeLength;
+      } else return null;
+    }
+    moved.push([start, end]);
+  }
+  return moved;
+}

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, within } from "@testing-library/react";
+import { createRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 interface Range {
@@ -26,6 +27,9 @@ interface ActionDescriptor {
 }
 
 interface MultiCursorEditor {
+  /** Edits from the keyboard: offsets into the text, from the last one. */
+  type(...edits: Array<[start: number, end: number, text: string]>): void;
+  undo(value: string): void;
   getValue(): string;
   setValue(value: string): void;
   setSelections(ranges: Range[]): void;
@@ -46,6 +50,7 @@ const monacoState = vi.hoisted(() => ({
 vi.mock("monaco-editor", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("../mocks/monaco-editor")>();
+  const { contentChanged } = actual;
   return {
     ...actual,
     editor: {
@@ -54,7 +59,6 @@ vi.mock("monaco-editor", async (importOriginal) => {
         const base = actual.editor.create(container, options);
         let value = options.value ?? "";
         let eol = "\n";
-        let versionId = 1;
         let selections: Range[] = [
           {
             startLineNumber: 1,
@@ -63,7 +67,24 @@ vi.mock("monaco-editor", async (importOriginal) => {
             endColumn: 1,
           },
         ];
-        const listeners = new Set<() => void>();
+        type Changed = ReturnType<typeof contentChanged>;
+        const listeners = new Set<(event: Changed) => void>();
+        const replace = (
+          edits: { start: number; end: number; text: string }[],
+        ) => {
+          const ordered = [...edits].sort((a, b) => b.start - a.start);
+          for (const { start, end, text } of ordered) {
+            value = value.slice(0, start) + text + value.slice(end);
+          }
+          const event = contentChanged(
+            ordered.map(({ start, end, text }) => ({
+              rangeOffset: start,
+              rangeLength: end - start,
+              text,
+            })),
+          );
+          for (const listener of listeners) listener(event);
+        };
         const lines = () => value.split(eol);
         const offsetAt = (line: number, column: number) =>
           lines()
@@ -80,7 +101,15 @@ vi.mock("monaco-editor", async (importOriginal) => {
         const model = {
           ...base.getModel(),
           getEOL: () => eol,
-          getVersionId: () => versionId,
+          getOffsetAt: (at: { lineNumber: number; column: number }) =>
+            offsetAt(at.lineNumber, at.column),
+          getPositionAt: (offset: number) => {
+            const before = value.slice(0, offset).split(eol);
+            return {
+              lineNumber: before.length,
+              column: (before.at(-1) ?? "").length + 1,
+            };
+          },
           getLineCount: () => lines().length,
           getLineContent: (line: number) => lines()[line - 1] ?? "",
           getLineMaxColumn: (line: number) =>
@@ -100,8 +129,7 @@ vi.mock("monaco-editor", async (importOriginal) => {
           getSelections: () => selections.map(toSelection),
           setValue: (next: string) => {
             value = next;
-            versionId++;
-            for (const listener of listeners) listener();
+            for (const listener of listeners) listener(contentChanged());
           },
           addAction: (descriptor: ActionDescriptor) => {
             actions.push(descriptor);
@@ -109,36 +137,34 @@ vi.mock("monaco-editor", async (importOriginal) => {
           },
           executeEdits: vi.fn(
             (_source: string, edits: Edit[], _cursor?: CursorStateComputer) => {
-              const ordered = edits
-                .map((edit) => ({
-                  start: offsetAt(
-                    edit.range.startLineNumber,
-                    edit.range.startColumn,
-                  ),
-                  end: offsetAt(edit.range.endLineNumber, edit.range.endColumn),
-                  text: edit.text,
-                }))
-                .sort((a, b) => b.start - a.start);
-              for (const edit of ordered) {
-                value =
-                  value.slice(0, edit.start) +
-                  edit.text +
-                  value.slice(edit.end);
-              }
-              versionId++;
-              for (const listener of listeners) listener();
+              replace(
+                edits.map(({ range, text }) => ({
+                  start: offsetAt(range.startLineNumber, range.startColumn),
+                  end: offsetAt(range.endLineNumber, range.endColumn),
+                  text,
+                })),
+              );
               return true;
             },
           ),
-          onDidChangeModelContent: (listener: () => void) => {
+          onDidChangeModelContent: (listener: (event: Changed) => void) => {
             listeners.add(listener);
             return { dispose: () => listeners.delete(listener) };
           },
         };
         monacoState.current = {
+          type: (...edits) =>
+            replace(edits.map(([start, end, text]) => ({ start, end, text }))),
+          undo: (previous) => {
+            value = previous;
+            const event = contentChanged([], { isUndoing: true });
+            for (const listener of listeners) listener(event);
+          },
           getValue: () => value,
           setValue: instance.setValue,
           setSelections: (next) => {
+            // Emits the selection event.
+            actual.__setMockSelectionText("");
             selections = next;
           },
           setEOL: (next) => {
@@ -154,8 +180,15 @@ vi.mock("monaco-editor", async (importOriginal) => {
   };
 });
 
-import { MonacoEditor } from "../../src/webview/components/MonacoEditor";
-import { Selection } from "../mocks/monaco-editor";
+import {
+  MonacoEditor,
+  type MonacoEditorHandle,
+} from "../../src/webview/components/MonacoEditor";
+import {
+  __resetMockMonacoState,
+  mockShowMessage,
+  Selection,
+} from "../mocks/monaco-editor";
 import {
   clearPostedMessages,
   dispatchIncomingMessage,
@@ -206,11 +239,19 @@ function acknowledgeCut(success: boolean) {
   );
 }
 
-function answerPaste(text: string) {
-  const request = lastPayload<{ requestId: string; recipient: string }>(
-    "readClipboard",
-  );
+function answerPaste(
+  text: string,
+  request = lastPayload<object>("readClipboard"),
+) {
   act(() => dispatchIncomingMessage("clipboardText", { ...request, text }));
+}
+
+/** Pastes with the edits made between the request and the answer. */
+function pasteWhile(edit: (typing: MultiCursorEditor) => void) {
+  runAction("rapidb.paste");
+  act(() => edit(editor()));
+  answerPaste("PASTE");
+  return editor().getValue();
 }
 
 const QUERY = "select a\nfrom t\nwhere b";
@@ -218,6 +259,7 @@ const QUERY = "select a\nfrom t\nwhere b";
 describe("MonacoEditor multi-cursor clipboard", () => {
   beforeEach(() => {
     monacoState.current = null;
+    __resetMockMonacoState();
     clearPostedMessages();
   });
 
@@ -271,5 +313,107 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     expect(writtenTexts()).toEqual(["select a\nwhere b\n"]);
     acknowledgeCut(true);
     expect(editor().getValue()).toBe("from t\nfrom t");
+  });
+
+  it("keeps a paste and the text typed before the clipboard answers", () => {
+    render(<MonacoEditor initialValue="one two" />);
+    // Typed at the cursor: after the paste, as if it had come at once.
+    editor().setSelections([range(1, 4)]);
+    expect(
+      pasteWhile(({ type }) => {
+        type([3, 3, "a"]);
+        type([4, 4, "b"]);
+        type([4, 5, ""]);
+      }),
+    ).toBe("onePASTEa two");
+    // Elsewhere, and at two cursors.
+    editor().setValue("a\nb");
+    editor().setSelections([range(1, 2), range(2, 2)]);
+    expect(pasteWhile(({ type }) => type([1, 1, "x"], [3, 3, "x"]))).toBe(
+      "aPASTEx\nbPASTEx",
+    );
+    // Over the selection that the paste and the key both replace.
+    editor().setValue("one two");
+    editor().setSelections([range(1, 5, 1, 8)]);
+    expect(
+      pasteWhile(({ type }) => {
+        type([4, 7, "x"]);
+        type([0, 1, "O"]);
+      }),
+    ).toBe("One PASTEx");
+    // The cursor stays with the typing.
+    expect(editor().executeEdits.mock.lastCall?.[2]).toBeUndefined();
+  });
+
+  it.each<[string, (typing: MultiCursorEditor) => void, string]>([
+    [
+      "part of the selection is deleted",
+      ({ type }) => type([3, 4, ""]),
+      "a bd",
+    ],
+    ["Undo runs", ({ undo }) => undo("a"), "a"],
+    ["another text is set", ({ setValue }) => setValue("b"), "b"],
+  ])("drops the paste, and says so, when %s before the answer", (_, edit, text) => {
+    render(<MonacoEditor initialValue="a bcd" />);
+    editor().setSelections([range(1, 3, 1, 6)]);
+    expect(pasteWhile(edit)).toBe(text);
+    expect(mockShowMessage.mock.lastCall?.[0]).toMatch(/nothing was pasted/);
+  });
+
+  it("does every paste and cut in the order asked, before the first answer", () => {
+    render(<MonacoEditor initialValue="one two" />);
+    const paste = () => {
+      runAction("rapidb.paste");
+      return lastPayload<object>("readClipboard");
+    };
+    // Over a selection, twice, and one after a typed character.
+    editor().setSelections([range(1, 1, 1, 4)]);
+    const first = paste();
+    const second = paste();
+    act(() => editor().type([0, 3, "x"]));
+    editor().setSelections([range(1, 2)]);
+    const third = paste();
+    answerPaste("1", first);
+    answerPaste("3", third);
+    answerPaste("2", second);
+    expect(editor().getValue()).toBe("12x3 two");
+    // Cut and paste of one selection leaves the text as it was.
+    editor().setSelections([range(1, 1, 1, 3)]);
+    runAction("rapidb.cut");
+    const cutAndPasted = paste();
+    acknowledgeCut(true);
+    expect(editor().getValue()).toBe("x3 two");
+    answerPaste("12", cutAndPasted);
+    expect(editor().getValue()).toBe("12x3 two");
+    expect(mockShowMessage).not.toHaveBeenCalled();
+  });
+
+  it("ends the wait when the user changes the text or selection, and keeps that selection", async () => {
+    const ref = createRef<MonacoEditorHandle>();
+    render(<MonacoEditor ref={ref} initialValue="one two" />);
+    for (const change of [
+      () => editor().type([7, 7, "!"]),
+      () => editor().setSelections([range(1, 5, 1, 8)]),
+    ]) {
+      editor().setSelections([range(1, 1)]);
+      runAction("rapidb.paste");
+      const finished = ref.current?.finishClipboard(() => {});
+      act(change);
+      expect(await finished).toMatch(/text or selection changed/);
+      answerPaste("P");
+      expect(editor().executeEdits.mock.lastCall?.[2]).toBeUndefined();
+    }
+    expect(editor().getValue()).toBe("PPone two!");
+    expect(ref.current?.finishClipboard(() => {})).toBeUndefined();
+  });
+
+  it("takes the text of a paste event without asking the host", () => {
+    const { getByTestId } = render(<MonacoEditor initialValue="one" />);
+    editor().setSelections([range(1, 4)]);
+    fireEvent.paste(getByTestId("mock-monaco-dom"), {
+      clipboardData: { getData: () => " two" },
+    });
+    expect(editor().getValue()).toBe("one two");
+    expect(lastPayload("readClipboard")).toBeUndefined();
   });
 });

@@ -1,9 +1,40 @@
-type ChangeListener = () => void;
+import { vi } from "vitest";
+
+interface ContentChange {
+  rangeOffset: number;
+  rangeLength: number;
+  text: string;
+}
+
+export interface ContentChangedEvent {
+  changes: ContentChange[];
+  isFlush: boolean;
+  isRedoing: boolean;
+  isUndoing: boolean;
+}
+
+/** As from Monaco: a flush for a new text, or the changes of an edit. */
+export function contentChanged(
+  changes?: ContentChange[],
+  event: Partial<ContentChangedEvent> = {},
+): ContentChangedEvent {
+  return {
+    changes: changes ?? [],
+    isFlush: !changes,
+    isRedoing: false,
+    isUndoing: false,
+    ...event,
+  };
+}
+
+type ChangeListener = (event: ContentChangedEvent) => void;
 
 interface MockEdit {
   text: string;
 }
 
+/** Monaco's message at the cursor (editor.contrib.messageController). */
+export const mockShowMessage = vi.fn();
 let mockSelectionText = "";
 const selectionEmitters = new Set<() => void>();
 
@@ -14,6 +45,7 @@ export function __setMockSelectionText(text: string) {
 
 export function __resetMockMonacoState() {
   mockSelectionText = "";
+  mockShowMessage.mockClear();
   selectionEmitters.clear();
 }
 
@@ -61,8 +93,8 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
       startColumn: position.column,
       endColumn: position.column,
     }),
-    getPositionAt: () => ({ lineNumber: 1, column: value.length + 1 }),
-    getOffsetAt: () => 0,
+    getPositionAt: (offset: number) => ({ lineNumber: 1, column: offset + 1 }),
+    getOffsetAt: (position: { column: number }) => position.column - 1,
     getValueInRange: () => mockSelectionText || value,
     getVersionId: () => versionId,
   };
@@ -73,7 +105,7 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
       value = nextValue;
       versionId++;
       for (const listener of changeListeners) {
-        listener();
+        listener(contentChanged());
       }
     },
     updateOptions: () => {},
@@ -128,6 +160,7 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
       run: () => void;
     }) => ({ dispose: () => {} }),
     trigger: () => {},
+    getContribution: () => ({ showMessage: mockShowMessage }),
     getDomNode: () => domNode,
     getOption: () => false,
     executeEdits: (_source: string, edits: MockEdit[]) => {
@@ -140,6 +173,7 @@ function createMockEditor(container: HTMLElement, initialValue: string) {
         ? value.replace(mockSelectionText, nextText)
         : nextText;
       versionId++;
+      for (const listener of changeListeners) listener(contentChanged([]));
     },
     pushUndoStop: () => {},
     onDidChangeModelContent: (listener: ChangeListener) => {
