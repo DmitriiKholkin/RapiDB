@@ -49,6 +49,7 @@ import {
   validatePasteData,
   validatePasteValue,
 } from "../../utils/pasteUtils";
+import { KEEPS_FOCUS_WHILE_LOADING } from "../GridOverlay";
 import { Icon, visuallyHiddenStyle } from "../Icon";
 import { CellDisplay } from "./CellDisplay";
 import { ColumnFilterControl } from "./ColumnFilterControl";
@@ -1517,7 +1518,7 @@ function TableDataGrid({
             })}
           </tr>
         ))}
-        <tr>
+        <tr {...{ [KEEPS_FOCUS_WHILE_LOADING]: "" }}>
           {groups[0]?.headers.map((header, index) => {
             const isSelectionColumn = header.column.id === selectionColumnId;
             const column = columnsMap.get(header.column.id);
@@ -1540,7 +1541,7 @@ function TableDataGrid({
                   borderBottom: "1px solid var(--vscode-panel-border)",
                   position: "sticky",
                   top: HEADER_H,
-                  zIndex: 2,
+                  zIndex: "var(--rapidb-filter-row-z, 2)",
                   boxSizing: "border-box",
                   boxShadow:
                     "0 -1px 0 0 var(--vscode-editorGroupHeader-tabsBackground)",

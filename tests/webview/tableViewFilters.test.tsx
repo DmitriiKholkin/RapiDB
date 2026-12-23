@@ -277,6 +277,225 @@ describe("TableView", () => {
     expect(screen.getByText("Server rejected the filter")).toBeTruthy();
     expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
   });
+  describe("filter text typed while rows load", () => {
+    const nameFilter = () =>
+      screen.getByLabelText("name filter value") as HTMLInputElement;
+    // Keys go to the focused element, as from a real keyboard.
+    const typeText = (text: string) => {
+      for (const key of text) {
+        const target = document.activeElement;
+        if (!(target instanceof HTMLInputElement)) continue;
+        const at = target.selectionStart ?? target.value.length;
+        const value = target.value.slice(0, at) + key + target.value.slice(at);
+        fireEvent.input(target, { target: { value } });
+        if (target.value === value) target.setSelectionRange(at + 1, at + 1);
+      }
+    };
+    const settleFilter = () => act(() => vi.advanceTimersByTime(DEBOUNCE));
+    const nameFilters = () =>
+      postedMessagesOfType("fetchPage").map(
+        ({ payload }) => (payload as { filters: unknown[] }).filters,
+      );
+    const like = (value: string) => [
+      { column: "name", operator: "like", value },
+    ];
+    const answer = (fetchId: number | undefined, name: string) =>
+      act(() =>
+        dispatchIncomingMessage("tableData", {
+          fetchId,
+          rows: [{ id: 1, name }],
+          totalCount: 1,
+        }),
+      );
+    async function startFilteredLoad() {
+      await initializeCommittedTableData();
+      vi.useFakeTimers();
+      clearPostedMessages();
+      nameFilter().focus();
+      typeText("note");
+      settleFilter();
+      expect(nameFilters()).toEqual([like("note")]);
+      return lastFetchPayload().fetchId;
+    }
+
+    it("keeps the text, focus and cursor, then reads once with the newest filter", async () => {
+      const older = await startFilteredLoad();
+      expect(document.activeElement).toBe(nameFilter());
+      nameFilter().setSelectionRange(2, 2);
+      typeText("22");
+
+      expect(nameFilter().value).toBe("no22te");
+      expect(nameFilter().selectionStart).toBe(4);
+      settleFilter();
+      expect(nameFilters()).toEqual([like("note")]);
+
+      answer(older, "old rows");
+      expect(nameFilter().value).toBe("no22te");
+      expect(document.activeElement).toBe(nameFilter());
+      expect(nameFilters()).toEqual([like("note"), like("no22te")]);
+      const newer = lastFetchPayload().fetchId;
+
+      answer(newer, "new rows");
+      answer(older, "stale rows");
+      expect(screen.getByText("new rows")).toBeTruthy();
+      expect(screen.queryByText("stale rows")).toBeNull();
+      expect(nameFilters()).toHaveLength(2);
+      settleFilter();
+      expect(nameFilters()).toHaveLength(2);
+    });
+
+    it("waits for a pause in typing, or for Enter, after the running read ends", async () => {
+      const first = await startFilteredLoad();
+      typeText(" 2");
+      answer(first, "old rows");
+      typeText("2");
+      expect(nameFilters()).toEqual([like("note")]);
+      settleFilter();
+      expect(nameFilters()).toEqual([like("note"), like("note 22")]);
+
+      typeText("1");
+      fireEvent.keyDown(nameFilter(), { key: "Enter" });
+      expect(nameFilters()).toHaveLength(2);
+      answer(lastFetchPayload().fetchId, "newer rows");
+      expect(nameFilters().slice(2)).toEqual([like("note 221")]);
+    });
+
+    it.each([
+      ["fails", { error: "Statement timed out" }],
+      ["is refused", { error: "Too many keys", refused: true }],
+    ])("applies the filter that gets ready as the running read %s", async (_, reply) => {
+      await initializeCommittedTableData({ totalCount: 60 });
+      vi.useFakeTimers();
+      clearPostedMessages();
+      fireEvent.click(screen.getByRole("button", { name: "Next →" }));
+      nameFilter().focus();
+      typeText("note");
+      // One render restores the refused page and applies the filter.
+      act(() => {
+        dispatchIncomingMessage("tableError", {
+          fetchId: lastFetchPayload().fetchId,
+          ...reply,
+        });
+        vi.advanceTimersByTime(DEBOUNCE);
+      });
+      expect(nameFilters()).toEqual([[], like("note")]);
+      expect(lastFetchPayload().page).toBe(1);
+      answer(lastFetchPayload().fetchId, "new rows");
+      expect(screen.getByText("new rows")).toBeTruthy();
+      expect(screen.queryByText(reply.error)).toBeNull();
+    });
+
+    it("does not repeat a failed read when its filter was typed back meanwhile", async () => {
+      const older = await startFilteredLoad();
+      typeText("x");
+      fireEvent.input(nameFilter(), { target: { value: "note" } });
+      settleFilter();
+      act(() =>
+        dispatchIncomingMessage("tableError", {
+          fetchId: older,
+          error: "Statement timed out",
+        }),
+      );
+      expect(nameFilters()).toHaveLength(1);
+      expect(screen.getByText("Statement timed out")).toBeTruthy();
+    });
+
+    it("does not reconnect for a waiting filter, but applies it in the new session", async () => {
+      await startFilteredLoad();
+      typeText(" 22");
+      settleFilter();
+      clearPostedMessages();
+      act(() => dispatchIncomingMessage("tableConnectionInvalidated"));
+      settleFilter();
+      expect(getPostedMessages()).toEqual([]);
+      expect(nameFilter().value).toBe("note 22");
+      act(() =>
+        dispatchIncomingMessage("tableInit", {
+          columns,
+          primaryKeyColumns: ["id"],
+          intent: "connectionRefresh",
+        }),
+      );
+      settleFilter();
+      answer(lastFetchPayload().fetchId, "older rows");
+      expect(lastFetchPayload().filters).toEqual(like("note 22"));
+      answer(lastFetchPayload().fetchId, "new rows");
+      expect(nameFilter().value).toBe("note 22");
+      expect(screen.getByText("new rows")).toBeTruthy();
+
+      act(() => dispatchIncomingMessage("tableConnectionInvalidated"));
+      clearPostedMessages();
+      nameFilter().focus();
+      typeText("1");
+      settleFilter();
+      // Typed after the disconnect: this asks for the connection.
+      expect(postedMessagesOfType("ready")).toHaveLength(1);
+    });
+
+    const unsavedWarning = /Apply or revert pending changes before loading/;
+    const editName = (value: string) => {
+      fireEvent.doubleClick(getBodyCell("name"));
+      fireEvent.change(screen.getByLabelText("Cell data"), {
+        target: { value },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    };
+
+    it("says why a filter waits for unsaved edits until they are undone", async () => {
+      const older = await startFilteredLoad();
+      typeText(" 22");
+      answer(older, "old rows");
+      editName("edited");
+      settleFilter();
+      // Refused: the warning of this attempt must go with the edits as well.
+      typeText("x");
+      editName("edited again");
+
+      expect(screen.getByText(unsavedWarning)).toBeTruthy();
+      expect(nameFilter().value).toBe("note 22");
+      expect(getBodyCell("name").textContent).toBe("edited again");
+      expect(nameFilters()).toEqual([like("note")]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      expect(screen.getByText(unsavedWarning)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      expect(nameFilters()).toEqual([like("note"), like("note 22")]);
+      answer(lastFetchPayload().fetchId, "new rows");
+      expect(screen.queryByText(unsavedWarning)).toBeNull();
+    });
+
+    it("refuses a filter with the usual warning while rows reload under unsaved edits", async () => {
+      await initializeCommittedTableData();
+      editName("edited");
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      act(() =>
+        dispatchIncomingMessage("applyResult", {
+          success: true,
+          rowOutcomes: [
+            { rowIndex: 0, success: false, status: "verification_failed" },
+          ],
+        }),
+      );
+      expect(
+        screen.getByRole("status", { name: "Loading data..." }),
+      ).toBeTruthy();
+      fireEvent.input(nameFilter(), { target: { value: "note" } });
+      expect(nameFilter().value).toBe("");
+      expect(screen.getByText(unsavedWarning)).toBeTruthy();
+    });
+  });
+  it("does not take the focus when a load runs while another part of VS Code has it", async () => {
+    await initializeCommittedTableData({ totalCount: 60 });
+    const next = screen.getByRole("button", { name: "Next →" });
+    next.focus();
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    fireEvent.click(next);
+    expect(
+      screen.getByRole("status", { name: "Loading data..." }),
+    ).toBeTruthy();
+    expect(document.activeElement).toBe(next);
+    hasFocus.mockRestore();
+  });
   it("does not show rows of the previous filter under a filter the host refused", async () => {
     await initializeCommittedTableData({
       columnDefs: [

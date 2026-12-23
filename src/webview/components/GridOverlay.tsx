@@ -2,6 +2,11 @@ import type React from "react";
 import { useEffect, useRef } from "react";
 import { Icon } from "./Icon";
 
+/** Marks controls that stay usable above a focus-trapping loading overlay. */
+export const KEEPS_FOCUS_WHILE_LOADING = "data-keeps-focus-while-loading";
+/** Their z-index while the overlay (z-index 20) is shown. */
+export const ABOVE_LOADING_OVERLAY = 21;
+
 interface GridLoadingOverlayProps {
   mode?: "overlay" | "fullscreen";
   message?: string;
@@ -26,10 +31,24 @@ export function GridLoadingOverlay({
         ? document.activeElement
         : null;
 
-    overlayRef.current?.focus();
+    // Text typed in a filter while rows load must keep reaching that filter,
+    // and a load must not pull the focus out of the rest of VS Code.
+    if (
+      document.hasFocus() &&
+      !previousActiveElement?.closest(`[${KEEPS_FOCUS_WHILE_LOADING}]`)
+    ) {
+      overlayRef.current?.focus();
+    }
 
     return () => {
-      previousActiveElement?.focus();
+      // Give the focus back only if it was still on the removed overlay.
+      const { activeElement } = document;
+      if (
+        document.hasFocus() &&
+        (activeElement === null || activeElement === document.body)
+      ) {
+        previousActiveElement?.focus();
+      }
     };
   }, [trapFocus]);
 

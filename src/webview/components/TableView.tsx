@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type {
   ColumnTypeMeta as ColumnMeta,
   MongoValueTypeHint,
@@ -6,7 +12,7 @@ import type {
 import type { Row } from "../types";
 import { postMessage } from "../utils/messaging";
 import { readWebviewState, updateWebviewState } from "../utils/vscodeState";
-import { GridLoadingOverlay } from "./GridOverlay";
+import { ABOVE_LOADING_OVERLAY, GridLoadingOverlay } from "./GridOverlay";
 import { TableDialogs } from "./table/TableDialogs";
 import type { ExportFormat } from "./table/TableExportActions";
 import { TableFooter } from "./table/TableFooter";
@@ -24,6 +30,7 @@ import {
   type TableFetchOptions,
   type TableSortState,
   tableButtonStyle,
+  UNSAVED_NAVIGATION_WARNING,
 } from "./table/tableViewHelpers";
 import { useTableDataController } from "./table/useTableDataController";
 import { useTableMutationController } from "./table/useTableMutationController";
@@ -48,6 +55,11 @@ interface ExportChoiceState {
   pageSize: number;
   columnOrder: string[];
 }
+
+// TableGrid reads this variable, so a load does not re-render its header.
+const filterRowAboveOverlay = {
+  "--rapidb-filter-row-z": ABOVE_LOADING_OVERLAY,
+} as CSSProperties;
 
 function resolveTableExportMessageType(format: ExportFormat) {
   return format === "csv" ? "exportCSV" : "exportJSON";
@@ -315,6 +327,18 @@ export function TableView({
     }
     action();
   };
+  const changeFilter: typeof data.updateFilterDraft = (...change) => {
+    // A filter typed while rows load is kept and applied after that read.
+    const waitsForRead = data.loading || data.loadingRef.current;
+    if (unsavedRowCount > 0 || (!waitsForRead && !canLoadDifferentRows)) {
+      mutation.blockNavigationWithUnsavedChanges();
+      return;
+    }
+    data.updateFilterDraft(...change);
+  };
+  // Rows edited after the filter was typed keep it waiting: say why.
+  const filterWaitsForEdits =
+    data.filterDraftPending && unsavedRowCount > 0 && !mutationBusy;
   const showRefetchOverlay = data.loading && data.hasCommittedData;
   const reconnect = () => {
     if (data.loadingRef.current) return;
@@ -427,6 +451,7 @@ export function TableView({
         height: "100vh",
         overflow: "hidden",
         position: "relative",
+        ...(showRefetchOverlay && filterRowAboveOverlay),
       }}
     >
       {showRefetchOverlay && (
@@ -495,7 +520,10 @@ export function TableView({
       />
 
       <TableMutationStatusBar
-        applyStatus={mutation.applyStatus}
+        applyStatus={
+          mutation.applyStatus ??
+          (filterWaitsForEdits ? UNSAVED_NAVIGATION_WARNING : null)
+        }
         applyStatusNeedsRefresh={mutation.applyStatusNeedsRefresh}
         schemaBlocked={
           Boolean(data.schemaWarning) ||
@@ -583,11 +611,7 @@ export function TableView({
         onCommitCellEdit={mutation.commitCellEdit}
         onCommitDraftCellEdit={mutation.commitDraftCellEdit}
         onMixedBatchEdit={mutation.commitMixedBatchEdits}
-        onFilterDraftChange={(column, draft, options) =>
-          guardRowNavigation(() =>
-            data.updateFilterDraft(column, draft, options),
-          )
-        }
+        onFilterDraftChange={changeFilter}
         onOpenStructuredCell={mutation.openStructuredCellDialog}
         getRowCellColumn={mutation.getRowCellColumn}
         onSelectionChange={setSelected}

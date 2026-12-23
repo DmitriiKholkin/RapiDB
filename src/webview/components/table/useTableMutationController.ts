@@ -79,6 +79,7 @@ import {
   serializeTableDraft,
   type TableApplyStatus,
   type TableFetchOptions,
+  UNSAVED_NAVIGATION_WARNING,
 } from "./tableViewHelpers";
 import { useUndoRedoHistory } from "./useUndoRedoHistory";
 
@@ -2087,9 +2088,16 @@ export function useTableMutationController({
       setNewRows(restored.newRows);
       setEditCell(restored.editCell);
       setStructuredCellDialog(null);
+      if (
+        restored.pendingEdits.size === 0 &&
+        restored.newRows.length === 0 &&
+        restored.unresolvedPendingEdits.length === 0
+      )
+        clearApplyStatus();
     },
     [
       applying,
+      clearApplyStatus,
       deleting,
       history,
       isBusy,
@@ -2300,11 +2308,7 @@ export function useTableMutationController({
           reconciliationRef.current.applyConflict)
       )
         return;
-      setApplyStatus({
-        tone: "warning",
-        message:
-          "Apply or revert pending changes before loading different rows.",
-      });
+      setApplyStatus(UNSAVED_NAVIGATION_WARNING);
     },
   };
 }

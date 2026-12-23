@@ -414,6 +414,7 @@ export function useTableDataController({
   const filterDraftsRef = useRef(filterDrafts);
   const filterDraftsToDebounceRef = useRef<FilterDraftMap | null>(null);
   const filterDraftRevisionRef = useRef(0);
+  const disconnectedFilterRevisionRef = useRef<number | null>(null);
   const dismissedFilterDraftRevisionRef = useRef<number | null>(null);
   const [initTick, setInitTick] = useState(0);
   const readOnlyTableRef = useRef(initialReadOnlyTable);
@@ -677,6 +678,8 @@ export function useTableDataController({
       setFilterError(null);
       setFilterDraftError(getVisibleFilterDraftError(nextDrafts));
       setFilterDraftPending(false);
+      // A refused read may be restoring its page in this same render.
+      skipNextFetchRef.current = false;
       setRequestedPage(1);
       setDebouncedFilterDrafts(
         buildActiveFilterDrafts(columnsRef.current, nextDrafts),
@@ -688,6 +691,13 @@ export function useTableDataController({
   const retryPendingFilter = useCallback(() => {
     const drafts = readyFilterDraftsRef.current;
     if (!drafts || loadingRef.current || filterNavigationBlockedRef.current())
+      return;
+    // A read now would reconnect. Only a filter typed after the disconnect asks
+    // for that; an older one waits for the new session.
+    if (
+      connectionInvalidatedRef.current &&
+      disconnectedFilterRevisionRef.current === filterDraftRevisionRef.current
+    )
       return;
     syncRequestedFilterState(drafts);
   }, [syncRequestedFilterState]);
@@ -962,6 +972,7 @@ export function useTableDataController({
       "tableConnectionInvalidated",
       (payload) => {
         connectionInvalidatedRef.current = true;
+        disconnectedFilterRevisionRef.current = filterDraftRevisionRef.current;
         setConnectionInvalidated(true);
         queuedMetadataRef.current = null;
         metadataNeedsReadRef.current = false;
@@ -1488,10 +1499,14 @@ export function useTableDataController({
 
       filterDraftRevisionRef.current += 1;
       replaceFilterDrafts(nextDrafts, !options?.applyImmediately);
-      if (options?.applyImmediately) syncRequestedFilterState(nextDrafts);
-      else setFilterDraftPending(true);
+      setFilterDraftPending(true);
+      if (options?.applyImmediately) {
+        // Waits for a running read, like a filter typed without Enter.
+        readyFilterDraftsRef.current = nextDrafts;
+        retryPendingFilter();
+      }
     },
-    [replaceFilterDrafts, syncRequestedFilterState],
+    [replaceFilterDrafts, retryPendingFilter],
   );
 
   return {
@@ -1518,6 +1533,7 @@ export function useTableDataController({
     fetchPage,
     getCommittedView,
     filterDrafts,
+    filterDraftPending,
     filterError: filterError ?? filterDraftError?.message ?? filterNotice,
     hasCommittedData,
     initialSortCleared,

@@ -28,6 +28,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 ### Fixes
 
 - Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
+- Table Viewer: text typed in a column filter while rows are loading is no longer lost. The input keeps the focus, and the newest filter is applied as soon as the running read ends, even if that read fails. A load that starts or ends while you type elsewhere in VS Code no longer takes the focus.
 - Table Viewer: a double click on a button of a dialog or menu no longer also opens the cell under it, and can no longer confirm a dialog that has just opened.
 - Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection meanwhile, RapiDB says so and does not apply or run anything.
 - Cell dialog and query editor: text typed right after a paste no longer cancels the paste, and two quick pastes are both inserted.

@@ -54,6 +54,11 @@ export interface TableApplyStatus {
   message: string;
 }
 
+export const UNSAVED_NAVIGATION_WARNING: TableApplyStatus = {
+  tone: "warning",
+  message: "Apply or revert pending changes before loading different rows.",
+};
+
 export type TableSortState = {
   column: string;
   direction: "asc" | "desc";
