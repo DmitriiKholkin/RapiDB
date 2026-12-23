@@ -8,7 +8,9 @@ import {
 import type { ColumnMeta } from "../../src/extension/dbDrivers/types";
 import {
   generatedTableReadOptions,
+  REUSABLE_TABLE_COLUMN,
   TABLE_PROJECTION,
+  TABLE_SOURCE,
 } from "../../src/extension/dbDrivers/types";
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 
@@ -511,6 +513,7 @@ describe("Oracle session setup", () => {
     let plain = true;
     const connection = Object.assign(
       mockPool(oracle, (sql) => ({
+        outBinds: { plain: "7:1" },
         rows: sql.includes("FROM all_tab_cols")
           ? [
               {
@@ -525,7 +528,7 @@ describe("Oracle session setup", () => {
             ? [[1]]
             : [],
       })),
-      { transactionInProgress: false },
+      { transactionInProgress: false, _impl: {} },
     );
     const columns = await oracle.describeColumns("", "APP", "T");
     connection.close.mockClear();
@@ -822,11 +825,11 @@ describe("Oracle session setup", () => {
 
   it("keeps the session after paging through a plain table of any schema", async () => {
     const oracle = new OracleDriver({ ...config, username: "me" });
-    let plain = 1;
+    let plain: string | null | Error = "7:1";
     const connection = Object.assign(
       mockPool(oracle, (sql) => {
-        if (plain < 0 && sql.includes("SYS.ALL_POLICIES"))
-          throw Object.assign(new Error("ORA-06550"), { errorNum: 6550 });
+        if (plain instanceof Error && sql.includes("SYS.ALL_POLICIES"))
+          throw plain;
         return {
           outBinds: { plain },
           rows: sql.includes("FROM all_tab_cols")
@@ -844,6 +847,7 @@ describe("Oracle session setup", () => {
         };
       }),
       {
+        _impl: {} as object | undefined,
         transactionInProgress: false,
         getStatementInfo: async () => ({ metaData: [{ name: "ID" }] }),
       },
@@ -860,23 +864,33 @@ describe("Oracle session setup", () => {
     // One round trip sets the session up and checks the source.
     expect(connection.execute.mock.calls).toEqual([
       [
-        expect.stringMatching(/ALTER SESSION[\s\S]*SYS\.ALL_POLICIES/),
+        expect.stringMatching(/SYS\.ALL_POLICIES[\s\S]*ALTER SESSION/),
         expect.objectContaining({ owner: "APP", name: "T" }),
       ],
       [sql, expect.anything(), expect.anything()],
     ]);
+    // The next page needs no more, although it also proves the page before.
+    connection.execute.mockClear();
+    await oracle.query(sql, [], options);
+    expect(connection.close).toHaveBeenLastCalledWith();
+    expect(connection.execute).toHaveBeenCalledTimes(2);
+    // Without the driver's internals nothing can mark the session: drop it.
+    connection._impl = undefined;
+    await oracle.query(sql, [], options);
+    expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
     // Since the describe the table became a view or got a policy.
-    plain = 0;
+    connection._impl = {};
+    plain = null;
     await oracle.query(sql, [], options);
     expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
     // A hardened database refuses the check: the formats are set without it.
-    plain = -1;
+    plain = Object.assign(new Error("ORA-06550"), { errorNum: 6550 });
     await oracle.query(sql, [], options);
     expect(connection.execute.mock.calls.at(-2)).toEqual([
       expect.stringMatching(/^ALTER SESSION/),
     ]);
     expect(connection.close).toHaveBeenLastCalledWith({ drop: true });
-    plain = 1;
+    plain = "7:1";
     // Read-only reuse needs USER_POLICIES, so another schema is not even checked.
     await oracle.query('SELECT COUNT(*) FROM "APP"."T"', [], {
       ...options,
@@ -888,6 +902,146 @@ describe("Oracle session setup", () => {
         sql.includes("SYS.USER_POLICIES"),
       ),
     ).toBe(false);
+  });
+});
+
+// Between its check and its read a table can become a view that runs user code.
+describe("Oracle session of a finished table read", () => {
+  const plainColumns = [
+    {
+      [REUSABLE_TABLE_COLUMN]: true,
+      [TABLE_SOURCE]: { schema: "APP", table: "T" },
+    },
+  ] as unknown as Parameters<typeof generatedTableReadOptions>[0];
+  const read = {
+    [TABLE_PROJECTION]: "number",
+    ...generatedTableReadOptions(plainColumns),
+  } as const;
+  const COUNT = 'SELECT COUNT(*) FROM "APP"."T"';
+
+  /** A pool of separate sessions; `check` answers each check of the table. */
+  function sessionPool(oracle: OracleDriver, check: () => Promise<string>) {
+    const free: unknown[] = [];
+    const log: string[] = [];
+    let count = 0;
+    const pool = {
+      poolMax: 5,
+      connectionsOpen: 0,
+      connectionsInUse: 0,
+      close: vi.fn(async () => undefined),
+      getConnection: vi.fn(async (): Promise<unknown> => {
+        pool.connectionsInUse++;
+        if (free.length > 0) return free.pop();
+        pool.connectionsOpen++;
+        const id = ++count;
+        const session = {
+          _impl: {},
+          transactionInProgress: false,
+          execute: async (sql: string, binds?: Record<string, unknown>) => {
+            if (!sql.includes("SYS.ALL_POLICIES")) {
+              if (!sql.startsWith("ALTER")) log.push(`${id} ${sql}`);
+              return { rows: [] };
+            }
+            const table = await check();
+            return {
+              outBinds: {
+                last: binds?.lastName ? table : null,
+                plain: binds?.name ? table : null,
+              },
+            };
+          },
+          getStatementInfo: async () => ({}),
+          commit: async () => undefined,
+          rollback: async () => undefined,
+          ping: async () => undefined,
+          break: vi.fn(async () => undefined),
+          close: async (options?: { drop?: boolean }) => {
+            pool.connectionsInUse--;
+            if (options?.drop) {
+              pool.connectionsOpen--;
+              log.push(`${id} dropped`);
+            } else free.push(session);
+          },
+        };
+        return session;
+      }),
+    };
+    Object.assign(oracle, { pool });
+    return { pool, log };
+  }
+  const flashbackMode = Object.assign(new Error("ORA-08182: Flashback mode"), {
+    code: "ORA-08182",
+    errorNum: 8182,
+  });
+
+  it.each<[string, () => Promise<string>, boolean]>([
+    ["the same table", async () => "7:1", true],
+    ["another object or a later DDL", async () => "7:2", false],
+    ["left in flashback mode", () => Promise.reject(flashbackMode), false],
+  ])("reaches user SQL only when proven: %s", async (_name, answer, kept) => {
+    const oracle = driver();
+    const check = vi.fn<() => Promise<string>>(async () => "7:1");
+    const { log } = sessionPool(oracle, check);
+    await oracle.query(COUNT, [], read);
+    // Nothing is sent after the read; the next checkout asks.
+    expect(check).toHaveBeenCalledOnce();
+    check.mockImplementation(answer);
+    await oracle.query("SELECT 1 FROM DUAL");
+    expect(log.slice(0, -1)).toEqual([
+      `1 ${COUNT}`,
+      ...(kept ? [] : ["1 dropped"]),
+      `${kept ? 1 : 2} SELECT 1 FROM DUAL`,
+    ]);
+    expect(oracle.isConnected()).toBe(true);
+  });
+
+  it("does not serve the next page or a catalog read after a replaced table", async () => {
+    const oracle = driver();
+    let table = "7:1";
+    const { log } = sessionPool(oracle, async () => table);
+    await oracle.query(COUNT, [], read);
+    table = "8:1";
+    await oracle.query(COUNT, [], read);
+    table = "9:1";
+    await oracle.listDatabases();
+    expect(log.map((line) => line.slice(0, 9))).toEqual([
+      "1 SELECT ",
+      "1 dropped",
+      "2 SELECT ",
+      "2 dropped",
+      "3 SELECT ",
+    ]);
+  });
+
+  it("sends nothing more when the connection is lost or closed during the check", async () => {
+    const lost = driver();
+    const check = vi.fn<() => Promise<string>>(async () => "7:1");
+    const first = sessionPool(lost, check);
+    await lost.query(COUNT, [], read);
+    check.mockRejectedValueOnce(
+      Object.assign(new Error("NJS-500: connection broken"), {
+        code: "NJS-500",
+      }),
+    );
+    await expect(lost.query("DELETE FROM T")).rejects.toThrow("NJS-500");
+    expect(first.log).toEqual([`1 ${COUNT}`, "1 dropped"]);
+
+    const closed = driver();
+    const second = sessionPool(closed, check);
+    await closed.query(COUNT, [], read);
+    let stop = (_error: Error) => {};
+    check.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          stop = reject;
+        }),
+    );
+    const listing = expect(closed.listDatabases()).rejects.toThrow(/closed/i);
+    await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(4));
+    const disconnecting = closed.disconnect();
+    stop(Object.assign(new Error("ORA-01013: cancelled"), { errorNum: 1013 }));
+    await Promise.all([listing, disconnecting]);
+    expect(second.pool.getConnection).toHaveBeenCalledTimes(2);
   });
 });
 

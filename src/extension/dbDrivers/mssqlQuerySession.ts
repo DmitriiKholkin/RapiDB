@@ -36,14 +36,14 @@ interface SessionPool {
 
 const CLEANUP_TIMEOUT_MS = 1_000;
 const validatedDatabase = new WeakMap<object, string>();
-interface EditReset {
+interface PendingReset {
   /** The first call sends it; false: discard the session. */
   run(): Promise<boolean>;
   settled: boolean;
   database?: string;
 }
-// Sessions of table edits: see resetAfterEdit.
-const editResets = new WeakMap<object, EditReset>();
+// Sessions that nobody may get before a reset: see requireReset.
+const pendingResets = new WeakMap<object, PendingReset>();
 
 /** `onDatabase` gets the current database if one batch can do both. */
 async function resetSession(
@@ -101,11 +101,11 @@ export class MssqlQuerySession {
     validatedDatabase.delete(connection);
     if (connection.closed || ("hasError" in connection && connection.hasError))
       return false;
-    const reset = editResets.get(connection);
+    const reset = pendingResets.get(connection);
     if (reset) {
       const { settled } = reset;
       if (!(await reset.run())) return false;
-      editResets.delete(connection);
+      pendingResets.delete(connection);
       // Its answer has just arrived, so it proves what the probe would.
       if (!settled && reset.database !== undefined) {
         validatedDatabase.set(connection, reset.database);
@@ -127,18 +127,19 @@ export class MssqlQuerySession {
   }
 
   /**
+   * Marks a session that user code may have changed: the pool's validation then
+   * resets it in the round trip of its own probe, or drops it if that failed.
    * A trigger can leave session context, application locks or CONTEXT_INFO on
-   * the session of a table edit, also after a rollback. node-mssql puts that
-   * session back into the pool by itself, so mark it before the edit: the
-   * pool's validation then waits for the reset, or drops the session if it
-   * failed. Call the result after the edit to reset without anyone waiting.
+   * the session of a table edit, also after a rollback, and node-mssql puts
+   * that session back into the pool by itself, so mark it before the edit.
+   * Call the result after the edit to reset without anyone waiting.
    */
-  static resetAfterEdit(leased: unknown): () => void {
+  static requireReset(leased: unknown): () => void {
     const connection = leased as Partial<SessionConnection> | null | undefined;
     if (typeof connection?.reset !== "function") return () => {};
     const session = connection as SessionConnection;
     let result: Promise<boolean> | undefined;
-    const reset: EditReset = {
+    const reset: PendingReset = {
       settled: false,
       run: () =>
         (result ??= resetSession(session, (database) => {
@@ -150,7 +151,7 @@ export class MssqlQuerySession {
               // A disconnect or a lost connection has already ended it.
               if (!session.closed)
                 logger.warn(
-                  `MSSQL session reset after a table edit failed; the session is discarded: ${normalizeUnknownError(error).message}`,
+                  `MSSQL session reset after a table read or edit failed; the session is discarded: ${normalizeUnknownError(error).message}`,
                 );
               return false;
             },
@@ -159,9 +160,9 @@ export class MssqlQuerySession {
             reset.settled = true;
           })),
     };
-    editResets.set(session, reset);
+    pendingResets.set(session, reset);
     return () => {
-      if (editResets.get(session) === reset) void reset.run();
+      if (pendingResets.get(session) === reset) void reset.run();
     };
   }
 
@@ -441,7 +442,9 @@ export class MssqlQuerySession {
       this.discard(connection);
       return;
     }
-    // No USE, transaction, ROWCOUNT or user batch ran on this lease.
+    // No USE, transaction, ROWCOUNT or user batch ran on this lease, so the
+    // next checkout can reset it without an extra round trip. A table may have
+    // become a view, whose functions can call sp_set_session_context.
     if (
       !failed &&
       this.context?.[GENERATED_TABLE_READ] &&
@@ -449,8 +452,10 @@ export class MssqlQuerySession {
       !this.context.allowShortRead &&
       this.context.database !== undefined &&
       this.isInDatabase(this.context.database)
-    )
+    ) {
+      MssqlQuerySession.requireReset(connection);
       return;
+    }
     try {
       await resetSession(connection);
     } catch (error) {

@@ -4848,7 +4848,7 @@ export class MSSQLDriver extends BaseDBDriver {
         }
       | null
       | undefined;
-    const resetSession = MssqlQuerySession.resetAfterEdit(acquired);
+    const resetSession = MssqlQuerySession.requireReset(acquired);
     const physical =
       typeof acquired?.on === "function" &&
       typeof acquired.removeListener === "function"

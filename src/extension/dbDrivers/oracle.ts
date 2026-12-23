@@ -206,22 +206,44 @@ const ORACLE_DDL_TRANSFORM_RESET =
 const ORACLE_SESSION_SETUP =
   "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6' " +
   "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,'";
-// The same setup, which also tells in its round trip whether a table read may
-// return its session: cached columns do not show that the table has become a
-// view or got a virtual column or a policy, which can run user code.
-const ORACLE_TABLE_READ_SETUP = `
-BEGIN
-  EXECUTE IMMEDIATE '${ORACLE_SESSION_SETUP.replace(/'/g, "''")}';
+// The same setup, which also reads in its round trip which plain table a name
+// stands for (NULL: not plain, or no proof). Cached columns do not show that a
+// table has become a view or got a virtual column or a policy, which can run
+// user code. The same answer before and after a read proves that no DDL came in
+// between: RENAME and FLASHBACK TABLE keep the OBJECT_ID but set LAST_DDL_TIME,
+// which has whole seconds, so a table changed just now gives no proof. The
+// margin above one second is for clocks of RAC nodes.
+// User code may also have left the session in DBMS_FLASHBACK mode, where the
+// dictionary shows the past: SET TRANSACTION then fails with ORA-08182. Not
+// seen: a policy (DBMS_RLS) added and dropped again between two checks.
+const ORACLE_CHECKED_SESSION_SETUP = `
+DECLARE
+  FUNCTION plain_table(p_owner VARCHAR2, p_name VARCHAR2) RETURN VARCHAR2 IS
+    found VARCHAR2(100);
   BEGIN
-    SELECT COUNT(*) INTO :plain FROM SYS.ALL_TABLES
-     WHERE owner = :owner AND table_name = :name
+    SELECT object_id || ':' || TO_CHAR(last_ddl_time, 'YYYYMMDDHH24MISS')
+      INTO found FROM SYS.ALL_OBJECTS
+     WHERE owner = p_owner AND object_name = p_name AND object_type = 'TABLE'
+       AND last_ddl_time < SYSDATE - 2 / 86400
+       AND EXISTS (SELECT 1 FROM SYS.ALL_TABLES
+                    WHERE owner = p_owner AND table_name = p_name)
        AND NOT EXISTS (SELECT 1 FROM SYS.ALL_TAB_COLS
-                        WHERE owner = :owner AND table_name = :name
+                        WHERE owner = p_owner AND table_name = p_name
                           AND (virtual_column = 'YES' OR data_type_owner IS NOT NULL))
        AND NOT EXISTS (SELECT 1 FROM SYS.ALL_POLICIES
-                        WHERE object_owner = :owner AND object_name = :name);
-  EXCEPTION WHEN OTHERS THEN :plain := 0;
+                        WHERE object_owner = p_owner AND object_name = p_name);
+    RETURN found;
+  EXCEPTION WHEN OTHERS THEN RETURN NULL;
   END;
+BEGIN
+  BEGIN
+    SET TRANSACTION READ WRITE;
+    ROLLBACK;
+  EXCEPTION WHEN OTHERS THEN IF SQLCODE = -8182 THEN RAISE; END IF;
+  END;
+  EXECUTE IMMEDIATE '${ORACLE_SESSION_SETUP.replace(/'/g, "''")}';
+  IF :lastName IS NOT NULL THEN :last := plain_table(:lastOwner, :lastName); END IF;
+  IF :name IS NOT NULL THEN :plain := plain_table(:owner, :name); END IF;
 END;`;
 // As the pool's poolTimeout: a session opened ahead closes unused after it.
 const ORACLE_IDLE_SESSION_SECONDS = 120;
@@ -293,6 +315,10 @@ function refuseOracleSessionReuse(connection: oracledb.Connection): void {
     }
   )._impl;
   if (connection.thin && impl?.isHealthy) impl.isHealthy = () => false;
+}
+/** The physical session, the same object at each checkout from the pool. */
+function oracleSession(connection: oracledb.Connection): object | undefined {
+  return (connection as unknown as { _impl?: object })._impl;
 }
 function dropOracleConnection(connection: oracledb.Connection): Promise<void> {
   refuseOracleSessionReuse(connection);
@@ -1661,7 +1687,8 @@ function forceOracleDisconnect(transport: OracleTransport | undefined): void {
 interface OracleQueryOperation {
   /** The table of a generated read, checked when its session is set up. */
   table?: TableSource;
-  tableIsPlain?: boolean;
+  /** Which plain table that was; undefined when it is not proven plain. */
+  plainTable?: string;
   projection?: QueryExecutionOptions[typeof TABLE_PROJECTION];
   requestToken?: number;
   signal?: AbortSignal;
@@ -1861,6 +1888,12 @@ export class OracleDriver extends BaseDBDriver {
     opening: Promise<oracledb.Connection>;
   } | null = null;
   private lastUserCodeAt = Number.NEGATIVE_INFINITY;
+  // Pooled sessions whose last read is not yet proven to have run no user code
+  // (see setUpSession): the table it was meant to read.
+  private readonly unprovenReads = new WeakMap<
+    object,
+    TableSource & { plainTable: string }
+  >();
   private connectionEpoch = 0;
   private connectionAttempt: Promise<void> | null = null;
   private publishedConnectionAttempt: Promise<void> | null = null;
@@ -2241,6 +2274,16 @@ export class OracleDriver extends BaseDBDriver {
   private async getConnection(
     operation?: OracleQueryOperation,
   ): Promise<oracledb.Connection> {
+    for (;;) {
+      const connection = await this.getProvenConnection(operation);
+      if (connection) return connection;
+    }
+  }
+
+  /** Undefined when the session may have run user code, and was dropped. */
+  private async getProvenConnection(
+    operation?: OracleQueryOperation,
+  ): Promise<oracledb.Connection | undefined> {
     const check = () => {
       if (operation) checkOracleQueryOperation(operation);
     };
@@ -2286,22 +2329,23 @@ export class OracleDriver extends BaseDBDriver {
       // Taken after the checkout: a reply to this round trip proves the
       // database answers now, even if the checkout waited out a loss.
       const mark = this.lossMark;
+      let proven = true;
       try {
-        if (operation?.table)
-          operation.tableIsPlain = await this.setUpTableRead(
-            connection,
-            operation.table,
-          );
-        if (operation?.tableIsPlain === undefined)
-          await connection.execute(ORACLE_SESSION_SETUP);
+        proven = await this.setUpSession(connection, operation);
         // A checkout from the free list may involve no round trip; this does.
         this.markAnswered(pool, mark);
       } catch (setupError) {
         setupAnswered = isServerReportedQueryError(setupError);
         check();
+        const session = oracleSession(connection);
+        if (session && this.unprovenReads.has(session)) {
+          if (pool !== this.pool) throw oracleClosedError(setupError);
+          if (!setupAnswered) throw setupError;
+          proven = false;
+        }
       }
       check();
-      return connection;
+      if (proven) return connection;
     } catch (error) {
       if (operation) operation.connection = undefined;
       await this.dropSession(pool, connection, setupAnswered).catch(
@@ -2309,23 +2353,70 @@ export class OracleDriver extends BaseDBDriver {
       );
       throw error;
     }
+    if (operation) operation.connection = undefined;
+    await this.dropSession(pool, connection, true).catch(() => undefined);
+    if (pool !== this.pool) throw oracleClosedError();
+    return undefined;
   }
 
-  /** Whether the table is plain; undefined when the session is not set up. */
-  private async setUpTableRead(
+  /**
+   * Sets a session up in one round trip. The same round trip checks the table
+   * of a generated read, and proves that the session's previous read ran no
+   * user code: a table can be replaced by a view after its check, so nobody
+   * gets that session before its table has been compared again. False: no
+   * proof, drop the session.
+   */
+  private async setUpSession(
     connection: oracledb.Connection,
-    { schema: owner, table: name }: TableSource,
-  ): Promise<boolean | undefined> {
-    const plain = { dir: oracledb.BIND_OUT, type: oracledb.NUMBER };
-    try {
-      const { outBinds } = await connection.execute<{ plain: number }>(
-        ORACLE_TABLE_READ_SETUP,
-        { owner, name, plain },
-      );
-      return outBinds?.plain === 1;
-    } catch {
-      return undefined;
+    operation?: OracleQueryOperation,
+  ): Promise<boolean> {
+    const table = operation?.table;
+    const session = oracleSession(connection);
+    const last = session && this.unprovenReads.get(session);
+    if (!table && !last) {
+      await connection.execute(ORACLE_SESSION_SETUP);
+      return true;
     }
+    // While paging, one check ends the previous read and starts the next.
+    const sameTable =
+      last && last.schema === table?.schema && last.table === table.table;
+    const id = { dir: oracledb.BIND_OUT, type: oracledb.STRING };
+    let answer: { last?: string | null; plain?: string | null } | undefined;
+    try {
+      const { outBinds } = await connection.execute<NonNullable<typeof answer>>(
+        ORACLE_CHECKED_SESSION_SETUP,
+        {
+          lastOwner: sameTable ? null : (last?.schema ?? null),
+          lastName: sameTable ? null : (last?.table ?? null),
+          owner: table?.schema ?? null,
+          name: table?.table ?? null,
+          last: id,
+          plain: id,
+        },
+      );
+      answer = outBinds;
+    } catch (error) {
+      if (last) throw error;
+      await connection.execute(ORACLE_SESSION_SETUP);
+      return true;
+    }
+    if (operation) operation.plainTable = answer?.plain ?? undefined;
+    if (!session || !last) return true;
+    if ((sameTable ? answer?.plain : answer?.last) !== last.plainTable)
+      return false;
+    this.unprovenReads.delete(session);
+    return true;
+  }
+
+  /** Whether a session may go back to the pool, to be proven at its next use. */
+  private keepUnprovenRead(
+    connection: oracledb.Connection,
+    { table, plainTable }: OracleQueryOperation,
+  ): boolean {
+    const session = oracleSession(connection);
+    if (!session || !table || !plainTable) return false;
+    this.unprovenReads.set(session, { ...table, plainTable });
+    return true;
   }
 
   private async withConnection<T>(
@@ -3865,8 +3956,11 @@ export class OracleDriver extends BaseDBDriver {
       cancelled: false,
     };
     const generatedRead = operationContext?.[GENERATED_TABLE_READ] === true;
-    // A read-only read checks its table after its transaction instead.
-    if (generatedRead && !read)
+    // Read-only mode never keeps the session of another schema's table.
+    if (
+      generatedRead &&
+      !(read?.oracle && this.isForeignOracleSchema(read.oracle.query))
+    )
       operation.table = operationContext[TABLE_SOURCE];
     const abort = () => {
       operation.cancelled = true;
@@ -3933,13 +4027,10 @@ export class OracleDriver extends BaseDBDriver {
     try {
       conn = await this.getConnection(operation);
       checkOracleQueryOperation(operation);
-      mayKeepSession = read
-        ? generatedRead &&
-          !operationContext?.ownSession &&
-          !operationContext?.allowShortRead &&
-          read.oracle !== undefined &&
-          !this.isForeignOracleSchema(read.oracle.query)
-        : operation.tableIsPlain === true && !operationContext?.ownSession;
+      mayKeepSession =
+        operation.plainTable !== undefined &&
+        !operationContext?.ownSession &&
+        !(read && operationContext?.allowShortRead);
       if (!mayKeepSession) {
         // Not for a single query, which would only pay for a second logon.
         const now = Date.now();
@@ -4484,7 +4575,11 @@ export class OracleDriver extends BaseDBDriver {
       // contexts or package state through procedures, functions in a SELECT
       // or triggers, so only a read of a plain table returns its session.
       const keepSession =
-        !failed && mayKeepSession && (!read || keepReadSession);
+        !failed &&
+        mayKeepSession &&
+        (!read || keepReadSession) &&
+        conn !== undefined &&
+        this.keepUnprovenRead(conn, operation);
       const closing =
         conn && !keepSession
           ? this.dropSession(pool, conn, sessionAnswered)

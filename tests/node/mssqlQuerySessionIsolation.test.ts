@@ -47,12 +47,14 @@ describe("MSSQL query session isolation", () => {
     expect(await validate()).toBe(true);
     await driver.query("SELECT 1", [], generated);
     expect(connection.reset).not.toHaveBeenCalled();
+    // The table may have been a view whose function set the session context.
     expect(await validate()).toBe(true);
+    expect(connection.reset).toHaveBeenCalledOnce();
     await driver.query("SET DATEFIRST 2", [], {
       database: profileDatabase,
       requestToken: 1,
     });
-    expect(connection.reset).toHaveBeenCalledOnce();
+    expect(connection.reset).toHaveBeenCalledTimes(2);
     // Another database on the lease: USE runs, so the lease is reset.
     current = "other";
     use.execute.mockResolvedValue({
@@ -66,7 +68,7 @@ describe("MSSQL query session isolation", () => {
     expect(use.batch).toHaveBeenCalledWith(
       `USE [${profileDatabase}]; SELECT DB_NAME() AS databaseName;`,
     );
-    expect(connection.reset).toHaveBeenCalledTimes(2);
+    expect(connection.reset).toHaveBeenCalledTimes(3);
     // A capped read may have set ROWCOUNT on the lease.
     current = profileDatabase;
     expect(await validate()).toBe(true);
@@ -75,7 +77,41 @@ describe("MSSQL query session isolation", () => {
       hardCap: 1,
       allowShortRead: true,
     });
-    expect(connection.reset).toHaveBeenCalledTimes(3);
+    expect(connection.reset).toHaveBeenCalledTimes(4);
+  });
+
+  it("pages in one round trip for the checkout, including the reset", async () => {
+    const { driver, connection } = harness([
+      new MockMssqlRequest(),
+      new MockMssqlRequest(),
+    ]);
+    const answer = (request: import("tedious").Request) => {
+      request.emit("row", [{ value: profileDatabase }]);
+      request.callback(null, 1, []);
+    };
+    const probe = vi.fn(answer);
+    const reset = vi.fn(answer);
+    const native = Object.assign(connection, {
+      execSql: probe,
+      execSqlBatch: reset,
+      getInitialSql: () => "set textsize 1",
+      resetConnectionOnNextRequest: false,
+    });
+    for (const resets of [0, 1]) {
+      expect(
+        await MssqlQuerySession.validate(
+          connection as unknown as mssql.Connection,
+        ),
+      ).toBe(true);
+      await driver.query("SELECT 1", [], {
+        database: profileDatabase,
+        [GENERATED_TABLE_READ]: true,
+      });
+      expect(probe).toHaveBeenCalledOnce();
+      expect(reset).toHaveBeenCalledTimes(resets);
+    }
+    expect(native.resetConnectionOnNextRequest).toBe(true);
+    expect(connection.reset).not.toHaveBeenCalled();
   });
 
   it.each([
