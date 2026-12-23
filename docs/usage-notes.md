@@ -252,11 +252,11 @@ Truncated results show a warning. `rapidb.queryRowLimit` controls the number of 
 
 A plain read of one whole ordinary table (`SELECT * FROM orders`) with more rows than this limit can stop as soon as RapiDB has the rows it can show, instead of reading the rest of the table. Where this applies depends on the database:
 
-- **PostgreSQL, MySQL, MariaDB and SQLite:** on every connection. On SQLite, simple reads with a column list or a filter can stop too.
-- **Oracle and SQL Server:** in the query editor, only on connections set to read-only. On other connections the query editor shows the same rows, but reads the table to its end. On Oracle, the table must be in your own schema and written without the schema name: `SELECT * FROM hr.orders` is always read to its end.
+- **PostgreSQL, MySQL, MariaDB and SQLite:** on every connection. On SQLite, some other simple reads can stop too, for example with a column list or with a filter on a column without an index.
+- **Oracle and SQL Server:** in the query editor, only on connections set to read-only. On other connections the query editor shows the same rows, but reads an ordinary table to its end. On Oracle, the table must be in your own schema and written without the schema name: `SELECT * FROM hr.orders` is always read to its end.
 - **MCP `run_query`:** on all of these databases, at its own row limit, because it always runs read-only.
 
-RapiDB stops only when it can tell that the rest of the read has no effect. Other queries, such as joins and most reads of views, run to their end. Except on SQLite, so does a read of a table whose name is written in quotes.
+RapiDB stops only when it can tell that the rest of the read has no effect. Except on SQLite, a query with a column list, a filter, a sort or a join runs to its end, and so does a read of a view or of a table whose name is written in quotes. A few queries that read no ordinary table are an exception and can stop: some that only generate numbers and, on SQL Server connections that are not read-only, some reads of system views such as `sys.objects`.
 
 When a read stops early, the total is not known, and RapiDB does not state one: with the default limit the editor shows `10,000 rows (truncated — query returned more)`. The other SQL databases always show a cut result this way; only PostgreSQL adds the total when the query ran to its end, such as `10,000 of 600,000 rows returned (display truncated)`. Run `SELECT COUNT(*)` when you need the number of rows. In MCP `run_query`, `rowCount` is always the number of rows in the answer, and `truncated` with `truncationReasons` says what was left out.
 

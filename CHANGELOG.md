@@ -9,7 +9,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - When VS Code starts, RapiDB loads in about 40 ms instead of about 370 ms. Database clients load when you first use them.
 - Table Viewer, ERD and connection form tabs open in about 40 ms instead of about 250 ms, and the query editor in about 180 ms instead of about 290 ms.
 - Tabs in the background use less memory: 10 Table Viewers and 5 query tabs together took less than half as much as before.
-- Table Viewer: the next page of a table takes one SQL statement instead of 6 on PostgreSQL and 8 on MySQL. SQL Server and Oracle also need fewer requests to open a table, change pages, sort and filter.
+- Table Viewer: the next page of an ordinary table takes 1 request to the server instead of 6 on PostgreSQL and 8 on MySQL, 2 instead of 8 on SQL Server, and 3 instead of 12 on Oracle. Opening, sorting and filtering a table also take fewer requests.
 - Table Viewer: applying many edits to integer and decimal columns at once is faster on SQL databases, because RapiDB checks the saved rows in groups. An update of 1,000 rows took about half the time on PostgreSQL, MySQL and SQL Server, and about a third of the time on Oracle.
 - Explorer: expanding a connection or a schema on a SQL database shows the names first and loads the columns after them. In a schema with 1,000 tables the names appeared in under 0.1 seconds instead of 0.2 to 0.9 seconds, depending on the database.
 - ERD: a diagram of 300 tables loaded 4 to 8 times faster on PostgreSQL, MySQL, SQL Server and Oracle. Layout and search are faster in schemas with many unconnected tables.
@@ -21,14 +21,14 @@ Times were measured on local test databases. Over a slow network, fewer requests
 ### Changed
 
 - Table Viewer: on SQL databases and MongoDB, changing pages keeps the total from the last count. If another client adds or removes rows meanwhile, the total can be out of date until you use **Refresh**. RapiDB counts again after a new sort, filter or page size, and after your own changes.
-- When a plain read of a whole table stops at the row limit, the total number of rows is not known. PostgreSQL results showed it before; use `SELECT COUNT(*)` when you need it. On Oracle and SQL Server the query editor stops early only on read-only connections. MCP `run_query` can stop early on every SQL database. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#results-and-exports).
+- When a plain read, such as `SELECT * FROM table`, stops at the row limit, the total number of rows is not known. PostgreSQL results showed it before; use `SELECT COUNT(*)` when you need it. On Oracle and SQL Server the query editor still reads ordinary tables to their end, unless the connection is read-only. MCP `run_query` can stop early on every SQL database. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#results-and-exports).
 - Oracle: RapiDB opens a new session after your own SQL, a table edit or a read of a view. Settings from `ALTER SESSION`, roles, package variables and rows in session temporary tables no longer carry over to the next run, so put statements that need them in one script. The database sees more logons than before.
 - Table Viewer: the text editor in a cell or confirmation dialog loads when you first need it. The dialog opens at once, and offers **Retry** if the editor cannot be loaded.
 
 ### Fixes
 
-- Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
 - Table Viewer: text typed in a column filter while rows are loading is no longer lost. The input keeps the focus, and the newest filter is applied as soon as the running read ends, even if that read fails. A load that starts or ends while you type elsewhere in VS Code no longer takes the focus.
+- Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
 - Table Viewer: a double click on a button of a dialog or menu no longer also opens the cell under it, and can no longer confirm a dialog that has just opened.
 - Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection meanwhile, RapiDB says so and does not apply or run anything.
 - Cell dialog and query editor: text typed right after a paste no longer cancels the paste, and two quick pastes are both inserted.
