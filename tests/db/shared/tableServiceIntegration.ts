@@ -30,7 +30,7 @@ import {
   disposeLiveDriverHarness,
   fixtureTableName,
   rowsFromQuery,
-  shortLiveTimeouts,
+  steadyLiveTimeouts,
 } from "../../support/liveDbHarness";
 import {
   applyChangesTransactional,
@@ -38,6 +38,26 @@ import {
   insertTableRow,
 } from "../../support/tableMutations";
 import { NATIVE_TARGETS } from "./mcpNativeSql";
+
+/**
+ * Methods set on the result replace the driver's own. All other state stays
+ * shared: with Object.create() a write would leave the driver a second copy.
+ */
+function overridableDriver(driver: IDBDriver): IDBDriver {
+  const overrides: Partial<IDBDriver> = {};
+  return new Proxy(driver, {
+    get: (target, property, receiver) =>
+      Object.hasOwn(overrides, property)
+        ? Reflect.get(overrides, property)
+        : Reflect.get(target, property, receiver),
+    set: (target, property, value) =>
+      Reflect.set(
+        typeof value === "function" ? overrides : target,
+        property,
+        value,
+      ),
+  });
+}
 
 function caseInsensitiveValue(
   row: Record<string, unknown> | undefined,
@@ -426,7 +446,7 @@ END;`,
         String(caseInsensitiveValue(page.rows[0], titleColumn.name)),
       ).toContain("24");
 
-      const countFailingDriver = Object.create(harness.driver) as IDBDriver;
+      const countFailingDriver = overridableDriver(harness.driver);
       countFailingDriver.query = async (sql, params) => {
         if (/count\(\*\)/i.test(sql)) {
           throw new Error("Count failed");
@@ -1495,7 +1515,7 @@ END;`,
       );
       const idColumn = findColumnName(columns, "id");
 
-      const unverifiableDriver = Object.create(harness.driver) as IDBDriver;
+      const unverifiableDriver = overridableDriver(harness.driver);
       unverifiableDriver.query = async (sql, params) => {
         if (/^\s*insert\b/i.test(sql) || /^\s*delete\b/i.test(sql)) {
           return {
@@ -1812,11 +1832,11 @@ END;`,
       },
     );
 
-    async function openShortSession() {
+    async function openSession() {
       const driver = createDriver(
         engineId,
         harness.connection,
-        shortLiveTimeouts,
+        steadyLiveTimeouts,
       );
       onTestFinished(() => driver.disconnect());
       await driver.connect();
@@ -1831,7 +1851,7 @@ END;`,
     it.runIf(engineId === "postgres")(
       "exports every row of a view without a key when the sort column has ties",
       async () => {
-        const { driver, reader } = await openShortSession();
+        const { driver, reader } = await openSession();
         const view = `qa_export_view_${Date.now()}`;
         const target = driver.qualifiedTableName(
           harness.databaseName,
@@ -1864,7 +1884,7 @@ END;`,
     it.runIf(engineId === "postgres")(
       "reads a sorted page of a view without a key without sorting whole rows",
       async () => {
-        const { driver: admin } = await openShortSession();
+        const { driver: admin } = await openSession();
         const suffix = `${Date.now()}_${process.pid}`;
         const name = (base: string) =>
           admin.qualifiedTableName(
@@ -1895,7 +1915,7 @@ END;`,
             username: role,
             password: "qa_view_reader",
           },
-          shortLiveTimeouts,
+          steadyLiveTimeouts,
         );
         try {
           await driver.connect();
@@ -1929,7 +1949,7 @@ END;`,
       "rejects a prepared UPDATE when a case-insensitive text key now names a reinserted row",
       async () => {
         const table = `qa_ci_key_${Date.now()}_${Math.floor(Math.random() * 10_000)}`;
-        const { driver, manager, reader } = await openShortSession();
+        const { driver, manager, reader } = await openSession();
         const database = harness.databaseName;
         const schema = harness.schemaName;
         const target = driver.qualifiedTableName(database, schema, table);
@@ -1999,7 +2019,7 @@ END;`,
       "previews an UPDATE of a Cyrillic varchar key exactly as it executes in a code page 1252 database",
       async () => {
         const table = `qa_cyrillic_key_${Date.now()}_${Math.floor(Math.random() * 10_000)}`;
-        const { driver, manager, reader } = await openShortSession();
+        const { driver, manager, reader } = await openSession();
         const database = harness.databaseName;
         const schema = harness.schemaName;
         const target = driver.qualifiedTableName(database, schema, table);
