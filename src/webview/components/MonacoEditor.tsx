@@ -736,6 +736,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         // Monaco's own paste handler sees a paste event before nativePaste does
         // and inserts the text later, where finishClipboard cannot wait for it.
         pasteAs: { enabled: false },
+        // Monaco 0.53 inserts text dropped from outside as a snippet with a
+        // literal "$0" at its end. Moving a selection by dragging still works.
+        dropIntoEditor: { enabled: false },
         folding: true,
         scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
         overviewRulerLanes: 0,

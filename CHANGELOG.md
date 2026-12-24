@@ -33,6 +33,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection or start another paste or cut meanwhile, RapiDB says so and does not apply or run anything.
 - Cell dialog and query editor: text typed right after a paste no longer cancels the paste, and two quick pastes are both inserted.
 - Cell dialog: editing a text value with mixed line breaks, lone CRs or a byte order mark no longer changes the parts you did not edit, also when you delete, move or sort lines.
+- Query editor and cell dialog: text dragged in from outside the editor is no longer inserted, because it arrived with a stray `$0` at its end. Use copy and paste. Dragging a selection inside the editor works as before.
 - Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
