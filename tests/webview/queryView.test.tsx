@@ -1494,6 +1494,48 @@ describe("QueryView", () => {
     expect(executed()).toEqual([["select 1 -- pasted", 4]]);
   });
 
+  it("never runs more than the text selected at the click after a paste or cut", async () => {
+    render(
+      <QueryView
+        connectionId="conn-1"
+        initialQueryText="select 1; delete from t"
+      />,
+    );
+    act(() =>
+      dispatchIncomingMessage("connections", [
+        { id: "conn-1", name: "First", type: "pg" },
+      ]),
+    );
+    const executed = () =>
+      getPostedMessages()
+        .filter(({ type }) => type === "executeQuery")
+        .map(({ payload }) => (payload as { queryText: string }).queryText);
+    // After a paste or cut nothing is selected, which means the whole text.
+    const run = async (atClick: string, afterwards: string | undefined) => {
+      let answer: (problem: string | null) => void = () => {};
+      clipboard.current = new Promise((resolve) => {
+        answer = resolve;
+      });
+      selectionOverride.current = atClick;
+      fireEvent.click(screen.getByRole("button", { name: "Run" }));
+      clipboard.current = undefined;
+      selectionOverride.current = afterwards;
+      await act(async () => answer(null));
+    };
+    await run("select 1;", undefined);
+    expect(executed()).toEqual([]);
+    expect(useQueryStore.getState().result?.error).toBe(
+      "The paste or cut changed the selected text. The query did not run. Select it again: without a selection, the whole text runs.",
+    );
+    // Everything was selected: the text as it is now is what the user meant.
+    // But the pasted text must not be left out.
+    const all = "select 1; delete from t";
+    await run(all, "delete from t");
+    expect(executed()).toEqual([]);
+    await run(all, undefined);
+    expect(executed()).toEqual([all]);
+  });
+
   it("keeps a running query controllable after the view remounts", async () => {
     const user = userEvent.setup({ delay: null });
     const connections = [{ id: "conn-1", name: "First", type: "pg" }];

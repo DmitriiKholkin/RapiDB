@@ -797,9 +797,21 @@ export function useQueryViewController({
         ? connectionId
         : useConnectionStore.getState().activeConnectionId);
     if (!queryConnectionId) return;
+    const selectedText = editorRef.current?.getSelectionOrValue();
+    if (selectedText === null) {
+      blankQueryValidationRef.current = false;
+      setError(MULTIPLE_SELECTIONS_MESSAGE);
+      return;
+    }
     // A paste or cut asked for before Run belongs to the statement. If it
     // fails, or the text, the selection or the target changes meanwhile,
-    // nothing runs.
+    // nothing runs. Nor does anything run when it would be another part of the
+    // text than at the click: a paste or cut can remove the selection, and then
+    // the whole text would run.
+    const runsWholeText = () =>
+      editorRef.current?.getSelectionOrValue()?.trim() ===
+      editorRef.current?.getValue().trim();
+    const wholeAtClick = runsWholeText();
     const clipboard = editorRef.current?.finishClipboard(() =>
       setRunWaitsForClipboard(true),
     );
@@ -819,7 +831,10 @@ export function useQueryViewController({
           useConnectionStore.getState().activeConnectionId ===
             activeConnectionId &&
           latestRef.current.canUseTarget(target);
-        if (!problem && sameTarget) {
+        const selectionLost = wholeAtClick
+          ? !runsWholeText()
+          : editorRef.current?.getSelectionOrValue() !== selectedText;
+        if (!problem && sameTarget && !selectionLost) {
           // The host compares it: only the host knows the current number.
           disconnectsAtClickRef.current = disconnectsAtClick;
           latestRef.current.executeQuery();
@@ -828,15 +843,11 @@ export function useQueryViewController({
         }
         blankQueryValidationRef.current = false;
         setError(
-          `${problem ?? "The connection changed or became unavailable before the paste or cut was done."} The query did not run.`,
+          !problem && sameTarget
+            ? "The paste or cut changed the selected text. The query did not run. Select it again: without a selection, the whole text runs."
+            : `${problem ?? "The connection changed or became unavailable before the paste or cut was done."} The query did not run.`,
         );
       });
-      return;
-    }
-    const selectedText = editorRef.current?.getSelectionOrValue();
-    if (selectedText === null) {
-      blankQueryValidationRef.current = false;
-      setError(MULTIPLE_SELECTIONS_MESSAGE);
       return;
     }
     const queryText = selectedText?.trim() ?? "";

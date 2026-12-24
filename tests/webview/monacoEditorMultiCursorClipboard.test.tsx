@@ -390,17 +390,20 @@ describe("MonacoEditor multi-cursor clipboard", () => {
   it("ends the wait when the user changes the text or selection, and keeps that selection", async () => {
     const ref = createRef<MonacoEditorHandle>();
     render(<MonacoEditor ref={ref} initialValue="one two" />);
-    for (const change of [
-      () => editor().type([7, 7, "!"]),
-      () => editor().setSelections([range(1, 5, 1, 8)]),
-    ]) {
+    // A selection that starts where the text is pasted has to include it.
+    for (const [change, pushesSelection] of [
+      [() => editor().type([7, 7, "!"]), true],
+      [() => editor().setSelections([range(1, 5, 1, 8)]), false],
+    ] as const) {
       editor().setSelections([range(1, 1)]);
       runAction("rapidb.paste");
       const finished = ref.current?.finishClipboard(() => {});
       act(change);
       expect(await finished).toMatch(/text or selection changed/);
       answerPaste("P");
-      expect(editor().executeEdits.mock.lastCall?.[2]).toBeUndefined();
+      const [, operations, cursor] = editor().executeEdits.mock.lastCall ?? [];
+      expect(operations).toMatchObject([{ forceMoveMarkers: pushesSelection }]);
+      expect(cursor).toBeUndefined();
     }
     expect(editor().getValue()).toBe("PPone two!");
     expect(ref.current?.finishClipboard(() => {})).toBeUndefined();

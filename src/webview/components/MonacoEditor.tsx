@@ -803,11 +803,16 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           return;
         }
         const edits = buildPasteEdits(text, ranges);
+        // Pushing the markers would move the start of a selection made since
+        // behind the pasted text, and Run would leave that text out.
+        const growSelection =
+          keepCursor &&
+          getEditorSelections().some((selection) => !selection.isEmpty());
         const operations = edits.map(
           ({ range, text: editText }, index): TrackedPasteOperation => ({
             range,
             text: editText,
-            forceMoveMarkers: true,
+            forceMoveMarkers: !growSelection,
             identifier: { major: index, minor: 0 },
             _isTracked: true,
           }),
