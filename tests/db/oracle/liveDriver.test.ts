@@ -201,3 +201,20 @@ it.each([
     await driver.disconnect();
   }
 }, 30_000);
+
+it("oracle runs every statement of a script, also a repeated RENAME", async () => {
+  const config = await resolveConnectionSeed("oracle");
+  const driver = createDriver("oracle", config, steadyLiveTimeouts);
+  const [a, b] = ["A", "B"].map((name) => `QA_RENAME_${process.pid}_${name}`);
+  await driver.connect();
+  try {
+    await driver.query(`CREATE TABLE ${a} (ID NUMBER)`);
+    await driver.query(
+      `RENAME ${a} TO ${b}; RENAME ${b} TO ${a}; RENAME ${a} TO ${b}`,
+    );
+    await driver.query(`DROP TABLE ${b} PURGE`);
+  } finally {
+    await driver.query(`DROP TABLE ${a} PURGE`).catch(() => undefined);
+    await driver.disconnect();
+  }
+});

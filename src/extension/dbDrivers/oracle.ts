@@ -5048,6 +5048,9 @@ END;`,
         operation.projection === "number" ? 2 : operation.projection ? 100 : 0,
       resultSet: true,
       autoCommit: false,
+      // Oracle runs DDL when it parses it, and node-oracledb 6.10 parses a
+      // cached RENAME only once: a repeated one would silently do nothing.
+      keepInStmtCache: operation.projection !== undefined,
       fetchTypeHandler: (metadata) => {
         columnNames.set(
           metadata,

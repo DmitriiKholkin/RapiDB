@@ -43,6 +43,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: when the database refused connections after a session was lost, RapiDB could try to reconnect over and over without a pause. It no longer does.
 - PostgreSQL: when the server closes an idle session, RapiDB no longer treats the whole connection as lost.
 - MySQL: if the network silently drops a connection that has been idle for more than 5 seconds (for example after a VPN change), the next action no longer hangs until the operation timeout. RapiDB checks such a connection before using it, and closes it after 2 minutes without use.
+- Oracle: a `RENAME` that a script repeats word for word now runs every time. The repeated one did nothing before, but was reported as successful.
 - Oracle: **Show DDL** no longer changes the output of your own `DBMS_METADATA.GET_DDL` calls.
 - Table Viewer: when a delete was committed but the check after it failed, the message says how many rows the database reported as deleted, or that the number is unknown.
 - Table Viewer: the warning about a write with an unknown outcome could stay for good after **Revert All**. You can now close it after a successful **Refresh**; until then its close button is inactive and says why.
