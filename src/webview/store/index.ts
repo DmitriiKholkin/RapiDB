@@ -201,6 +201,8 @@ export interface ConnectionEntry {
   database?: string;
   duplicateName?: boolean;
   targetSessionKey?: string | null;
+  /** How often the connection ended or its connect was stopped, as seen by this panel. */
+  disconnects?: number;
   editorPresentation?: QueryEditorPresentation;
 }
 

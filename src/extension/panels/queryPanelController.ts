@@ -160,6 +160,8 @@ const QUERY_TARGET_CHANGE_PENDING_MESSAGE =
   "[RapiDB] Wait for the selected query target to be verified.";
 const QUERY_SESSION_ENDED_MESSAGE =
   "[RapiDB] The connection attempt was interrupted. Run the query again after reconnecting.";
+const CONNECTION_ENDED_WHILE_WAITING_MESSAGE =
+  "[RapiDB] The connection ended before the paste or cut was done. The query did not run.";
 const MAX_TRACKED_QUERY_RUNS = 32;
 let nextQueryRequestToken = 0;
 
@@ -280,6 +282,7 @@ export class QueryPanelController {
   private acceptedQueryRequestToken = 0;
   private readonly pinnedTarget;
   private disposed = false;
+  private readonly disconnects = new Map<string, number>();
   private readonly queryRuns = new Map<string, TrackedQueryRun>();
 
   private readonly activeQueryExecutions = new Map<
@@ -415,6 +418,7 @@ export class QueryPanelController {
             parsed.payload.operationId,
             parsed.payload.targetSessionKey,
             parsed.payload.run,
+            parsed.payload.disconnects,
           );
         }
         break;
@@ -488,6 +492,15 @@ export class QueryPanelController {
   handleConnectionsChanged(changedId?: string): void {
     this.handleConnectionSettingsChanged();
     this.handleSchemaRefresh(changedId);
+  }
+
+  private countDisconnects(id: string): number {
+    return this.disconnects.get(id) ?? 0;
+  }
+
+  handleDisconnected(id: string): void {
+    this.disconnects.set(id, this.countDisconnects(id) + 1);
+    this.handleConnectionsChanged(id);
   }
 
   handleSchemaRefresh(changedId?: string): void {
@@ -661,6 +674,7 @@ export class QueryPanelController {
     operationId?: string,
     targetSessionKey?: string,
     run?: QueryRunIdentity,
+    disconnectsAtClick?: number,
   ): Promise<void> {
     if (operationId && this.queryRuns.has(operationId)) return;
     if (!run) {
@@ -669,6 +683,8 @@ export class QueryPanelController {
         connectionId,
         operationId,
         targetSessionKey,
+        undefined,
+        disconnectsAtClick,
       );
       return;
     }
@@ -703,6 +719,7 @@ export class QueryPanelController {
         operationId,
         targetSessionKey,
         tracked,
+        disconnectsAtClick,
       );
     } finally {
       if (tracked.status === "accepted") tracked.status = "not-run";
@@ -716,6 +733,7 @@ export class QueryPanelController {
     operationId?: string,
     targetSessionKey?: string,
     tracked?: TrackedQueryRun,
+    disconnectsAtClick?: number,
   ): Promise<void> {
     if (!queryText.trim()) {
       return;
@@ -781,6 +799,20 @@ export class QueryPanelController {
     }
     this.acceptedQueryRequestToken =
       this.queryRequestToken === requestToken ? requestToken : 0;
+    // The session key survives a disconnect, so that a later Run reconnects.
+    // This Run was clicked before the disconnect and must not. Only the host
+    // knows the current count: the webview may not have heard of it yet.
+    if (
+      disconnectsAtClick !== undefined &&
+      disconnectsAtClick !== this.countDisconnects(connectionId)
+    ) {
+      this.postQueryError(
+        CONNECTION_ENDED_WHILE_WAITING_MESSAGE,
+        requestToken,
+        resultIdentity,
+      );
+      return;
+    }
     const reconnectBlock =
       this.connectionManager.getAutomaticReconnectBlockReason(connectionId);
     if (reconnectBlock) {
@@ -1488,6 +1520,7 @@ export class QueryPanelController {
               ),
             }
           : {}),
+        disconnects: this.countDisconnects(connection.id),
         editorPresentation: this.connectionManager.getQueryEditorPresentation(
           connection.id,
         ),

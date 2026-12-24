@@ -1186,6 +1186,62 @@ describe("QueryPanel", () => {
     }
   });
 
+  it("does not run what waited for the clipboard while its connection ended", async () => {
+    const { QueryPanel, manager, context, drivers } =
+      await queryTargetFixture();
+    const driver = queryDriver("any");
+    drivers.mockImplementation(() => driver as unknown as IDBDriver);
+    const { id } = originalTarget;
+    try {
+      await manager.saveConnection(originalTarget);
+      await manager.saveConnection({ ...originalTarget, id: "other" });
+      await manager.connectTo(id);
+      await manager.connectTo("other");
+      QueryPanel.createOrShow(context, manager, id, "select 1", true);
+      const panel = createdPanel();
+      const disconnects = () =>
+        panel.webview.postMessage.mock.calls
+          .map(([message]: [{ type: string }]) => message)
+          .findLast(({ type }: { type: string }) => type === "connections")
+          .payload.map((entry: { disconnects: number }) => entry.disconnects);
+      await panel.webview.dispatchMessage({ type: "getConnections" });
+      expect(disconnects()).toEqual([0, 0]);
+      await manager.disconnectFrom("other");
+      expect(disconnects()).toEqual([0, 1]);
+      await manager.disconnectFrom(id);
+      await manager.connectTo(id);
+      expect(disconnects()).toEqual([1, 1]);
+      await manager.disconnectFrom(id);
+
+      const execute = (seen?: number) =>
+        panel.webview.dispatchMessage({
+          type: "executeQuery",
+          payload: {
+            connectionId: id,
+            targetSessionKey: manager.getQueryTargetSessionKey(id),
+            operationId: `run-${seen}`,
+            queryText: "select 1",
+            disconnects: seen,
+          },
+        });
+      await execute(1);
+      expect(driver.query).not.toHaveBeenCalled();
+      expect(manager.isConnected(id)).toBe(false);
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "queryResult",
+        payload: expect.objectContaining({
+          error: expect.stringMatching(/connection ended .* did not run\.$/),
+        }),
+      });
+      // Clicked after the disconnect: Run connects again.
+      await execute(2);
+      expect(driver.query).toHaveBeenCalledOnce();
+    } finally {
+      QueryPanel.disposeAll();
+      await manager.dispose();
+    }
+  });
+
   it.each([
     "faedcbea-c80b-4d2b-98b0-258b9ef97538",
     "qp_103:1",

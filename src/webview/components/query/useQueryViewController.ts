@@ -780,6 +780,7 @@ export function useQueryViewController({
 
   const runWaitsForClipboardRef = useRef(false);
   const [runWaitsForClipboard, setRunWaitsForClipboard] = useState(false);
+  const disconnectsAtClickRef = useRef<number | undefined>(undefined);
   const latestRef = useRef({ canUseTarget, executeQuery: () => {} });
   const executeQuery = useCallback(() => {
     if (runWaitsForClipboardRef.current) return;
@@ -804,8 +805,10 @@ export function useQueryViewController({
     );
     if (clipboard) {
       runWaitsForClipboardRef.current = true;
-      const activeConnectionId =
-        useConnectionStore.getState().activeConnectionId;
+      const { activeConnectionId, connections } = useConnectionStore.getState();
+      const disconnectsAtClick = connections.find(
+        ({ id }) => id === queryConnectionId,
+      )?.disconnects;
       void clipboard.then((problem) => {
         runWaitsForClipboardRef.current = false;
         setRunWaitsForClipboard(false);
@@ -817,7 +820,10 @@ export function useQueryViewController({
             activeConnectionId &&
           latestRef.current.canUseTarget(target);
         if (!problem && sameTarget) {
+          // The host compares it: only the host knows the current number.
+          disconnectsAtClickRef.current = disconnectsAtClick;
           latestRef.current.executeQuery();
+          disconnectsAtClickRef.current = undefined;
           return;
         }
         blankQueryValidationRef.current = false;
@@ -890,6 +896,9 @@ export function useQueryViewController({
           ? { targetSessionKey: binding.sessionKey }
           : {}),
         ...(queryRunStatus ? { run } : {}),
+        ...(disconnectsAtClickRef.current === undefined
+          ? {}
+          : { disconnects: disconnectsAtClickRef.current }),
       });
     } catch {
       markUnknown();

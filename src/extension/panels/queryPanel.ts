@@ -184,8 +184,9 @@ export class QueryPanel {
     const onConnectionsChanged = (id?: string) =>
       this.controller.handleConnectionsChanged(id);
     const connectWatcher = connectionManager.onDidConnect(onConnectionsChanged);
-    const disconnectWatcher =
-      connectionManager.onDidDisconnect(onConnectionsChanged);
+    const disconnectWatcher = connectionManager.onDidDisconnect((id) =>
+      this.controller.handleDisconnected(id),
+    );
     const schemaRefreshWatcher = connectionManager.onDidRefreshSchemas((id) =>
       this.controller.handleSchemaRefresh(id),
     );

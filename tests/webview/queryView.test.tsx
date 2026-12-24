@@ -1437,14 +1437,21 @@ describe("QueryView", () => {
 
   it("runs after a pending paste or cut is done, and not when it fails or the connection changes", async () => {
     render(<QueryView connectionId="conn-1" initialQueryText="select 1" />);
-    dispatchIncomingMessage("connections", [
-      { id: "conn-1", name: "First", type: "pg" },
-      { id: "conn-2", name: "Second", type: "pg" },
-    ]);
+    const receiveDisconnects = (first: number, second: number) =>
+      act(() =>
+        dispatchIncomingMessage("connections", [
+          { id: "conn-1", name: "First", type: "pg", disconnects: first },
+          { id: "conn-2", name: "Second", type: "pg", disconnects: second },
+        ]),
+      );
+    receiveDisconnects(0, 0);
     const executed = () =>
       getPostedMessages()
         .filter(({ type }) => type === "executeQuery")
-        .map(({ payload }) => (payload as { queryText: string }).queryText);
+        .map(({ payload }) => {
+          const { queryText, disconnects } = payload as Record<string, unknown>;
+          return [queryText, disconnects];
+        });
     const runWhileWaiting = async (
       problem: string | null,
       meanwhile = () => {},
@@ -1480,8 +1487,11 @@ describe("QueryView", () => {
     expect(useQueryStore.getState().result?.error).toMatch(
       /^The connection changed .* The query did not run\.$/,
     );
-    await runWhileWaiting(null);
-    expect(executed()).toEqual(["select 1 -- pasted"]);
+    // The host compares this number with its own: it must be the one the user
+    // clicked with, not the newest one.
+    receiveDisconnects(3, 4);
+    await runWhileWaiting(null, () => receiveDisconnects(3, 5));
+    expect(executed()).toEqual([["select 1 -- pasted", 4]]);
   });
 
   it("keeps a running query controllable after the view remounts", async () => {

@@ -15,6 +15,7 @@ import {
   readConnectionType,
   readOneOf,
   readOptionalBoolean,
+  readOptionalNumber,
   readOptionalString,
   readRequiredString,
 } from "./shared";
@@ -379,6 +380,11 @@ export type QueryPanelMessage =
         targetSessionKey?: string;
         operationId?: string;
         run?: QueryRunIdentity;
+        /**
+         * Set when Run waited for the clipboard: `ConnectionEntry.disconnects`
+         * at the click. The host does not run the query if it changed since.
+         */
+        disconnects?: number;
       }
     >
   | WebviewMessageEnvelope<
@@ -459,6 +465,7 @@ export function parseQueryPanelMessage(
       );
       const operationId = readOptionalString(envelope.payload, "operationId");
       const run = parseQueryRunIdentity(envelope.payload.run);
+      const disconnects = readOptionalNumber(envelope.payload, "disconnects");
       if (
         envelope.payload.run !== undefined &&
         (!run ||
@@ -476,6 +483,7 @@ export function parseQueryPanelMessage(
           operationId,
           ...(targetSessionKey !== undefined ? { targetSessionKey } : {}),
           ...(run ? { run } : {}),
+          ...(disconnects !== undefined ? { disconnects } : {}),
         },
       };
     }
