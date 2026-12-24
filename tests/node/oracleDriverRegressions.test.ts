@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import oracledb from "oracledb";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   OracleDriver,
   splitOracleStatements,
@@ -732,29 +732,29 @@ describe("Oracle session setup", () => {
     expect(impl.isHealthy()).toBe(false);
   });
 
-  describe("replacement session", () => {
-    // Counts sessions like the Thin pool: a new one opens only without a free
-    // one, and `drop` closes it.
-    function countingPool(oracle: OracleDriver) {
-      const connection = mockPool(oracle, () => ({ rowsAffected: 1 }));
-      const pool = Object.assign(connection.pool, { poolMax: 5, logons: 0 });
-      const logon = vi.fn(async () => undefined);
-      pool.getConnection.mockImplementation(async () => {
-        if (pool.connectionsOpen === pool.connectionsInUse) {
-          pool.logons++;
-          await logon();
-          pool.connectionsOpen++;
-        }
-        pool.connectionsInUse++;
-        return connection;
-      });
-      connection.close.mockImplementation(async (options) => {
-        pool.connectionsInUse--;
-        if (options?.drop) pool.connectionsOpen--;
-      });
-      return { connection, pool, logon };
-    }
+  // Counts sessions like the Thin pool: a new one opens only without a free
+  // one, and `drop` closes it.
+  function countingPool(oracle: OracleDriver) {
+    const connection = mockPool(oracle, () => ({ rowsAffected: 1 }));
+    const pool = Object.assign(connection.pool, { poolMax: 5, logons: 0 });
+    const logon = vi.fn(async () => undefined);
+    pool.getConnection.mockImplementation(async () => {
+      if (pool.connectionsOpen === pool.connectionsInUse) {
+        pool.logons++;
+        await logon();
+        pool.connectionsOpen++;
+      }
+      pool.connectionsInUse++;
+      return connection;
+    });
+    connection.close.mockImplementation(async (options) => {
+      pool.connectionsInUse--;
+      if (options?.drop) pool.connectionsOpen--;
+    });
+    return { connection, pool, logon };
+  }
 
+  describe("replacement session", () => {
     it("opens in the background only for a user who keeps running queries", async () => {
       vi.useFakeTimers();
       const oracle = driver();
@@ -810,6 +810,23 @@ describe("Oracle session setup", () => {
       expect(pool.logons).toBe(2);
     });
 
+    it("does not fail an operation that waited for it", async () => {
+      const oracle = driver();
+      const { pool, logon } = countingPool(oracle);
+      let fail = () => {};
+      logon.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            fail = () => reject(new Error("reset"));
+          }),
+      );
+      await oracle.runTransaction([{ sql: "UPDATE T SET C = 1" }]);
+      const refresh = oracle.listDatabases();
+      fail();
+      await refresh;
+      expect(pool.logons).toBe(2);
+    });
+
     it("is not handed to the pool of a new connection", async () => {
       const oracle = driver();
       const { logon } = countingPool(oracle);
@@ -820,6 +837,122 @@ describe("Oracle session setup", () => {
       pool.connectionsInUse = 1;
       await oracle.listDatabases();
       expect(pool.getConnection).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe("a logon without an answer", () => {
+    function hangingPools(oracle: OracleDriver) {
+      vi.useFakeTimers();
+      const first = countingPool(oracle);
+      let answer = () => {};
+      first.logon.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            answer = () => resolve(undefined);
+          }),
+      );
+      const second = countingPool(driver());
+      first.pool.connectionsOpen = second.pool.connectionsOpen = 0;
+      const client: {
+        createPool(options: oracledb.PoolAttributes): Promise<oracledb.Pool>;
+      } = oracledb;
+      const create = vi
+        .spyOn(client, "createPool")
+        .mockResolvedValue(second.pool as unknown as oracledb.Pool);
+      onTestFinished(() => create.mockRestore());
+      const close = vi.fn(async () => undefined);
+      for (const { pool } of [first, second]) Object.assign(pool, { close });
+      return { first, second, create, close, answer: () => answer() };
+    }
+
+    it("holds up neither the operation that asked for it nor the others", async () => {
+      const oracle = driver();
+      const { first, second, create } = hangingPools(oracle);
+      const operations = Promise.all([
+        oracle.listDatabases(),
+        oracle.listDatabases(),
+      ]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await operations;
+      await oracle.listDatabases();
+      expect(create).toHaveBeenCalledOnce();
+      expect(first.pool.logons).toBe(2);
+      expect(second.pool).toMatchObject({ logons: 1, connectionsInUse: 0 });
+    });
+
+    it("does not hold up the operation after an edit, however old it is", async () => {
+      const oracle = driver();
+      const { first, second } = hangingPools(oracle);
+      first.pool.connectionsOpen = 1;
+      await oracle.runTransaction([{ sql: "UPDATE T SET C = 1" }]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      // Nobody waits for it, so nothing more is opened.
+      expect(second.pool.logons).toBe(0);
+      const next = oracle.listDatabases();
+      await vi.advanceTimersByTimeAsync(0);
+      await next;
+      expect(second.pool.logons).toBe(1);
+      expect(oracle.isConnected()).toBe(true);
+    });
+
+    it("still serves the operation when the server was only slow", async () => {
+      const oracle = driver();
+      const { first, second, answer } = hangingPools(oracle);
+      second.logon.mockImplementation(() => new Promise(() => {}));
+      const slow = oracle.listDatabases();
+      await vi.advanceTimersByTimeAsync(1_500);
+      answer();
+      await slow;
+      expect(first.pool).toMatchObject({ logons: 1, connectionsInUse: 0 });
+    });
+
+    it("leaves nothing of a pool it replaced, and tries again when it could not", async () => {
+      const oracle = driver();
+      const { first, second, create, close } = hangingPools(oracle);
+      create.mockRejectedValueOnce(new Error("no pool"));
+      const failed = expect(oracle.listDatabases()).rejects.toThrow("no pool");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await failed;
+      expect(close).not.toHaveBeenCalled();
+      // Released while the next pool was being created.
+      create.mockImplementationOnce(async () => {
+        first.pool.connectionsOpen = 1;
+        return second.pool as unknown as oracledb.Pool;
+      });
+      const next = oracle.listDatabases();
+      await vi.advanceTimersByTimeAsync(0);
+      await next;
+      expect(first.pool.connectionsOpen).toBe(0);
+      expect(close).toHaveBeenCalledOnce();
+    });
+
+    it("replaces a limited number of pools whose logon never ends", async () => {
+      const oracle = driver();
+      const { create, close } = hangingPools(oracle);
+      close.mockReturnValue(new Promise(() => {}));
+      create.mockImplementation(async () => {
+        const { pool, logon } = countingPool(driver());
+        logon.mockReturnValue(new Promise(() => {}));
+        return Object.assign(pool, {
+          connectionsOpen: 0,
+          close,
+        }) as unknown as oracledb.Pool;
+      });
+      for (let i = 0; i < 6; i++) {
+        void oracle.listDatabases();
+        await vi.advanceTimersByTimeAsync(2_000);
+      }
+      expect(create).toHaveBeenCalledTimes(3);
+    });
+
+    it("opens nothing more once disconnected", async () => {
+      const oracle = driver();
+      const { create } = hangingPools(oracle);
+      const waiting = expect(oracle.listDatabases()).rejects.toThrow("closed");
+      await oracle.disconnect();
+      await waiting;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(create).not.toHaveBeenCalled();
     });
   });
 

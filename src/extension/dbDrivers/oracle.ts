@@ -1643,6 +1643,22 @@ interface OracleTransport {
   connected?: boolean;
   forceDisconnect?(reason?: Error): void;
 }
+/**
+ * node-oracledb 6.10 makes one logon at a time per Thin pool, and one that gets
+ * no answer while it authenticates never ends: the pool opens no session again.
+ */
+interface OracleSessionOpener {
+  pool: oracledb.Pool;
+  /** Logons that have not ended, and when the pool began the current one. */
+  logons: number;
+  logonSince: number;
+  /** Takes over once a logon has hung. */
+  next?: Promise<oracledb.Pool>;
+}
+interface OracleLogon {
+  opener: OracleSessionOpener;
+  opening: Promise<oracledb.Connection>;
+}
 interface OracleLease {
   pool: oracledb.Pool;
   connection: oracledb.Connection;
@@ -1657,6 +1673,15 @@ interface OracleLease {
 const ORACLE_DISCONNECT_BREAK_MS = 700;
 const ORACLE_FORCED_END_MS = 300;
 const ORACLE_POOL_CLOSE_MS = 400;
+// How long an operation waits for one logon before it also tries a new pool,
+// unless the last logon took more than a third of it. The first one goes on, so
+// a server that is only slow costs a second logon but no time.
+const ORACLE_LOGON_PATIENCE_MS = 1000;
+// Nothing can close the socket of a hung logon, so this bounds how many there
+// are. A replaced pool counts until its logon and its last session have ended.
+const ORACLE_MAX_REPLACED_POOLS = 3;
+// Longer than any operation: close() ends the sessions still in use after it.
+const ORACLE_REPLACED_POOL_DRAIN_SECONDS = 86_400;
 const oracleClosedError = (cause?: unknown) =>
   new Error("[RapiDB] The Oracle connection was closed by a disconnect.", {
     cause,
@@ -1877,16 +1902,18 @@ export class OracleDriver extends BaseDBDriver {
     return "plsql" as const;
   }
 
+  // The pool connect() made. It stands for the connection even after another
+  // pool has taken over opening its sessions (see opener).
   private pool: oracledb.Pool | null = null;
+  private readonly openers = new WeakMap<oracledb.Pool, OracleSessionOpener>();
   // An idle pool can be empty indefinitely. Track loss on actual I/O.
   private connectionLost = false;
   // Bumped on every loss; a reply clears the loss only if none came after it.
   private lossMark = 0;
   // A session being opened for the next operation (see openReplacement).
-  private replacement: {
-    pool: oracledb.Pool;
-    opening: Promise<oracledb.Connection>;
-  } | null = null;
+  private replacement: (OracleLogon & { pool: oracledb.Pool }) | null = null;
+  private logonPatienceMs = ORACLE_LOGON_PATIENCE_MS;
+  private replacedPools = 0;
   private lastUserCodeAt = Number.NEGATIVE_INFINITY;
   // Pooled sessions whose last read is not yet proven to have run no user code
   // (see setUpSession): the table it was meant to read.
@@ -1937,11 +1964,7 @@ export class OracleDriver extends BaseDBDriver {
     }
   }
 
-  private async openConnection(
-    epoch: number,
-    attempt: Promise<void>,
-  ): Promise<void> {
-    this.assertConnectionEpoch(epoch);
+  private async createPool(): Promise<oracledb.Pool> {
     const serviceName = this.config.serviceName || this.config.database;
     const forwardedTransport = getSshTcpForwardTransport(this.config);
     const host =
@@ -1950,7 +1973,7 @@ export class OracleDriver extends BaseDBDriver {
     const connectString = serviceName
       ? `${host}:${port}/${serviceName}`
       : `${host}:${port}`;
-    const pool = (await oracledb.createPool({
+    return (await oracledb.createPool({
       user: this.config.username ?? "",
       password: this.config.password ?? "",
       connectString,
@@ -1964,6 +1987,14 @@ export class OracleDriver extends BaseDBDriver {
       poolTimeout: ORACLE_IDLE_SESSION_SECONDS,
       poolPingInterval: 60,
     })) as unknown as oracledb.Pool;
+  }
+
+  private async openConnection(
+    epoch: number,
+    attempt: Promise<void>,
+  ): Promise<void> {
+    this.assertConnectionEpoch(epoch);
+    const pool = await this.createPool();
     this.pendingPools.add(pool);
     try {
       this.assertConnectionEpoch(epoch);
@@ -2002,11 +2033,13 @@ export class OracleDriver extends BaseDBDriver {
         // On a dead network each logoff would wait for its call timeout.
         const closed = await settlesWithin(
           Promise.resolve()
-            .then(() => pool.close(0))
+            .then(() => this.opener(pool).pool.close(0))
             .catch(() => undefined),
           ORACLE_POOL_CLOSE_MS,
         );
-        if (!closed) this.transports.get(pool)?.forEach(forceOracleDisconnect);
+        // Nobody waits here for the logoffs of a replaced pool.
+        if (!closed || this.replacedPools > 0)
+          this.transports.get(pool)?.forEach(forceOracleDisconnect);
       });
       this.closingPools.set(pool, closing);
     }
@@ -2144,10 +2177,11 @@ export class OracleDriver extends BaseDBDriver {
    */
   private openReplacement(pool: oracledb.Pool | null): void {
     if (!pool || pool !== this.pool || this.replacement) return;
-    const { connectionsOpen, connectionsInUse, poolMax } = pool;
+    const { connectionsOpen, connectionsInUse, poolMax } =
+      this.opener(pool).pool;
     if (connectionsOpen !== connectionsInUse || !(connectionsInUse < poolMax))
       return;
-    const replacement = { pool, opening: pool.getConnection() };
+    const replacement = { pool, ...this.logOn(pool) };
     this.replacement = replacement;
     const settle = () => {
       const unclaimed = this.replacement === replacement;
@@ -2159,23 +2193,150 @@ export class OracleDriver extends BaseDBDriver {
       .catch(settle);
   }
 
-  // The Thin pool opens sessions one by one and does not hand a released one
-  // to a waiting request, so join a replacement that is still opening.
+  private opener(pool: oracledb.Pool): OracleSessionOpener {
+    let opener = this.openers.get(pool);
+    if (!opener) {
+      opener = { pool, logons: 0, logonSince: 0 };
+      this.openers.set(pool, opener);
+    }
+    return opener;
+  }
+
+  private logOn(pool: oracledb.Pool): OracleLogon {
+    const opener = this.opener(pool);
+    if (opener.logons++ === 0) opener.logonSince = Date.now();
+    const ended = () => {
+      const took = Date.now() - opener.logonSince;
+      opener.logons--;
+      opener.logonSince = Date.now();
+      return took;
+    };
+    const opening = opener.pool.getConnection().then(
+      (connection) => {
+        const took = ended();
+        // Nobody asks a replaced pool for a session again.
+        if (this.opener(pool) !== opener) refuseOracleSessionReuse(connection);
+        else
+          this.logonPatienceMs = Math.max(ORACLE_LOGON_PATIENCE_MS, 3 * took);
+        return connection;
+      },
+      (error) => {
+        ended();
+        throw error;
+      },
+    );
+    return { opener, opening };
+  }
+
+  /** Whether a logon ended before its pool made no progress for too long. */
+  private async endsInTime({ opener, opening }: OracleLogon): Promise<boolean> {
+    const ended = opening.then(
+      () => undefined,
+      () => undefined,
+    );
+    for (;;) {
+      const left = opener.logonSince + this.logonPatienceMs - Date.now();
+      if (await settlesWithin(ended, Math.max(0, left))) return true;
+      if (Date.now() - opener.logonSince >= this.logonPatienceMs) return false;
+    }
+  }
+
+  /** Opens a session for an operation, which has sent nothing yet. */
+  private async openSession(
+    pool: oracledb.Pool,
+    joined?: OracleLogon,
+  ): Promise<oracledb.Connection> {
+    const opener = this.opener(pool);
+    const { connectionsOpen, connectionsInUse, poolMax } = opener.pool;
+    // With all sessions in use, no logon is on its way.
+    if (
+      !joined &&
+      (connectionsOpen > connectionsInUse ||
+        connectionsInUse + opener.logons >= poolMax)
+    )
+      return opener.pool.getConnection();
+    const first = joined ?? this.logOn(pool);
+    if (
+      (await this.endsInTime(first)) ||
+      (first.opener === this.opener(pool) &&
+        this.replacedPools >= ORACLE_MAX_REPLACED_POOLS)
+    ) {
+      if (!joined) return first.opening;
+      // Its failure may be older than this operation.
+      return first.opening.catch(() => {
+        if (pool !== this.pool) throw oracleClosedError();
+        return this.logOn(pool).opening;
+      });
+    }
+    await this.replaceOpener(pool, first.opener);
+    const second = this.logOn(pool).opening;
+    const openings = [first.opening.catch(() => second), second];
+    let taken: oracledb.Connection | undefined;
+    try {
+      taken = await Promise.race(openings);
+      return taken;
+    } finally {
+      for (const opening of openings)
+        void opening
+          .then((other) => (other === taken ? undefined : other.close()))
+          .catch(() => undefined);
+    }
+  }
+
+  /** Sessions in use stay with the old pool, which closes them on release. */
+  private async replaceOpener(
+    pool: oracledb.Pool,
+    hung: OracleSessionOpener,
+  ): Promise<void> {
+    if (pool !== this.pool) throw oracleClosedError();
+    hung.next ??= this.createPool().catch((error) => {
+      hung.next = undefined;
+      throw error;
+    });
+    const next = await hung.next;
+    if (pool !== this.pool) {
+      void next.close(0).catch(() => undefined);
+      throw oracleClosedError();
+    }
+    if (this.opener(pool) !== hung) return;
+    this.openers.set(pool, { pool: next, logons: 0, logonSince: 0 });
+    for (const lease of this.leases)
+      if (lease.pool === pool) refuseOracleSessionReuse(lease.connection);
+    // close() waits for the hung logon before it logs off a free session.
+    const { connectionsOpen, connectionsInUse } = hung.pool;
+    for (let free = connectionsOpen - connectionsInUse; free > 0; free--)
+      void hung.pool
+        .getConnection()
+        .then(dropOracleConnection)
+        .catch(() => undefined);
+    this.replacedPools++;
+    void hung.pool
+      .close(ORACLE_REPLACED_POOL_DRAIN_SECONDS)
+      .catch(() => undefined)
+      .finally(() => {
+        this.replacedPools--;
+      });
+  }
+
   private checkout(
     pool: oracledb.Pool,
     probe = false,
   ): Promise<oracledb.Connection> {
-    const { replacement } = this;
-    let opening: Promise<oracledb.Connection>;
+    // The Thin pool opens sessions one by one and does not hand a released one
+    // to a waiting request, so join a replacement that is still opening.
+    const { connectionsOpen, connectionsInUse } = this.opener(pool).pool;
+    let joined: OracleLogon | undefined;
     if (
-      replacement?.pool !== pool ||
-      pool.connectionsOpen > pool.connectionsInUse
-    )
-      opening = pool.getConnection();
-    else {
+      this.replacement?.pool === pool &&
+      connectionsOpen <= connectionsInUse
+    ) {
+      joined = this.replacement;
       this.replacement = null;
-      opening = replacement.opening;
     }
+    // A check makes one attempt; only an operation is worth a second one.
+    const opening = probe
+      ? (joined ?? this.logOn(pool)).opening
+      : this.openSession(pool, joined);
     return new Promise((resolve, reject) => {
       const waiting = {
         pool,
@@ -2245,11 +2406,12 @@ export class OracleDriver extends BaseDBDriver {
     mark: number,
   ): Promise<void> {
     let opened = false;
-    let free = pool.connectionsOpen - pool.connectionsInUse;
+    const { pool: current } = this.opener(pool);
+    let free = current.connectionsOpen - current.connectionsInUse;
     for (; !opened && free >= 0; free--) {
-      opened = pool.connectionsOpen <= pool.connectionsInUse;
+      opened = current.connectionsOpen <= current.connectionsInUse;
       try {
-        const conn = await this.checkout(pool);
+        const conn = await this.checkout(pool, true);
         try {
           conn.callTimeout = this.getDbOperationTimeoutMs();
           await conn.ping();

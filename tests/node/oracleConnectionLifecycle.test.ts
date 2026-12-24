@@ -84,6 +84,7 @@ it.each([
   ],
 ] as const)("reports a rejected Oracle UPDATE on a table with %s as not executed only when no trigger can have written", async (_label, readTriggers, notExecuted) => {
   const { connection } = createPool();
+  const { close } = connection;
   const driver = createDriver();
   const update = "UPDATE APP.T SET V = 500";
   connection.execute.mockImplementation(async (sql: string) => {
@@ -109,7 +110,7 @@ it.each([
     expect(String(error)).toContain("ORA-02290");
     expect(connection.rollback).toHaveBeenCalledOnce();
     // A failed trigger read must not return its session to the pool.
-    expect(connection.close).toHaveBeenCalledWith(
+    expect(close).toHaveBeenCalledWith(
       ...(notExecuted ? [] : [{ drop: true }]),
     );
   } finally {
