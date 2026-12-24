@@ -53,7 +53,6 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Selecting cells by dragging stops when you switch to another window. The grid could keep scrolling before.
 - MySQL: a table with 4,096 columns and a primary key now shows its rows in the Table Viewer. It opened as an empty grid before.
 - MySQL and MariaDB: an executable comment (`/*!...*/`, `/*M!...*/`) placed after a lone carriage return inside a `--` or `#` comment is now refused like any other. The server ends such a comment only at a line feed, so it would have run the comment's contents.
-- MySQL and MariaDB: the driver itself now refuses a script with an executable comment before it opens a connection, so no statement of that script is sent.
 - SQLite: an **Equals** or **Not equals** filter with a number on a `REAL`, `FLOAT` or `DOUBLE` column no longer matches stored text and blobs, such as `'abc'` for `0`. This applies to the Table Viewer and to MCP `read_table`.
 - MongoDB: negative zero (`-0.0`) in a document or filter is kept as Double `-0`, as in mongosh. It was stored as Int32 `0` before.
 - MCP writes say truthfully what happened in more cases:
