@@ -1680,6 +1680,8 @@ const ORACLE_POOL_CLOSE_MS = 400;
 // unless the last logon took more than a third of it. The first one goes on, so
 // a server that is only slow costs a second logon but no time.
 const ORACLE_LOGON_PATIENCE_MS = 1000;
+// How long that first logon may still succeed once the second one has failed.
+const ORACLE_SLOW_LOGON_MS = 3000;
 // Every user query takes a new session, and a listener refuses new ones for a
 // moment when many came at once: it counts them until the database's next report.
 const ORACLE_LISTENER_BUSY_MS = 3000;
@@ -2297,7 +2299,18 @@ export class OracleDriver extends BaseDBDriver {
     }
     await this.replaceOpener(pool, first.opener);
     const second = this.logOn(pool).opening;
-    const openings = [first.opening.catch(() => second), second];
+    const openings = [
+      first.opening.catch(() => second),
+      second.catch(async (error) => {
+        // A busy listener is asked again at once, see openWhenAccepted.
+        if (
+          !isOracleListenerBusy(error) &&
+          (await settlesWithin(first.opening, ORACLE_SLOW_LOGON_MS))
+        )
+          return first.opening;
+        throw error;
+      }),
+    ];
     let taken: oracledb.Connection | undefined;
     try {
       taken = await Promise.race(openings);

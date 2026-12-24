@@ -938,6 +938,21 @@ describe("Oracle session setup", () => {
       expect(first.pool).toMatchObject({ logons: 1, connectionsInUse: 0 });
     });
 
+    it("still serves the operation when only the second logon fails", async () => {
+      const oracle = driver();
+      const { first, second, answer } = hangingPools(oracle);
+      second.logon.mockRejectedValue(new Error("reset"));
+      const slow = oracle.listDatabases();
+      await vi.advanceTimersByTimeAsync(3_000);
+      answer();
+      await slow;
+      expect(first.pool.connectionsInUse).toBe(0);
+      // Nor does a first logon that never ends hide the failure for long.
+      const failed = expect(oracle.listDatabases()).rejects.toThrow("reset");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+    });
+
     it("leaves nothing of a pool it replaced, and tries again when it could not", async () => {
       const oracle = driver();
       const { first, second, create, close } = hangingPools(oracle);
