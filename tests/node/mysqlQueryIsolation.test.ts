@@ -488,6 +488,8 @@ describe("idle MySQL connections (real pool, fake server)", () => {
         const disconnected = driver.disconnect();
         await vi.advanceTimersByTimeAsync(1_000);
         await disconnected;
+        // Left by a failed check, they would hide it behind a timeout.
+        for (const socket of open) (socket as Socket).destroy();
         await new Promise<void>((resolve) => {
           (server as unknown as { close(done: () => void): void }).close(
             resolve,
@@ -565,6 +567,10 @@ describe("idle MySQL connections (real pool, fake server)", () => {
       expect(logins()).toBe(3);
       await vi.advanceTimersByTimeAsync(6_000);
       cutNetwork();
+      // The other side does not even close its half of a dead connection.
+      const silent = [...pool.open] as Socket[];
+      for (const socket of silent) socket.allowHalfOpen = true;
+      const streams = pool.natives().map(({ stream }) => stream);
       sent.length = 0;
       const outcome = (
         action === "page"
@@ -588,6 +594,10 @@ describe("idle MySQL connections (real pool, fake server)", () => {
       expect(sent.filter((sql) => sql === "PING")).toHaveLength(1);
       expect(sent.filter((sql) => sql.startsWith("LOST"))).toEqual([]);
       expect(logins()).toBe(4);
+      const closed = streams.map(({ destroyed }) => destroyed);
+      for (const socket of silent) socket.destroy();
+      expect(closed).toEqual([true, true, true]);
+      expect(pool.natives()).toHaveLength(1);
       expect(lost).not.toHaveBeenCalled();
     } finally {
       await close();

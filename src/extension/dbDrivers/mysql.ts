@@ -1673,6 +1673,7 @@ interface MysqlIdleConnection {
   lastActiveTime: number;
   ping(callback: (error?: Error | null) => void): void;
   destroy(): void;
+  stream?: { destroy(): void };
 }
 interface MysqlQueryOperation {
   cancelled: boolean;
@@ -2631,6 +2632,14 @@ export class MySQLDriver extends BaseDBDriver {
       const poolOfTheseConnections = pool;
       pool.on?.("connection", (connection) => {
         const native = connection as unknown as NativeMysqlConnection;
+        // mysql2 emits no "end" for a destroyed stream, nor for any TLS one.
+        for (const old of connections) {
+          const stream: { destroyed?: boolean } | undefined = Reflect.get(
+            old,
+            "stream",
+          );
+          if (stream?.destroyed) connections.delete(old);
+        }
         connections.add(native);
         const forget = () => connections.delete(native);
         native.once("end", forget);
@@ -3130,6 +3139,8 @@ export class MySQLDriver extends BaseDBDriver {
         maxIdleMs = 0;
       }
       connection.destroy();
+      // mysql2 only ends its half; a dead network never closes the other one.
+      native.stream?.destroy();
     }
   }
 
