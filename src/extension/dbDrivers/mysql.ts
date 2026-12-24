@@ -1536,6 +1536,12 @@ type MysqlQueryFields =
   | (FieldPacket[] | undefined)[]
   | undefined;
 const MYSQL_POOL_CONNECTION_LIMIT = 5;
+const MYSQL_POOL_IDLE_TIMEOUT_MS = 120_000;
+const MYSQL_KEEPALIVE_DELAY_MS = 30_000;
+// A connection idle for longer than this is pinged before use. Steady paging
+// stays below it and pays nothing; a shorter silence can still hide a dead one.
+const MYSQL_PING_AFTER_IDLE_MS = 5000;
+const MYSQL_PING_TIMEOUT_MS = 3000;
 const MYSQL_KILL_QUERY_TIMEOUT_MS = 5000;
 // Connect and check from a separate connection while the read is paused (the
 // server only waits on a blocked write). Long enough for a remote TLS login.
@@ -1662,6 +1668,11 @@ function readMysqlServerIdentity(
     identity !== ""
     ? { connectionId, identity }
     : null;
+}
+interface MysqlIdleConnection {
+  lastActiveTime: number;
+  ping(callback: (error?: Error | null) => void): void;
+  destroy(): void;
 }
 interface MysqlQueryOperation {
   cancelled: boolean;
@@ -2512,6 +2523,8 @@ export class MySQLDriver extends BaseDBDriver {
   // tell a table from a view that replaced it, so user SQL never runs on one.
   private readonly tableReadSessions = new WeakSet<object>();
   private readonly previewBackslashEscapes = new WeakMap<object, boolean>();
+  // For previews while the pool has no open connection.
+  private lastPreviewBackslashEscapes = true;
   private forceSessionAutocommit = false;
   private readonly tableIndexCache = new Map<
     string,
@@ -2577,17 +2590,25 @@ export class MySQLDriver extends BaseDBDriver {
         host: tlsIdentity ?? endpointHost,
         port: endpointPort,
         stream: tlsIdentity
-          ? () =>
-              new SqlTlsSocket(
+          ? () => {
+              const socket = new SqlTlsSocket(
                 endpointHost || "localhost",
                 endpointPort ?? 3306,
                 tlsIdentity,
-              ).connect(endpointPort ?? 3306)
+              );
+              // mysql2 sets keepalive only on sockets it creates itself.
+              socket.once("connect", () =>
+                socket.setKeepAlive(true, MYSQL_KEEPALIVE_DELAY_MS),
+              );
+              return socket.connect(endpointPort ?? 3306);
+            }
           : undefined,
         database: this.config.database,
         user: this.config.username,
         password: this.config.password,
         connectTimeout: this.getConnectionTimeoutMs(),
+        // Without a delay the first probe goes out after two hours.
+        keepAliveInitialDelay: MYSQL_KEEPALIVE_DELAY_MS,
         dateStrings: true,
         jsonStrings: true,
         decimalNumbers: false,
@@ -2599,8 +2620,11 @@ export class MySQLDriver extends BaseDBDriver {
       pool = mysql.createPool({
         ...connectionOptions,
         waitForConnections: true,
-        connectionLimit: 5,
-        idleTimeout: 30000,
+        connectionLimit: MYSQL_POOL_CONNECTION_LIMIT,
+        // mysql2 closes idle connections only while maxIdle is below the
+        // limit; idleTimeout then applies to every one of them.
+        maxIdle: MYSQL_POOL_CONNECTION_LIMIT - 1,
+        idleTimeout: MYSQL_POOL_IDLE_TIMEOUT_MS,
       });
       const connections = new Set<NativeMysqlConnection>();
       this.poolConnections.set(pool, connections);
@@ -2612,7 +2636,10 @@ export class MySQLDriver extends BaseDBDriver {
         native.once("end", forget);
         native.once("error", (error: unknown) => {
           forget();
-          if (this.pool === poolOfTheseConnections) {
+          // The pool only half-closes a socket, so a dead network can still
+          // fail it later. That says nothing about the current connections.
+          const closedByUs = Reflect.get(native, "_closing") === true;
+          if (this.pool === poolOfTheseConnections && !closedByUs) {
             this.connectionLoss.reportIfLost(error);
           }
         });
@@ -2623,7 +2650,7 @@ export class MySQLDriver extends BaseDBDriver {
           status >= 0 &&
           status <= 0xffff
         ) {
-          this.previewBackslashEscapes.set(
+          this.setPreviewBackslashEscapes(
             native,
             (status & MYSQL_NO_BACKSLASH_ESCAPES_STATUS) === 0,
           );
@@ -2649,7 +2676,7 @@ export class MySQLDriver extends BaseDBDriver {
                   ? Reflect.get(row, "sql_mode")
                   : undefined;
               if (typeof mode === "string") {
-                this.previewBackslashEscapes.set(
+                this.setPreviewBackslashEscapes(
                   native,
                   !/(?:^|,)\s*NO_BACKSLASH_ESCAPES\s*(?:,|$)/i.test(mode),
                 );
@@ -2771,6 +2798,22 @@ export class MySQLDriver extends BaseDBDriver {
   private async closePool(pool: Pool): Promise<void> {
     const connections = this.poolConnections.get(pool);
     this.poolConnections.delete(pool);
+    // Including those still logging in, which the "connection" event has not
+    // announced yet: nothing else ends a login that gets no answer.
+    const opened = (
+      pool.pool as unknown as
+        | {
+            _allConnections?: {
+              length: number;
+              get?(index: number): NativeMysqlConnection;
+            };
+          }
+        | undefined
+    )?._allConnections;
+    for (let index = 0; index < (opened?.length ?? 0); index++) {
+      const connection = opened?.get?.(index);
+      if (connection) connections?.add(connection);
+    }
     const discard = () => {
       for (const connection of connections ?? []) {
         connections?.delete(connection);
@@ -2994,6 +3037,11 @@ export class MySQLDriver extends BaseDBDriver {
     } as const;
   }
 
+  private setPreviewBackslashEscapes(native: object, escapes: boolean): void {
+    this.previewBackslashEscapes.set(native, escapes);
+    this.lastPreviewBackslashEscapes = escapes;
+  }
+
   override materializePreviewSql(
     sql: string,
     params?: readonly unknown[],
@@ -3008,10 +3056,11 @@ export class MySQLDriver extends BaseDBDriver {
         modes.add(this.previewBackslashEscapes.get(native) ?? true);
       }
     }
+    if (modes.size === 0) modes.add(this.lastPreviewBackslashEscapes);
     const options = this.getQuestionMarkPlaceholderOptions();
     const preview = this.materializePreviewSqlWithOptions(sql, params, {
       ...options,
-      backslashEscapes: modes.has(true) || !modes.has(false),
+      backslashEscapes: modes.has(true),
     });
     if (
       modes.size > 1 &&
@@ -3048,6 +3097,63 @@ export class MySQLDriver extends BaseDBDriver {
     }
     return this.pool;
   }
+  /**
+   * Every pooled connection that gets reused comes from here. One that died
+   * silently while idle would hang its first statement until the operation
+   * limit, so after a pause it has to answer a ping first. If it does not, any
+   * other connection unused since then is discarded, so one limit is the most
+   * a checkout waits.
+   */
+  private async checkout(
+    pool: Pool,
+    signal?: AbortSignal,
+    accept: (native: object) => boolean = () => true,
+    take: () => Promise<PoolConnection> = () => pool.getConnection(),
+  ): Promise<PoolConnection> {
+    const startedAt = Date.now();
+    // Any other connection is new: never idle, however long its login took and
+    // even if the clock was set back since.
+    const known = new Set<unknown>(this.poolConnections.get(pool));
+    let maxIdleMs = MYSQL_PING_AFTER_IDLE_MS;
+    while (true) {
+      signal?.throwIfAborted();
+      const connection = await take();
+      const native = connection.connection as unknown as MysqlIdleConnection;
+      if (!signal?.aborted && accept(native)) {
+        if (
+          !known.has(native) ||
+          !(startedAt - native.lastActiveTime > maxIdleMs)
+        )
+          return connection;
+        if (maxIdleMs > 0 && (await this.answersPing(native, signal)))
+          return connection;
+        maxIdleMs = 0;
+      }
+      connection.destroy();
+    }
+  }
+
+  /** Destroys the connection if it does not answer. */
+  private answersPing(
+    native: MysqlIdleConnection,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      const finish = (answered: boolean) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", giveUp);
+        // Before mysql2 emits the socket error: a dead idle connection is not
+        // a lost database. The new connection will show whether it is.
+        if (!answered) native.destroy();
+        resolve(answered);
+      };
+      const giveUp = () => finish(false);
+      const timer = setTimeout(giveUp, MYSQL_PING_TIMEOUT_MS);
+      signal?.addEventListener("abort", giveUp, { once: true });
+      native.ping((error) => finish(!error));
+    });
+  }
+
   private destroyMetadataConnection(
     connection: PoolConnection | NativeMysqlConnection,
   ): void {
@@ -3164,9 +3270,12 @@ export class MySQLDriver extends BaseDBDriver {
   ): Promise<TRow[]> {
     const metadata = getMetadataContext();
     if (metadata) {
-      const connection = await this.acquireMetadataConnection(
-        this.requirePool(),
+      const pool = this.requirePool();
+      const connection = await this.checkout(
+        pool,
         metadata.signal,
+        undefined,
+        () => this.acquireMetadataConnection(pool, metadata.signal),
       );
       let destroyed = false;
       const destroy = () => {
@@ -3185,7 +3294,13 @@ export class MySQLDriver extends BaseDBDriver {
         else if (!destroyed) connection.release();
       }
     }
-    const [rows] = await this.requirePool().query<TRow[]>(
+    const pool = this.requirePool();
+    const { _freeConnections: free } = (pool.pool ?? {}) as unknown as {
+      _freeConnections?: { length: number };
+    };
+    // pool.query then takes the connection released last: the checked one.
+    if (free?.length) (await this.checkout(pool)).release();
+    const [rows] = await pool.query<TRow[]>(
       this.createQueryOptions(sql, params),
     );
     return rows;
@@ -4730,20 +4845,19 @@ export class MySQLDriver extends BaseDBDriver {
       const generatedRead =
         operationContext?.[GENERATED_TABLE_READ] === true &&
         !operationContext.ownSession;
-      while (true) {
-        try {
-          connection = await this.requirePool().getConnection();
-        } catch (error) {
-          throw markQueryNotSent(error);
-        }
-        if (
-          generatedRead ||
-          queryOperation.cancelled ||
-          !this.tableReadSessions.delete(connection.connection)
-        )
-          break;
-        connection.destroy();
-        connection = undefined;
+      const stop = new AbortController();
+      queryOperation.reject = () =>
+        stop.abort(new Error("SQL query cancelled before execution."));
+      try {
+        connection = await this.checkout(
+          this.requirePool(),
+          stop.signal,
+          (native) => generatedRead || !this.tableReadSessions.delete(native),
+        );
+      } catch (error) {
+        throw markQueryNotSent(error);
+      } finally {
+        queryOperation.reject = undefined;
       }
       queryOperation.connection = connection;
       if (queryOperation.cancelled) {
@@ -5805,7 +5919,7 @@ export class MySQLDriver extends BaseDBDriver {
       pool = this.requirePool();
       conn = guarded
         ? await this.checkoutFreshMutationConnection(pool, context)
-        : await pool.getConnection();
+        : await this.checkout(pool, context?.signal);
     } catch (error) {
       if (guarded) throw mysqlMutationNotExecuted(error);
       throw error;
@@ -6033,7 +6147,7 @@ export class MySQLDriver extends BaseDBDriver {
    * log in for that read while the edit runs. One attempt, nobody waits.
    */
   private openReplacement(pool: Pool): void {
-    void pool.getConnection().then(
+    void this.checkout(pool).then(
       (connection) => connection.release(),
       () => undefined,
     );
@@ -6288,7 +6402,7 @@ export class MySQLDriver extends BaseDBDriver {
     const risk = await this.getMutationAtomicityRisk(database, schema, table);
     if (risk) return risk;
     const target = this.qualifiedTableName(database, "", table);
-    const connection = await this.requirePool().getConnection();
+    const connection = await this.checkout(this.requirePool());
     try {
       const read = async (sql: string, values?: unknown[]) => {
         const [rows] = await connection.query({

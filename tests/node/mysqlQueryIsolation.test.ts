@@ -1,10 +1,16 @@
-import type { Query } from "mysql2";
+import { type AddressInfo, Socket } from "node:net";
+import { createServer, type Query } from "mysql2";
 import * as mysql from "mysql2/promise";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import {
+  createTimeoutAwareDriver,
+  getDefaultDriverTimeoutSettings,
+} from "../../src/extension/dbDrivers/timeout";
 import { GENERATED_TABLE_READ } from "../../src/extension/dbDrivers/types";
 import { MYSQL_EXECUTABLE_COMMENT_MESSAGE } from "../../src/extension/utils/sqlStatementScan";
+import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
 const detector = vi.hoisted(() => ({ misses: false }));
 vi.mock("mysql2/promise", { spy: true });
@@ -356,6 +362,364 @@ function failedTransactionHarness(failCleanup?: "DO 0" | "ROLLBACK") {
   });
   return { ...h, nativeError };
 }
+
+describe("idle MySQL connections (real pool, fake server)", () => {
+  async function idlePool(tls?: ConnectionConfig["tls"]) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let logins = 0;
+    const open = new Set<unknown>();
+    const sent: string[] = [];
+    // Connections whose network died without a word, and logins in progress.
+    const dead = new Set<unknown>();
+    let heldLogins: Array<() => void> | undefined;
+    const answer = {
+      connection_id: 1,
+      autocommit: 1,
+      server_identity: "fake",
+      sql_mode: "NO_BACKSLASH_ESCAPES",
+    };
+    const server = createServer((client) => {
+      logins += 1;
+      const socket = Reflect.get(client, "stream") as Socket;
+      open.add(socket);
+      socket.once("close", () => open.delete(socket));
+      client.on("error", () => undefined);
+      const login = () =>
+        Reflect.get(client, "serverHandshake").call(client, {
+          protocolVersion: 10,
+          serverVersion: "8.0.0",
+          connectionId: 1,
+          statusFlags: 2,
+          characterSet: 45,
+          capabilityFlags: 0x00088201,
+          authCallback: (_: unknown, done: (error: null) => void) => {
+            done(null);
+            Reflect.set(client, "sequenceId", 0);
+          },
+        });
+      if (heldLogins) heldLogins.push(login);
+      else login();
+      client.on("ping", () => {
+        sent.push("PING");
+        if (dead.has(socket)) return;
+        Reflect.set(client, "sequenceId", 1);
+        Reflect.get(client, "writeOk").call(client);
+        Reflect.set(client, "sequenceId", 0);
+      });
+      client.on("query", (sql: string) => {
+        sent.push(dead.has(socket) ? `LOST ${sql}` : sql);
+        if (dead.has(socket)) return;
+        Reflect.set(client, "sequenceId", 1);
+        if (sql === "DO 0") Reflect.get(client, "writeOk").call(client);
+        else
+          Reflect.get(client, "writeTextResult").call(
+            client,
+            [answer],
+            Object.keys(answer).map((name) => ({
+              catalog: "def",
+              schema: "",
+              table: "",
+              orgTable: "",
+              name,
+              orgName: name,
+              characterSet: 45,
+              columnLength: 100,
+              columnType: 253,
+              flags: 0,
+              decimals: 0,
+            })),
+          );
+        Reflect.set(client, "sequenceId", 0);
+      });
+    });
+    await new Promise<void>((resolve) => {
+      (
+        server as unknown as {
+          listen(port: number, host: string, done: () => void): void;
+        }
+      ).listen(0, "127.0.0.1", resolve);
+    });
+    const { port } = (
+      Reflect.get(server, "_server") as { address(): AddressInfo }
+    ).address();
+    const driver = new MySQLDriver({
+      id: "idle",
+      name: "MySQL",
+      type: "mysql",
+      host: "127.0.0.1",
+      port,
+      username: "test",
+      ...(tls ? { tls } : {}),
+    });
+    // Socket data needs real time; performance.now() is not faked.
+    const turns = async (done: () => boolean) => {
+      const until = performance.now() + 2_000;
+      while (!done() && performance.now() < until)
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    return {
+      driver,
+      open,
+      sent,
+      turns,
+      logins: () => logins,
+      pings: () => sent.filter((sql) => sql === "PING").length,
+      cutNetwork() {
+        for (const socket of open) dead.add(socket);
+      },
+      holdLogins() {
+        const held: Array<() => void> = [];
+        heldLogins = held;
+        return () => {
+          for (const login of held) login();
+        };
+      },
+      read: () =>
+        driver.query("SELECT 1", [], { [GENERATED_TABLE_READ]: true }),
+      natives: () =>
+        [
+          ...(
+            driver as unknown as {
+              poolConnections: Map<unknown, Set<{ stream: Socket }>>;
+            }
+          ).poolConnections.values(),
+        ].flatMap((connections) => [...connections]),
+      async close() {
+        const disconnected = driver.disconnect();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await disconnected;
+        await new Promise<void>((resolve) => {
+          (server as unknown as { close(done: () => void): void }).close(
+            resolve,
+          );
+        });
+      },
+    };
+  }
+
+  it("closes a connection idle for 2 minutes, and the next page logs in again", async () => {
+    const { driver, open, turns, logins, read, close } = await idlePool();
+    const preview = () => driver.materializePreviewSql("SELECT 'a\\', ?", [7]);
+    try {
+      await driver.connect();
+      await read();
+      // The cleanup compares wall-clock times once a second.
+      vi.setSystemTime(Date.now() + 118_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await read();
+      expect(logins()).toBe(1);
+      expect(preview()).toBe("SELECT 'a\\', 7");
+      vi.setSystemTime(Date.now() + 121_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await turns(() => open.size === 0);
+      expect(open.size).toBe(0);
+      // The mode of the server outlives its connections.
+      expect(preview()).toBe("SELECT 'a\\', 7");
+      await expect(read()).resolves.toMatchObject({ rowCount: 1 });
+      expect(logins()).toBe(2);
+    } finally {
+      await close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("pings a connection once after a pause, and never without one", async () => {
+    const { driver, sent, logins, read, close } = await idlePool();
+    try {
+      await driver.connect();
+      await read();
+      sent.length = 0;
+      await vi.advanceTimersByTimeAsync(4_900);
+      await read();
+      await vi.advanceTimersByTimeAsync(6_000);
+      await read();
+      await read();
+      expect(sent).toEqual(["SELECT 1", "PING", "SELECT 1", "SELECT 1"]);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await driver.listDatabases();
+      expect(sent.filter((sql) => sql === "PING")).toHaveLength(2);
+      expect(logins()).toBe(1);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    "page",
+    "user SQL",
+    "catalog",
+    "catalog without a deadline",
+  ])("replaces dead idle connections within one ping limit (%s)", async (action) => {
+    const pool = await idlePool();
+    const { driver, sent, logins, turns, cutNetwork, close } = pool;
+    const lost = vi.fn();
+    driver.onDidLoseConnection(lost);
+    const timed = createTimeoutAwareDriver(
+      driver,
+      getDefaultDriverTimeoutSettings,
+    );
+    try {
+      await driver.connect();
+      // Three idle connections that no table read has marked as its own.
+      await Promise.all([1, 2, 3].map(() => driver.listDatabases()));
+      expect(logins()).toBe(3);
+      await vi.advanceTimersByTimeAsync(6_000);
+      cutNetwork();
+      sent.length = 0;
+      const outcome = (
+        action === "page"
+          ? pool.read()
+          : action === "user SQL"
+            ? driver.query("SELECT 1")
+            : (action === "catalog" ? timed : driver).listDatabases()
+      ).then(
+        () => "done",
+        (error: Error) => error.message,
+      );
+      let settled = false;
+      void outcome.then(() => {
+        settled = true;
+      });
+      await turns(() => sent.length > 0);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await turns(() => settled);
+      expect(settled).toBe(true);
+      expect(await outcome).toBe("done");
+      expect(sent.filter((sql) => sql === "PING")).toHaveLength(1);
+      expect(sent.filter((sql) => sql.startsWith("LOST"))).toEqual([]);
+      expect(logins()).toBe(4);
+      expect(lost).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    0, 3_600_000,
+  ])("uses a new connection however long its login took (clock set back by %i ms)", async (back) => {
+    const pool = await idlePool();
+    try {
+      await pool.driver.connect();
+      await vi.advanceTimersByTimeAsync(6_000);
+      pool.cutNetwork();
+      const release = pool.holdLogins();
+      const page = pool.read();
+      await pool.turns(() => pool.pings() > 0);
+      vi.setSystemTime(Date.now() - back);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await pool.turns(() => pool.logins() === 2);
+      await vi.advanceTimersByTimeAsync(8_000);
+      release();
+      await expect(page).resolves.toMatchObject({ rowCount: 1 });
+      expect(pool.pings()).toBe(1);
+      expect(pool.logins()).toBe(2);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it.each([
+    ["cancel", "SQL query cancelled before execution."],
+    ["disconnect", "Pool is closed."],
+  ])("sends nothing after a %s during the ping", async (how, message) => {
+    const pool = await idlePool();
+    try {
+      await pool.driver.connect();
+      await vi.advanceTimersByTimeAsync(6_000);
+      pool.cutNetwork();
+      pool.sent.length = 0;
+      const query = pool.driver.query("DELETE FROM t", [], { requestToken: 7 });
+      const failed = expect(query).rejects.toThrow(message);
+      await pool.turns(() => pool.pings() > 0);
+      if (how === "cancel") {
+        await pool.driver.cancelCurrentOperation({
+          reason: "user",
+          operationName: "query",
+          requestToken: 7,
+        } as never);
+      } else {
+        const disconnected = pool.driver.disconnect();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await disconnected;
+      }
+      await failed;
+      expect(isQueryNotSent(await query.catch((error) => error))).toBe(true);
+      expect(pool.sent).toEqual(["PING"]);
+      expect(pool.logins()).toBe(1);
+    } finally {
+      await pool.close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ends a login that gets no answer when it disconnects", async () => {
+    const pool = await idlePool();
+    try {
+      await pool.driver.connect();
+      await vi.advanceTimersByTimeAsync(6_000);
+      pool.cutNetwork();
+      pool.holdLogins();
+      let outcome = "";
+      void pool.read().catch((error: Error) => {
+        outcome = error.message;
+      });
+      await pool.turns(() => pool.pings() > 0);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await pool.turns(() => pool.logins() === 2);
+      const disconnected = pool.driver.disconnect();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await disconnected;
+      await pool.turns(() => outcome !== "");
+      expect(outcome).toBe("Pool is closed.");
+    } finally {
+      await pool.close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports the loss of an idle connection, but not of one it has closed", async () => {
+    const { driver, read, natives, close } = await idlePool();
+    const lost = vi.fn();
+    driver.onDidLoseConnection(lost);
+    const unreachable = () =>
+      Object.assign(new Error("read EHOSTUNREACH"), { code: "EHOSTUNREACH" });
+    try {
+      await driver.connect();
+      const [closed] = natives();
+      vi.advanceTimersByTime(122_000);
+      closed.stream.destroy(unreachable());
+      await read();
+      expect(lost).not.toHaveBeenCalled();
+      const [idle] = natives();
+      expect(idle).not.toBe(closed);
+      idle.stream.destroy(unreachable());
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(lost).toHaveBeenCalledOnce();
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    undefined,
+    {
+      mode: "requireTrustServerCertificate" as const,
+      serverNameOverride: "db.internal",
+    },
+  ])("probes a silent connection after 30 s (TLS %o)", async (tls) => {
+    const keepAlive = vi.spyOn(Socket.prototype, "setKeepAlive");
+    const { driver, close } = await idlePool(tls);
+    try {
+      // The fake server has no TLS: only the TCP connection matters here.
+      await driver.connect().catch(() => undefined);
+      expect(keepAlive).toHaveBeenCalledWith(true, 30_000);
+    } finally {
+      keepAlive.mockRestore();
+      await close();
+    }
+  });
+});
 
 const UNFINISHED_SCRIPT = "START TRANSACTION; UPDATE accounts SET balance=0";
 
