@@ -840,6 +840,38 @@ describe("Oracle session setup", () => {
     });
   });
 
+  it("tries again while the listener has no free handler, for a limited time", async () => {
+    vi.useFakeTimers();
+    const oracle = driver();
+    const { pool, logon } = countingPool(oracle);
+    pool.connectionsOpen = 0;
+    const busy = Object.assign(
+      new Error(
+        "NJS-511: connection to listener at host db port 1521 was refused. (CONNECTION_ID=x)\nCause: ORA-12516",
+      ),
+      { code: "NJS-511" },
+    );
+    logon.mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+    const served = oracle.listDatabases();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await served;
+    expect(pool.logons).toBe(3);
+
+    pool.connectionsOpen = 0;
+    logon.mockRejectedValue(busy);
+    const refused = expect(oracle.listDatabases()).rejects.toThrow("ORA-12516");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await refused;
+    expect(oracle.isConnected()).toBe(true);
+
+    const waiting = expect(oracle.listDatabases()).rejects.toThrow("closed");
+    await oracle.disconnect();
+    await waiting;
+    const { logons } = pool;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(pool.logons).toBe(logons);
+  });
+
   describe("a logon without an answer", () => {
     function hangingPools(oracle: OracleDriver) {
       vi.useFakeTimers();

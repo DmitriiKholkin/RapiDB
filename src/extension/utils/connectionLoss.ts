@@ -289,7 +289,18 @@ function socketCode(code: unknown, text: string): string | undefined {
   return networkFailureKind(fromText) ? fromText : undefined;
 }
 
+/** The listener answered that it cannot take one more session right now. */
+export function isOracleListenerBusy(error: unknown): boolean {
+  const message = field(error, "message");
+  return (
+    typeof message === "string" &&
+    message.startsWith("NJS-511:") &&
+    /\bORA-125(?:16|18|19|20)\b/.test(message)
+  );
+}
+
 function classifyOne(error: object): ConnectionLossClassification | undefined {
+  if (isOracleListenerBusy(error)) return undefined;
   const name = field(error, "name");
   if (name === "MongoServerSelectionError") {
     return classifyServerSelection(error);

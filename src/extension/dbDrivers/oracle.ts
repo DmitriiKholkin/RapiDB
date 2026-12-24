@@ -8,7 +8,10 @@ import type { OperationCancellationContext } from "../../shared/safetyContracts"
 import type { QueryResultSet } from "../../shared/webviewContracts";
 import type { ConnectionConfig } from "../connectionManager";
 import { getSshTcpForwardTransport } from "../driverRuntimeConfig";
-import { classifyConnectionLoss } from "../utils/connectionLoss";
+import {
+  classifyConnectionLoss,
+  isOracleListenerBusy,
+} from "../utils/connectionLoss";
 import { isValidDateOnly } from "../utils/dateUtils";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import {
@@ -1677,6 +1680,10 @@ const ORACLE_POOL_CLOSE_MS = 400;
 // unless the last logon took more than a third of it. The first one goes on, so
 // a server that is only slow costs a second logon but no time.
 const ORACLE_LOGON_PATIENCE_MS = 1000;
+// Every user query takes a new session, and a listener refuses new ones for a
+// moment when many came at once: it counts them until the database's next report.
+const ORACLE_LISTENER_BUSY_MS = 3000;
+const ORACLE_LISTENER_RETRY_MS = 100;
 // Nothing can close the socket of a hung logon, so this bounds how many there
 // are. A replaced pool counts until its logon and its last session have ended.
 const ORACLE_MAX_REPLACED_POOLS = 3;
@@ -2241,6 +2248,26 @@ export class OracleDriver extends BaseDBDriver {
     }
   }
 
+  private async openWhenAccepted(
+    pool: oracledb.Pool,
+    joined?: OracleLogon,
+    check?: () => void,
+  ): Promise<oracledb.Connection> {
+    const until = Date.now() + ORACLE_LISTENER_BUSY_MS;
+    for (let first = joined; ; first = undefined) {
+      try {
+        return await this.openSession(pool, first);
+      } catch (error) {
+        if (!isOracleListenerBusy(error) || Date.now() >= until) throw error;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, ORACLE_LISTENER_RETRY_MS),
+      );
+      check?.();
+      if (pool !== this.pool) throw oracleClosedError();
+    }
+  }
+
   /** Opens a session for an operation, which has sent nothing yet. */
   private async openSession(
     pool: oracledb.Pool,
@@ -2321,6 +2348,7 @@ export class OracleDriver extends BaseDBDriver {
   private checkout(
     pool: oracledb.Pool,
     probe = false,
+    check?: () => void,
   ): Promise<oracledb.Connection> {
     // The Thin pool opens sessions one by one and does not hand a released one
     // to a waiting request, so join a replacement that is still opening.
@@ -2336,7 +2364,7 @@ export class OracleDriver extends BaseDBDriver {
     // A check makes one attempt; only an operation is worth a second one.
     const opening = probe
       ? (joined ?? this.logOn(pool)).opening
-      : this.openSession(pool, joined);
+      : this.openWhenAccepted(pool, joined, check);
     return new Promise((resolve, reject) => {
       const waiting = {
         pool,
@@ -2457,7 +2485,7 @@ export class OracleDriver extends BaseDBDriver {
     const pool = this.pool;
     let connection: oracledb.Connection;
     try {
-      connection = await this.checkout(pool);
+      connection = await this.checkout(pool, false, check);
     } catch (error) {
       // As in PostgreSQL: only a confirmed loss (refused, unreachable, DNS)
       // marks the driver; the connection manager's check decides the rest.

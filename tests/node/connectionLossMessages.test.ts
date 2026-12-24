@@ -299,6 +299,13 @@ describe("connection loss messages", () => {
       }),
     ],
     [
+      "an Oracle listener without a free handler",
+      codeError(
+        "NJS-511: connection to listener at host db port 1521 was refused. (CONNECTION_ID=x)\nCause: ORA-12516",
+        { code: "NJS-511" },
+      ),
+    ],
+    [
       "a network code quoted inside another message",
       new Error(
         "[RapiDB Filter] Column value failed: getaddrinfo ENOTFOUND db.internal",
