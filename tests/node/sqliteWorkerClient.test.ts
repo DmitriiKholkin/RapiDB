@@ -483,9 +483,11 @@ process.on("disconnect", () => process.exit(0));
       expect(error.message).toMatch(/timed out.*connection is closed/);
       expect(diagnostic(error).code).toBe(code);
       expect(diagnostic(error).executionState).toBe(code && "unknown");
-      expect(/outcome is unknown|contained a write/.test(error.message)).toBe(
-        code !== undefined,
-      );
+      expect(
+        /outcome is unknown|contained a write|may have persisted/.test(
+          error.message,
+        ),
+      ).toBe(code !== undefined);
     } finally {
       await driver.disconnect();
     }

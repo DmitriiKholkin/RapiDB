@@ -58,7 +58,9 @@ interface Pending {
 }
 
 const LOST_SESSION =
-  " SQLite execution process was stopped and the connection is closed. Uncommitted transactions are rolled back. ATTACH, temporary tables and session state are lost; in-memory databases are lost. Use Connect to reconnect explicitly before continuing (:memory: starts a new empty database). Completed statements may have persisted; refresh file data before retrying.";
+  " SQLite execution process was stopped and the connection is closed. Uncommitted transactions are rolled back. ATTACH, temporary tables and session state are lost; in-memory databases are lost. Use Connect to reconnect explicitly before continuing (:memory: starts a new empty database).";
+const EARLIER_WRITES =
+  " Completed statements may have persisted; refresh file data before retrying.";
 const DETACHED_READ_TIMEOUT =
   "A cancelled background SQLite read exceeded its timeout, so the SQLite worker was stopped and the connection is closed. Use Connect to reconnect explicitly before continuing.";
 const DETACHED_READ_CANCELLED =
@@ -668,7 +670,8 @@ export class SQLiteWorkerClient {
       if (!active.generatedSelect && !error.message.includes("OUTCOME_UNKNOWN"))
         error.message += UNKNOWN_OUTCOME;
       if (!error.message.includes("connection is closed"))
-        error.message += LOST_SESSION;
+        error.message +=
+          LOST_SESSION + (active.generatedSelect ? "" : EARLIER_WRITES);
       if (!active.generatedSelect)
         Object.assign(error, {
           code: "OUTCOME_UNKNOWN",
@@ -680,7 +683,7 @@ export class SQLiteWorkerClient {
       error.message.includes("timed out") &&
       !error.message.includes("connection is closed")
     ) {
-      error.message += LOST_SESSION;
+      error.message += LOST_SESSION + EARLIER_WRITES;
     } else if (
       !active &&
       child &&
@@ -688,7 +691,7 @@ export class SQLiteWorkerClient {
       error.message.includes("process exited") &&
       !error.message.includes("connection is closed")
     ) {
-      error.message += LOST_SESSION;
+      error.message += LOST_SESSION + EARLIER_WRITES;
     }
     this.child = undefined;
     this.connected = false;

@@ -40,7 +40,7 @@ import type {
   FilterExpression,
   NoSqlDeleteObservation,
 } from "../dbDrivers/types";
-import { exportEndedReason } from "../table/exportSession";
+import { exportEndedError } from "../table/exportSession";
 import {
   applyRowTypeHints,
   buildPrevalidationFailedResult,
@@ -2309,8 +2309,8 @@ export class TablePanel {
       connectionType === "dynamodb";
     const exportDriver = this.connectionManager.getDriver(this.connectionId);
     const secretContext = this.diagnosticContext();
-    const endedReason = (started = true) =>
-      exportEndedReason(
+    const endedError = (started = true) =>
+      exportEndedError(
         this.connectionManager,
         this.connectionId,
         exportDriver,
@@ -2335,7 +2335,7 @@ export class TablePanel {
       if (choice !== "Export Anyway") return;
       if (!this.isCurrentMutationSession(connectionGeneration)) {
         void vscode.window.showWarningMessage(
-          `[RapiDB] The export did not run. ${redactDiagnosticText(endedReason(false), secretContext)}`,
+          `[RapiDB] The export did not run. ${redactDiagnosticText(endedError(false).message, secretContext)}`,
         );
         return;
       }
@@ -2350,7 +2350,7 @@ export class TablePanel {
       const assertSession = () => {
         signal.throwIfAborted();
         if (!this.isCurrentMutationSession(connectionGeneration)) {
-          throw new Error(endedReason());
+          throw endedError();
         }
       };
       return this.guardExportSession(

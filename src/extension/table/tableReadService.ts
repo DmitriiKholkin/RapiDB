@@ -31,7 +31,7 @@ import {
 import { connectionLossSummary } from "../utils/connectionLoss";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
-import { exportEndedReason } from "./exportSession";
+import { exportEndedError } from "./exportSession";
 import {
   assertFilterExpressionShapes,
   buildWhere,
@@ -375,9 +375,7 @@ export class TableReadService {
         driver,
       ),
     );
-    return new Error(
-      exportEndedReason(this.connectionManager, connectionId, driver),
-    );
+    return exportEndedError(this.connectionManager, connectionId, driver);
   }
 
   async *getPageChunks(
@@ -806,9 +804,7 @@ export class TableReadService {
         invalidated ||
         this.connectionManager.getDriver(connectionId) !== driver
       ) {
-        throw new Error(
-          exportEndedReason(this.connectionManager, connectionId, driver),
-        );
+        throw exportEndedError(this.connectionManager, connectionId, driver);
       }
     };
     try {

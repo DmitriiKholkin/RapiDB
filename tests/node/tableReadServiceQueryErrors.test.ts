@@ -106,9 +106,13 @@ describe("TableReadService query errors", () => {
     ],
     [
       "a lost connection",
-      { at: 1, summary: "The network is gone.", detail: "read ETIMEDOUT" },
+      {
+        at: 1,
+        summary: "The network is gone.",
+        detail: "Lost it - read ETIMEDOUT",
+      },
       new DOMException("Elasticsearch read cancelled", "AbortError"),
-      "The network is gone. Details: read ETIMEDOUT.",
+      "The network is gone. Details: Lost it - read ETIMEDOUT.",
     ],
   ])("says that an export ended by %s, not what the client library said", async (_label, loss, raw, message) => {
     let live = true;

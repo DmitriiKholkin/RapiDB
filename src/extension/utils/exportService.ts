@@ -315,6 +315,10 @@ async function runExport(request: ExportRequest): Promise<void> {
             // cancellation as a failure to read it.
             !(error instanceof TemporaryFileCleanupError)
           ) {
+            if (!isSignalCancellationError(error))
+              logger.warn(
+                `${request.errorLabel} after Cancel: ${normalizeUnknownError(error, request.secretContext).message}`,
+              );
             cancelledByUser = true;
             return;
           }
