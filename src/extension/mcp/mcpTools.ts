@@ -4567,10 +4567,15 @@ export class McpToolService {
         : this.describeLostConnection(error, connectionId, lost);
     }
     if (cancelled) return CLIENT_CANCELLED;
+    // The user's own operation limit can be shorter than MCP's.
+    const operationLimitMs =
+      error instanceof DriverTimeoutError && error.timeoutKind === "dbOperation"
+        ? error.timeoutMs
+        : undefined;
     const lost = await this.lostConnectionSummary(error, connectionId, {
       since: startedAt,
       cancelled,
-      driverDidNotAnswer: false,
+      driverDidNotAnswer: operationLimitMs !== undefined,
     });
     if (connectionId !== undefined && !this.isConnectionExposed(connectionId)) {
       const unavailable = connectionNotAvailable(connectionId);
@@ -4619,6 +4624,13 @@ export class McpToolService {
       return {
         message: DATABASE_TIME_LIMIT_MESSAGE,
         logMessage: "time limit set in the request",
+      };
+    }
+    if (operationLimitMs !== undefined) {
+      const seconds = Math.max(1, Math.round(operationLimitMs / 1000));
+      return {
+        message: `The operation ran into RapiDB's own time limit of ${seconds} ${seconds === 1 ? "second" : "seconds"} (setting rapidb.dbOperationTimeoutSeconds) before the database answered.`,
+        logMessage: "operation time limit",
       };
     }
     const detail = this.logDetail(error, secretContext);

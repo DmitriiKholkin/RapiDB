@@ -99,6 +99,13 @@ describe("connection loss messages", () => {
       UNREACHABLE,
     ],
     [
+      "Elasticsearch reply cut in the middle",
+      Object.assign(new Error("other side closed"), {
+        name: "ConnectionError",
+      }),
+      CLOSED,
+    ],
+    [
       "Elasticsearch socket closed by the server",
       Object.assign(
         new Error(

@@ -104,8 +104,9 @@ const ERROR_NAMES: Record<string, LossKind> = {
 
 const MESSAGES: ReadonlyArray<readonly [RegExp, LossKind]> = [
   [/^Connection terminated unexpectedly/, "closed"],
-  // @elastic/transport keeps only the text of undici's UND_ERR_SOCKET.
-  [/^other side closed - Local: /, "closed"],
+  // @elastic/transport keeps only the text of undici's UND_ERR_SOCKET, with
+  // the addresses when the reply had not begun.
+  [/^other side closed(?: - Local: |$)/, "closed"],
   [/^Connection terminated due to connection timeout/, "timedOut"],
   [/^Client has encountered a connection error and is not queryable/, "lost"],
   [/^Can't add new command when connection is in closed state/, "lost"],

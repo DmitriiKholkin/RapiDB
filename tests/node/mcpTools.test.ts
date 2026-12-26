@@ -1970,6 +1970,20 @@ describe("McpToolService", () => {
       expect(outcome.text).not.toContain("/home/user");
     });
 
+    it("names the operation time limit of the settings when it is the shorter one", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.query.mockRejectedValue(
+        new DriverTimeoutError("dbOperation", "query", 20_000),
+      );
+      const outcome = await harness.tools.runQuery({
+        connectionId: "pg-1",
+        query: "SELECT 1",
+      });
+      expect(parse(outcome).error).toBe(
+        "The operation ran into RapiDB's own time limit of 20 seconds (setting rapidb.dbOperationTimeoutSeconds) before the database answered.",
+      );
+    });
+
     it("asks for a retry while the previous session is still closing", async () => {
       const harness = createHarness([connection("pg")]);
       harness.manager.getDriverForQuery.mockRejectedValue(
