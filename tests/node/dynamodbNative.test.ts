@@ -2502,7 +2502,7 @@ describe("DynamoDBDriver native API", () => {
     const queryInputs = commandInputs(clientSend, "QueryCommand");
     expect(queryInputs).toHaveLength(2);
     expect(queryInputs[1]).toMatchObject({
-      Limit: 1,
+      Limit: 2,
       ExclusiveStartKey: skippedCursor,
     });
     expect(page.rows).toEqual([

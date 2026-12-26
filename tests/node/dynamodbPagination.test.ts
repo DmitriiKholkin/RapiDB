@@ -1119,3 +1119,150 @@ describe("DynamoDB cursor cache refresh", () => {
     expect(refreshed.rows.map((row) => row.user_id)).toEqual(["4", "5"]);
   });
 });
+
+describe("DynamoDB filtered page reads", () => {
+  type Stored = { id: string; match: boolean };
+
+  /** Applies Limit before the filter and returns a cursor whenever Limit ends the read. */
+  function createFilteringHarness(
+    stored: Stored[],
+    cursorOf: (id: string) => Record<string, AttributeValue> = key,
+  ) {
+    return createHarness((input) => {
+      const ordered =
+        input.ScanIndexForward === false ? [...stored].reverse() : stored;
+      const start = input.ExclusiveStartKey as
+        | Record<string, AttributeValue>
+        | undefined;
+      const from = start
+        ? ordered.findIndex(({ id }) => id === start.user_id.S) + 1
+        : 0;
+      const read = ordered.slice(from, from + Number(input.Limit ?? Infinity));
+      const found = input.FilterExpression
+        ? read.filter(({ match }) => match)
+        : read;
+      const last = read.at(-1);
+      return {
+        Count: found.length,
+        ...(input.Select === "COUNT"
+          ? {}
+          : { Items: found.flatMap(({ id }) => response(id).Items ?? []) }),
+        ...(last && read.length === input.Limit
+          ? { LastEvaluatedKey: cursorOf(last.id) }
+          : {}),
+      };
+    });
+  }
+
+  const store = (count: number, match: (index: number) => boolean): Stored[] =>
+    Array.from({ length: count }, (_, index) => ({
+      id: String(index).padStart(5, "0"),
+      match: match(index),
+    }));
+
+  function filtered(
+    mode: (typeof modes)[number],
+    pageSize: number,
+    direction: (typeof directions)[number] = "asc",
+  ): DriverTablePageRequest {
+    const req = request(mode, pageSize);
+    req.filters.push({ column: "email", operator: "eq", value: "match" });
+    if (mode === "Query") req.sort = { column: "user_id", direction };
+    return req;
+  }
+
+  it.each([
+    { mode: "Scan", direction: "asc" },
+    { mode: "Query", direction: "asc" },
+    { mode: "Query", direction: "desc" },
+  ] as const)("pages $mode $direction like a full in-memory filter", async ({
+    mode,
+    direction,
+  }) => {
+    const layouts: ((index: number) => boolean)[] = [
+      () => false,
+      () => true,
+      (index) => index % 17 === 0,
+      (index) => index < 6 || index >= 110,
+      (index) => (index * 7919) % 5 < 2,
+    ];
+    for (const layout of layouts) {
+      const stored = store(120, layout);
+      const matches = stored.filter(({ match }) => match).map(({ id }) => id);
+      if (direction === "desc") matches.reverse();
+      for (const pageSize of [1, 3, 10]) {
+        const { driver } = createFilteringHarness(stored);
+        const last = Math.floor(matches.length / pageSize) + 1;
+        const forward = Array.from({ length: last + 1 }, (_, i) => i + 1);
+        for (const page of [...forward, ...[...forward].reverse()]) {
+          const { rows } = await driver.readTablePage({
+            ...filtered(mode, pageSize, direction),
+            page,
+          });
+          expect(rows.map((row) => row.user_id)).toEqual(
+            matches.slice((page - 1) * pageSize, page * pageSize),
+          );
+        }
+      }
+    }
+  });
+
+  it("reads a sparse page in a few requests and starts the next after its last row", async () => {
+    const { driver, reads } = createFilteringHarness(
+      store(3000, (index) => index % 100 === 99),
+    );
+    const req = filtered("Scan", 25);
+    expect((await driver.readTablePage(req)).rows).toHaveLength(25);
+    expect(reads().map(([{ input }]) => input.Limit)).toEqual([
+      25, 50, 100, 200, 400, 800, 1600,
+    ]);
+    const second = await driver.readTablePage({ ...req, page: 2 });
+    expect(second.rows.map((row) => row.user_id)).toEqual([
+      "02599",
+      "02699",
+      "02799",
+      "02899",
+      "02999",
+    ]);
+    expect(reads()[7][0].input.ExclusiveStartKey).toEqual(key("02499"));
+  });
+
+  it("exports every match once and sorts candidates across wide reads", async () => {
+    const stored = store(1500, (index) => index % 7 === 0);
+    const ids = stored.filter(({ match }) => match).map(({ id }) => id);
+    const { driver, service, reads } = createFilteringHarness(stored);
+    const chunks = await exportChunks(service, filtered("Scan", 50));
+    expect(
+      chunks.flatMap((chunk) =>
+        chunk.rows.map((row) => exportedString(row, "user_id")),
+      ),
+    ).toEqual(ids);
+    expect(reads().length).toBeLessThan(30);
+    const sorted = await driver.readTablePage({
+      ...filtered("Scan", 500),
+      sort: { column: "user_id", direction: "desc" },
+      skipCount: false,
+    });
+    expect(sorted.rows.map((row) => row.user_id)).toEqual([...ids].reverse());
+    expect(sorted.totalCount).toBe(ids.length);
+  });
+
+  it("asks only for the missing rows when a cursor is more than item attributes", async () => {
+    const stored = store(60, (index) => index % 3 === 0);
+    const { driver } = createFilteringHarness(stored, (id) => ({
+      ...key(id),
+      "server:position": { S: id },
+    }));
+    const read: unknown[] = [];
+    for (const page of [1, 2, 3, 4, 5]) {
+      const { rows } = await driver.readTablePage({
+        ...filtered("Scan", 5),
+        page,
+      });
+      read.push(...rows.map((row) => row.user_id));
+    }
+    expect(read).toEqual(
+      stored.filter(({ match }) => match).map(({ id }) => id),
+    );
+  });
+});

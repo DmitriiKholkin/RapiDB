@@ -435,6 +435,8 @@ const DYNAMODB_ENTITY_MANIFEST: DriverEntityManifest = {
 };
 
 const DYNAMODB_CURSOR_FETCH_LIMIT = 200;
+/** One response covers at most 1 MB, so more only helps items under 210 bytes. */
+const DYNAMODB_FILTERED_FETCH_MAX_LIMIT = 5000;
 const DYNAMODB_MAX_MATERIALIZED_ROWS = 5000;
 const DYNAMODB_MAX_TRANSACT_ITEMS = 100;
 const DYNAMODB_CURSOR_CACHE_MAX_SESSIONS = 100;
@@ -746,6 +748,21 @@ function throwIfReadCancelled(context: DynamoReadContext): void {
   if (context.deadline !== undefined && Date.now() >= context.deadline) {
     throw new Error("DynamoDB read deadline exceeded.");
   }
+}
+
+/**
+ * The position right after `item`, with the key attributes of an earlier cursor
+ * of the same read (table keys, and the index keys of an index query). Undefined
+ * when a compatible server's cursor holds more than item attributes.
+ */
+function cursorAtItem(
+  item: Record<string, AttributeValue>,
+  earlier: Record<string, AttributeValue>,
+): Record<string, AttributeValue> | undefined {
+  const names = Object.keys(earlier);
+  return names.every((name) => Object.hasOwn(item, name))
+    ? Object.fromEntries(names.map((name) => [name, item[name]]))
+    : undefined;
 }
 
 function createReadCursorHistory(): DynamoCursorHistory {
@@ -3341,54 +3358,58 @@ export class DynamoDBDriver implements IDBDriver {
     const rows: Record<string, unknown>[] = [];
     const cursorHistory = options.cursorHistory ?? createReadCursorHistory();
     let nextCursor = cursor;
+    // DynamoDB applies Limit before FilterExpression: asking only for the
+    // missing rows would read a sparse match one item at a time. Doubling keeps
+    // the items read under twice those needed, plus one page.
+    let widenLimit = plan.baseInput.FilterExpression !== undefined;
+    let widerLimit = 0;
     if (cursor && !options.cursorHistory) {
       rememberReadCursor(cursorHistory.recent, stableStringify(cursor), true);
     }
     do {
       throwIfReadCancelled(context);
-      const limit = pageSize - rows.length;
-      if (plan.kind === "query") {
-        const input: QueryCommandInput = {
-          ...plan.baseInput,
-          ScanIndexForward: this.resolveScanIndexForward(plan, sort),
-          Limit: limit,
-          ...(nextCursor ? { ExclusiveStartKey: nextCursor } : {}),
-        };
-        const response = await this.retryRead(
-          () =>
-            this.requireClient().send(
-              new QueryCommand(input),
-              context.signal ? { abortSignal: context.signal } : undefined,
-            ),
-          context.signal,
-          context.deadline,
-        );
-        throwIfReadCancelled(context);
-        rows.push(
-          ...(response.Items ?? []).map((item) => this.unmarshallItem(item)),
-        );
-        nextCursor = response.LastEvaluatedKey;
-      } else {
-        const input: ScanCommandInput = {
-          ...plan.baseInput,
-          Limit: limit,
-          ...(nextCursor ? { ExclusiveStartKey: nextCursor } : {}),
-        };
-        const response = await this.retryRead(
-          () =>
-            this.requireClient().send(
-              new ScanCommand(input),
-              context.signal ? { abortSignal: context.signal } : undefined,
-            ),
-          context.signal,
-          context.deadline,
-        );
-        throwIfReadCancelled(context);
-        rows.push(
-          ...(response.Items ?? []).map((item) => this.unmarshallItem(item)),
-        );
-        nextCursor = response.LastEvaluatedKey;
+      const missing = pageSize - rows.length;
+      const limit = widenLimit ? Math.max(missing, widerLimit) : missing;
+      const input = {
+        ...plan.baseInput,
+        Limit: limit,
+        ...(nextCursor ? { ExclusiveStartKey: nextCursor } : {}),
+      };
+      const sendOptions = context.signal
+        ? { abortSignal: context.signal }
+        : undefined;
+      const response = await this.retryRead<
+        QueryCommandOutput | ScanCommandOutput
+      >(
+        () =>
+          plan.kind === "query"
+            ? this.requireClient().send(
+                new QueryCommand({
+                  ...input,
+                  ScanIndexForward: this.resolveScanIndexForward(plan, sort),
+                }),
+                sendOptions,
+              )
+            : this.requireClient().send(new ScanCommand(input), sendOptions),
+        context.signal,
+        context.deadline,
+      );
+      throwIfReadCancelled(context);
+      const items = response.Items ?? [];
+      let endCursor = response.LastEvaluatedKey;
+      if (nextCursor && limit > missing && items.length >= missing) {
+        // The response may reach past the page: go on after its last kept row.
+        endCursor = cursorAtItem(items[missing - 1], nextCursor);
+        if (!endCursor) {
+          widenLimit = false;
+          continue;
+        }
       }
+      rows.push(
+        ...items.slice(0, missing).map((item) => this.unmarshallItem(item)),
+      );
+      widerLimit = Math.min(limit * 2, DYNAMODB_FILTERED_FETCH_MAX_LIMIT);
+      nextCursor = endCursor;
       nextCursor = this.trackReadCursor(
         nextCursor,
         cursorHistory,
