@@ -579,6 +579,26 @@ describe("TableView", () => {
     expect(getPostedMessages()).toEqual([{ type: "ready" }]);
     expect(screen.queryByText('Connection "PG" is disconnected.')).toBeNull();
   });
+  it("reads the columns again when Retry follows a table without columns", async () => {
+    renderTableView();
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns: [],
+        primaryKeyColumns: [],
+      }),
+    );
+    await waitFor(() =>
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableError", {
+        fetchId: lastFetchPayload().fetchId,
+        error: "ORA-00942: table or view does not exist",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(lastFetchPayload()).toMatchObject({ refreshMetadata: true });
+  });
   it("drops a refused sort over loaded rows so Refresh rereads the shown view", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData();

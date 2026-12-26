@@ -1605,7 +1605,10 @@ export function useTableDataController({
       setSort(null);
       setInitialSortCleared(true);
     } else {
-      fetchPage();
+      // No columns: the table was missing when they were read. It may be back.
+      fetchPage(
+        columnsRef.current.length === 0 ? { refreshMetadata: true } : undefined,
+      );
     }
   };
 
