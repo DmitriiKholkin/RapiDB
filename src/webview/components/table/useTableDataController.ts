@@ -296,6 +296,34 @@ function hasFilterDraftInput(draft: FilterDraft | undefined): boolean {
   );
 }
 
+function sameValue(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function toFilterDrafts(filters: readonly FilterExpression[]): FilterDraftMap {
+  return Object.fromEntries(
+    filters.map(({ column, ...draft }) => [column, draft]),
+  );
+}
+
+function fetchTriggerOf(
+  initTick: number,
+  { page, pageSize, sort }: PagedView,
+  filters: FilterDraftMap,
+): string {
+  return JSON.stringify({
+    initTick,
+    page,
+    pageSize,
+    filters,
+    sortColumn: sort?.column ?? null,
+    sortDirection: sort?.direction ?? null,
+  });
+}
+
+const FAILED_FILTER_UNDONE =
+  "The last filter change could not be loaded and was undone, so the rows you are changing stay on screen.";
+
 function reserveTableReadEpoch(previousEpoch: number): number {
   const vscode = window.__vscode;
   if (!vscode) throw new Error("Table read identity could not be saved.");
@@ -453,6 +481,8 @@ export function useTableDataController({
   const conflictFetchIdRef = useRef<number | null>(null);
   // The requested view is not on screen and no read is on its way to it.
   const requestedViewMissedRef = useRef(false);
+  // The trigger of a view that went back to the rows on screen: no read needed.
+  const settledTriggerRef = useRef<string | null>(null);
 
   const replaceFilterDrafts = useCallback(
     (nextDrafts: FilterDraftMap, debounce: boolean) => {
@@ -493,9 +523,7 @@ export function useTableDataController({
     return {
       ...snapshot,
       tableKey,
-      filters: Object.fromEntries(
-        snapshot.filters.map(({ column, ...draft }) => [column, draft]),
-      ),
+      filters: toFilterDrafts(snapshot.filters),
     };
   }, []);
 
@@ -1141,8 +1169,10 @@ export function useTableDataController({
       const requestedSnapshot = fetchSnapshotsRef.current.get(replyEpoch);
       const snapshot = requestedSnapshot ?? getRequestedSnapshot();
       if (requestedSnapshot) committedSnapshotRef.current = requestedSnapshot;
-      requestedViewMissedRef.current =
-        JSON.stringify(snapshot) !== JSON.stringify(getRequestedSnapshot());
+      requestedViewMissedRef.current = !sameValue(
+        snapshot,
+        getRequestedSnapshot(),
+      );
 
       const knownColumnNames = new Set(
         columnsRef.current.map((column) => column.name),
@@ -1365,14 +1395,15 @@ export function useTableDataController({
 
   const fetchTrigger = useMemo(
     () =>
-      JSON.stringify({
+      fetchTriggerOf(
         initTick,
-        page: requestedPage,
-        pageSize: requestedPageSize,
-        filters: debouncedFilterDrafts,
-        sortColumn: requestedSort?.column ?? null,
-        sortDirection: requestedSort?.direction ?? null,
-      }),
+        {
+          page: requestedPage,
+          pageSize: requestedPageSize,
+          sort: requestedSort,
+        },
+        debouncedFilterDrafts,
+      ),
     [
       debouncedFilterDrafts,
       initTick,
@@ -1389,7 +1420,9 @@ export function useTableDataController({
 
     const triggerChanged = lastFetchTriggerRef.current !== fetchTrigger;
     lastFetchTriggerRef.current = fetchTrigger;
-    if (skipNextFetchRef.current) {
+    const settled = settledTriggerRef.current === fetchTrigger;
+    settledTriggerRef.current = null;
+    if (settled || skipNextFetchRef.current) {
       skipNextFetchRef.current = false;
       return;
     }
@@ -1482,7 +1515,7 @@ export function useTableDataController({
     const { filters, ...requested } = getRequestedSnapshot();
     if (
       requestedViewMissedRef.current &&
-      JSON.stringify(filters) !== JSON.stringify(committedFilters)
+      !sameValue(filters, committedFilters)
     ) {
       // The page on screen says nothing about the rows of a filter that failed.
       requestView(() => ({}), requested);
@@ -1506,6 +1539,41 @@ export function useTableDataController({
             ? { column, direction: "desc" }
             : null,
     }));
+
+  // A write belongs to the rows on screen, and so do the reads that check it.
+  // Without this they would ask for a page that failed to load before.
+  const settleOnShownView = () => {
+    const shown = committedSnapshotRef.current;
+    const requested = getRequestedSnapshot();
+    // A refused filter leaves an empty page 1 that is no committed read.
+    if (
+      !shown ||
+      sameValue(shown, requested) ||
+      !sameValue(shown.filters, committedFilters)
+    )
+      return;
+    let nextFilters = debouncedFilterDraftsRef.current;
+    if (!sameValue(shown.filters, requested.filters)) {
+      nextFilters = toFilterDrafts(shown.filters);
+      debouncedFilterDraftsRef.current = nextFilters;
+      setDebouncedFilterDrafts(nextFilters);
+      // A newer filter still waits to be sent: its text stays.
+      if (!filterDraftPending) {
+        const nextDrafts = { ...filterDraftsRef.current };
+        for (const { column } of requested.filters) delete nextDrafts[column];
+        replaceFilterDrafts({ ...nextDrafts, ...nextFilters }, false);
+        setFilterNotice(FAILED_FILTER_UNDONE);
+      }
+    }
+    requestedPageRef.current = shown.page;
+    requestedPageSizeRef.current = shown.pageSize;
+    requestedSortRef.current = shown.sort;
+    setRequestedPage(shown.page);
+    setRequestedPageSize(shown.pageSize);
+    setRequestedSort(shown.sort);
+    requestedViewMissedRef.current = false;
+    settledTriggerRef.current = fetchTriggerOf(initTick, shown, nextFilters);
+  };
 
   const canRetryInitialRead =
     isInitialized &&
@@ -1616,6 +1684,7 @@ export function useTableDataController({
     setReadError,
     turnPage,
     changePageSize,
+    settleOnShownView,
     updateFilterDraft,
   };
 }

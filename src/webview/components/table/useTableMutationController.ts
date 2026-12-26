@@ -95,6 +95,8 @@ interface UseTableMutationControllerParams {
   committedColumnNamesRef?: MutableRefObject<ReadonlySet<string>>;
   columnsRef: MutableRefObject<ColumnMeta[]>;
   fetchPageRef: MutableRefObject<(options?: TableFetchOptions) => void>;
+  /** Called before a write is sent; its reads must stay with the rows on screen. */
+  onWriteStart?: () => void;
   getCommittedView?: (tableKey: string) => PersistedTableViewState | undefined;
   pkColsRef: MutableRefObject<string[]>;
   preserveScrollPositionRef: MutableRefObject<() => void>;
@@ -361,6 +363,7 @@ export function useTableMutationController({
   committedColumnNamesRef,
   columnsRef,
   fetchPageRef,
+  onWriteStart,
   getCommittedView,
   pkColsRef,
   preserveScrollPositionRef,
@@ -616,6 +619,8 @@ export function useTableMutationController({
     [buildCurrentRestoreState, tableDraftKey],
   );
 
+  const onWriteStartRef = useRef(onWriteStart);
+  onWriteStartRef.current = onWriteStart;
   const persistUnknownMutation = useCallback(
     (kind: "apply" | "delete", operationId: string) => {
       const marker: PersistedTableMutation = {
@@ -1422,6 +1427,7 @@ export function useTableMutationController({
 
     const updates = buildPendingUpdatesPayload(currentPending);
     const insertValues = currentRows.map(buildInsertValues);
+    onWriteStartRef.current?.();
     persistUnknownMutation("apply", operationId);
     postMessage("applyChanges", {
       operationId,
@@ -2041,6 +2047,7 @@ export function useTableMutationController({
     deleteConnectionInvalidatedRef.current = false;
     const operationId = `table-mutation:${operationEpochRef.current}:${++operationSequenceRef.current}`;
     activeOperationRef.current = { id: operationId, kind: "delete" };
+    onWriteStartRef.current?.();
     persistUnknownMutation("delete", operationId);
     postMessage("deleteRows", {
       operationId,

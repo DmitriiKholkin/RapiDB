@@ -200,6 +200,7 @@ export function TableView({
     committedColumnNamesRef: data.committedColumnNamesRef,
     columnsRef,
     fetchPageRef,
+    onWriteStart: data.settleOnShownView,
     getCommittedView: data.getCommittedView,
     pkColsRef,
     preserveScrollPositionRef,

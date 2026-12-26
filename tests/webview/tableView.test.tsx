@@ -756,6 +756,109 @@ describe("TableView", () => {
       expect(lastFetchPayload().page).toBe(4);
     });
   });
+  describe("a write started after a failed page read", () => {
+    const answer = (type: string, payload: Record<string, unknown> = {}) =>
+      act(async () =>
+        dispatchIncomingMessage(type, {
+          fetchId: lastFetchPayload().fetchId,
+          ...payload,
+        }),
+      );
+    const answerRows = (totalCount = 200, dataRows: unknown[] = rows) =>
+      answer("tableData", { rows: dataRows, totalCount });
+    async function failNextFromPage3() {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData({ totalCount: 200 });
+      for (let page = 2; page <= 3; page++) {
+        await user.click(screen.getByRole("button", { name: "Next →" }));
+        await answerRows();
+      }
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      expect(lastFetchPayload().page).toBe(4);
+      await answer("tableError", { error: "connect ECONNREFUSED" });
+      return user;
+    }
+    async function applyEdit(user: ReturnType<typeof userEvent.setup>) {
+      await user.dblClick(getBodyCell("name"));
+      fireEvent.change(screen.getByLabelText("Cell data"), {
+        target: { value: "Changed" },
+      });
+      await user.click(screen.getByRole("button", { name: "Apply" }));
+      await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    }
+    const applied = {
+      success: true,
+      rowOutcomes: [{ rowIndex: 0, success: true, status: "applied" }],
+    };
+    it("stays on the page of the applied row, then pages on from it", async () => {
+      const user = await failNextFromPage3();
+      clearPostedMessages();
+      await applyEdit(user);
+      expect(postedMessagesOfType("fetchPage")).toEqual([]);
+      await answerApply(applied);
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(lastFetchPayload().page).toBe(3);
+      await answerRows();
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(lastFetchPayload().page).toBe(3);
+      await answerRows();
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      expect(lastFetchPayload().page).toBe(4);
+    });
+    it("verifies a delete of unknown outcome on the page of the row", async () => {
+      const user = await failNextFromPage3();
+      await user.click(screen.getByLabelText("Select row 1"));
+      await user.click(screen.getByRole("button", { name: "Delete (1)" }));
+      clearPostedMessages();
+      await act(async () =>
+        dispatchIncomingMessage("deleteResult", {
+          success: false,
+          affectedRows: 0,
+          changesPossible: true,
+          outcomeUnknown: true,
+          rowOutcomes: [
+            {
+              rowIndex: 0,
+              primaryKeys: { id: 1 },
+              status: "unknown",
+              success: false,
+            },
+          ],
+        }),
+      );
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(lastFetchPayload().page).toBe(3);
+      await answerRows();
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(lastFetchPayload().page).toBe(3);
+      // The page went away with its rows: go to the last one that exists.
+      await answerRows(50, []);
+      expect(lastFetchPayload().page).toBe(2);
+    });
+    it("undoes a filter that never loaded and says so", async () => {
+      const user = await failNextFromPage3();
+      const filter = () =>
+        screen.getByRole<HTMLInputElement>("textbox", {
+          name: "name filter value",
+        });
+      fireEvent.change(filter(), { target: { value: "Al" } });
+      fireEvent.keyDown(filter(), { key: "Enter" });
+      expect(lastFetchPayload().filters).toHaveLength(1);
+      await answer("tableError", { error: "connect ECONNREFUSED" });
+      clearPostedMessages();
+      await applyEdit(user);
+      expect(filter().value).toBe("");
+      expect(
+        screen.getByText(/filter change could not be loaded/),
+      ).toBeTruthy();
+      await answerApply(applied);
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(lastFetchPayload()).toMatchObject({ page: 3, filters: [] });
+    });
+    function answerApply(payload: Record<string, unknown>) {
+      return act(async () => dispatchIncomingMessage("applyResult", payload));
+    }
+  });
   it("offers no Retry when the host says retrying cannot help", async () => {
     renderTableView();
     await act(async () =>
