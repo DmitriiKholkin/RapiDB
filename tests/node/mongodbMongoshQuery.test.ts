@@ -9,6 +9,7 @@ import {
   Long,
   MaxKey,
   MinKey,
+  MongoNetworkError,
   MongoServerError,
   ObjectId,
   Timestamp,
@@ -951,6 +952,55 @@ describe("MongoDB table mutations", () => {
       [{ $collStats: {} }],
       expect.objectContaining({ readPreference: "primary" }),
     );
+  });
+
+  it.each([
+    [
+      new MongoNetworkError("read ECONNRESET"),
+      /No changes were written.*ECONN/,
+    ],
+    [new MongoServerError({ code: 13 }), /could not verify a standalone/],
+  ])("opens the table but refuses edits when the topology check fails (%s)", async (failure, message) => {
+    const { driver, mockHello, mockUpdateOne, mockDeleteOne } =
+      createMockDriver();
+    mockHello.mockRejectedValue(failure);
+    const target = { database: "testdb", schema: "", table: "users" };
+    const primaryKeys = { _id: "abc" };
+    await expect(
+      driver.readTablePage({
+        ...target,
+        page: 1,
+        pageSize: 1,
+        filters: [],
+        sort: null,
+        skipCount: true,
+      }),
+    ).resolves.toMatchObject({
+      mongoRowMutationBlockReason: expect.stringContaining("could not verify"),
+    });
+    const refusal = { executionState: "not-executed" };
+    for (const attempt of [
+      driver.assertTableRowMutationIdentity("testdb", "", "users"),
+      driver.updateRows({
+        ...target,
+        updates: [{ primaryKeys, changes: { name: "Bob" } }],
+      }),
+    ]) {
+      const error = await attempt.catch((reason: unknown) => reason);
+      expect(error).toMatchObject(refusal);
+      expect(String(error)).toMatch(message);
+    }
+    await expect(
+      driver.deleteRows({ ...target, primaryKeyValuesList: [primaryKeys] }),
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(message),
+      deleteResult: {
+        outcomeUnknown: false,
+        rowOutcomes: [{ status: "skipped" }],
+      },
+    });
+    expect(mockUpdateOne).not.toHaveBeenCalled();
+    expect(mockDeleteOne).not.toHaveBeenCalled();
   });
 
   it("refuses a delete preview without topology evidence and rechecks a prepared delete before executing", async () => {

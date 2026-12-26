@@ -4880,7 +4880,11 @@ export class MongoDBDriver implements IDBDriver {
             request.database,
             request.table,
             () => this.tablePageSdkOptions(request),
-          )
+          ).catch(() => {
+            // Rows can still be read; only editing them needs the check.
+            this.tablePageSdkOptions(request).signal?.throwIfAborted();
+            return MONGO_ROW_MUTATION_UNVERIFIED;
+          })
         : MONGO_ROW_MUTATION_UNVERIFIED;
     const rowIdentity = (rows: readonly Record<string, unknown>[]) => {
       if (request.omitRowIdentity) return {};
@@ -5693,6 +5697,7 @@ export class MongoDBDriver implements IDBDriver {
     }
   }
 
+  /** Throws when the server gave no answer, which says nothing about its topology. */
   private async getTableRowIdentityBlockReason(
     client: MongoClient,
     database: string,
@@ -5764,9 +5769,12 @@ export class MongoDBDriver implements IDBDriver {
         return MONGO_ROW_MUTATION_UNVERIFIED;
       }
       return undefined;
-    } catch {
+    } catch (error) {
       sdkOptions().signal?.throwIfAborted();
-      return MONGO_ROW_MUTATION_UNVERIFIED;
+      if (error instanceof MongoServerError) {
+        return MONGO_ROW_MUTATION_UNVERIFIED;
+      }
+      throw error;
     }
   }
 
@@ -5777,22 +5785,42 @@ export class MongoDBDriver implements IDBDriver {
     context?: DriverOperationContext,
   ): Promise<void> {
     const client = this.requireClient();
-    const reason = await this.getTableRowIdentityBlockReason(
-      client,
-      database,
-      table,
-      () =>
-        context
-          ? {
-              ...this.getMutationTimeoutOptions(context),
-              signal: context.signal,
-            }
-          : getMetadataSdkOptions(),
-    );
-    if (reason || client !== this.client) {
-      throw new MutationNotExecutedError(
-        reason ?? MONGO_ROW_MUTATION_UNVERIFIED,
+    const sdkOptions = () =>
+      context
+        ? {
+            ...this.getMutationTimeoutOptions(context),
+            signal: context.signal,
+          }
+        : getMetadataSdkOptions();
+    let reason: string | undefined;
+    try {
+      reason = await this.getTableRowIdentityBlockReason(
+        client,
+        database,
+        table,
+        sdkOptions,
       );
+    } catch (error) {
+      sdkOptions().signal?.throwIfAborted();
+      throw new MutationNotExecutedError(
+        `No changes were written: the check of the MongoDB server before the write failed (${errorMessage(error)}).`,
+        error,
+      );
+    }
+    if (reason) throw new MutationNotExecutedError(reason);
+    if (client !== this.client) {
+      throw new MutationNotExecutedError(
+        "No changes were written: the MongoDB connection was closed or replaced during the check before the write.",
+      );
+    }
+  }
+
+  /** Without a connection nothing can have been written. */
+  private requireWriteCollection(request: { database: string; table: string }) {
+    try {
+      return this.requireDb(request.database).collection(request.table);
+    } catch (error) {
+      throw new MutationNotExecutedError(errorMessage(error), error);
     }
   }
 
@@ -5812,9 +5840,7 @@ export class MongoDBDriver implements IDBDriver {
     ) {
       throw new Error("MongoDB update requires a complete _id for every row.");
     }
-    const collection = this.requireDb(request.database).collection(
-      request.table,
-    );
+    const collection = this.requireWriteCollection(request);
     if (request.updates.length > 0) {
       try {
         await this.assertTableRowMutationIdentity(
@@ -5887,9 +5913,7 @@ export class MongoDBDriver implements IDBDriver {
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
     context?.signal.throwIfAborted();
-    const collection = this.requireDb(request.database).collection(
-      request.table,
-    );
+    const collection = this.requireWriteCollection(request);
     const options = this.getMutationTimeoutOptions(context);
     let result: Awaited<ReturnType<typeof collection.insertOne>>;
     try {
