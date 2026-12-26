@@ -1144,6 +1144,36 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    [
+      "disconnected",
+      "Export Anyway",
+      "[RapiDB] The export did not run. The connection was disconnected before the export started.",
+    ],
+    [
+      "replaced",
+      "Export Anyway",
+      "[RapiDB] The export did not run. The connection changed before the export started. Retry using the current connection.",
+    ],
+    ["disconnected", undefined, undefined],
+  ])("explains an export whose connection was %s behind the snapshot warning (answer: %s)", async (cause, answer, message) => {
+    const { manager, panel } = await restoreWithRealConnectionManager();
+    await panel.webview.dispatchMessage({ type: "ready" });
+    try {
+      const warning = vscodeMock.module.window.showWarningMessage;
+      warning.mockImplementationOnce(async () => {
+        await manager.disconnectFrom("conn-1");
+        if (cause === "replaced") await manager.connectTo("conn-1");
+        return answer;
+      });
+      await panel.webview.dispatchMessage({ type: "exportCSV" });
+      expect(exportTableDataMock).not.toHaveBeenCalled();
+      expect(warning.mock.calls.slice(1)).toEqual(message ? [[message]] : []);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it.each([
     "in-flight refresh",
   ] as const)("reloads an initialized TablePanel's %s metadata after retained-driver replacement", async (mode) => {
     const { manager, panel, driver, onDispose, setNextColumns } =

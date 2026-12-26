@@ -2332,10 +2332,11 @@ export class TablePanel {
         { modal: true },
         "Export Anyway",
       );
-      if (
-        choice !== "Export Anyway" ||
-        !this.isCurrentMutationSession(connectionGeneration)
-      ) {
+      if (choice !== "Export Anyway") return;
+      if (!this.isCurrentMutationSession(connectionGeneration)) {
+        void vscode.window.showWarningMessage(
+          `[RapiDB] The export did not run. ${redactDiagnosticText(endedReason(false), secretContext)}`,
+        );
         return;
       }
     }
