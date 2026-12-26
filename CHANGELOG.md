@@ -80,7 +80,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: `BINARY_DOUBLE` and `BINARY_FLOAT` cells accept `NaN`, `Infinity` and `-Infinity`, and `BINARY_DOUBLE` accepts any value that is exactly a double, such as `0.30000000000000004`.
 - PostgreSQL: valid `inet`, `cidr`, `macaddr`, `tsvector` and `tsquery` edits that the server rewrites into its own spelling, such as `10.0.0.1/32`, are saved. They were rolled back as failed verification before.
 - SQL Server: **Show DDL** keeps the names of user-named `DEFAULT` constraints.
-- SQL Server: **Show DDL** writes the schema of user-defined types, and keeps `SPARSE`, column sets, `ROWGUIDCOL` and the nullability of such columns and of persisted computed columns. The script of a table type with text columns now runs.
+- SQL Server: **Show DDL** writes the schema of user-defined types, and keeps `SPARSE`, column sets, `ROWGUIDCOL`, the nullability of such columns and of persisted computed columns, and `DESC` in primary keys. The script of a table type with text columns now runs.
 - PostgreSQL and Oracle: refreshing a table that was dropped elsewhere says that it does not exist.
 - MySQL: a script refused because it changes `sql_mode` and contains backslashes is no longer reported with an unknown outcome, and the message says how to rewrite it.
 - MongoDB: when the connection is lost right before **Apply** writes, the message gives the connection error and says that nothing was written.

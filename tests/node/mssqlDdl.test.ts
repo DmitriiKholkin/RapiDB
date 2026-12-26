@@ -198,6 +198,29 @@ describe("MSSQL DDL generation", () => {
     );
   });
 
+  it("keeps the order and direction of primary key columns", async () => {
+    const driver = makeDriver();
+    const column = { DATA_TYPE: "int", IS_NULLABLE: 0, IS_PK: 1 };
+    attachPool(driver, (sql) => ({
+      recordset: sql.includes("INFORMATION_SCHEMA.TABLES")
+        ? [{ TABLE_TYPE: "BASE TABLE" }]
+        : sql.includes("AS PK_DESCENDING")
+          ? [
+              { ...column, COLUMN_NAME: "b", PK_ORDINAL: 2 },
+              {
+                ...column,
+                COLUMN_NAME: "a",
+                PK_ORDINAL: 1,
+                PK_DESCENDING: true,
+              },
+            ]
+          : [],
+    }));
+    expect(await driver.getCreateTableDDL("test_db", "dbo", "t")).toContain(
+      "PRIMARY KEY ([a] DESC, [b])",
+    );
+  });
+
   it("names the schema of user-defined types and keeps SPARSE and NULL", async () => {
     const driver = makeDriver();
     const column = {

@@ -787,6 +787,7 @@ interface DdlColumnRow {
   IDENTITY_INCREMENT: string | null;
   IS_PK: number;
   PK_ORDINAL: number | null;
+  PK_DESCENDING?: boolean | number | null;
 }
 interface ObjectTypeRow {
   TABLE_TYPE: string;
@@ -4219,7 +4220,8 @@ export class MSSQLDriver extends BaseDBDriver {
            CONVERT(nvarchar(128), idc.seed_value)      AS IDENTITY_SEED,
            CONVERT(nvarchar(128), idc.increment_value) AS IDENTITY_INCREMENT,
            CASE WHEN pk.column_id IS NOT NULL THEN 1 ELSE 0 END AS IS_PK,
-           pk.key_ordinal                      AS PK_ORDINAL
+           pk.key_ordinal                      AS PK_ORDINAL,
+           pk.is_descending_key                AS PK_DESCENDING
          FROM [${escapeMssqlId(database)}].sys.columns c
          JOIN [${escapeMssqlId(database)}].sys.types    t ON t.user_type_id = c.user_type_id
          LEFT JOIN [${escapeMssqlId(database)}].sys.schemas ts ON ts.schema_id = t.schema_id
@@ -4232,7 +4234,7 @@ export class MSSQLDriver extends BaseDBDriver {
          LEFT JOIN [${escapeMssqlId(database)}].sys.identity_columns idc
            ON idc.object_id = c.object_id AND idc.column_id = c.column_id
          LEFT JOIN (
-           SELECT ic.object_id, ic.column_id, ic.key_ordinal
+           SELECT ic.object_id, ic.column_id, ic.key_ordinal, ic.is_descending_key
            FROM [${escapeMssqlId(database)}].sys.index_columns ic
            JOIN [${escapeMssqlId(database)}].sys.indexes       i
              ON i.object_id = ic.object_id AND i.index_id = ic.index_id
@@ -4247,7 +4249,10 @@ export class MSSQLDriver extends BaseDBDriver {
           (left.PK_ORDINAL ?? Number.MAX_SAFE_INTEGER) -
           (right.PK_ORDINAL ?? Number.MAX_SAFE_INTEGER),
       )
-      .map((row) => this.quoteIdentifier(row.COLUMN_NAME));
+      .map(
+        (row) =>
+          `${this.quoteIdentifier(row.COLUMN_NAME)}${isSetFlag(row.PK_DESCENDING) ? " DESC" : ""}`,
+      );
     const qualifiedName = this.qualifiedTableName("", schema, table);
     const indexes = await this.getIndexes(database, schema, table);
     const primary = indexes.find((index) => index.primary);
