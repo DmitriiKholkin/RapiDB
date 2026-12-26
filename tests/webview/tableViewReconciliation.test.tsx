@@ -793,6 +793,98 @@ describe("TableView", () => {
     add.mockRestore();
     remove.mockRestore();
   });
+  it.each([
+    [
+      "a delete of unknown outcome",
+      "deleteResult",
+      {
+        affectedRows: 0,
+        outcomeUnknown: true,
+        changesPossible: true,
+        rowOutcomes: [
+          {
+            rowIndex: 0,
+            primaryKeys: { id: 1 },
+            status: "unknown",
+            success: false,
+          },
+        ],
+      },
+      /delete.*unknown/i,
+      { refreshData: true },
+    ],
+    [
+      "an Apply of unknown outcome",
+      "applyResult",
+      { rowOutcomes: "unreadable" },
+      /invalid|unknown/i,
+      { refreshData: true },
+    ],
+    [
+      "an Apply conflict",
+      "applyResult",
+      {
+        error: "Row changed.",
+        changesPossible: false,
+        outcomeUnknown: false,
+        conflictRows: [0],
+        rowOutcomes: [{ rowIndex: 0, success: false, status: "not_applied" }],
+      },
+      /data changed before Apply/,
+      { conflictRefresh: true },
+    ],
+  ])("lets Refresh reconnect a tab with %s and keeps the warning", async (_label, type, result, warning, nextRead) => {
+    const user = userEvent.setup({ delay: null });
+    await initializeCommittedTableData();
+    if (type === "deleteResult") {
+      await user.click(screen.getByLabelText("Select row 1"));
+      await user.click(screen.getByRole("button", { name: "Delete (1)" }));
+    } else {
+      await user.dblClick(getBodyCell("name"));
+      fireEvent.change(screen.getByLabelText("Cell data"), {
+        target: { value: "Pending Alice" },
+      });
+      await user.click(screen.getByRole("button", { name: "Apply" }));
+      await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    }
+    const invalidate = () =>
+      act(async () =>
+        dispatchIncomingMessage("tableConnectionInvalidated", {
+          message: "Disconnected. Press Reconnect or Refresh.",
+          action: "reconnect",
+        }),
+      );
+    await invalidate();
+    await act(async () =>
+      dispatchIncomingMessage(type, { success: false, ...result }),
+    );
+    expect(screen.getAllByText(warning).length).toBeGreaterThan(0);
+    clearPostedMessages();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(postedMessagesOfType("ready")).toEqual([
+      { type: "ready", payload: { reconnect: true } },
+    ]);
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "connectionRefresh",
+      }),
+    );
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows,
+        totalCount: rows.length,
+      }),
+    );
+    expect(screen.getAllByText(warning).length).toBeGreaterThan(0);
+
+    clearPostedMessages();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(lastFetchPayload()).toMatchObject(nextRead);
+  });
   it("refreshes after a committed delete whose verification read was not executed", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData();

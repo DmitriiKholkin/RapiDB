@@ -509,7 +509,7 @@ export function TableView({
           });
         }}
         onRefresh={() => {
-          if (!mutation.retryReconciliation()) {
+          if (!mutation.retryReconciliation(data.connectionInvalidated)) {
             if (unresolvedPendingCount > 0)
               data.fetchPage({ refreshData: true, reconnect: true });
             else if (data.connectionInvalidated) reconnect();

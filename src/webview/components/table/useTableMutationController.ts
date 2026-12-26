@@ -2212,12 +2212,14 @@ export function useTableMutationController({
     editCell,
     structuredCellDialog,
     handleRowsCommitted,
-    retryReconciliation: () => {
+    /** False: nothing was read here, the caller refreshes or reconnects. */
+    retryReconciliation: (connectionInvalidated = false) => {
       const recovery = reconciliationRef.current;
       const reviewingConflict =
         recovery?.applyConflict ||
         unresolvedPendingEditsRef.current.some((entry) => entry.applyConflict);
       if (reviewingConflict) {
+        if (connectionInvalidated) return false;
         if (
           !loadingRef.current &&
           activeOperationRef.current === null &&
@@ -2234,7 +2236,7 @@ export function useTableMutationController({
       if (loadingRef.current || activeOperationRef.current !== null)
         return true;
       if (recovery.requiresExplicitRead && metadataBlockedRef?.current)
-        return true;
+        return !connectionInvalidated;
       if (recovery.verified) {
         pendingRestoreRef.current = buildCurrentRestoreState();
       }
