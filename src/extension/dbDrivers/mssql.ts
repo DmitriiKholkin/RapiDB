@@ -4695,9 +4695,13 @@ export class MSSQLDriver extends BaseDBDriver {
                 column.precision,
                 column.scale,
               );
-      const collation = column.collation_name
-        ? ` COLLATE ${this.quoteIdentifier(column.collation_name)}`
-        : "";
+      // SQL Server allows no brackets here, and no COLLATE on a user-defined type.
+      const collation =
+        column.collation_name &&
+        !isUserDefinedType &&
+        /^\w+$/.test(column.collation_name)
+          ? ` COLLATE ${column.collation_name}`
+          : "";
       const nullable = isSetFlag(column.is_nullable) ? " NULL" : " NOT NULL";
       const defaultValue = column.column_default
         ? ` DEFAULT ${column.column_default}`

@@ -629,7 +629,7 @@ describe("schema object definitions", () => {
               identity_seed: null,
               identity_increment: null,
               is_rowguidcol: 0,
-              collation_name: null,
+              collation_name: "Latin1_General_100_CI_AS",
               xml_collection_schema: null,
               xml_collection_name: null,
               is_xml_document: 0,
@@ -728,7 +728,7 @@ describe("schema object definitions", () => {
     ).resolves.toBe(
       "CREATE TYPE [dbo].[manual_pair_type] AS TABLE (\n" +
         "  [id] int NOT NULL IDENTITY (1, 1),\n" +
-        "  [label] nvarchar(50) COLLATE [Latin1_General_100_CI_AS] NULL DEFAULT (N'label'),\n" +
+        "  [label] nvarchar(50) COLLATE Latin1_General_100_CI_AS NULL DEFAULT (N'label'),\n" +
         "  [label_upper] AS upper([label]) PERSISTED,\n" +
         "  [nonpersisted_nn] AS isnull([id], 0),\n" +
         "  [payload] xml (DOCUMENT [dbo].[Payload]) NULL,\n" +
