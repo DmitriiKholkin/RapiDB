@@ -1,8 +1,12 @@
 import { DatabaseError } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { QueryResult } from "../../src/extension/dbDrivers/types";
+import type {
+  DriverCapabilities,
+  QueryResult,
+} from "../../src/extension/dbDrivers/types";
 import type { QueryPanelCachedResult } from "../../src/extension/panels/queryPanelController";
 import { createSqlReadOnlyQueryGuard } from "../../src/extension/utils/readOnlyGuards";
+import type { ConnectionType } from "../../src/shared/connectionTypes";
 import type {
   QueryRunIdentity,
   QueryRunStatus,
@@ -76,15 +80,23 @@ describe("QueryPanelController", () => {
 
     async function createController(
       duplicateName = false,
-      type: "pg" | "redis" | "mssql" | "sqlite" = "pg",
+      type: ConnectionType = "pg",
+      profile: { readOnly?: boolean; filePath?: string } = {},
+      capabilities?: DriverCapabilities,
     ) {
       let sessionKey = targetSessionKey;
+      let connected = true;
+      let saved: object | undefined = { id: connectionId, type, ...profile };
+      let loss: { at: number; summary: string; detail?: string } | undefined;
       const driver = {
         query: vi.fn(async () => result),
         cancelCurrentOperation: vi.fn(async () => undefined),
+        isConnected: () => connected,
       };
       const manager = createFakeConnectionManager({
-        getConnection: () => ({ id: connectionId, type }),
+        getConnection: () => saved as { id: string; type: ConnectionType },
+        getConnectionLoss: () => loss,
+        getDriverCapabilities: () => (saved ? capabilities : undefined),
         getConnections: () => [
           { id: connectionId, name: "Primary", type },
           ...(duplicateName
@@ -93,7 +105,7 @@ describe("QueryPanelController", () => {
         ],
         getQueryTargetSessionKey: () => sessionKey,
         getQueryEditorPresentation: () => undefined,
-        getDriver: () => driver,
+        getDriver: () => (connected ? driver : undefined),
         getDriverForQuery: vi.fn(async () => driver),
         getQueryRowLimit: () => 100,
         addToHistory: vi.fn(async () => undefined),
@@ -174,6 +186,14 @@ describe("QueryPanelController", () => {
         view,
         replaceTarget: () => {
           sessionKey = "b".repeat(64);
+        },
+        disconnect: (recorded?: typeof loss) => {
+          connected = false;
+          loss = recorded;
+        },
+        removeConnection: () => {
+          connected = false;
+          saved = undefined;
         },
       };
     }
@@ -297,37 +317,277 @@ describe("QueryPanelController", () => {
       await expectStatus(run, outcome);
     });
 
-    it.each([
-      ["a read that cannot write", "mssql", "SELECT 1", false],
-      ["a write", "mssql", "DELETE FROM users", true],
-    ] as const)("says a mutation outcome may be unknown after a lost connection only for %s", async (_label, type, queryText, noted) => {
-      const { ConnectionLossError } = await import(
-        "../../src/extension/utils/connectionLoss"
-      );
-      const { driver, identity, submit, view } = await createController(
-        false,
-        type,
-      );
-      driver.query.mockRejectedValueOnce(
-        new ConnectionLossError(
-          "The database server is not responding.",
-          undefined,
-          {
-            note: "Mutation outcome may be unknown. Refresh and verify the data before retrying.",
-          },
-        ),
-      );
-      const run = identity(`lost-${type}-${queryText}`);
+    const ONLY_READ = "The query only read data, so it changed nothing.";
+    const NOTE =
+      "Mutation outcome may be unknown. Refresh and verify the data before retrying.";
+    const SQLITE_LOST =
+      "[RapiDB] SQLite disconnected. The active SQLite request outcome is unknown (OUTCOME_UNKNOWN); if it contained a write, it may have partially or fully persisted. Refresh and verify before retrying. SQLite execution process was stopped and the connection is closed.";
+    const DISCONNECTED = `[RapiDB] The connection was disconnected before the query finished. ${ONLY_READ}`;
+
+    async function nativeCapabilities(type: ConnectionType) {
+      const connection = { id: connectionId, name: "Primary", type } as never;
+      switch (type) {
+        case "mongodb": {
+          const { MongoDBDriver } = await import(
+            "../../src/extension/dbDrivers/mongodb"
+          );
+          return new MongoDBDriver(connection).getCapabilities();
+        }
+        case "redis": {
+          const { RedisDriver } = await import(
+            "../../src/extension/dbDrivers/redis"
+          );
+          return new RedisDriver(connection).getCapabilities();
+        }
+        case "elasticsearch": {
+          const { ElasticsearchDriver } = await import(
+            "../../src/extension/dbDrivers/elasticsearch"
+          );
+          return new ElasticsearchDriver(connection).getCapabilities();
+        }
+        case "dynamodb": {
+          const { DynamoDBDriver } = await import(
+            "../../src/extension/dbDrivers/dynamodb"
+          );
+          return new DynamoDBDriver(connection).getCapabilities();
+        }
+        default:
+          return undefined;
+      }
+    }
+
+    it.each<
+      [
+        ConnectionType,
+        string,
+        string,
+        { readOnly?: boolean; filePath?: string },
+        string,
+      ]
+    >([
+      [
+        "mongodb",
+        "db.items.find({})",
+        "Operation interrupted because client was closed",
+        {},
+        DISCONNECTED,
+      ],
+      ["redis", "GET a", "Disconnects client", {}, DISCONNECTED],
+      [
+        "elasticsearch",
+        "GET /items/_search",
+        "The client is destroyed",
+        { readOnly: true },
+        DISCONNECTED,
+      ],
+      [
+        "sqlite",
+        "SELECT 1",
+        SQLITE_LOST,
+        { filePath: ":memory:" },
+        `${DISCONNECTED} The SQLite in-memory database was lost when the execution process stopped.`,
+      ],
+    ])("counts a %s read ended by Disconnect as finished", async (type, queryText, raw, profile, error) => {
+      const { disconnect, driver, expectStatus, identity, submit, view } =
+        await createController(
+          false,
+          type,
+          profile,
+          await nativeCapabilities(type),
+        );
+      driver.query.mockImplementationOnce(async () => {
+        disconnect();
+        throw new Error(raw);
+      });
+      const run = identity(`disconnected-${type}`);
       await submit(run, queryText);
       expect(view.postMessage).toHaveBeenLastCalledWith({
         type: "queryResult",
         payload: expect.objectContaining({
           run,
-          error: noted
-            ? "The database server is not responding. Mutation outcome may be unknown. Refresh and verify the data before retrying."
-            : "The database server is not responding.",
+          runOutcome: "completed",
+          error,
         }),
       });
+      await expectStatus(run, "completed");
+    });
+
+    it.each<[string, ConnectionType, string]>([
+      ["a write", "mssql", "DELETE FROM users"],
+      ["a script with a write", "sqlite", "SELECT 1; DELETE FROM users"],
+      ["a mixed Redis script", "redis", "GET a\nSET a 1"],
+      ["a PostgreSQL SELECT", "pg", "SELECT 1"],
+      ["a MySQL SELECT", "mysql", "SELECT 1"],
+      ["an Oracle SELECT", "oracle", "SELECT 1 FROM dual"],
+      ["text it cannot classify", "mongodb", "db.items.unheardOf("],
+    ])("leaves %s ended by Disconnect or a lost network unknown", async (_label, type, queryText) => {
+      const { ConnectionLossError } = await import(
+        "../../src/extension/utils/connectionLoss"
+      );
+      const { disconnect, driver, expectStatus, identity, submit, view } =
+        await createController(
+          false,
+          type,
+          { readOnly: false },
+          await nativeCapabilities(type),
+        );
+      const lost = new ConnectionLossError(
+        "The database server is not responding.",
+        undefined,
+        { note: NOTE },
+      );
+      for (const [label, fail] of [
+        ["lost", () => lost],
+        [
+          "disconnected",
+          () => {
+            disconnect();
+            return new Error("socket closed");
+          },
+        ],
+      ] as const) {
+        driver.query.mockImplementationOnce(async () => {
+          throw fail();
+        });
+        const run = identity(`${label}-${type}`);
+        await submit(run, queryText);
+        expect(view.postMessage).toHaveBeenLastCalledWith({
+          type: "queryResult",
+          payload: expect.objectContaining({
+            run,
+            runOutcome: "unknown",
+            error: label === "lost" ? lost.message : "socket closed",
+          }),
+        });
+        await expectStatus(run, "unknown");
+      }
+    });
+
+    it("gives the reason of a lost connection or a timeout that ended a read, without a possible change", async () => {
+      const { ConnectionLossError } = await import(
+        "../../src/extension/utils/connectionLoss"
+      );
+      const { DriverTimeoutError } = await import(
+        "../../src/extension/dbDrivers/timeout"
+      );
+      const { disconnect, driver, identity, submit, view } =
+        await createController(false, "mssql");
+      const summary = "The database server is not responding.";
+      for (const [label, fail, error] of [
+        [
+          "silent",
+          () => new ConnectionLossError(summary, undefined, { note: NOTE }),
+          `${summary} ${ONLY_READ}`,
+        ],
+        [
+          "reset",
+          () =>
+            Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+          `The connection to the database server was closed unexpectedly. Details: socket hang up. ${ONLY_READ}`,
+        ],
+        [
+          "timeout",
+          () => new DriverTimeoutError("dbOperation", "query", 180_000),
+          `Database operation timed out after 180 second(s) while running query. ${ONLY_READ}`,
+        ],
+        [
+          "lost by another operation",
+          () => {
+            disconnect({ at: 1, summary, detail: "read ETIMEDOUT" });
+            return new Error("Connection is closed");
+          },
+          `${summary} Details: read ETIMEDOUT. ${ONLY_READ}`,
+        ],
+      ] as const) {
+        driver.query.mockImplementationOnce(async () => {
+          throw fail();
+        });
+        const run = identity(label);
+        await submit(run);
+        expect(view.postMessage).toHaveBeenLastCalledWith({
+          type: "queryResult",
+          payload: expect.objectContaining({
+            run,
+            runOutcome: "completed",
+            error,
+          }),
+        });
+      }
+    });
+
+    it.each([
+      ["SELECT 1", "completed"],
+      ["DELETE FROM users", "unknown"],
+    ] as const)("classifies %s by the connection it ran on after that connection is removed", async (queryText, status) => {
+      const { driver, expectStatus, identity, removeConnection, submit } =
+        await createController(false, "mssql");
+      driver.query.mockImplementationOnce(async () => {
+        removeConnection();
+        throw new Error("Connection is closed");
+      });
+      const run = identity(`removed-${status}`);
+      await submit(run, queryText);
+      await expectStatus(run, status);
+    });
+
+    it.each([
+      [
+        "a read script",
+        '{"TableName":"t"}\n{"TableName":"u"}',
+        { failedStatement: { number: 2, of: 3 } },
+        "completed",
+        `${DISCONNECTED} Statement 2 of 3 did not finish; later statements did not run.`,
+      ],
+      [
+        "a script the driver knows only read so far",
+        "PutItem",
+        { cancelledRead: true as const },
+        "completed",
+        "[RapiDB] The connection was disconnected before the query finished. raw reason",
+      ],
+      [
+        "a script with a write",
+        "PutItem",
+        { failedStatement: { number: 2, of: 3 } },
+        "unknown",
+        "raw reason",
+      ],
+    ] as const)("keeps the rows of %s ended by Disconnect and reports its outcome", async (_label, queryText, extra, runOutcome, error) => {
+      formatQueryResult.mockImplementation((value: object) => ({
+        columnMeta: [],
+        ...value,
+      }));
+      const { disconnect, driver, identity, submit, view } =
+        await createController(false, "dynamodb", {}, {
+          readOnlyQueryGuard: (text: string) =>
+            text === "PutItem"
+              ? { allowed: false, reason: "write" }
+              : { allowed: true },
+        } as DriverCapabilities);
+      driver.query.mockImplementationOnce(async () => {
+        disconnect();
+        return {
+          ...result,
+          error: "raw reason",
+          writeReport: { status: "unknown", summary: "may have changed" },
+          ...extra,
+        } as QueryResult;
+      });
+      const run = identity(`partial-${_label}`);
+      await submit(run, queryText);
+      const posted = view.postMessage.mock.lastCall?.[0] as {
+        payload: QueryResult;
+      };
+      expect(posted.payload).toMatchObject({
+        run,
+        runOutcome,
+        error,
+        rows: result.rows,
+      });
+      expect(posted.payload.cancelledRead).toBeUndefined();
+      expect(posted.payload.writeReport !== undefined).toBe(
+        runOutcome === "unknown",
+      );
     });
 
     it("records pre-start cancellation as not run and driver errors after Stop as unknown", async () => {

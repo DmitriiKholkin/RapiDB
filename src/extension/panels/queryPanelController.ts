@@ -40,8 +40,10 @@ import {
   isServerReportedQueryError,
 } from "../dbDrivers/queryErrorOutcome";
 import { isSqliteInterrupt } from "../dbDrivers/sqliteQueryError";
+import { MUTATION_OUTCOME_UNKNOWN } from "../dbDrivers/timeout";
 import {
   colKey,
+  type IDBDriver,
   type QueryColumnMeta,
   type QueryJsonExportOverrides,
   type QueryResult,
@@ -79,6 +81,11 @@ const CANCELLED_READ_MESSAGE =
   "[RapiDB] Query cancelled. It only read data, so it changed nothing.";
 const SQLITE_MEMORY_LOST_MESSAGE =
   "The SQLite in-memory database was lost when the execution process stopped.";
+const ONLY_READ_MESSAGE = "The query only read data, so it changed nothing.";
+const DISCONNECTED_MESSAGE =
+  "[RapiDB] The connection was disconnected before the query finished.";
+const SQLITE_UNKNOWN_OUTCOME =
+  / The active SQLite request outcome is unknown \(OUTCOME_UNKNOWN\).*$/s;
 const STOPPED_OPERATION =
   /^\[RapiDB\] (?:SQLite )?operation cancelled \([^)]*\)/i;
 const UNKNOWN_STOP_OUTCOME =
@@ -110,6 +117,19 @@ function stoppedReadMessage(
   };
 }
 
+function asSentence(text: string): string {
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
+function isCancellationError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" ||
+      error.name === "RequestAbortedError" ||
+      (error as { code?: unknown }).code === "ECANCEL")
+  );
+}
+
 function stoppedQueryMessage(message: string): string {
   if (STOPPED_OPERATION.test(message)) {
     const description = message.replace(
@@ -121,8 +141,7 @@ function stoppedQueryMessage(message: string): string {
   }
   if (/^\[RapiDB\] Query cancelled\.?$/i.test(message))
     return `[RapiDB] Query cancelled. ${UNKNOWN_STOP_OUTCOME}`;
-  const detail = /[.!?]$/.test(message) ? message : `${message}.`;
-  return `[RapiDB] Query failed after a cancellation request. ${detail} ${UNKNOWN_STOP_OUTCOME}`;
+  return `[RapiDB] Query failed after a cancellation request. ${asSentence(message)} ${UNKNOWN_STOP_OUTCOME}`;
 }
 
 const READS_CANNOT_WRITE: ReadonlySet<ConnectionType> = new Set([
@@ -135,7 +154,10 @@ const READS_CANNOT_WRITE: ReadonlySet<ConnectionType> = new Set([
 ]);
 
 export function cancelledQueryOnlyReads(
-  connectionManager: ConnectionManager,
+  connectionManager: Pick<
+    ConnectionManager,
+    "getConnection" | "getDriverCapabilities" | "getDriver"
+  >,
   connectionId: string,
   queryText: string,
 ): boolean {
@@ -216,6 +238,8 @@ interface ActiveQueryExecution extends QueryExecutionCancellationHandle {
   targetSessionKey?: string;
   operationId?: string;
   cancelRequested?: boolean;
+  /** Stays set when the cancellation failed or took too long. */
+  stopAttempted?: boolean;
   cancellationPending?: Promise<void>;
   queryStarted: boolean;
   tracked?: TrackedQueryRun;
@@ -982,6 +1006,23 @@ export class QueryPanelController {
       connectionId,
       queryText,
     );
+    // The connection can be edited, removed or disconnected before the query
+    // ends, so classify the text by what it was sent to.
+    const capabilities =
+      this.connectionManager.getDriverCapabilities(connectionId);
+    let provenRead: boolean | undefined;
+    const onlyReads = () => {
+      provenRead ??= cancelledQueryOnlyReads(
+        {
+          getConnection: () => executionConnection,
+          getDriverCapabilities: () => capabilities,
+          getDriver: () => driver,
+        },
+        connectionId,
+        queryText,
+      );
+      return provenRead;
+    };
     let queryStarted = false;
     const sqliteMemoryLost = () =>
       executionConnection?.type === "sqlite" &&
@@ -1011,19 +1052,13 @@ export class QueryPanelController {
       if (activeExecution?.requestToken === requestToken) {
         await activeExecution.cancellationPending;
       }
-      const cancelledRead =
+      const endedRead =
         result.error !== undefined &&
-        execution.cancelRequested &&
-        (result.cancelledRead === true ||
-          cancelledQueryOnlyReads(
-            this.connectionManager,
-            connectionId,
-            queryText,
-          ));
+        (result.cancelledRead === true || onlyReads());
       if (tracked)
         tracked.status =
           result.error === undefined ||
-          cancelledRead ||
+          endedRead ||
           (result.serverReportedError === true &&
             !execution.cancelRequested &&
             driver.isConnected?.() !== false)
@@ -1076,19 +1111,38 @@ export class QueryPanelController {
         webviewResult.columnMeta = [];
         webviewResult.rows = [];
       }
-      if (
-        cancelledRead &&
-        !result.cancelledRead &&
-        webviewResult.error !== undefined
-      ) {
-        Object.assign(
-          webviewResult,
-          stoppedReadMessage(
-            webviewResult.error,
-            result.serverReportedError === true,
-            sqliteMemoryLost(),
-          ),
-        );
+      if (endedRead && webviewResult.error !== undefined) {
+        if (result.cancelledRead) {
+          const gone = execution.stopAttempted
+            ? undefined
+            : this.goneConnectionReason(connectionId, driver);
+          if (gone) {
+            webviewResult.error = `${gone} ${webviewResult.error}`;
+            delete webviewResult.cancelledRead;
+            delete webviewResult.writeReport;
+          }
+        } else {
+          const ended = this.describeEndedRead({
+            message: webviewResult.error,
+            serverReported: result.serverReportedError === true,
+            execution,
+            driver,
+            sqliteMemoryLost: sqliteMemoryLost(),
+          });
+          const failed = webviewResult.failedStatement;
+          Object.assign(webviewResult, ended);
+          if (result.serverReportedError !== true) {
+            // Both can say that earlier statements may have changed data.
+            delete webviewResult.writeReport;
+            delete webviewResult.failedStatement;
+            if (
+              failed &&
+              failed.of > 1 &&
+              !ended.error?.includes(`${failed.number} of ${failed.of}`)
+            )
+              webviewResult.error += ` Statement ${failed.number} of ${failed.of} did not finish${failed.number < failed.of ? "; later statements did not run" : ""}.`;
+          }
+        }
       }
       this.postQueryResult(
         {
@@ -1111,6 +1165,8 @@ export class QueryPanelController {
       if (activeExecution?.requestToken === requestToken) {
         await activeExecution.cancellationPending;
       }
+      const endedRead = !isQueryNotSent(error) && onlyReads();
+      if (tracked && endedRead) tracked.status = "completed";
       if (!this.isCurrentQueryRequest(requestToken)) return;
       if (rejectIfTargetChanged()) return;
       const normalized = normalizeUnknownError(error, secretContext);
@@ -1131,6 +1187,33 @@ export class QueryPanelController {
         );
         return;
       }
+      if (endedRead) {
+        const ended = this.describeEndedRead({
+          message:
+            normalized instanceof ConnectionLossError
+              ? normalized.withoutNote().message
+              : normalized.message,
+          serverReported: isServerReportedQueryError(error),
+          execution,
+          driver,
+          sqliteMemoryLost: sqliteMemoryLost(),
+          cancellationError:
+            isCancellationError(error) ||
+            (connectionType === "sqlite" &&
+              error instanceof Error &&
+              isSqliteInterrupt(error)),
+          explainedLoss: normalized instanceof ConnectionLossError,
+        });
+        this.postQueryError(
+          ended.error ?? normalized.message,
+          requestToken,
+          resultIdentity,
+          false,
+          true,
+          ended.cancelledRead,
+        );
+        return;
+      }
       if (
         activeExecution?.requestToken === requestToken &&
         activeExecution.cancelRequested
@@ -1140,33 +1223,6 @@ export class QueryPanelController {
           /^disconnects client\.?$/i.test(
             normalizeUnknownError(error, connection).message.trim(),
           );
-        if (
-          cancelledQueryOnlyReads(
-            this.connectionManager,
-            connectionId,
-            queryText,
-          )
-        ) {
-          const stopped = stoppedReadMessage(
-            normalized.message,
-            isServerReportedQueryError(error),
-            sqliteMemoryLost(),
-            error instanceof Error &&
-              (error.name === "AbortError" ||
-                error.name === "RequestAbortedError" ||
-                (error as { code?: unknown }).code === "ECANCEL" ||
-                (connectionType === "sqlite" && isSqliteInterrupt(error))),
-          );
-          this.postQueryError(
-            stopped.error ?? normalized.message,
-            requestToken,
-            resultIdentity,
-            connectionType === "pg",
-            true,
-            stopped.cancelledRead,
-          );
-          return;
-        }
         const cancellationMessage = isRedisClientDisconnect
           ? `[RapiDB] Query cancellation was requested. The Redis query client was disconnected to stop the active request. ${UNKNOWN_STOP_OUTCOME}`
           : stoppedQueryMessage(normalized.message);
@@ -1179,15 +1235,7 @@ export class QueryPanelController {
         return;
       }
       this.postQueryError(
-        normalized instanceof ConnectionLossError &&
-          normalized.note !== undefined &&
-          cancelledQueryOnlyReads(
-            this.connectionManager,
-            connectionId,
-            queryText,
-          )
-          ? normalized.withoutNote().message
-          : normalized.message,
+        normalized.message,
         requestToken,
         resultIdentity,
         connectionType === "pg",
@@ -1225,6 +1273,66 @@ export class QueryPanelController {
       execution.finish?.();
       this.removeExecution(connectionId, requestToken);
     }
+  }
+
+  /** Why the driver a query ran on is no longer the live one, if it is not. */
+  private goneConnectionReason(
+    connectionId: string,
+    driver: IDBDriver,
+  ): string | undefined {
+    if (this.connectionManager.getDriver(connectionId) === driver) return;
+    const loss = this.connectionManager.getConnectionLoss(connectionId);
+    if (!loss) return DISCONNECTED_MESSAGE;
+    return loss.detail
+      ? `${loss.summary} Details: ${asSentence(loss.detail)}`
+      : loss.summary;
+  }
+
+  /** The end of a statement that cannot have changed anything. */
+  private describeEndedRead({
+    message,
+    serverReported,
+    execution,
+    driver,
+    sqliteMemoryLost,
+    cancellationError = false,
+    explainedLoss = false,
+  }: {
+    message: string;
+    serverReported: boolean;
+    execution: ActiveQueryExecution;
+    driver: IDBDriver;
+    sqliteMemoryLost: boolean;
+    cancellationError?: boolean;
+    explainedLoss?: boolean;
+  }): Pick<QueryResult, "error" | "cancelledRead"> {
+    if (serverReported || execution.stopAttempted) {
+      const stopped = stoppedReadMessage(
+        message,
+        serverReported,
+        sqliteMemoryLost,
+        cancellationError,
+      );
+      if (serverReported || stopped.cancelledRead) return stopped;
+    }
+    const gone = this.goneConnectionReason(execution.connectionId, driver);
+    const reason =
+      gone && !(explainedLoss && gone !== DISCONNECTED_MESSAGE)
+        ? gone
+        : message
+            .replace(MUTATION_OUTCOME_UNKNOWN, "")
+            .replace(SQLITE_UNKNOWN_OUTCOME, "")
+            .trim();
+    return {
+      error: [
+        asSentence(reason),
+        ONLY_READ_MESSAGE,
+        ...(sqliteMemoryLost ? [SQLITE_MEMORY_LOST_MESSAGE] : []),
+        ...(!gone && driver.getAutomaticReconnectBlockReason?.()
+          ? ["The SQLite session was lost. Use Connect to start a new one."]
+          : []),
+      ].join(" "),
+    };
   }
 
   private createQueryExecutionHandle(
@@ -1322,6 +1430,7 @@ export class QueryPanelController {
 
     if (execution.cancelRequested) return;
     execution.cancelRequested = true;
+    execution.stopAttempted = true;
     let finishCancellation!: () => void;
     execution.cancellationPending = new Promise<void>((resolve) => {
       finishCancellation = resolve;

@@ -18,6 +18,7 @@ export function createFakeConnectionManager<T extends object>(
     getConnection: () => undefined,
     getConnectionsSource: () => "workspace",
     getConnectionDiagnosticContext: () => undefined,
+    getConnectionLoss: () => undefined,
     getConnectionSessionGeneration: () => 0,
     getConnectionSessionNonce: () => undefined,
     initializeConnectionCredentialRevision: () => undefined,

@@ -12,6 +12,9 @@ import type {
 export const CONNECTION_TIMEOUT_SECONDS_DEFAULT = 15;
 export const DB_OPERATION_TIMEOUT_SECONDS_DEFAULT = 180;
 
+export const MUTATION_OUTCOME_UNKNOWN =
+  "Mutation outcome may be unknown. Refresh and verify the data before retrying.";
+
 const MIN_TIMEOUT_SECONDS = 1;
 const MAX_TIMEOUT_SECONDS = 86400;
 
