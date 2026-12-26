@@ -530,7 +530,7 @@ function splitMySQLQueryScript(
     );
   if (changesSqlMode(escaped, true) || changesSqlMode(literal, false)) {
     throw new Error(
-      "Script changes sql_mode and contains backslashes whose meaning depends on NO_BACKSLASH_ESCAPES, so its statement boundaries are ambiguous; script was not submitted. Change sql_mode in a separate run.",
+      "The script changes sql_mode and has backslashes in quoted strings. What they mean depends on NO_BACKSLASH_ESCAPES in sql_mode, so RapiDB cannot tell where the statements end, and it did not send the script. Write these strings without backslashes: '' for a quote and CHAR(92 USING utf8mb4) for a backslash, for example CONCAT('C:', CHAR(92 USING utf8mb4), 'temp').",
     );
   }
   return (backslashEscapes) => {
@@ -3622,7 +3622,12 @@ export class MySQLDriver extends BaseDBDriver {
         operationContext,
       );
     }
-    const split = splitMySQLQueryScript(sql);
+    let split: ReturnType<typeof splitMySQLQueryScript>;
+    try {
+      split = splitMySQLQueryScript(sql);
+    } catch (error) {
+      throw markQueryNotSent(error);
+    }
     refuseExecutableMysqlComment(
       sql,
       Array.isArray(split) ? () => split : split,
@@ -3636,16 +3641,20 @@ export class MySQLDriver extends BaseDBDriver {
       if (Array.isArray(split)) {
         statements = split;
       } else {
-        const modes = await this.readSessionSqlModes(connection);
-        if (!modes) {
-          throw new Error(
-            "Cannot determine the session SQL mode needed to split a script containing backslashes; script was not submitted.",
-          );
+        try {
+          const modes = await this.readSessionSqlModes(connection);
+          if (!modes) {
+            throw new Error(
+              "Cannot determine the session SQL mode needed to split a script containing backslashes; script was not submitted.",
+            );
+          }
+          backslashes = modes.includes("NO_BACKSLASH_ESCAPES")
+            ? "literal"
+            : "escape";
+          statements = split(backslashes === "escape");
+        } catch (error) {
+          throw markQueryNotSent(error);
         }
-        backslashes = modes.includes("NO_BACKSLASH_ESCAPES")
-          ? "literal"
-          : "escape";
-        statements = split(backslashes === "escape");
         if (statements.length === 0) return emptyMysqlQueryResult(hardCap);
       }
       return this.executeQueryStatements(
@@ -3670,10 +3679,14 @@ export class MySQLDriver extends BaseDBDriver {
     backslashes?: MysqlBackslashes,
   ): Promise<QueryResult> {
     if (hardCap !== undefined) {
-      createMysqlStreamingQuery(
-        connection.connection as unknown as NativeMysqlConnection,
-        { sql: "", rowsAsArray: true },
-      );
+      try {
+        createMysqlStreamingQuery(
+          connection.connection as unknown as NativeMysqlConnection,
+          { sql: "", rowsAsArray: true },
+        );
+      } catch (error) {
+        throw markQueryNotSent(error);
+      }
       const candidate =
         operationContext?.allowShortRead &&
         !operationContext.ownSession &&
@@ -4873,7 +4886,9 @@ export class MySQLDriver extends BaseDBDriver {
       queryOperation.connection = connection;
       if (queryOperation.cancelled) {
         connection.destroy();
-        throw new Error("SQL query cancelled before execution.");
+        throw markQueryNotSent(
+          new Error("SQL query cancelled before execution."),
+        );
       }
       this.activeQueryConnections.add(connection);
       const result = await operation(connection);
@@ -5007,12 +5022,16 @@ export class MySQLDriver extends BaseDBDriver {
       this.activeTransactionConnections.size >= MYSQL_POOL_CONNECTION_LIMIT
     ) {
       if (operation.cancelled) {
-        throw new Error("SQL query cancelled before execution.");
+        throw markQueryNotSent(
+          new Error("SQL query cancelled before execution."),
+        );
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
     }
     if (operation.cancelled) {
-      throw new Error("SQL query cancelled before execution.");
+      throw markQueryNotSent(
+        new Error("SQL query cancelled before execution."),
+      );
     }
   }
   clearTableReadCache(): void {
@@ -6372,9 +6391,11 @@ export class MySQLDriver extends BaseDBDriver {
         statements.map((sql) => ({ sql, params })),
       );
     } catch (error) {
-      throw new MutationNotExecutedError(
-        error instanceof Error ? error.message : String(error),
-        error,
+      throw markQueryNotSent(
+        new MutationNotExecutedError(
+          error instanceof Error ? error.message : String(error),
+          error,
+        ),
       );
     }
   }

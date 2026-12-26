@@ -744,6 +744,31 @@ describe("MySQL arbitrary-query transaction and session isolation", () => {
     expect(connection.connection.query).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["SET sql_mode = ''; SELECT 'it\\'s; one'", "changes sql_mode"],
+    ["SELECT 1; /* open", "Unterminated MySQL block comment"],
+  ])("marks the refusal of %j as not sent", async (script, message) => {
+    const { driver, connection } = harness();
+    const error = await driver
+      .query(script, undefined, { hardCap: 10 })
+      .catch((reason: unknown) => reason);
+    expect(String(error)).toContain(message);
+    expect(isQueryNotSent(error)).toBe(true);
+    expect(connection.query).not.toHaveBeenCalled();
+    expect(connection.connection.query).not.toHaveBeenCalled();
+  });
+
+  it("marks a script as not sent when the session's sql_mode cannot be read", async () => {
+    const { driver, connection } = harness();
+    connection.query.mockRejectedValue(new Error("read ECONNRESET"));
+    const error = await driver
+      .query("SELECT 'it\\'s; one'; SELECT 2", undefined, { hardCap: 10 })
+      .catch((reason: unknown) => reason);
+    expect(String(error)).toContain("ECONNRESET");
+    expect(isQueryNotSent(error)).toBe(true);
+    expect(connection.connection.query).not.toHaveBeenCalled();
+  });
+
   it("does not turn cancellation during cleanup of a capped script into a recovered result", async () => {
     vi.useFakeTimers();
     const h = failedTransactionHarness();
