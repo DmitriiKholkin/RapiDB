@@ -10,7 +10,10 @@ import type {
   SQLiteWorkerConfig,
   SQLiteWorkerMethod,
 } from "./sqliteWorkerProtocol";
-import type { DriverTimeoutSettingsProvider } from "./timeout";
+import {
+  type DriverTimeoutSettingsProvider,
+  isGeneratedTableSelect,
+} from "./timeout";
 import type {
   QueryExecutionOptions,
   QueryResult,
@@ -197,6 +200,7 @@ export class SQLiteDriver extends SQLiteCoreDriver {
       signal,
       context?.deadline,
       signal !== undefined && sqlReadOnlyQueryGuard(sql, "sqlite").allowed,
+      isGeneratedTableSelect(context),
     );
   }
   override runTransaction(

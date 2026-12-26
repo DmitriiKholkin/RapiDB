@@ -51,6 +51,8 @@ interface Pending {
   cancelTimer?: () => void;
   removeAbort?: () => void;
   detachOnAbort: boolean;
+  /** A SELECT RapiDB built itself: it cannot have written anything. */
+  generatedSelect: boolean;
   cleaned: boolean;
   settled: boolean;
 }
@@ -252,6 +254,7 @@ export class SQLiteWorkerClient {
     signal?: AbortSignal,
     deadline?: number,
     detachOnAbort = false,
+    generatedSelect = false,
   ): Promise<T> {
     if (!this.connected) {
       const error = new SQLiteWorkerNotExecutedError(method, "disconnected");
@@ -268,6 +271,7 @@ export class SQLiteWorkerClient {
       undefined,
       deadline,
       detachOnAbort,
+      generatedSelect,
     ) as Promise<T>;
   }
 
@@ -280,6 +284,7 @@ export class SQLiteWorkerClient {
     connection?: ConnectParameters,
     deadline?: number,
     detachOnAbort = false,
+    generatedSelect = false,
   ): Promise<unknown> {
     if (signal?.aborted)
       return Promise.reject(
@@ -311,6 +316,7 @@ export class SQLiteWorkerClient {
         resolve,
         reject,
         detachOnAbort,
+        generatedSelect,
         cleaned: false,
         settled: false,
       };
@@ -659,14 +665,15 @@ export class SQLiteWorkerClient {
     )
       this.memoryLost = true;
     if (active && active.request.method !== "connect") {
-      if (!error.message.includes("OUTCOME_UNKNOWN"))
+      if (!active.generatedSelect && !error.message.includes("OUTCOME_UNKNOWN"))
         error.message += UNKNOWN_OUTCOME;
       if (!error.message.includes("connection is closed"))
         error.message += LOST_SESSION;
-      Object.assign(error, {
-        code: "OUTCOME_UNKNOWN",
-        executionState: "unknown",
-      });
+      if (!active.generatedSelect)
+        Object.assign(error, {
+          code: "OUTCOME_UNKNOWN",
+          executionState: "unknown",
+        });
     } else if (
       child &&
       active?.request.method === "connect" &&

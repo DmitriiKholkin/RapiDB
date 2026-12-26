@@ -2,10 +2,16 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
+import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import {
   type SQLitePrivateReads,
   SQLiteWorkerClient,
 } from "../../src/extension/dbDrivers/sqliteWorkerClient";
+import {
+  createDriverTimeoutSettingsSnapshot,
+  createTimeoutAwareDriver,
+} from "../../src/extension/dbDrivers/timeout";
+import { TABLE_PROJECTION } from "../../src/extension/dbDrivers/types";
 import {
   configureSQLiteInstaller,
   probeInstalledBetterSqlite3Runtime,
@@ -457,6 +463,32 @@ process.on("disconnect", () => process.exit(0));
       message: expect.stringMatching(message),
     });
     expect(client.connected).toBe(false);
+  });
+
+  it.each([
+    ["a SELECT of the table reader", { [TABLE_PROJECTION]: "page" }, undefined],
+    ["user SQL", {}, "OUTCOME_UNKNOWN"],
+  ] as const)("says whether %s may have written when it reaches its time limit", async (_label, marker, code) => {
+    const { config } = await startClient();
+    const settings = createDriverTimeoutSettingsSnapshot;
+    const driver = createTimeoutAwareDriver(
+      new SQLiteDriver(config, settings),
+      settings,
+    );
+    await driver.connect();
+    try {
+      const error = await rejection(
+        driver.query("HOLD", [], { ...marker, deadline: Date.now() + 60 }),
+      );
+      expect(error.message).toMatch(/timed out.*connection is closed/);
+      expect(diagnostic(error).code).toBe(code);
+      expect(diagnostic(error).executionState).toBe(code && "unknown");
+      expect(/outcome is unknown|contained a write/.test(error.message)).toBe(
+        code !== undefined,
+      );
+    } finally {
+      await driver.disconnect();
+    }
   });
 
   it("retains the original effective budget after time spent in the queue", async () => {
