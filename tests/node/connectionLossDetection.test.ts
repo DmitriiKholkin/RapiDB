@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DriverTimeoutSettingsProvider } from "../../src/extension/dbDrivers/timeout";
-import type { IDBDriver } from "../../src/extension/dbDrivers/types";
+import type {
+  IDBDriver,
+  QueryExecutionOptions,
+} from "../../src/extension/dbDrivers/types";
 import { DEFAULT_DRIVER_ENTITY_MANIFEST } from "../../src/extension/dbDrivers/types";
 import {
   createExtensionContextStub,
@@ -562,6 +565,34 @@ describe("connection loss detection", () => {
 
     expect(await outcome).toBe(`${NOT_RESPONDING} ${OUTCOME_UNKNOWN}`);
     await vi.waitFor(() => expect(manager.isConnected("conn-1")).toBe(false));
+  });
+
+  it("mentions a mutation only for SQL the user wrote, not for a generated table read", async () => {
+    const { driver } = await connectedManager();
+    // connectedManager() resets the modules, and with them this symbol.
+    const { TABLE_PROJECTION } = await import(
+      "../../src/extension/dbDrivers/types"
+    );
+    vi.useFakeTimers();
+    queryBehavior = never;
+    connectBehaviors.push(never);
+    const run = (options?: QueryExecutionOptions) =>
+      driver
+        .query("SELECT 1", undefined, options)
+        .catch((error: Error) => error.message);
+    const outcomes = Promise.all([
+      run({ [TABLE_PROJECTION]: "page" }),
+      run({ [TABLE_PROJECTION]: "number" }),
+      run({ readOnly: true }),
+    ]);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await outcomes).toEqual([
+      NOT_RESPONDING,
+      NOT_RESPONDING,
+      `${NOT_RESPONDING} ${OUTCOME_UNKNOWN}`,
+    ]);
   });
 
   it("does not stop a table write while it waits, even when the connection check fails", async () => {

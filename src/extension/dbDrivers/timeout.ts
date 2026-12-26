@@ -1,12 +1,13 @@
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
 import { runWithMetadataCancellation } from "./metadataCancellation";
-import type {
-  DriverMutationResult,
-  DriverOperationContext,
-  DriverTablePageRequest,
-  QueryExecutionOptions,
-  QueryWriteReport,
-  TransactionContext,
+import {
+  type DriverMutationResult,
+  type DriverOperationContext,
+  type DriverTablePageRequest,
+  type QueryExecutionOptions,
+  type QueryWriteReport,
+  TABLE_PROJECTION,
+  type TransactionContext,
 } from "./types";
 
 export const CONNECTION_TIMEOUT_SECONDS_DEFAULT = 15;
@@ -14,6 +15,24 @@ export const DB_OPERATION_TIMEOUT_SECONDS_DEFAULT = 180;
 
 export const MUTATION_OUTCOME_UNKNOWN =
   "Mutation outcome may be unknown. Refresh and verify the data before retrying.";
+
+const MAY_WRITE_METHODS = new Set([
+  "query",
+  "updateRows",
+  "insertRow",
+  "deleteRows",
+  "runTransaction",
+]);
+
+/** A SELECT RapiDB built itself (page, count, export chunk, delete check).
+ * Only for the wording of errors: it proves nothing about the session. */
+export function isGeneratedTableSelect(options: unknown): boolean {
+  return (
+    typeof options === "object" &&
+    options !== null &&
+    (options as QueryExecutionOptions)[TABLE_PROJECTION] !== undefined
+  );
+}
 
 const MIN_TIMEOUT_SECONDS = 1;
 const MAX_TIMEOUT_SECONDS = 86400;
@@ -40,6 +59,7 @@ export class DriverTimeoutError extends Error {
     timeoutKind: DriverTimeoutKind,
     operationName: string,
     timeoutMs: number,
+    mayWrite = MAY_WRITE_METHODS.has(operationName),
   ) {
     const timeoutSeconds = Math.max(1, Math.round(timeoutMs / 1000));
     const operationLabel =
@@ -47,7 +67,7 @@ export class DriverTimeoutError extends Error {
         ? "Database connection"
         : "Database operation";
     super(
-      `${operationLabel} timed out after ${timeoutSeconds} second(s) while running ${operationName}.${["query", "updateRows", "insertRow", "deleteRows", "runTransaction"].includes(operationName) ? " Mutation outcome may be unknown. Refresh and verify the data before retrying." : ""}`,
+      `${operationLabel} timed out after ${timeoutSeconds} second(s) while running ${operationName}.${mayWrite ? ` ${MUTATION_OUTCOME_UNKNOWN}` : ""}`,
     );
     this.name = "DriverTimeoutError";
     this.timeoutKind = timeoutKind;
@@ -71,7 +91,7 @@ export function throwIfQueryCancelled(context?: QueryExecutionOptions): void {
   context?.signal?.throwIfAborted();
   if (context?.deadline !== undefined && Date.now() >= context.deadline) {
     throw new Error(
-      "Query deadline exceeded. Mutation outcome may be unknown. Refresh and verify the data before retrying.",
+      `Query deadline exceeded.${isGeneratedTableSelect(context) ? "" : ` ${MUTATION_OUTCOME_UNKNOWN}`}`,
     );
   }
 }
@@ -244,6 +264,7 @@ async function withDriverTimeout<T>(
     operationName: string;
     timeoutSettingsProvider: DriverTimeoutSettingsProvider;
     deadline?: number;
+    mayWrite?: boolean;
     expireLateSettlement?: boolean;
     onDeadline?: (error: DriverTimeoutError) => void;
     decorateTimeoutError?: (error: DriverTimeoutError) => void;
@@ -261,6 +282,7 @@ async function withDriverTimeout<T>(
       options.timeoutKind,
       options.operationName,
       timeoutMs,
+      options.mayWrite,
     );
     options.decorateTimeoutError?.(error);
     return error;
@@ -481,6 +503,10 @@ export function createTimeoutAwareDriver<T extends object>(
           {
             timeoutKind,
             operationName: property,
+            mayWrite:
+              property === "query" && isGeneratedTableSelect(args[2])
+                ? false
+                : undefined,
             timeoutSettingsProvider,
             deadline:
               property === "query"

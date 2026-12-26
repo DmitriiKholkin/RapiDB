@@ -7,8 +7,12 @@ import {
   createTimeoutAwareDriver,
   DB_OPERATION_TIMEOUT_SECONDS_DEFAULT,
   DriverTimeoutError,
+  throwIfQueryCancelled,
 } from "../../src/extension/dbDrivers/timeout";
-import type { QueryExecutionOptions } from "../../src/extension/dbDrivers/types";
+import {
+  type QueryExecutionOptions,
+  TABLE_PROJECTION,
+} from "../../src/extension/dbDrivers/types";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -390,6 +394,41 @@ describe("driver timeout helpers", () => {
 
     await rejection;
     expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("says a timed-out query may have changed data unless it is a generated table read", async () => {
+    vi.useFakeTimers();
+    const driver = createTimeoutAwareDriver(
+      {
+        query: (
+          _sql: string,
+          _params?: unknown[],
+          _options?: QueryExecutionOptions,
+        ) => new Promise<never>(() => undefined),
+      },
+      () =>
+        createDriverTimeoutSettingsSnapshot({ dbOperationTimeoutSeconds: 1 }),
+    );
+    const run = (options?: QueryExecutionOptions) =>
+      driver
+        .query("select 1", undefined, options)
+        .catch((error: Error) => error.message);
+    const outcomes = Promise.all([run({ [TABLE_PROJECTION]: "page" }), run()]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const timedOut =
+      "Database operation timed out after 1 second(s) while running query.";
+    expect(await outcomes).toEqual([
+      timedOut,
+      `${timedOut} Mutation outcome may be unknown. Refresh and verify the data before retrying.`,
+    ]);
+    const expired = (options: QueryExecutionOptions) => () =>
+      throwIfQueryCancelled({ ...options, deadline: Date.now() });
+    expect(expired({ [TABLE_PROJECTION]: "page" })).toThrow(
+      /^Query deadline exceeded\.$/,
+    );
+    expect(expired({})).toThrow("Mutation outcome may be unknown");
   });
 
   it("surfaces timeout errors without waiting for hanging cleanup", async () => {

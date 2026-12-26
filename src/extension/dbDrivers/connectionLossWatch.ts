@@ -4,7 +4,12 @@ import {
   confirmLossByCheck,
 } from "../utils/connectionLoss";
 import { logger } from "../utils/logger";
-import { isCancellableMutationMethod, isDbOperationMethod } from "./timeout";
+import {
+  isCancellableMutationMethod,
+  isDbOperationMethod,
+  isGeneratedTableSelect,
+  MUTATION_OUTCOME_UNKNOWN,
+} from "./timeout";
 
 export interface ConnectionLossWatchOptions {
   onLost(error: unknown): void;
@@ -12,19 +17,17 @@ export interface ConnectionLossWatchOptions {
   checkEveryMs: number;
 }
 
-const QUERY_OUTCOME_UNKNOWN =
-  "Mutation outcome may be unknown. Refresh and verify the data before retrying.";
 const WATCHED_READS = new Set(["tableExists"]);
 const WATCHED_ITERATORS = new Set(["readTablePageChunks", "exportTableChunks"]);
 
 function stoppedByCheck(
-  property: string,
+  mayWrite: boolean,
   unreachable: ConnectionLossError,
 ): ConnectionLossError {
-  return property === "query"
+  return mayWrite
     ? new ConnectionLossError(unreachable.summary, unreachable.detail, {
         cause: unreachable,
-        note: QUERY_OUTCOME_UNKNOWN,
+        note: MUTATION_OUTCOME_UNKNOWN,
       })
     : unreachable;
 }
@@ -54,7 +57,7 @@ export function watchConnectionLoss<T extends object>(
   };
 
   const watch = (
-    property: string,
+    mayWrite: boolean,
     stoppable: boolean,
     start: () => unknown,
   ): Promise<unknown> =>
@@ -82,7 +85,7 @@ export function watchConnectionLoss<T extends object>(
         timer = setTimeout(checkPending, options.checkEveryMs).unref();
         checks.set(timer, (unreachable) => {
           if (!settle()) return;
-          reject(stoppedByCheck(property, unreachable));
+          reject(stoppedByCheck(mayWrite, unreachable));
           reportLost(unreachable);
         });
       }
@@ -111,14 +114,13 @@ export function watchConnectionLoss<T extends object>(
     });
 
   const watchIterator = (
-    property: string,
     source: AsyncIterable<unknown>,
   ): AsyncIterable<unknown> => ({
     [Symbol.asyncIterator]() {
       const iterator = source[Symbol.asyncIterator]();
       return {
         next: (...args: [] | [unknown]) =>
-          watch(property, true, () => iterator.next(...args)) as Promise<
+          watch(false, true, () => iterator.next(...args)) as Promise<
             IteratorResult<unknown>
           >,
         return: (value?: unknown) =>
@@ -150,12 +152,13 @@ export function watchConnectionLoss<T extends object>(
       const wrapped = iterates
         ? (...args: unknown[]) =>
             watchIterator(
-              property,
               Reflect.apply(value, target, args) as AsyncIterable<unknown>,
             )
         : (...args: unknown[]) =>
-            watch(property, !isCancellableMutationMethod(property), () =>
-              Reflect.apply(value, target, args),
+            watch(
+              property === "query" && !isGeneratedTableSelect(args[2]),
+              !isCancellableMutationMethod(property),
+              () => Reflect.apply(value, target, args),
             );
       wrappedMethods.set(property, wrapped);
       return wrapped;
