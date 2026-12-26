@@ -329,6 +329,19 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
     await read.getPage(config.id, "a", "public", "other", 1, 10, []);
     expect(commands()).toContain("DISCARD ALL");
   });
+  it.each([
+    [[], 'Relation "public.items" does not exist'],
+    [
+      [{ column_name: "id", data_type: "integer", relation_kind: "S" }],
+      "Could not determine PostgreSQL table inheritance scope",
+    ],
+  ])("says why a table has no data reference (%j)", async (rows, message) => {
+    poolFor("a").query.mockResolvedValueOnce({ rows });
+    const columns = await driver.describeColumns("a", "public", "items");
+    expect(() =>
+      driver.getTableDataReference("a", "public", "items", columns),
+    ).toThrow(message);
+  });
   it("resets the session at once when a page or count no longer read a plain table", async () => {
     const pool = poolFor("a");
     const columns = await driver.describeColumns("a", "public", "items");

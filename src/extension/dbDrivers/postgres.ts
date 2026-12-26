@@ -1344,7 +1344,8 @@ export class PostgresDriver extends BaseDBDriver {
   private readonly databasePools = new Map<string, Pool>();
   private readonly tableDataReferences = new WeakMap<
     readonly ColumnTypeMeta[],
-    { database: string; schema: string; table: string; sql: string }
+    // No SQL: there was no such relation.
+    { database: string; schema: string; table: string; sql?: string }
   >();
   private readonly pendingPools = new Set<Pool>();
   private readonly catalogSessions = new Map<
@@ -2153,7 +2154,7 @@ export class PostgresDriver extends BaseDBDriver {
         sql = name;
         break;
     }
-    if (sql !== undefined) {
+    if (sql !== undefined || !relation.exists) {
       this.tableDataReferences.set(columns, { database, schema, table, sql });
     }
     return columns;
@@ -2172,6 +2173,11 @@ export class PostgresDriver extends BaseDBDriver {
       reference.table !== table
     ) {
       throw new Error(PG_TABLE_SCOPE_UNKNOWN);
+    }
+    if (reference.sql === undefined) {
+      throw new Error(
+        `Relation "${schema}.${table}" does not exist. It may have been dropped or renamed.`,
+      );
     }
     return reference.sql;
   }
@@ -2445,6 +2451,7 @@ export class PostgresDriver extends BaseDBDriver {
     return {
       byTable,
       columns: typeof table === "string" ? (byTable.get(table) ?? []) : [],
+      exists: res.rows.length > 0,
       kind: res.rows[0]?.relation_kind,
       isPartition: res.rows[0]?.is_partition,
     };
