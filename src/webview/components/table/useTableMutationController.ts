@@ -2174,6 +2174,9 @@ export function useTableMutationController({
         activeOperationRef.current !== null ||
         editCellRef.current !== null ||
         structuredCellDialog !== null,
+      hasRowEdits:
+        pendingEditsRef.current.size > 0 ||
+        unresolvedPendingEditsRef.current.length > 0,
       hasWork:
         pendingEditsRef.current.size > 0 ||
         unresolvedPendingEditsRef.current.length > 0 ||

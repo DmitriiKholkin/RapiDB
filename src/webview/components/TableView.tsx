@@ -117,6 +117,7 @@ export function TableView({
     getMetadataRefreshState: () => {
       busy: boolean;
       hasWork: boolean;
+      hasRowEdits?: boolean;
       reconciliationPending?: boolean;
       applyConflict?: boolean;
       applying?: boolean;
@@ -635,26 +636,13 @@ export function TableView({
             : data.page < totalPages
         }
         onNextPage={() =>
-          guardRowNavigation(() =>
-            data.setRequestedPage((currentPage) =>
-              totalPages === null
-                ? currentPage + 1
-                : Math.min(totalPages, currentPage + 1),
-            ),
-          )
+          guardRowNavigation(() => data.turnPage(1, totalPages))
         }
         onPreviousPage={() =>
-          guardRowNavigation(() =>
-            data.setRequestedPage((currentPage) =>
-              Math.max(1, currentPage - 1),
-            ),
-          )
+          guardRowNavigation(() => data.turnPage(-1, totalPages))
         }
         onPageSizeChange={(pageSize) =>
-          guardRowNavigation(() => {
-            data.setRequestedPageSize(pageSize);
-            data.setRequestedPage(1);
-          })
+          guardRowNavigation(() => data.changePageSize(pageSize))
         }
       />
 

@@ -614,6 +614,142 @@ describe("TableView", () => {
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(lastFetchPayload().page).toBe(2);
   });
+  describe("after a failed page read", () => {
+    async function answerRead(answer: "rows" | "error") {
+      const { fetchId } = lastFetchPayload();
+      await act(async () =>
+        answer === "rows"
+          ? dispatchIncomingMessage("tableData", {
+              fetchId,
+              rows,
+              totalCount: 200,
+            })
+          : dispatchIncomingMessage("tableError", {
+              fetchId,
+              error: "connect ECONNREFUSED",
+            }),
+      );
+      clearPostedMessages();
+    }
+    async function openPage3() {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData({ totalCount: 200 });
+      for (let page = 2; page <= 3; page++) {
+        await user.click(screen.getByRole("button", { name: "Next →" }));
+        await answerRead("rows");
+      }
+      expect(screen.getByText("Page 3 of 8")).toBeTruthy();
+      return user;
+    }
+    it.each([
+      ["Next →", 4],
+      ["← Prev", 2],
+    ])("counts %s from the page on screen", async (name, page) => {
+      const user = await openPage3();
+      for (const answer of ["error", "error", "rows"] as const) {
+        await user.click(screen.getByRole("button", { name }));
+        expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+        expect(lastFetchPayload().page).toBe(page);
+        await answerRead(answer);
+      }
+      expect(screen.getByText(`Page ${page} of 8`)).toBeTruthy();
+    });
+    it("asks again for a page whose reconnect failed", async () => {
+      const user = await openPage3();
+      const disconnect = () =>
+        act(async () =>
+          dispatchIncomingMessage("tableConnectionInvalidated", {
+            message: "Disconnected.",
+            action: "reconnect",
+          }),
+        );
+      await disconnect();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        clearPostedMessages();
+        await user.click(screen.getByRole("button", { name: "Next →" }));
+        expect(postedMessagesOfType("ready")).toHaveLength(1);
+        await disconnect();
+      }
+      await user.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () =>
+        dispatchIncomingMessage("tableInit", {
+          columns,
+          primaryKeyColumns: ["id"],
+          intent: "connectionRefresh",
+        }),
+      );
+      expect(lastFetchPayload().page).toBe(4);
+    });
+    it("repeats a failed page size or sort, and pages on in the view on screen", async () => {
+      const user = await openPage3();
+      const size = screen.getByRole("combobox", { name: "Rows per page" });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await user.selectOptions(size, "100");
+        expect(lastFetchPayload()).toMatchObject({ page: 1, pageSize: 100 });
+        await answerRead("error");
+        await user.click(getHeaderCell("id"));
+        expect(lastFetchPayload()).toMatchObject({
+          page: 1,
+          pageSize: 25,
+          sort: { column: "id", direction: "asc" },
+        });
+        await answerRead("error");
+      }
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      expect(lastFetchPayload()).toMatchObject({
+        page: 4,
+        pageSize: 25,
+        sort: null,
+      });
+    });
+    it("does not skip the first page of a filter that failed to load", async () => {
+      const user = await openPage3();
+      fireEvent.change(
+        screen.getByRole("textbox", { name: "name filter value" }),
+        { target: { value: "Al" } },
+      );
+      fireEvent.keyDown(
+        screen.getByRole("textbox", { name: "name filter value" }),
+        { key: "Enter" },
+      );
+      expect(lastFetchPayload().page).toBe(1);
+      const { filters } = lastFetchPayload();
+      expect(filters).toHaveLength(1);
+      await answerRead("error");
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      expect(lastFetchPayload()).toMatchObject({ page: 1, filters });
+    });
+    it("reconnects to the page of the edits staged after the failure", async () => {
+      const user = await openPage3();
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      await answerRead("error");
+      await user.dblClick(getBodyCell("name"));
+      fireEvent.change(screen.getByLabelText("Cell data"), {
+        target: { value: "Changed" },
+      });
+      await user.click(screen.getByRole("button", { name: "Apply" }));
+      await act(async () =>
+        dispatchIncomingMessage("tableConnectionInvalidated", {
+          message: "Disconnected.",
+          action: "reconnect",
+        }),
+      );
+      await user.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () =>
+        dispatchIncomingMessage("tableInit", {
+          columns,
+          primaryKeyColumns: ["id"],
+          intent: "connectionRefresh",
+        }),
+      );
+      expect(lastFetchPayload().page).toBe(3);
+      await answerRead("rows");
+      expect(getBodyCell("name").textContent).toContain("Changed");
+      await user.click(screen.getByRole("button", { name: "Revert All" }));
+      await user.click(screen.getByRole("button", { name: "Next →" }));
+      expect(lastFetchPayload().page).toBe(4);
+    });
+  });
   it("offers no Retry when the host says retrying cannot help", async () => {
     renderTableView();
     await act(async () =>

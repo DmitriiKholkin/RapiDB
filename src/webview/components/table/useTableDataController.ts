@@ -92,6 +92,7 @@ interface UseTableDataControllerParams {
   getMetadataRefreshState: () => {
     busy: boolean;
     hasWork: boolean;
+    hasRowEdits?: boolean;
     reconciliationPending?: boolean;
     applyConflict?: boolean;
     applying?: boolean;
@@ -108,6 +109,8 @@ interface UseTableDataControllerParams {
     conflictRefresh?: boolean,
   ) => void;
 }
+
+type PagedView = Omit<FetchSnapshot, "filters">;
 
 interface TableDataReply {
   extraColumns?: ColumnMeta[];
@@ -448,6 +451,8 @@ export function useTableDataController({
   const deferredReadRef = useRef(false);
   const reconciliationFetchIdRef = useRef<number | null>(null);
   const conflictFetchIdRef = useRef<number | null>(null);
+  // The requested view is not on screen and no read is on its way to it.
+  const requestedViewMissedRef = useRef(false);
 
   const replaceFilterDrafts = useCallback(
     (nextDrafts: FilterDraftMap, debounce: boolean) => {
@@ -502,6 +507,7 @@ export function useTableDataController({
       return epoch;
     } catch (cause) {
       readIdentityFailedRef.current = true;
+      requestedViewMissedRef.current = true;
       fetchSnapshotsRef.current.clear();
       loadingRef.current = false;
       setLoading(false);
@@ -727,14 +733,18 @@ export function useTableDataController({
           connectionInvalidatedRef.current &&
           (options?.refreshMetadata || options?.refreshData)
         ) {
+          requestedViewMissedRef.current = false;
           postMessage("ready");
         }
         return;
       }
 
       const mutationState = metadataStateRef.current();
+      // Row edits belong to the page on screen, not to a requested one that failed.
       const snapshot =
-        options?.conflictRefresh || mutationState.applyConflict
+        options?.conflictRefresh ||
+        mutationState.applyConflict ||
+        mutationState.hasRowEdits
           ? (committedSnapshotRef.current ?? getRequestedSnapshot())
           : getRequestedSnapshot();
       deferredReadRef.current = false;
@@ -748,6 +758,7 @@ export function useTableDataController({
 
       fetchSnapshotsRef.current.clear();
       fetchSnapshotsRef.current.set(epoch, snapshot);
+      requestedViewMissedRef.current = false;
       loadingRef.current = true;
       setLoading(true);
       setError(null);
@@ -788,6 +799,7 @@ export function useTableDataController({
       fetchSnapshotsRef.current.has(fetchEpochRef.current);
 
     const finishReadError = (fetchId: number) => {
+      requestedViewMissedRef.current = true;
       fetchSnapshotsRef.current.delete(fetchId);
       loadingRef.current = false;
       setLoading(false);
@@ -972,6 +984,7 @@ export function useTableDataController({
       "tableConnectionInvalidated",
       (payload) => {
         connectionInvalidatedRef.current = true;
+        requestedViewMissedRef.current = true;
         disconnectedFilterRevisionRef.current = filterDraftRevisionRef.current;
         setConnectionInvalidated(true);
         queuedMetadataRef.current = null;
@@ -1127,6 +1140,8 @@ export function useTableDataController({
       const requestedSnapshot = fetchSnapshotsRef.current.get(replyEpoch);
       const snapshot = requestedSnapshot ?? getRequestedSnapshot();
       if (requestedSnapshot) committedSnapshotRef.current = requestedSnapshot;
+      requestedViewMissedRef.current =
+        JSON.stringify(snapshot) !== JSON.stringify(getRequestedSnapshot());
 
       const knownColumnNames = new Set(
         columnsRef.current.map((column) => column.name),
@@ -1435,18 +1450,61 @@ export function useTableDataController({
     );
   }, [filterError, filterDraftError]);
 
-  const handleSort = useCallback((column: string) => {
-    setRequestedPage(1);
-    setRequestedSort((previousSort) => {
-      if (previousSort?.column !== column) {
-        return { column, direction: "asc" };
-      }
+  // Changes start from the view on screen when the requested one never came.
+  const requestView = (
+    change: (from: PagedView) => Partial<PagedView>,
+    from?: PagedView,
+  ) => {
+    const missed = requestedViewMissedRef.current;
+    const requested: PagedView = {
+      page: requestedPageRef.current,
+      pageSize: requestedPageSizeRef.current,
+      sort: requestedSortRef.current,
+    };
+    const base = from ?? (missed ? { page, pageSize, sort } : requested);
+    const next = { ...base, ...change(base) };
+    requestedPageRef.current = next.page;
+    requestedPageSizeRef.current = next.pageSize;
+    requestedSortRef.current = next.sort;
+    setRequestedPage(next.page);
+    setRequestedPageSize(next.pageSize);
+    setRequestedSort(next.sort);
+    if (missed) {
+      // The same view as before the failure has to be read again.
+      requestedViewMissedRef.current = false;
+      skipNextFetchRef.current = false;
+      setInitTick((tick) => tick + 1);
+    }
+  };
 
-      return previousSort.direction === "asc"
-        ? { column, direction: "desc" }
-        : null;
-    });
-  }, []);
+  const turnPage = (step: 1 | -1, lastPage: number | null) => {
+    const { filters, ...requested } = getRequestedSnapshot();
+    if (
+      requestedViewMissedRef.current &&
+      JSON.stringify(filters) !== JSON.stringify(committedFilters)
+    ) {
+      // The page on screen says nothing about the rows of a filter that failed.
+      requestView(() => ({}), requested);
+      return;
+    }
+    requestView((from) => ({
+      page: Math.max(1, Math.min(lastPage ?? Infinity, from.page + step)),
+    }));
+  };
+
+  const changePageSize = (nextPageSize: number) =>
+    requestView(() => ({ page: 1, pageSize: nextPageSize }));
+
+  const handleSort = (column: string) =>
+    requestView(({ sort: previousSort }) => ({
+      page: 1,
+      sort:
+        previousSort?.column !== column
+          ? { column, direction: "asc" }
+          : previousSort.direction === "asc"
+            ? { column, direction: "desc" }
+            : null,
+    }));
 
   const canRetryInitialRead =
     isInitialized &&
@@ -1555,8 +1613,8 @@ export function useTableDataController({
     handleSort,
     clearFilterError,
     setReadError,
-    setRequestedPage,
-    setRequestedPageSize,
+    turnPage,
+    changePageSize,
     updateFilterDraft,
   };
 }
