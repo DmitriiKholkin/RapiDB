@@ -306,7 +306,9 @@ export class TablePanel {
   private webviewReady = false;
   private initialized = false;
   private initializationPromise: Promise<void> | undefined;
-  private initializationAttempt: { waitingForConnect: boolean } | undefined;
+  private initializationAttempt:
+    | { waitingForConnect: boolean; userReconnect: boolean }
+    | undefined;
   private connectionGeneration = 0;
   private metadataInvalidated = false;
   private pageReadAbortController = new AbortController();
@@ -410,6 +412,15 @@ export class TablePanel {
         if (this.holdIfTargetChanged()) return;
         void this.postConnectionNotice();
       });
+    // Only a finished disconnect tells whether it ended a SQLite session.
+    const disconnectSubscription = connectionManager.onDidDisconnect((id) => {
+      if (
+        id === connectionId &&
+        this.metadataInvalidated &&
+        this.isSessionLost()
+      )
+        void this.postConnectionNotice(undefined, { onlyIfChanged: true });
+    });
     const schemaRefreshSubscription = connectionManager.onDidRefreshSchemas(
       (refreshedConnectionId) => {
         if (this.disposed) return;
@@ -446,6 +457,7 @@ export class TablePanel {
       this.resetBrowsingSnapshot();
       connectSubscription.dispose();
       metadataInvalidationSubscription.dispose();
+      disconnectSubscription.dispose();
       schemaRefreshSubscription.dispose();
       sessionSubscription.dispose();
       this.previewController.clear();
@@ -727,6 +739,8 @@ export class TablePanel {
       return { message: `Connecting to "${name}"…` };
     }
     const reconnectCaveats = `${
+      this.isSessionLost() ? this.lostSessionNotice() : ""
+    }${
       this.sqliteAttachmentTarget
         ? " Reconnecting cannot restore this SQLite attachment."
         : ""
@@ -739,6 +753,23 @@ export class TablePanel {
       message: `${failure ?? this.disconnectedReason(name)}${reconnectCaveats}`,
       action: "reconnect",
     };
+  }
+
+  private isSessionLost(): boolean {
+    return (
+      this.isDisconnected() &&
+      this.connectionManager.getAutomaticReconnectBlockReason(
+        this.connectionId,
+      ) !== undefined
+    );
+  }
+
+  private lostSessionNotice(): string {
+    const { filePath } =
+      this.connectionManager.getConnection(this.connectionId) ?? {};
+    return filePath === ":memory:"
+      ? " Its in-memory database is lost. Press Reconnect or Refresh to start with a new, empty database."
+      : " Its session is lost, with attached databases, temporary tables and uncommitted changes. Press Reconnect or Refresh to start a new session.";
   }
 
   private disconnectedReason(name = this.connectionName()): string {
@@ -1312,7 +1343,7 @@ export class TablePanel {
 
     switch (parsed.type) {
       case "ready":
-        await this._handleReady();
+        await this._handleReady(parsed.payload?.reconnect);
         break;
       case "reloadTable":
         if (this.heldTarget === "changed") this.replaceWithFreshPanel();
@@ -1402,15 +1433,19 @@ export class TablePanel {
     }
   }
 
-  private async _handleReady(): Promise<void> {
+  private async _handleReady(userReconnect = false): Promise<void> {
     if (this.disposed) return;
     this.webviewReady = true;
     if (this.holdIfTargetChanged()) {
       await this.postConnectionNotice();
       return;
     }
-    if (this.initializationPromise) return this.initializationPromise;
-    const attempt = { waitingForConnect: false };
+    if (this.initializationPromise) {
+      if (userReconnect && this.initializationAttempt)
+        this.initializationAttempt.userReconnect = true;
+      return this.initializationPromise;
+    }
+    const attempt = { waitingForConnect: false, userReconnect };
     this.initializationAttempt = attempt;
     this.initializationPromise = this.initializeTable(attempt).finally(() => {
       if (this.initializationAttempt === attempt) {
@@ -1525,9 +1560,9 @@ export class TablePanel {
       : {};
   }
 
-  private async initializeTable(attempt: {
-    waitingForConnect: boolean;
-  }): Promise<void> {
+  private async initializeTable(
+    attempt: NonNullable<TablePanel["initializationAttempt"]>,
+  ): Promise<void> {
     const epoch = this.messageEpoch;
     const isCurrent = () =>
       this.isCurrentMessageEpoch(epoch) &&
@@ -1550,13 +1585,17 @@ export class TablePanel {
         this.connectionManager.getAutomaticReconnectBlockReason(
           this.connectionId,
         );
-      if (reconnectBlock) throw new Error(reconnectBlock);
+      if (reconnectBlock && !attempt.userReconnect) {
+        if (!this.initialized) throw new Error(reconnectBlock);
+        await this.postConnectionNotice();
+        return;
+      }
       if (!this.connectionManager.isConnected(this.connectionId)) {
         attempt.waitingForConnect = true;
         try {
           await this.connectionManager.connectTo(
             this.connectionId,
-            "automatic",
+            attempt.userReconnect ? "explicit" : "automatic",
           );
         } finally {
           attempt.waitingForConnect = false;

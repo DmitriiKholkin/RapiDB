@@ -75,6 +75,8 @@ export interface TableFetchOptions {
   refreshMetadata?: boolean;
   refreshData?: boolean;
   conflictRefresh?: boolean;
+  /** The user pressed Reconnect or Refresh, as opposed to paging or sorting. */
+  reconnect?: boolean;
 }
 
 export interface PendingRestoreState {

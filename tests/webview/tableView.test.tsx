@@ -521,7 +521,9 @@ describe("TableView", () => {
     );
     clearPostedMessages();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(postedMessagesOfType("ready")).toHaveLength(1);
+    expect(getPostedMessages()).toEqual([
+      { type: "ready", payload: { reconnect: true } },
+    ]);
   });
   it("shows the connection banner instead of endless loading when the first page never arrived", async () => {
     renderTableView();
@@ -667,10 +669,14 @@ describe("TableView", () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         clearPostedMessages();
         await user.click(screen.getByRole("button", { name: "Next →" }));
-        expect(postedMessagesOfType("ready")).toHaveLength(1);
+        expect(postedMessagesOfType("ready")).toEqual([{ type: "ready" }]);
         await disconnect();
       }
+      clearPostedMessages();
       await user.click(screen.getByRole("button", { name: "Reconnect" }));
+      expect(postedMessagesOfType("ready")).toEqual([
+        { type: "ready", payload: { reconnect: true } },
+      ]);
       await act(async () =>
         dispatchIncomingMessage("tableInit", {
           columns,

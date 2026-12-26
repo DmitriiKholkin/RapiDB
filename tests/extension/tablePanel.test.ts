@@ -1038,6 +1038,60 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    "a stopped query",
+    "Disconnect during a query",
+  ])("starts a new session after %s only when the user asks for it", async (cause) => {
+    const { manager, panel, driver, driverFactory } =
+      await restoreWithRealConnectionManager();
+    let block: string | undefined;
+    Object.assign(driver, { getAutomaticReconnectBlockReason: () => block });
+    const lose = async () => {
+      block = "SQLite session was lost. Use Connect.";
+    };
+    await panel.webview.dispatchMessage({ type: "ready" });
+    try {
+      if (cause === "a stopped query") await lose();
+      else driver.disconnect.mockImplementationOnce(lose);
+      driver.isConnected.mockReturnValue(false);
+      await manager.disconnectFrom("conn-1");
+      const notice = {
+        type: "tableConnectionInvalidated",
+        payload: {
+          message: expect.stringMatching(
+            /is disconnected\. Its session is lost, .*temporary tables.*Press Reconnect/,
+          ),
+          action: "reconnect",
+        },
+      };
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith(notice);
+
+      for (const payload of [undefined, { reconnect: "yes" }]) {
+        panel.webview.postMessage.mockClear();
+        await panel.webview.dispatchMessage({ type: "ready", payload });
+        expect(panel.webview.postMessage).toHaveBeenCalledExactlyOnceWith(
+          notice,
+        );
+      }
+      expect(driverFactory).toHaveBeenCalledOnce();
+
+      await panel.webview.dispatchMessage({
+        type: "ready",
+        payload: { reconnect: true },
+      });
+      expect(driverFactory).toHaveBeenCalledTimes(2);
+      expect(manager.getAutomaticReconnectBlockReason("conn-1")).toBe(
+        undefined,
+      );
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "tableInit",
+        payload: expect.objectContaining({ intent: "connectionRefresh" }),
+      });
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it.each([
     "in-flight refresh",
   ] as const)("reloads an initialized TablePanel's %s metadata after retained-driver replacement", async (mode) => {
     const { manager, panel, driver, onDispose, setNextColumns } =

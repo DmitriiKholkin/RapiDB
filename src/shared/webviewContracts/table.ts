@@ -200,7 +200,8 @@ export interface TableConnectionNotice {
 }
 
 export type TablePanelMessage =
-  | WebviewMessageEnvelope<"ready">
+  // `reconnect`: the user pressed Reconnect or Refresh on a disconnected tab.
+  | WebviewMessageEnvelope<"ready", { reconnect: true }>
   | WebviewMessageEnvelope<"reloadTable">
   | WebviewMessageEnvelope<
       "fetchPage",
@@ -375,6 +376,10 @@ export function parseTablePanelMessage(
 
   switch (envelope.type) {
     case "ready":
+      return isRecord(envelope.payload) && envelope.payload.reconnect === true
+        ? { type: envelope.type, payload: { reconnect: true } }
+        : { type: envelope.type };
+
     case "reloadTable":
       return { type: envelope.type };
 

@@ -343,7 +343,7 @@ export function TableView({
   const showRefetchOverlay = data.loading && data.hasCommittedData;
   const reconnect = () => {
     if (data.loadingRef.current) return;
-    data.fetchPage({ refreshMetadata: true });
+    data.fetchPage({ refreshMetadata: true, reconnect: true });
   };
   const statusBanners = (
     <TableStatusBanners
@@ -510,7 +510,7 @@ export function TableView({
         onRefresh={() => {
           if (!mutation.retryReconciliation()) {
             if (unresolvedPendingCount > 0)
-              data.fetchPage({ refreshData: true });
+              data.fetchPage({ refreshData: true, reconnect: true });
             else if (data.connectionInvalidated) reconnect();
             else
               guardRowNavigation(() =>

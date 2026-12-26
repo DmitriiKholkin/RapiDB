@@ -2238,7 +2238,7 @@ export function useTableMutationController({
         explicitReadRequested: true,
       });
       preserveScrollPositionRef.current();
-      fetchPageRef.current({ refreshData: true });
+      fetchPageRef.current({ refreshData: true, reconnect: true });
       return true;
     },
     handleReadFailed: () => {

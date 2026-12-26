@@ -734,7 +734,8 @@ export function useTableDataController({
           (options?.refreshMetadata || options?.refreshData)
         ) {
           requestedViewMissedRef.current = false;
-          postMessage("ready");
+          if (options.reconnect) postMessage("ready", { reconnect: true });
+          else postMessage("ready");
         }
         return;
       }
