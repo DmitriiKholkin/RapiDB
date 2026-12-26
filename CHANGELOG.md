@@ -16,6 +16,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query editor: a plain `SELECT * FROM table` on a big table can stop at the row limit instead of reading the whole table. See **Changed** for where this applies.
 - Query results and the Table Viewer respond faster when you select cells or resize columns, most of all with hundreds of columns.
 - SQL autocomplete is faster in schemas with thousands of tables.
+- DynamoDB: a filtered table opens, pages and exports with far fewer requests. In a test with 3,000 items and 24 matches the first page took 7 requests instead of 352. A filter with few matches read the table almost one item at a time before, and could time out.
 - PostgreSQL and SQL Server: idle connections stay open for 2 minutes instead of 30 seconds, so the first click after a short pause does not wait for a new one.
 
 ### Changed
@@ -35,6 +36,14 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Cell dialog: editing a text value with mixed line breaks, lone CRs or a byte order mark no longer changes the parts you did not edit, also when you delete, move or sort lines.
 - Query editor and cell dialog: text dragged in from outside the editor is no longer inserted, because it arrived with a stray `$0` at its end. Use copy and paste. Dragging a selection inside the editor works as before.
 - Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
+- Oracle: a script with a comment after its last statement, or with only a comment between two statements, now runs. It failed with ORA-00900 before, and uncommitted work was rolled back.
+- Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout.
+- Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
+- Table Viewer: edits made after a page failed to load stay attached to their rows when you reconnect.
+- Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect.
+- SQLite: **Reconnect** and **Refresh** in the Table Viewer work after a stopped query, or after a disconnect during one. The banner says what was lost with the session.
+- Export: an export that ends because the connection was disconnected or lost says so, and says that no file was written. After a disconnect it ended without a message before.
+- Table Viewer and export: a read that fails on a silent network no longer says that data may have changed.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
 - Oracle: a table edit that was waiting for a locked row could still be saved after you disconnected. It is now rolled back. RapiDB shows its outcome as unknown, so check the data after you reconnect.
@@ -61,6 +70,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
   - Oracle: a write whose trigger or PL/SQL code raised an error is reported as unknown, because that code may have committed work.
   - Oracle: a failed DDL statement with `ORA-00902` after pending changes is reported as unknown, not as rolled back.
   - Redis: a script stopped by the time limit after it changed data is reported as partial, with the interrupted command unknown.
+- MCP on SQLite: cancelling a read of a database file stops it at once. It could keep running for up to 30 seconds before and make the next MCP call fail.
 - MCP on SQLite: `execute_write` refuses statements that would return the database file's path, such as `PRAGMA database_list`, as `run_query` already did. Quoted spellings such as `"database_list"` or `main.[database_list]`, and the table name written as a string (`FROM 'pragma_database_list'`), are refused too.
 - Oracle: **Format** and **Show DDL** keep each SQL\*Plus `/` line on its own line. A formatted package or trigger was joined to the next statement and saved in an invalid state when run. A `/` line inside a comment or literal no longer splits the script, and `q'[...]'` literals that span lines are kept exactly as written.
 - Oracle: Add Row and cell edits keep a negative offset such as `-08:00` in a `TIMESTAMP WITH TIME ZONE` value without fractional seconds. It was stored as `+08:00` before.
@@ -68,6 +78,10 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: `BINARY_DOUBLE` and `BINARY_FLOAT` cells accept `NaN`, `Infinity` and `-Infinity`, and `BINARY_DOUBLE` accepts any value that is exactly a double, such as `0.30000000000000004`.
 - PostgreSQL: valid `inet`, `cidr`, `macaddr`, `tsvector` and `tsquery` edits that the server rewrites into its own spelling, such as `10.0.0.1/32`, are saved. They were rolled back as failed verification before.
 - SQL Server: **Show DDL** keeps the names of user-named `DEFAULT` constraints.
+- SQL Server: **Show DDL** writes the schema of user-defined types, and keeps `SPARSE`, column sets and the nullability of such columns. The script of a table type with text columns now runs.
+- PostgreSQL and Oracle: refreshing a table that was dropped elsewhere says that it does not exist.
+- MySQL: a script refused because it changes `sql_mode` and contains backslashes is no longer reported with an unknown outcome, and the message says how to rewrite it.
+- MongoDB: when the connection is lost right before **Apply** writes, the message gives the connection error and says that nothing was written.
 - SQL Server: a `bit` filter accepts `0`, `1`, `true` or `false` and refuses other values.
 - SQLite: numbers typed into a column without a declared type, or `ANY` in a `STRICT` table, are stored as numbers, not as text.
 - SQLite: `REAL` cells accept any value that is exactly a double, and `Infinity` and `-Infinity`. The SQL preview shows infinity as `9e999`.
