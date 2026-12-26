@@ -34,6 +34,7 @@ vi.doMock("../../src/webview/components/MonacoEditor", async () => {
       useImperativeHandle(
         ref,
         () => ({
+          finishClipboard: () => undefined,
           getSelectionOrValue: () => text,
           getValue: () => text,
           format: () => null,
