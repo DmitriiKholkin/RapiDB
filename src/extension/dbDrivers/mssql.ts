@@ -770,6 +770,7 @@ interface DdlColumnRow {
   USER_TYPE_SCHEMA?: string | null;
   is_sparse?: boolean | number;
   is_column_set?: boolean | number;
+  is_rowguidcol?: boolean | number;
   max_length: number;
   precision: number;
   scale: number;
@@ -4201,6 +4202,7 @@ export class MSSQLDriver extends BaseDBDriver {
            CASE WHEN t.is_user_defined = 1 THEN ts.name END AS USER_TYPE_SCHEMA,
            c.is_sparse,
            c.is_column_set,
+           c.is_rowguidcol,
            c.max_length,
            c.precision,
            c.scale,
@@ -4251,7 +4253,10 @@ export class MSSQLDriver extends BaseDBDriver {
     const primary = indexes.find((index) => index.primary);
     const colDefs = cols.recordset.map((row) => {
       if (isSetFlag(row.is_computed) && row.COMPUTED_DEFINITION) {
-        const persisted = isSetFlag(row.is_persisted) ? " PERSISTED" : "";
+        // SQL Server allows NOT NULL only on a persisted computed column.
+        const persisted = isSetFlag(row.is_persisted)
+          ? ` PERSISTED${isSetFlag(row.IS_NULLABLE) ? "" : " NOT NULL"}`
+          : "";
         return `  ${this.quoteIdentifier(row.COLUMN_NAME)} AS (${row.COMPUTED_DEFINITION})${persisted}`;
       }
       if (isSetFlag(row.is_column_set)) {
@@ -4273,6 +4278,7 @@ export class MSSQLDriver extends BaseDBDriver {
           ? ` COLLATE ${row.COLLATION_NAME}`
           : "";
       const sparse = isSetFlag(row.is_sparse) ? " SPARSE" : "";
+      const rowGuid = isSetFlag(row.is_rowguidcol) ? " ROWGUIDCOL" : "";
       // Without NULL these types can make the column NOT NULL.
       const nullable = !isSetFlag(row.IS_NULLABLE)
         ? " NOT NULL"
@@ -4293,7 +4299,7 @@ export class MSSQLDriver extends BaseDBDriver {
         !primary && pkCols.length === 1 && row.IS_PK === 1
           ? " PRIMARY KEY"
           : "";
-      return `  ${this.quoteIdentifier(row.COLUMN_NAME)} ${typ}${collation}${sparse}${identity}${nullable}${def}${pk}`;
+      return `  ${this.quoteIdentifier(row.COLUMN_NAME)} ${typ}${collation}${sparse}${identity}${rowGuid}${nullable}${def}${pk}`;
     });
     if (primary && pkCols.length > 0) {
       const primaryDdl = await this.indexDdl(

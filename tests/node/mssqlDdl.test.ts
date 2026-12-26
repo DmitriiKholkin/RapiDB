@@ -234,6 +234,22 @@ describe("MSSQL DDL generation", () => {
                 DATA_TYPE: "xml",
                 is_column_set: true,
               },
+              {
+                ...column,
+                COLUMN_NAME: "guid",
+                DATA_TYPE: "uniqueidentifier",
+                IS_NULLABLE: 0,
+                is_rowguidcol: true,
+              },
+              {
+                ...column,
+                COLUMN_NAME: "twice",
+                DATA_TYPE: "int",
+                IS_NULLABLE: 0,
+                is_computed: 1,
+                is_persisted: 1,
+                COMPUTED_DEFINITION: "isnull([a],(0))*(2)",
+              },
             ]
           : [],
     }));
@@ -243,7 +259,9 @@ describe("MSSQL DDL generation", () => {
         "  [phone] [types].[ph]]one] NULL,\n" +
         "  [owner] sysname NULL,\n" +
         "  [note] nvarchar(30) SPARSE,\n" +
-        "  [extra] xml COLUMN_SET FOR ALL_SPARSE_COLUMNS\n" +
+        "  [extra] xml COLUMN_SET FOR ALL_SPARSE_COLUMNS,\n" +
+        "  [guid] uniqueidentifier ROWGUIDCOL NOT NULL,\n" +
+        "  [twice] AS (isnull([a],(0))*(2)) PERSISTED NOT NULL\n" +
         ");",
     );
   });
