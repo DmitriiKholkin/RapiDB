@@ -72,7 +72,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - SQLite: numbers typed into a column without a declared type, or `ANY` in a `STRICT` table, are stored as numbers, not as text.
 - SQLite: `REAL` cells accept any value that is exactly a double, and `Infinity` and `-Infinity`. The SQL preview shows infinity as `9e999`.
 - SQLite: the ERD shows a column without a declared type as `(no type)` instead of `text`.
-- MongoDB: autocomplete keeps the schema of the other collections when one collection has a document too large to sample.
+- MongoDB: a collection with a document too large to sample no longer stops RapiDB from loading the fields of the other collections.
 - MongoDB: a hex value that is not 16 bytes is refused in a UUID field.
 - MongoDB: an aggregate ending in `$out` or `$merge` shows "Affected row count unavailable" instead of "0 rows affected".
 - MongoDB: an update the server rejects, such as a duplicate key, is reported as not executed instead of having an unknown outcome.

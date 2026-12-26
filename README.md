@@ -124,7 +124,7 @@ Open ERD from a database or schema node to see how your tables connect - includi
 The query editor runs on **Monaco** - the same engine as VS Code itself. You get:
 
 - 🎨 Syntax highlighting & SQL formatting (button / `Shift+Alt+F`)
-- 🧠 Schema-aware autocompletion - knows your actual tables and columns
+- 🧠 Schema-aware SQL autocompletion - knows your actual tables and columns
 - ⌨️ `Ctrl+Enter` / `Cmd+Enter` or `F5` to run · Select a fragment to run just that part
 - ↕️ Drag the divider to resize editor vs results
 - 📊 View query results and execution time directly below your SQL
