@@ -168,6 +168,12 @@ describe("Elasticsearch read-to-mutation identity", () => {
     // A reconnect creates a new driver; a new name is not a new target.
     const { driver, client } = fixture({ name: "Renamed" });
     expect(primaryKeys(await driver.readTablePage(request))).toEqual(stale);
+    const other = fixture({
+      tls: { mode: "disabled", serverNameOverride: "other.example" },
+    });
+    expect(
+      primaryKeys(await other.driver.readTablePage(request))._identity,
+    ).not.toEqual(stale._identity);
     const update = { primaryKeys: stale, changes: { tenant: "edited" } };
     await driver.updateRows({ ...request, updates: [update] });
     expect(client.update.mock.calls[0][0]).toMatchObject({

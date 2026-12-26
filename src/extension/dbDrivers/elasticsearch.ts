@@ -418,6 +418,8 @@ function rowIdentityKey(config: ConnectionConfig): Buffer {
         config.host ?? null,
         config.port ?? null,
         isConnectionTlsEnabled(resolveConnectionTlsMode(config)),
+        // A proxy can choose the cluster by this name.
+        config.tls?.serverNameOverride ?? null,
         config.ssh
           ? [config.ssh.host, config.ssh.port, config.ssh.username]
           : null,
