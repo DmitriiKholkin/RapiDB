@@ -138,6 +138,49 @@ describe("Oracle PL/SQL block detection in scripts", () => {
     ]);
   });
 
+  it.each([
+    [
+      "INSERT INTO t VALUES (1); -- note\nCOMMIT; /* it's done */",
+      ["INSERT INTO t VALUES (1)", "-- note\nCOMMIT"],
+    ],
+    [
+      "BEGIN NULL; END; -- note\n/\n-- done;\n/* x */ ; /*+ y */\n/\nSELECT /*+ FULL(t) */ 1 FROM t -- last",
+      ["BEGIN NULL; END; -- note", "SELECT /*+ FULL(t) */ 1 FROM t -- last"],
+    ],
+    // Oracle must report a comment that swallows the rest of the script.
+    ["COMMIT; /* DELETE FROM t;", ["COMMIT", "/* DELETE FROM t;"]],
+  ])("sends no statement for comments alone in %j", (script, statements) => {
+    expect(splitOracleStatements(script)).toEqual(statements);
+  });
+
+  it("answers a script of comments only without asking Oracle", async () => {
+    const { driver, connection } = oracleHarness(() => {
+      throw new Error("ORA-00900: invalid SQL statement");
+    });
+    const result = await driver.query("-- one\n/* two */;\n/\n-- three");
+    expect(result).toMatchObject({ rows: [], rowCount: 0 });
+    expect(result.error).toBeUndefined();
+    expect(connection.execute).not.toHaveBeenCalled();
+    expect(connection.commit).not.toHaveBeenCalled();
+  });
+
+  it("does not count comments among the statements of a failed script", async () => {
+    const { driver } = oracleHarness((sql) => {
+      if (sql.includes("nope")) {
+        throw Object.assign(new Error("ORA-00904: invalid identifier"), {
+          code: "ORA-00904",
+          errorNum: 904,
+        });
+      }
+      return { rowsAffected: 1 };
+    });
+    await expect(
+      driver.query(
+        "INSERT INTO t VALUES (1);\n/* a */;\nSELECT nope FROM t; -- end",
+      ),
+    ).resolves.toMatchObject({ failedStatement: { number: 2, of: 2 } });
+  });
+
   it("sends a commented procedure to Oracle as one statement", async () => {
     const { driver, connection } = oracleHarness(() => ({}));
     await driver.query(`-- Bob's nightly cleanup\n${CLEANUP_PROCEDURE}\n/\n`);

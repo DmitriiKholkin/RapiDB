@@ -1561,12 +1561,23 @@ function endsOracleWithPlsqlQuery(stmt: string, segment: string): boolean {
 export function splitOracleStatements(src: string): string[] {
   const stmts: string[] = [];
   let cur = "";
+  // Oracle refuses a statement of comments only (ORA-00900), so none is sent.
+  let hasCode = false;
   let segmentStart = 0;
   let i = 0;
   const len = src.length;
+  const endStatement = () => {
+    if (hasCode) stmts.push(cur.trim());
+    cur = "";
+    hasCode = false;
+    segmentStart = 0;
+  };
   while (i < len) {
     const commentEnd = oracleCommentEnd(src, i);
     if (commentEnd !== undefined) {
+      // An unclosed comment may hide statements: let Oracle report it.
+      if (src.startsWith("/*", i) && src.indexOf("*/", i + 2) === -1)
+        hasCode = true;
       cur += src.slice(i, commentEnd);
       i = commentEnd;
       continue;
@@ -1574,6 +1585,7 @@ export function splitOracleStatements(src: string): string[] {
     const alternativeEnd = oracleAlternativeQuoteEnd(src, i);
     if (alternativeEnd !== undefined) {
       cur += src.slice(i, alternativeEnd);
+      hasCode = true;
       i = alternativeEnd;
       continue;
     }
@@ -1591,6 +1603,7 @@ export function splitOracleStatements(src: string): string[] {
         }
       }
       cur += src.slice(i, j);
+      hasCode = true;
       i = j;
       continue;
     }
@@ -1602,10 +1615,7 @@ export function splitOracleStatements(src: string): string[] {
         cur += src[i];
         segmentStart = cur.length;
       } else {
-        const stmt = cur.trim();
-        if (stmt) stmts.push(stmt);
-        cur = "";
-        segmentStart = 0;
+        endStatement();
       }
       i++;
       continue;
@@ -1615,10 +1625,7 @@ export function splitOracleStatements(src: string): string[] {
       const beforeSlash = src.slice(lineStart, i);
       const afterSlash = src.slice(i + 1).match(/^[ \t]*([\r\n]|$)/);
       if (beforeSlash.trim() === "" && afterSlash) {
-        const stmt = cur.trim();
-        if (stmt) stmts.push(stmt);
-        cur = "";
-        segmentStart = 0;
+        endStatement();
         i++;
         while (i < len && src[i] !== "\n") i++;
         if (i < len) i++;
@@ -1626,11 +1633,11 @@ export function splitOracleStatements(src: string): string[] {
       }
     }
     cur += src[i];
+    hasCode ||= src[i].trim() !== "";
     i++;
   }
-  const last = cur.trim();
-  if (last) stmts.push(last);
-  return stmts.filter((s) => s.length > 0);
+  endStatement();
+  return stmts;
 }
 const ORACLE_FILTER_DENYLIST = new Set([
   "clob",
@@ -4147,11 +4154,22 @@ export class OracleDriver extends BaseDBDriver {
           operationContext[TABLE_PROJECTION] ? params?.length : 0,
         )
       : undefined;
-    if (read && "reason" in read) throw new Error(read.reason);
+    if (read && "reason" in read)
+      throw markQueryNotSent(new Error(read.reason));
     const signal = operationContext?.signal;
     signal?.throwIfAborted();
     const limit = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
+    let script: string[] | undefined;
+    if (!read && !params?.length) {
+      try {
+        script = splitOracleStatements(sql.trim());
+      } catch (error) {
+        throw markQueryNotSent(error);
+      }
+      if (script.length === 0)
+        return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
+    }
     const operation: OracleQueryOperation = {
       requestToken: operationContext?.requestToken,
       signal,
@@ -4256,11 +4274,7 @@ export class OracleDriver extends BaseDBDriver {
         );
       }
       const statements =
-        preparedRead !== undefined
-          ? [preparedRead.sql]
-          : params && params.length > 0
-            ? [sql]
-            : splitOracleStatements(sql.trim());
+        preparedRead !== undefined ? [preparedRead.sql] : (script ?? [sql]);
       statementCount = statements.length;
       if (statementCount === 1)
         operation.projection = operationContext?.[TABLE_PROJECTION];
