@@ -37,7 +37,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query editor and cell dialog: text dragged in from outside the editor is no longer inserted, because it arrived with a stray `$0` at its end. Use copy and paste. Dragging a selection inside the editor works as before.
 - Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
 - Oracle: a script with a comment after its last statement, or with only a comment between two statements, now runs. It failed with ORA-00900 before, and uncommitted work was rolled back.
-- Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout.
+- Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that RapiDB can prove only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout. On SQL Server this covers a single plain `SELECT`; scripts and some functions and table hints still count as unknown.
 - Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
 - Table Viewer: edits made after a page failed to load stay attached to their rows when you reconnect.
 - Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect.
