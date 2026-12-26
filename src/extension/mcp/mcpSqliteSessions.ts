@@ -1,6 +1,10 @@
 import type { ConnectionConfig } from "../../shared/connectionConfig";
 import { sqliteFileIdentity } from "../dbDrivers/sqliteFileIdentity";
-import type { SQLiteWorkerConfig } from "../dbDrivers/sqliteWorkerProtocol";
+import type { SQLitePrivateReads } from "../dbDrivers/sqliteWorkerClient";
+import {
+  readSQLiteJournalMode,
+  type SQLiteWorkerConfig,
+} from "../dbDrivers/sqliteWorkerProtocol";
 import {
   CONNECTION_TIMEOUT_SECONDS_DEFAULT,
   type DriverTimeoutSettingsProvider,
@@ -17,6 +21,8 @@ export interface McpDriverLease {
   release(): void;
 }
 
+type McpSqliteDriver = IDBDriver & { isProcessRunning?(): boolean };
+
 export interface McpSqliteSessionsOptions {
   limits: Pick<
     McpLimits,
@@ -25,7 +31,8 @@ export interface McpSqliteSessionsOptions {
   createDriver?: (
     config: SQLiteWorkerConfig,
     settings: DriverTimeoutSettingsProvider,
-  ) => IDBDriver;
+    privateReads?: SQLitePrivateReads,
+  ) => McpSqliteDriver;
 }
 
 export class McpSqliteSessionEndedError extends Error {
@@ -36,7 +43,7 @@ export class McpSqliteSessionEndedError extends Error {
 }
 
 interface Session {
-  driver: IDBDriver;
+  driver: McpSqliteDriver;
   sessionKey: string;
   filePath: string;
   file?: string;
@@ -56,16 +63,6 @@ export function isAnonymousSQLiteDatabase(
   return (
     connection.type === "sqlite" && (filePath === "" || filePath === ":memory:")
   );
-}
-
-async function readJournalMode(driver: IDBDriver): Promise<string | undefined> {
-  try {
-    const result = await driver.query("PRAGMA journal_mode");
-    const mode = Object.values(result.rows[0] ?? {})[0];
-    return typeof mode === "string" ? mode.toLowerCase() : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function timeoutSettings(operationMs: number): DriverTimeoutSettingsSnapshot {
@@ -105,7 +102,8 @@ export class McpSqliteSessions {
     this.idleMs = limits.sqliteSessionIdleMs;
     this.createDriver =
       options.createDriver ??
-      ((config, settings) => new lazy.sqlite.SQLiteDriver(config, settings));
+      ((config, settings, privateReads) =>
+        new lazy.sqlite.SQLiteDriver(config, settings, privateReads));
   }
 
   get size(): number {
@@ -139,7 +137,12 @@ export class McpSqliteSessions {
       session &&
       (session.sessionKey !== sessionKey ||
         session.file !== file ||
-        (session.ready && !session.driver.isConnected()))
+        (session.ready &&
+          (!session.driver.isConnected() ||
+            // A cancelled read ended the process: with nobody waiting, open the
+            // file anew, as its journal mode may change meanwhile.
+            (session.leases === 0 &&
+              session.driver.isProcessRunning?.() === false))))
     ) {
       void this.end(connection.id, session);
       session = undefined;
@@ -302,6 +305,7 @@ export class McpSqliteSessions {
       { ...connection, readOnly: true, expectedFileIdentity: file },
       () =>
         limit.ms === undefined ? this.settings : this.rollbackJournalSettings,
+      { requireWal: () => limit.ms === undefined },
     );
     const session: Session = {
       driver,
@@ -312,7 +316,7 @@ export class McpSqliteSessions {
       leases: 0,
       timeLimitMs: limit.ms,
       opened: driver.connect().then(async () => {
-        if ((await readJournalMode(driver)) === "wal") {
+        if ((await readSQLiteJournalMode(driver)) === "wal") {
           limit.ms = undefined;
           session.timeLimitMs = undefined;
         }

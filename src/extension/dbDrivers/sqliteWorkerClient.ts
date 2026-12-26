@@ -27,6 +27,20 @@ function markQueryNoEffectIf(error: Error, reason: string | undefined) {
   return reason === undefined ? error : markQueryNoEffect(error, reason);
 }
 
+/**
+ * For a read-only handle on a file that nobody else uses: an aborted read ends
+ * the process, and the requests still queued run in a new one.
+ */
+export interface SQLitePrivateReads {
+  /** Whether a new process may only be used if the file is in WAL mode. */
+  requireWal(): boolean;
+}
+
+type ConnectParameters = Pick<
+  SQLiteWorkerRequest,
+  "config" | "runtimeTargets" | "managedRuntimePackage" | "requireWal"
+>;
+
 interface Pending {
   request: SQLiteWorkerRequest;
   token?: number;
@@ -134,6 +148,13 @@ export class SQLiteWorkerClient {
   private memoryLost = false;
   private epoch = 0;
   private opening?: AbortController;
+  private reopen?: { parameters: ConnectParameters; timeoutMs: number };
+
+  constructor(private readonly privateReads?: SQLitePrivateReads) {}
+
+  get running(): boolean {
+    return this.child !== undefined;
+  }
 
   get sessionLost(): boolean {
     return this.memoryLost;
@@ -206,17 +227,19 @@ export class SQLiteWorkerClient {
         return target;
       }
     });
+    const parameters: ConnectParameters = {
+      config,
+      runtimeTargets,
+      managedRuntimePackage: managedPackage ?? undefined,
+    };
+    this.reopen = { parameters, timeoutMs };
     return this.enqueue(
       "connect",
       [],
       timeoutMs,
       undefined,
       undefined,
-      {
-        config,
-        runtimeTargets,
-        managedRuntimePackage: managedPackage ?? undefined,
-      },
+      parameters,
       deadline,
     );
   }
@@ -254,10 +277,7 @@ export class SQLiteWorkerClient {
     timeoutMs: number,
     token?: number,
     signal?: AbortSignal,
-    connection?: Pick<
-      SQLiteWorkerRequest,
-      "config" | "runtimeTargets" | "managedRuntimePackage"
-    >,
+    connection?: ConnectParameters,
     deadline?: number,
     detachOnAbort = false,
   ): Promise<unknown> {
@@ -310,7 +330,8 @@ export class SQLiteWorkerClient {
       if (signal) {
         const abort = () => {
           if (this.active === pending && pending.detachOnAbort) {
-            this.detach(pending);
+            if (this.privateReads) this.endPrivateRead(pending);
+            else this.detach(pending);
             return;
           }
           this.cancelPending(
@@ -321,7 +342,8 @@ export class SQLiteWorkerClient {
         signal.addEventListener("abort", abort, { once: true });
         pending.removeAbort = () => signal.removeEventListener("abort", abort);
       }
-      this.queue.push(pending);
+      if (connecting) this.queue.unshift(pending);
+      else this.queue.push(pending);
       this.dispatch();
     });
   }
@@ -359,6 +381,14 @@ export class SQLiteWorkerClient {
 
   private dispatch(): void {
     if (this.active || !this.queue.length) return;
+    if (
+      this.connected &&
+      !this.child &&
+      this.queue[0].request.method !== "connect"
+    ) {
+      this.startReplacement();
+      return;
+    }
     const pending = this.queue.shift();
     if (!pending) return;
     if (sqliteWorkerRequestExpired(pending.request)) {
@@ -509,6 +539,44 @@ export class SQLiteWorkerClient {
     );
   }
 
+  private endPrivateRead(pending: Pending): void {
+    const child = this.child;
+    this.child = undefined;
+    this.active = undefined;
+    this.stopping = Promise.all([this.stopping, this.kill(child)]).then(
+      () => undefined,
+    );
+    this.finish(
+      pending,
+      new DOMException("[RapiDB] SQLite operation cancelled", "AbortError"),
+    );
+    this.dispatch();
+  }
+
+  private startReplacement(): void {
+    if (!this.reopen) return;
+    const { parameters, timeoutMs } = this.reopen;
+    // A failure closes the connection and rejects the queue through stop().
+    this.enqueue(
+      "connect",
+      [],
+      timeoutMs,
+      undefined,
+      undefined,
+      { ...parameters, requireWal: this.privateReads?.requireWal() === true },
+      timeoutMs > 0 ? sqliteConnectionNow() + timeoutMs : Infinity,
+    ).catch(() => undefined);
+  }
+
+  private kill(child: ChildProcess | undefined): Promise<void> {
+    return child?.pid && child.exitCode === null && child.signalCode === null
+      ? new Promise<void>((resolve) => {
+          child.once("exit", () => resolve());
+          child.kill("SIGKILL");
+        })
+      : Promise.resolve();
+  }
+
   private cleanup(pending: Pending): void {
     if (pending.cleaned) return;
     pending.cleaned = true;
@@ -620,13 +688,7 @@ export class SQLiteWorkerClient {
     this.active = undefined;
     this.queue = [];
     for (const entry of [active, ...queued]) if (entry) this.cleanup(entry);
-    const exit =
-      child?.pid && child.exitCode === null && child.signalCode === null
-        ? new Promise<void>((resolve) => {
-            child.once("exit", () => resolve());
-            child.kill("SIGKILL");
-          })
-        : Promise.resolve();
+    const exit = this.kill(child);
     this.stopping = Promise.all([this.stopping, exit]).then(() => {
       if (active) this.finish(active, error);
       for (const entry of queued) {
@@ -648,7 +710,12 @@ export class SQLiteWorkerClient {
       this.epoch++;
       this.opening?.abort();
     }
-    if (this.connected && !this.active && this.queue.length === 0) {
+    if (
+      this.child &&
+      this.connected &&
+      !this.active &&
+      this.queue.length === 0
+    ) {
       try {
         await this.call("disconnect", [], 1000);
       } catch {}

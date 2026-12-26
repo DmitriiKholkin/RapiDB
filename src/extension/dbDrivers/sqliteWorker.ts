@@ -5,6 +5,7 @@ import {
 } from "./queryOutcomeMarks";
 import { SQLiteCoreDriver } from "./sqliteCore";
 import {
+  readSQLiteJournalMode,
   SQLITE_WORKER_METHODS,
   type SQLiteWorkerRequest,
   type SQLiteWorkerResponse,
@@ -47,6 +48,13 @@ process.on("message", (request: SQLiteWorkerRequest) => {
             request.managedRuntimePackage,
           );
           await driver.connect(checkDeadline);
+          if (
+            request.requireWal &&
+            (await readSQLiteJournalMode(driver)) !== "wal"
+          )
+            throw new Error(
+              "[RapiDB] The SQLite database is no longer in WAL mode.",
+            );
         } else if (request.method === "disconnect") {
           await driver?.disconnect();
         } else {

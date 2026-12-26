@@ -761,6 +761,75 @@ describe("MCP writes end to end against a SQLite file", () => {
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
+  it("ends the process of a cancelled read, and other reads still get their answers", async () => {
+    const endless =
+      "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s) SELECT count(*) FROM s WHERE i<0";
+    const processOf = () =>
+      (
+        tools as unknown as {
+          sqliteSessions: {
+            sessions: Map<
+              string,
+              {
+                driver: {
+                  worker: {
+                    child?: { pid: number };
+                    active?: { request: { args: unknown[] } };
+                  };
+                };
+              }
+            >;
+          };
+        }
+      ).sqliteSessions.sessions.get(writable.id)?.driver.worker;
+    const cancelRunning = async (client: AbortController) => {
+      const pid = await vi.waitFor(() => {
+        const worker = processOf();
+        expect(worker?.active?.request.args[0]).toContain("RECURSIVE");
+        return worker?.child?.pid as number;
+      });
+      client.abort();
+      return pid;
+    };
+    const expectGone = (pid: number) =>
+      vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+    const query = (sql: string, signal?: AbortSignal) =>
+      tools.runQuery({ connectionId: writable.id, query: sql }, signal);
+    const startedAt = Date.now();
+
+    const first = new AbortController();
+    const cancelled = query(endless, first.signal);
+    const queued = [
+      query("SELECT count(*) FROM ledger"),
+      tools.readTable({
+        connectionId: writable.id,
+        database: "main",
+        schema: "main",
+        table: "ledger",
+        includeTotalCount: true,
+      }),
+    ];
+    const firstPid = await cancelRunning(first);
+
+    expect((await cancelled).text).toContain("cancelled");
+    for (const outcome of await Promise.all(queued)) {
+      expect(outcome).toMatchObject({ isError: false });
+    }
+    await expectGone(firstPid);
+
+    const alone = new AbortController();
+    const second = query(endless, alone.signal);
+    const secondPid = await cancelRunning(alone);
+    expect((await second).isError).toBe(true);
+    expect(await query("SELECT 1")).toMatchObject({ isError: false });
+    await expectGone(secondPid);
+    expect(Date.now() - startedAt).toBeLessThan(2_500);
+
+    const lastPid = processOf()?.child?.pid as number;
+    await tools.closeSessions();
+    await expectGone(lastPid);
+  });
+
   it("runs an approved write once in its own session, after MCP's reader lets go", async () => {
     const before = await call("run_query", {
       connectionId: writable.id,

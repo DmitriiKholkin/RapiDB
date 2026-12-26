@@ -2,7 +2,10 @@ import type { OperationCancellationContext } from "../../shared/safetyContracts"
 import { ConnectionLossError } from "../utils/connectionLoss";
 import { sqlReadOnlyQueryGuard } from "../utils/readOnlyGuards";
 import { SQLiteCoreDriver } from "./sqliteCore";
-import { SQLiteWorkerClient } from "./sqliteWorkerClient";
+import {
+  type SQLitePrivateReads,
+  SQLiteWorkerClient,
+} from "./sqliteWorkerClient";
 import type {
   SQLiteWorkerConfig,
   SQLiteWorkerMethod,
@@ -21,12 +24,19 @@ const SQLITE_PROCESS_STOPPED =
 
 export class SQLiteDriver extends SQLiteCoreDriver {
   readonly driverTimeoutsManagedInternally = true;
-  private readonly worker = new SQLiteWorkerClient();
+  private readonly worker: SQLiteWorkerClient;
   constructor(
     private readonly connectionConfig: SQLiteWorkerConfig,
     settings?: DriverTimeoutSettingsProvider,
+    privateReads?: SQLitePrivateReads,
   ) {
     super(connectionConfig, settings);
+    this.worker = new SQLiteWorkerClient(
+      connectionConfig.readOnly === true &&
+        connectionConfig.filePath !== ":memory:"
+        ? privateReads
+        : undefined,
+    );
     this.worker.onDidStopUnexpectedly((error) =>
       this.connectionLoss.report(
         new ConnectionLossError(
@@ -50,6 +60,9 @@ export class SQLiteDriver extends SQLiteCoreDriver {
   }
   override isConnected(): boolean {
     return this.worker.connected;
+  }
+  isProcessRunning(): boolean {
+    return this.worker.running;
   }
   getAutomaticReconnectBlockReason(): string | undefined {
     if (!this.worker.sessionLost) return undefined;

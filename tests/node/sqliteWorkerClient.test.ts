@@ -2,7 +2,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
-import { SQLiteWorkerClient } from "../../src/extension/dbDrivers/sqliteWorkerClient";
+import {
+  type SQLitePrivateReads,
+  SQLiteWorkerClient,
+} from "../../src/extension/dbDrivers/sqliteWorkerClient";
 import {
   configureSQLiteInstaller,
   probeInstalledBetterSqlite3Runtime,
@@ -37,7 +40,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function startClient(): Promise<{
+async function startClient(privateReads?: SQLitePrivateReads): Promise<{
   client: SQLiteWorkerClient;
   config: ConnectionConfig;
   logPath: string;
@@ -53,6 +56,10 @@ process.on("message", (request) => {
   const sql = request.args && request.args[0];
   fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, method: request.method, sql, runtimeTargets: request.runtimeTargets }) + "\\n");
   if (request.method === "connect") {
+    if (request.requireWal) {
+      process.send({ id: request.id, error: { name: "Error", message: "no longer in WAL mode" } });
+      return;
+    }
     process.send({ id: request.id, value: "connected" });
     return;
   }
@@ -85,7 +92,7 @@ process.on("disconnect", () => process.exit(0));
     type: "sqlite",
     filePath: join(directory, "db.sqlite"),
   };
-  const client = new SQLiteWorkerClient();
+  const client = new SQLiteWorkerClient(privateReads);
   clients.add(client);
   await client.open(config, 2_000);
   return { client, config, logPath };
@@ -616,5 +623,138 @@ process.on("disconnect", () => process.exit(0));
       "connect",
       "query",
     ]);
+  });
+});
+
+describe("SQLite worker of a private read-only handle", () => {
+  function read(client: SQLiteWorkerClient, sql: string) {
+    const controller = new AbortController();
+    const result = client.call(
+      "query",
+      [sql],
+      5_000,
+      undefined,
+      controller.signal,
+      undefined,
+      true,
+    );
+    return { result, abort: () => controller.abort() };
+  }
+
+  async function sent(logPath: string, sql: string, times = 1) {
+    return vi.waitFor(async () => {
+      const found = (await requests(logPath)).filter(
+        (entry) => entry.sql === sql,
+      );
+      expect(found).toHaveLength(times);
+      return found[times - 1].pid;
+    });
+  }
+
+  function expectGone(pid: number) {
+    return vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+  }
+
+  it("ends the process of an aborted read and runs the queued reads in a new one", async () => {
+    const { client, logPath } = await startClient({ requireWal: () => false });
+    const active = read(client, "HOLD");
+    const second = read(client, "HOLD");
+    const dropped = read(client, "SELECT dropped");
+    const kept = read(client, "SELECT kept");
+    const errors = [active, second, dropped].map(({ result }) =>
+      rejection(result),
+    );
+    const firstPid = await sent(logPath, "HOLD");
+
+    dropped.abort();
+    active.abort();
+    active.abort();
+    const secondPid = await sent(logPath, "HOLD", 2);
+    second.abort();
+
+    await expect(kept.result).resolves.toBe("SELECT kept");
+    expect(client.connected).toBe(true);
+    expect((await errors[0]).name).toBe("AbortError");
+    expect((await errors[1]).name).toBe("AbortError");
+    expect(diagnostic(await errors[2])).toMatchObject({
+      code: "NOT_EXECUTED",
+      reason: "cancelled",
+    });
+    const log = await requests(logPath);
+    expect(log.filter(({ method }) => method === "connect")).toHaveLength(3);
+    expect(log.map(({ sql }) => sql)).not.toContain("SELECT dropped");
+    const lastPid = await sent(logPath, "SELECT kept");
+    expect(new Set([firstPid, secondPid, lastPid]).size).toBe(3);
+    await client.close();
+    for (const pid of [firstPid, secondPid, lastPid]) await expectGone(pid);
+  });
+
+  it("starts no process until one is needed, and none when it is closed first", async () => {
+    const { client, logPath } = await startClient({ requireWal: () => false });
+    const active = read(client, "HOLD");
+    const error = rejection(active.result);
+    const pid = await sent(logPath, "HOLD");
+    active.abort();
+    await error;
+
+    expect(client.running).toBe(false);
+    await client.close();
+
+    await expectGone(pid);
+    expect((await requests(logPath)).map(({ method }) => method)).toEqual([
+      "connect",
+      "query",
+    ]);
+  });
+
+  it.each([
+    [
+      "the file left WAL mode",
+      (): boolean => true,
+      async () => undefined,
+      "worker-stopped",
+    ] as const,
+    [
+      "the connection is closed meanwhile",
+      (): boolean => false,
+      (client: SQLiteWorkerClient) => client.close(),
+      "disconnected",
+    ] as const,
+  ])("does not run a queued read when %s", async (_label, requireWal, act, reason) => {
+    const { client, logPath } = await startClient({ requireWal });
+    const active = read(client, "HOLD");
+    const queued = read(client, "SELECT queued");
+    const errors = [active, queued].map(({ result }) => rejection(result));
+    await sent(logPath, "HOLD");
+
+    active.abort();
+    await act(client);
+
+    await errors[0];
+    expect(diagnostic(await errors[1])).toMatchObject({
+      code: "NOT_EXECUTED",
+      reason,
+    });
+    expect(client.connected).toBe(false);
+    expect(client.running).toBe(false);
+    expect((await requests(logPath)).map(({ sql }) => sql)).not.toContain(
+      "SELECT queued",
+    );
+  });
+
+  it("keeps the process of the user's own session when a read is aborted", async () => {
+    const { client, logPath } = await startClient();
+    const active = read(client, "DELAY");
+    const queued = read(client, "SELECT queued");
+    const error = rejection(active.result);
+    await sent(logPath, "DELAY");
+
+    active.abort();
+
+    await error;
+    await expect(queued.result).resolves.toBe("SELECT queued");
+    expect(new Set((await requests(logPath)).map(({ pid }) => pid)).size).toBe(
+      1,
+    );
   });
 });

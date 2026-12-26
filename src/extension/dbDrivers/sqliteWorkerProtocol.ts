@@ -6,6 +6,7 @@ export type SQLiteWorkerConfig = ConnectionConfig &
 
 import type { OpenTransactionRollback } from "./queryOutcomeMarks";
 import type { TransactionVerificationFailure } from "./transactionVerification";
+import type { IDBDriver } from "./types";
 
 export const SQLITE_WORKER_METHODS = [
   "listDatabases",
@@ -33,6 +34,18 @@ export const SQLITE_WORKER_METHODS = [
 
 export type SQLiteWorkerMethod = (typeof SQLITE_WORKER_METHODS)[number];
 
+export async function readSQLiteJournalMode(
+  driver: Pick<IDBDriver, "query">,
+): Promise<string | undefined> {
+  try {
+    const result = await driver.query("PRAGMA journal_mode");
+    const mode = Object.values(result.rows[0] ?? {})[0];
+    return typeof mode === "string" ? mode.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function sqliteConnectionNow(): number {
   return Number(process.hrtime.bigint()) / 1e6;
 }
@@ -45,6 +58,7 @@ export interface SQLiteWorkerRequest {
   config?: SQLiteWorkerConfig;
   runtimeTargets?: string[];
   managedRuntimePackage?: string;
+  requireWal?: boolean;
 }
 
 export function sqliteWorkerRequestExpired(
