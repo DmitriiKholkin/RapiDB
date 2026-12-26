@@ -141,6 +141,7 @@ import {
   classifyConnectionLoss,
   confirmLossByCheck,
   connectionLossSummary,
+  DisconnectInProgressError,
 } from "./utils/connectionLoss";
 import { redactDiagnosticValue } from "./utils/diagnosticRedaction";
 import { normalizeUnknownError } from "./utils/errorHandling";
@@ -2988,11 +2989,7 @@ export class ConnectionManager
 
     if (this._disconnectingMap.has(id)) {
       return {
-        promise: Promise.reject(
-          new Error(
-            `[RapiDB] Disconnect in progress: ${id}. Retry Connect after it finishes.`,
-          ),
-        ),
+        promise: Promise.reject(new DisconnectInProgressError(id)),
         isNew: true,
       };
     }

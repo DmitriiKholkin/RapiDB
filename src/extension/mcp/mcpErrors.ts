@@ -17,6 +17,7 @@ import {
 import { DriverTimeoutError } from "../dbDrivers/timeout";
 import type { QueryWriteItemError } from "../dbDrivers/types";
 import {
+  DisconnectInProgressError,
   type NetworkFailureKind,
   networkFailureKind,
 } from "../utils/connectionLoss";
@@ -274,6 +275,8 @@ export function describeConnectionFailure(
   type: ConnectionType,
   error: unknown,
 ): string | undefined {
+  if (error instanceof DisconnectInProgressError)
+    return "RapiDB is still closing its previous session. Retry in a few seconds.";
   const guidance = type === "sqlite" ? "" : ` ${NETWORK_GUIDANCE}`;
   let fallback: string | undefined;
   for (

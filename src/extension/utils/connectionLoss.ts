@@ -122,6 +122,16 @@ export interface ConnectionLossClassification {
   confirmed: boolean;
 }
 
+/** A connect asked for while the old session is still being closed. */
+export class DisconnectInProgressError extends Error {
+  constructor(connectionId: string) {
+    super(
+      `[RapiDB] Disconnect in progress: ${connectionId}. Retry Connect after it finishes.`,
+    );
+    this.name = "DisconnectInProgressError";
+  }
+}
+
 export interface ConnectionLossErrorOptions extends ErrorOptions {
   note?: string;
   confirmed?: boolean;

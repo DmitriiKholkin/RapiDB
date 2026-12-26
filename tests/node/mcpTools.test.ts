@@ -45,7 +45,10 @@ import {
   buildWhere,
   validateFilterExpressions,
 } from "../../src/extension/table/filterSql";
-import { ConnectionLossError } from "../../src/extension/utils/connectionLoss";
+import {
+  ConnectionLossError,
+  DisconnectInProgressError,
+} from "../../src/extension/utils/connectionLoss";
 import {
   installLoggerSink,
   type LogRecord,
@@ -1965,6 +1968,19 @@ describe("McpToolService", () => {
       expect(outcome.text).not.toContain("10.1.2.3");
       expect(outcome.text).not.toContain("db.internal.example");
       expect(outcome.text).not.toContain("/home/user");
+    });
+
+    it("asks for a retry while the previous session is still closing", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.manager.getDriverForQuery.mockRejectedValue(
+        new DisconnectInProgressError("pg-1"),
+      );
+      expect(
+        parse(await harness.tools.listDatabases({ connectionId: "pg-1" })),
+      ).toEqual({
+        error:
+          'Connection "pg connection" could not be opened. RapiDB is still closing its previous session. Retry in a few seconds.',
+      });
     });
 
     it("logs the tool, connection, duration, row count and outcome but never the data", async () => {
