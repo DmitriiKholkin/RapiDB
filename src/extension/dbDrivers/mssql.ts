@@ -766,6 +766,10 @@ interface ForeignKeyRow extends ConstraintStateRow {
 interface DdlColumnRow {
   COLUMN_NAME: string;
   DATA_TYPE: string;
+  /** Only for a user-defined type: system types need no schema. */
+  USER_TYPE_SCHEMA?: string | null;
+  is_sparse?: boolean | number;
+  is_column_set?: boolean | number;
   max_length: number;
   precision: number;
   scale: number;
@@ -4194,6 +4198,9 @@ export class MSSQLDriver extends BaseDBDriver {
       .query<DdlColumnRow>(`SELECT
            c.name                              AS COLUMN_NAME,
            t.name                              AS DATA_TYPE,
+           CASE WHEN t.is_user_defined = 1 THEN ts.name END AS USER_TYPE_SCHEMA,
+           c.is_sparse,
+           c.is_column_set,
            c.max_length,
            c.precision,
            c.scale,
@@ -4213,6 +4220,7 @@ export class MSSQLDriver extends BaseDBDriver {
            pk.key_ordinal                      AS PK_ORDINAL
          FROM [${escapeMssqlId(database)}].sys.columns c
          JOIN [${escapeMssqlId(database)}].sys.types    t ON t.user_type_id = c.user_type_id
+         LEFT JOIN [${escapeMssqlId(database)}].sys.schemas ts ON ts.schema_id = t.schema_id
          JOIN [${escapeMssqlId(database)}].sys.objects  o ON o.object_id = c.object_id
          JOIN [${escapeMssqlId(database)}].sys.schemas  s ON s.schema_id  = o.schema_id
          LEFT JOIN [${escapeMssqlId(database)}].sys.computed_columns cc
@@ -4246,17 +4254,31 @@ export class MSSQLDriver extends BaseDBDriver {
         const persisted = isSetFlag(row.is_persisted) ? " PERSISTED" : "";
         return `  ${this.quoteIdentifier(row.COLUMN_NAME)} AS (${row.COMPUTED_DEFINITION})${persisted}`;
       }
-      const typ = mssqlFullType(
-        row.DATA_TYPE,
-        row.max_length,
-        row.precision,
-        row.scale,
-      );
+      if (isSetFlag(row.is_column_set)) {
+        return `  ${this.quoteIdentifier(row.COLUMN_NAME)} xml COLUMN_SET FOR ALL_SPARSE_COLUMNS`;
+      }
+      const typ = row.USER_TYPE_SCHEMA
+        ? `${this.quoteIdentifier(row.USER_TYPE_SCHEMA)}.${this.quoteIdentifier(row.DATA_TYPE)}`
+        : mssqlFullType(
+            row.DATA_TYPE,
+            row.max_length,
+            row.precision,
+            row.scale,
+          );
+      // SQL Server allows no COLLATE on a user-defined type.
       const collation =
-        row.COLLATION_NAME && /^\w+$/.test(row.COLLATION_NAME)
+        !row.USER_TYPE_SCHEMA &&
+        row.COLLATION_NAME &&
+        /^\w+$/.test(row.COLLATION_NAME)
           ? ` COLLATE ${row.COLLATION_NAME}`
           : "";
-      const nullable = isSetFlag(row.IS_NULLABLE) ? "" : " NOT NULL";
+      const sparse = isSetFlag(row.is_sparse) ? " SPARSE" : "";
+      // Without NULL these types can make the column NOT NULL.
+      const nullable = !isSetFlag(row.IS_NULLABLE)
+        ? " NOT NULL"
+        : row.USER_TYPE_SCHEMA || /^(sysname|timestamp)$/.test(row.DATA_TYPE)
+          ? " NULL"
+          : "";
       const identity = isSetFlag(row.is_identity)
         ? ` IDENTITY(${row.IDENTITY_SEED ?? 1},${row.IDENTITY_INCREMENT ?? 1})`
         : "";
@@ -4271,7 +4293,7 @@ export class MSSQLDriver extends BaseDBDriver {
         !primary && pkCols.length === 1 && row.IS_PK === 1
           ? " PRIMARY KEY"
           : "";
-      return `  ${this.quoteIdentifier(row.COLUMN_NAME)} ${typ}${collation}${identity}${nullable}${def}${pk}`;
+      return `  ${this.quoteIdentifier(row.COLUMN_NAME)} ${typ}${collation}${sparse}${identity}${nullable}${def}${pk}`;
     });
     if (primary && pkCols.length > 0) {
       const primaryDdl = await this.indexDdl(

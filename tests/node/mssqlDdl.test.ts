@@ -197,4 +197,54 @@ describe("MSSQL DDL generation", () => {
         ");",
     );
   });
+
+  it("names the schema of user-defined types and keeps SPARSE and NULL", async () => {
+    const driver = makeDriver();
+    const column = {
+      max_length: 60,
+      precision: 0,
+      scale: 0,
+      IS_NULLABLE: 1,
+      is_identity: 0,
+      is_computed: 0,
+      IS_PK: 0,
+    };
+    attachPool(driver, (sql) => ({
+      recordset: sql.includes("INFORMATION_SCHEMA.TABLES")
+        ? [{ TABLE_TYPE: "BASE TABLE" }]
+        : sql.includes("AS USER_TYPE_SCHEMA")
+          ? [
+              {
+                ...column,
+                COLUMN_NAME: "phone",
+                DATA_TYPE: "ph]one",
+                USER_TYPE_SCHEMA: "types",
+                COLLATION_NAME: "Latin1_General_BIN",
+              },
+              { ...column, COLUMN_NAME: "owner", DATA_TYPE: "sysname" },
+              {
+                ...column,
+                COLUMN_NAME: "note",
+                DATA_TYPE: "nvarchar",
+                is_sparse: true,
+              },
+              {
+                ...column,
+                COLUMN_NAME: "extra",
+                DATA_TYPE: "xml",
+                is_column_set: true,
+              },
+            ]
+          : [],
+    }));
+
+    expect(await driver.getCreateTableDDL("test_db", "dbo", "people")).toBe(
+      "CREATE TABLE [dbo].[people] (\n" +
+        "  [phone] [types].[ph]]one] NULL,\n" +
+        "  [owner] sysname NULL,\n" +
+        "  [note] nvarchar(30) SPARSE,\n" +
+        "  [extra] xml COLUMN_SET FOR ALL_SPARSE_COLUMNS\n" +
+        ");",
+    );
+  });
 });
