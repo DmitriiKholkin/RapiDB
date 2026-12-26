@@ -5686,6 +5686,8 @@ END;`,
     return `${tableReference}.${this.quoteIdentifier(columnName)}`;
   }
   buildTableDataProjection(columns: readonly ColumnTypeMeta[]): string {
+    // No columns: the table is gone. Let Oracle say so (ORA-00942).
+    if (columns.length === 0) return "*";
     return columns
       .map(
         (column) =>

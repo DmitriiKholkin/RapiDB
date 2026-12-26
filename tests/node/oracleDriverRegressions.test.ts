@@ -1419,6 +1419,10 @@ describe("Oracle empty strings", () => {
 });
 
 describe("Oracle catalog metadata", () => {
+  it("still selects from a table without columns, so that Oracle says it is gone", () => {
+    expect(new OracleDriver(config).buildTableDataProjection([])).toBe("*");
+  });
+
   it("lists invalid objects", async () => {
     const oracle = driver();
     const connection = mockLease(oracle, (sql) =>
