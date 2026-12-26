@@ -39,11 +39,12 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: a script with a comment after its last statement, or with only a comment between two statements, now runs. It failed with ORA-00900 before, and uncommitted work was rolled back.
 - Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that RapiDB can prove only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout. On SQL Server this covers a single plain `SELECT`; scripts and some functions and table hints still count as unknown.
 - Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
-- Table Viewer: edits made after a page failed to load stay attached to their rows when you reconnect.
+- Table Viewer: after a page failed to load, edits stay attached to their rows when you reconnect, and applying or deleting rows keeps you on the page of those rows.
+- Table Viewer: **Refresh** also reconnects a disconnected tab while a write still needs to be verified or a conflict reviewed.
 - Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect.
 - SQLite: **Reconnect** and **Refresh** in the Table Viewer work after a stopped query, or after a disconnect during one. The banner says what was lost with the session.
-- Export: an export that ends because the connection was disconnected or lost says so, and says that no file was written. After a disconnect it ended without a message before.
-- Table Viewer and export: a read that fails on a silent network no longer says that data may have changed.
+- Export: an export that ends because the connection was disconnected or lost says so, and says that no file was written. After a disconnect it ended without a message before, and **Export Anyway** did nothing when the connection had ended meanwhile.
+- Table Viewer and export: a read that fails on a silent network, or reaches the time limit on SQLite, no longer says that data may have changed.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
 - Oracle: a table edit that was waiting for a locked row could still be saved after you disconnected. It is now rolled back. RapiDB shows its outcome as unknown, so check the data after you reconnect.
