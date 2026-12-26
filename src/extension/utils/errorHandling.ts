@@ -90,6 +90,10 @@ export function normalizeUnknownError(
   return new Error(formatUnknownErrorMessage(error));
 }
 
+export function asSentence(text: string): string {
+  return /[.!?]$/.test(text) ? text : `${text}.`;
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

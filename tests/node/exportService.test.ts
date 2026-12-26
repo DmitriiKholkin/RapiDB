@@ -412,6 +412,7 @@ describe("exportService", () => {
     const service = new TableReadService({
       getConnection: () => ({ id: "c1" }),
       getDriver: () => driver,
+      getConnectionDiagnosticContext: () => undefined,
     } as never);
     fs.writeFileSync(outputPath, "original file");
     const exporter =
@@ -707,7 +708,7 @@ describe("exportService", () => {
       },
     });
     expect(vscodeMock.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
-      "[RapiDB] CSV export failed: Export access denied for [REDACTED]",
+      "[RapiDB] CSV export failed: Export access denied for [REDACTED]. No file was written.",
     );
     expect(fs.existsSync(outputPath)).toBe(false);
   });
@@ -1516,6 +1517,42 @@ describe("exportService", () => {
         expect.stringContaining(`chmod ${code}`),
       );
     }
+  });
+
+  it.each([
+    [
+      "a read aborted without a Cancel click",
+      () => new DOMException("Elasticsearch read cancelled", "AbortError"),
+      undefined,
+      "The read was stopped before the export finished, for example because the connection was disconnected. No file was written.",
+    ],
+    [
+      "a disconnect while replacing a file",
+      () =>
+        new Error(
+          "The connection was disconnected before the export finished.",
+        ),
+      "previous export\n",
+      "The connection was disconnected before the export finished. The existing file was not replaced.",
+    ],
+  ])("reports %s and leaves no partial file", async (_label, makeError, previous, message) => {
+    if (previous !== undefined) fs.writeFileSync(outputPath, previous);
+    const { exportTableDataAsJson } = await import(
+      "../../src/extension/utils/exportService"
+    );
+    await exportTableDataAsJson({
+      fileName: "ended_export",
+      loadChunks: async function* () {
+        yield* loadOneChunk();
+        throw makeError();
+      },
+    });
+    expect(vscodeMock.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      `[RapiDB] JSON export failed: ${message}`,
+    );
+    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
+    expect(fs.readdirSync(tempDir)).toEqual(previous ? ["export.out"] : []);
+    if (previous) expect(fs.readFileSync(outputPath, "utf8")).toBe(previous);
   });
 
   it("removes temporary output when export fails", async () => {

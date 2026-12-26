@@ -28,7 +28,8 @@ import {
   isSqlDriver,
   TABLE_PROJECTION,
 } from "../dbDrivers/types";
-import { normalizeUnknownError } from "../utils/errorHandling";
+import { connectionLossSummary } from "../utils/connectionLoss";
+import { asSentence, normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
 import {
   assertFilterExpressionShapes,
@@ -48,6 +49,9 @@ type ExportOrderColumn = {
 };
 
 type ExportCursor = Record<string, unknown>;
+
+const EXPORT_CONNECTION_CHANGED =
+  "Export connection changed. The export was stopped; retry using the current connection.";
 
 function validateSqlPageBindCount(
   type: ConnectionType,
@@ -349,6 +353,40 @@ export class TableReadService {
     );
   }
 
+  /** The reason to show for an export whose connection went away under it. */
+  private endedExportError(
+    connectionId: string,
+    driver: IDBDriver | undefined,
+    error: unknown,
+    signal: AbortSignal | undefined,
+  ): unknown {
+    const current = this.connectionManager.getDriver(connectionId);
+    if (signal?.aborted || current === driver) return error;
+    const loss = current
+      ? undefined
+      : this.connectionManager.getConnectionLoss(connectionId);
+    if (loss && connectionLossSummary(error)) return error;
+    // Not kept as the cause: a network code in it would be explained again.
+    logger.error(
+      "Export ended with its connection",
+      error,
+      this.connectionManager.getConnectionDiagnosticContext(
+        connectionId,
+        driver,
+      ),
+    );
+    if (current) return new Error(EXPORT_CONNECTION_CHANGED);
+    if (!loss)
+      return new Error(
+        "The connection was disconnected before the export finished.",
+      );
+    return new Error(
+      loss.detail
+        ? `${loss.summary} Details: ${asSentence(loss.detail)}`
+        : loss.summary,
+    );
+  }
+
   async *getPageChunks(
     connectionId: string,
     database: string,
@@ -358,10 +396,39 @@ export class TableReadService {
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null = null,
+    options: Pick<TablePageReadOptions, "signal" | "assertExportSession"> = {},
+  ): AsyncGenerator<DriverTableExportChunk> {
+    const driver = this.connectionManager.getDriver(connectionId);
+    try {
+      yield* this.readPageChunks(
+        connectionId,
+        database,
+        schema,
+        table,
+        page,
+        pageSize,
+        filters,
+        sort,
+        options,
+      );
+    } catch (error) {
+      throw this.endedExportError(connectionId, driver, error, options.signal);
+    }
+  }
+
+  private async *readPageChunks(
+    connectionId: string,
+    database: string,
+    schema: string,
+    table: string,
+    page: number,
+    pageSize: number,
+    filters: FilterExpression[],
+    sort: SortConfig | null,
     {
       signal,
       assertExportSession,
-    }: Pick<TablePageReadOptions, "signal" | "assertExportSession"> = {},
+    }: Pick<TablePageReadOptions, "signal" | "assertExportSession">,
   ): AsyncGenerator<DriverTableExportChunk> {
     assertExportSession?.();
     const { driver } = this.getConnectionDriver(connectionId);
@@ -746,9 +813,7 @@ export class TableReadService {
         invalidated ||
         this.connectionManager.getDriver(connectionId) !== driver
       ) {
-        throw new Error(
-          "Export connection changed. The export was stopped; retry using the current connection.",
-        );
+        throw new Error(EXPORT_CONNECTION_CHANGED);
       }
     };
     try {
@@ -771,6 +836,8 @@ export class TableReadService {
         assertSession();
       }
       assertSession();
+    } catch (error) {
+      throw this.endedExportError(connectionId, driver, error, signal);
     } finally {
       subscription?.dispose();
     }

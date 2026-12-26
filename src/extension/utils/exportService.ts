@@ -11,7 +11,7 @@ import type {
   QueryResult,
 } from "../dbDrivers/types";
 import { csvCell } from "./csvUtils";
-import { normalizeUnknownError } from "./errorHandling";
+import { asSentence, normalizeUnknownError } from "./errorHandling";
 import {
   buildQueryExportColumns,
   type ExportColumnDescriptor,
@@ -21,6 +21,7 @@ import {
   queryColumnKey,
   serializeJsonExportRecord,
 } from "./exportValueFormat";
+import { logger } from "./logger";
 
 const DOWNLOADS_DIRECTORY = "Downloads";
 const CSV_EXTENSION = "csv";
@@ -238,6 +239,9 @@ async function* lazyChunks(
 
 async function runExport(request: ExportRequest): Promise<void> {
   const operationState: ExportOperationState = { replacementStarted: false };
+  let writeStarted = false;
+  let replacesFile = false;
+  let cancelledByUser = false;
   const defaultUri = buildDefaultExportUri(
     request.context,
     request.defaultFileName,
@@ -278,6 +282,7 @@ async function runExport(request: ExportRequest): Promise<void> {
       );
       if (selected !== replace) return;
       assertExportDestinationUnchanged(destination);
+      replacesFile = true;
     }
     if (request.context) {
       await persistLastExportDirectory(request.context, filePath);
@@ -296,6 +301,7 @@ async function runExport(request: ExportRequest): Promise<void> {
         });
 
         try {
+          writeStarted = true;
           await request.write(
             destination,
             abortController.signal,
@@ -307,7 +313,8 @@ async function runExport(request: ExportRequest): Promise<void> {
             !operationState.replacementStarted &&
             isSignalCancellationError(error)
           ) {
-            throw new DOMException("Export cancelled by user", "AbortError");
+            cancelledByUser = true;
+            return;
           }
           throw error;
         } finally {
@@ -316,24 +323,30 @@ async function runExport(request: ExportRequest): Promise<void> {
       },
     );
 
+    if (cancelledByUser) return;
     vscode.window.showInformationMessage(
       `[RapiDB] Exported ${request.successLabel} → ${path.basename(filePath)}`,
     );
   } catch (error: unknown) {
-    const normalized = normalizeUnknownError(error);
-    if (
-      normalized.name === "AbortError" &&
-      !operationState.replacementStarted
-    ) {
-      return;
-    }
-
-    const message =
-      request.secretContext === undefined
-        ? normalized.message
-        : normalizeUnknownError(error, request.secretContext).message;
+    // Only the user's own Cancel ends silently, and it does not get here.
+    const { message } = logger.error(
+      request.errorLabel,
+      error,
+      request.secretContext,
+    );
+    const reason = isSignalCancellationError(error)
+      ? "The read was stopped before the export finished, for example because the connection was disconnected."
+      : message;
+    const untouched =
+      writeStarted &&
+      !operationState.replacementStarted &&
+      !(error instanceof TemporaryFileCleanupError)
+        ? replacesFile
+          ? " The existing file was not replaced."
+          : " No file was written."
+        : "";
     vscode.window.showErrorMessage(
-      `[RapiDB] ${request.errorLabel}: ${message}`,
+      `[RapiDB] ${request.errorLabel}: ${untouched ? asSentence(reason) + untouched : reason}`,
     );
   }
 }

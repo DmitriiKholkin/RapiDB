@@ -53,7 +53,7 @@ import { getConfiguredDefaultDatabaseName } from "../schema/schemaHelpers";
 import { readClipboardTextSafe, writeClipboardText } from "../utils/clipboard";
 import { ConnectionLossError } from "../utils/connectionLoss";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
-import { normalizeUnknownError } from "../utils/errorHandling";
+import { asSentence, normalizeUnknownError } from "../utils/errorHandling";
 import {
   exportQueryResultsAsCsv,
   exportQueryResultsAsJson,
@@ -117,10 +117,6 @@ function stoppedReadMessage(
   };
 }
 
-function asSentence(text: string): string {
-  return /[.!?]$/.test(text) ? text : `${text}.`;
-}
-
 function isCancellationError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -180,6 +176,8 @@ const QUERY_TARGET_CHANGED_MESSAGE =
   "[RapiDB] The query target changed or could not be verified. Review and confirm the target before running again.";
 const QUERY_TARGET_CHANGE_PENDING_MESSAGE =
   "[RapiDB] Wait for the selected query target to be verified.";
+const EXPORT_RESULT_GONE_MESSAGE =
+  "[RapiDB] The export did not run and no file was written: the connection changed, so these results are no longer available. Run the query again.";
 const QUERY_SESSION_ENDED_MESSAGE =
   "[RapiDB] The connection attempt was interrupted. Run the query again after reconnecting.";
 const CONNECTION_ENDED_WHILE_WAITING_MESSAGE =
@@ -1857,8 +1855,10 @@ export class QueryPanelController {
     if (
       binding &&
       !this.isValidTarget(binding.connectionId, binding.sessionKey)
-    )
+    ) {
+      vscode.window.showWarningMessage(EXPORT_RESULT_GONE_MESSAGE);
       return;
+    }
     const originalCache = this.view.getLastQueryResult();
     const cached = this.getCachedResultForExport(resultSetIndex);
     if (!cached) {
@@ -1901,6 +1901,7 @@ export class QueryPanelController {
           !this.isValidTarget(binding.connectionId, binding.sessionKey) ||
           this.view.getLastQueryResult() !== originalCache)
       ) {
+        vscode.window.showWarningMessage(EXPORT_RESULT_GONE_MESSAGE);
         return;
       }
     }

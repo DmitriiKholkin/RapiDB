@@ -1,3 +1,5 @@
+import { logger } from "./logger";
+
 interface PoolOptions<T, R> {
   items: T[];
   limit: number;
@@ -48,16 +50,19 @@ async function runPool<T, R>({
 
 function throwAggregateError(
   errors: Array<{ index: number; error: unknown }>,
+  total: number,
 ): never {
   const firstError = errors[0];
   const cause =
     firstError.error instanceof Error
       ? firstError.error
       : new Error(String(firstError.error));
-  const aggregate = new Error(
-    `pMapWithLimit: ${errors.length} operation(s) failed. First error at index ${firstError.index}: ${cause.message}`,
-    { cause },
-  );
+  if (errors.length > 1 && cause.name !== "AbortError") {
+    logger.warn(
+      `${errors.length} of ${total} parallel operations failed; the first at index ${firstError.index} (${cause.name}).`,
+    );
+  }
+  const aggregate = new Error(cause.message, { cause });
   aggregate.name = cause.name;
   throw aggregate;
 }
@@ -80,7 +85,7 @@ export async function pMapWithLimit<T, R>(
   });
 
   if (errors.length > 0) {
-    throwAggregateError(errors);
+    throwAggregateError(errors, items.length);
   }
 
   return results;

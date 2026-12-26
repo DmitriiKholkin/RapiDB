@@ -590,6 +590,16 @@ describe("QueryPanelController", () => {
       );
     });
 
+    it("says why an export of results from a replaced connection does not run", async () => {
+      const { controller, replaceTarget } = await createController();
+      replaceTarget();
+      await controller.handleMessage({ type: "exportResultsCSV" });
+      expect(exportQueryResultsAsCsv).not.toHaveBeenCalled();
+      expect(showWarningMessage).toHaveBeenCalledExactlyOnceWith(
+        expect.stringMatching(/no file was written: the connection changed/),
+      );
+    });
+
     it("records pre-start cancellation as not run and driver errors after Stop as unknown", async () => {
       const { driver, expectStatus, identity, manager, stop, submit, view } =
         await createController();

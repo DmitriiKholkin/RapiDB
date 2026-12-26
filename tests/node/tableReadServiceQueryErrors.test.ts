@@ -3,6 +3,7 @@ import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableReadService } from "../../src/extension/table/tableReadService";
+import { normalizeUnknownError } from "../../src/extension/utils/errorHandling";
 import {
   installLoggerSink,
   type LogRecord,
@@ -93,6 +94,51 @@ describe("TableReadService query errors", () => {
       ]);
     } finally {
       restore();
+    }
+  });
+
+  it.each([
+    [
+      "Disconnect",
+      undefined,
+      Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      "The connection was disconnected before the export finished.",
+    ],
+    [
+      "a lost connection",
+      { at: 1, summary: "The network is gone.", detail: "read ETIMEDOUT" },
+      new DOMException("Elasticsearch read cancelled", "AbortError"),
+      "The network is gone. Details: read ETIMEDOUT.",
+    ],
+  ])("says that an export ended by %s, not what the client library said", async (_label, loss, raw, message) => {
+    let live = true;
+    const chunk = { columns: [], rows: [] };
+    async function* chunks() {
+      yield chunk;
+      live = false;
+      throw raw;
+    }
+    const driver = { exportTableChunks: chunks, readTablePageChunks: chunks };
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "conn-1" }),
+        getDriver: () => (live ? driver : undefined),
+        getConnectionLoss: () => loss,
+      }),
+    );
+    const scope = ["conn-1", "db", "public", "events"] as const;
+    for (const read of [
+      () => service.exportAll(...scope),
+      () => service.getPageChunks(...scope, 1, 25, []),
+    ]) {
+      live = true;
+      const collected: unknown[] = [];
+      const failure = await (async () => {
+        for await (const part of read()) collected.push(part);
+      })().catch((error: unknown) => error);
+      // As the export shows it: the raw error must not explain it again.
+      expect(normalizeUnknownError(failure).message).toBe(message);
+      expect(collected).toEqual([chunk]);
     }
   });
 
