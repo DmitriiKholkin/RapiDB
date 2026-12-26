@@ -40,6 +40,7 @@ import type {
   FilterExpression,
   NoSqlDeleteObservation,
 } from "../dbDrivers/types";
+import { exportEndedReason } from "../table/exportSession";
 import {
   applyRowTypeHints,
   buildPrevalidationFailedResult,
@@ -2308,6 +2309,13 @@ export class TablePanel {
       connectionType === "dynamodb";
     const exportDriver = this.connectionManager.getDriver(this.connectionId);
     const secretContext = this.diagnosticContext();
+    const endedReason = (started = true) =>
+      exportEndedReason(
+        this.connectionManager,
+        this.connectionId,
+        exportDriver,
+        { started, panelClosed: this.disposed },
+      );
     const usesElasticsearchPit =
       connectionType === "elasticsearch" &&
       (normalizedLimitToPage
@@ -2341,9 +2349,7 @@ export class TablePanel {
       const assertSession = () => {
         signal.throwIfAborted();
         if (!this.isCurrentMutationSession(connectionGeneration)) {
-          throw new Error(
-            "Export connection changed or the table panel was closed. Retry the export from the current connection.",
-          );
+          throw new Error(endedReason());
         }
       };
       return this.guardExportSession(

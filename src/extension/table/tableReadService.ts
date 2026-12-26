@@ -29,8 +29,9 @@ import {
   TABLE_PROJECTION,
 } from "../dbDrivers/types";
 import { connectionLossSummary } from "../utils/connectionLoss";
-import { asSentence, normalizeUnknownError } from "../utils/errorHandling";
+import { normalizeUnknownError } from "../utils/errorHandling";
 import { logger } from "../utils/logger";
+import { exportEndedReason } from "./exportSession";
 import {
   assertFilterExpressionShapes,
   buildWhere,
@@ -49,9 +50,6 @@ type ExportOrderColumn = {
 };
 
 type ExportCursor = Record<string, unknown>;
-
-const EXPORT_CONNECTION_CHANGED =
-  "Export connection changed. The export was stopped; retry using the current connection.";
 
 function validateSqlPageBindCount(
   type: ConnectionType,
@@ -362,10 +360,12 @@ export class TableReadService {
   ): unknown {
     const current = this.connectionManager.getDriver(connectionId);
     if (signal?.aborted || current === driver) return error;
-    const loss = current
-      ? undefined
-      : this.connectionManager.getConnectionLoss(connectionId);
-    if (loss && connectionLossSummary(error)) return error;
+    if (
+      !current &&
+      this.connectionManager.getConnectionLoss(connectionId) &&
+      connectionLossSummary(error)
+    )
+      return error;
     // Not kept as the cause: a network code in it would be explained again.
     logger.error(
       "Export ended with its connection",
@@ -375,15 +375,8 @@ export class TableReadService {
         driver,
       ),
     );
-    if (current) return new Error(EXPORT_CONNECTION_CHANGED);
-    if (!loss)
-      return new Error(
-        "The connection was disconnected before the export finished.",
-      );
     return new Error(
-      loss.detail
-        ? `${loss.summary} Details: ${asSentence(loss.detail)}`
-        : loss.summary,
+      exportEndedReason(this.connectionManager, connectionId, driver),
     );
   }
 
@@ -813,7 +806,9 @@ export class TableReadService {
         invalidated ||
         this.connectionManager.getDriver(connectionId) !== driver
       ) {
-        throw new Error(EXPORT_CONNECTION_CHANGED);
+        throw new Error(
+          exportEndedReason(this.connectionManager, connectionId, driver),
+        );
       }
     };
     try {

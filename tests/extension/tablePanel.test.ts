@@ -1092,6 +1092,58 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    [
+      "disconnected",
+      "The connection was disconnected before the export finished.",
+    ],
+    [
+      "lost",
+      /^The database server is unreachable: .* Details: read EADDRNOTAVAIL\.$/,
+    ],
+    ["replaced", /^Export connection changed\. The export was stopped; retry/],
+    ["closed", "The table panel was closed before the export finished."],
+  ])("says why an export ended between two chunks: %s", async (cause, reason) => {
+    const { manager, panel, driver } = await restoreWithRealConnectionManager();
+    await panel.webview.dispatchMessage({ type: "ready" });
+    try {
+      let shown: string | undefined;
+      const chunk = { columns: [], rows: [] };
+      exportAllMock.mockImplementationOnce(async function* () {
+        yield chunk;
+        yield chunk;
+      });
+      exportTableDataMock.mockImplementationOnce(async ({ loadChunks }) => {
+        const chunks = loadChunks(new AbortController().signal)[
+          Symbol.asyncIterator
+        ]();
+        await chunks.next();
+        if (cause === "lost") {
+          driver.onDidLoseConnection.mock.calls[0]?.[0](
+            Object.assign(new Error("read EADDRNOTAVAIL"), {
+              code: "EADDRNOTAVAIL",
+            }),
+          );
+          await vi.waitFor(() =>
+            expect(manager.getDriver("conn-1")).toBe(undefined),
+          );
+        } else if (cause === "closed") panel.dispose();
+        else await manager.disconnectFrom("conn-1");
+        if (cause === "replaced") await manager.connectTo("conn-1");
+        await chunks.next().catch((failure: Error) => {
+          shown = failure.message;
+        });
+      });
+      await panel.webview.dispatchMessage({ type: "exportCSV" });
+      // Outside the mock: the panel reports what is thrown inside it.
+      expect(shown).toEqual(
+        typeof reason === "string" ? reason : expect.stringMatching(reason),
+      );
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it.each([
     "in-flight refresh",
   ] as const)("reloads an initialized TablePanel's %s metadata after retained-driver replacement", async (mode) => {
     const { manager, panel, driver, onDispose, setNextColumns } =
