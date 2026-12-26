@@ -311,7 +311,9 @@ async function runExport(request: ExportRequest): Promise<void> {
           if (
             abortController.signal.aborted &&
             !operationState.replacementStarted &&
-            isSignalCancellationError(error)
+            // Not only abort errors: the AWS SDK reports a reply cut by the
+            // cancellation as a failure to read it.
+            !(error instanceof TemporaryFileCleanupError)
           ) {
             cancelledByUser = true;
             return;

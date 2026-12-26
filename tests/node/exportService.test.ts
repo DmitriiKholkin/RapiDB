@@ -1555,6 +1555,35 @@ describe("exportService", () => {
     if (previous) expect(fs.readFileSync(outputPath, "utf8")).toBe(previous);
   });
 
+  it("stays silent when the user's Cancel makes the reply unreadable", async () => {
+    let cancel: (() => void) | undefined;
+    vscodeMock.withProgress.mockImplementation(async (_options, task) =>
+      task(
+        {},
+        {
+          onCancellationRequested: (listener: () => void) => {
+            cancel = listener;
+            return { dispose: vi.fn() };
+          },
+        },
+      ),
+    );
+    const { exportTableDataAsJson } = await import(
+      "../../src/extension/utils/exportService"
+    );
+    await exportTableDataAsJson({
+      fileName: "cancelled_export",
+      loadChunks: async function* () {
+        yield* loadOneChunk();
+        required(cancel)();
+        throw new Error("aborted\n  Deserialization error: to see the raw");
+      },
+    });
+    expect(vscodeMock.showErrorMessage).not.toHaveBeenCalled();
+    expect(vscodeMock.showInformationMessage).not.toHaveBeenCalled();
+    expect(fs.readdirSync(tempDir)).toEqual([]);
+  });
+
   it("removes temporary output when export fails", async () => {
     const { exportTableDataAsCsv } = await import(
       "../../src/extension/utils/exportService"

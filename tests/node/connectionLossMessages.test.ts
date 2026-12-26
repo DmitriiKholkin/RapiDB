@@ -99,6 +99,16 @@ describe("connection loss messages", () => {
       UNREACHABLE,
     ],
     [
+      "Elasticsearch socket closed by the server",
+      Object.assign(
+        new Error(
+          "other side closed - Local: 127.0.0.1:50063, Remote: 127.0.0.1:9200",
+        ),
+        { name: "ConnectionError" },
+      ),
+      CLOSED,
+    ],
+    [
       "PostgreSQL client terminated unexpectedly",
       new Error("Connection terminated unexpectedly"),
       CLOSED,
