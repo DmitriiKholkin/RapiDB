@@ -31,12 +31,10 @@ export function elasticsearchKeys(
   routing?: string,
 ): Record<string, unknown> {
   const fixture = driver as unknown as {
-    connectionEpoch: number;
     hitsToRows(
       hits: unknown[],
       identity: {
         table: string;
-        epoch: number;
         indexUuids: Map<string, string>;
         completeSourceIndexes: Set<string>;
       },
@@ -55,7 +53,6 @@ export function elasticsearchKeys(
     ],
     {
       table,
-      epoch: fixture.connectionEpoch,
       indexUuids: new Map([[index, elasticsearchTestIndexUuid]]),
       completeSourceIndexes: new Set([index]),
     },

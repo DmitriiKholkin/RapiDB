@@ -311,7 +311,6 @@ interface ElasticsearchMutationIdentity {
 
 interface ElasticsearchReadIdentity {
   table: string;
-  epoch: number;
   indexUuids: ReadonlyMap<string, string>;
   completeSourceIndexes: ReadonlySet<string>;
 }
@@ -400,6 +399,35 @@ function hasCompleteStoredSource(
   );
 }
 
+// Never leaves the extension host, so a webview cannot forge a row identity.
+const ROW_IDENTITY_SECRET = randomBytes(32);
+
+/**
+ * The key is the same for every driver of one connection to one target, so an
+ * unchanged document keeps its `_identity` after a reconnect and staged edits
+ * find their row again. Another connection or an edited target gets another key.
+ */
+function rowIdentityKey(config: ConnectionConfig): Buffer {
+  return createHmac("sha256", ROW_IDENTITY_SECRET)
+    .update(
+      JSON.stringify([
+        config.id,
+        config.cloudId ?? null,
+        config.connectionUri ?? null,
+        config.endpoint ?? null,
+        config.host ?? null,
+        config.port ?? null,
+        isConnectionTlsEnabled(resolveConnectionTlsMode(config)),
+        config.ssh
+          ? [config.ssh.host, config.ssh.port, config.ssh.username]
+          : null,
+        config.username ?? null,
+        config.apiKey ?? null,
+      ]),
+    )
+    .digest();
+}
+
 export class ElasticsearchDriver implements IDBDriver {
   private client: Client | null = null;
   private connected = false;
@@ -412,7 +440,7 @@ export class ElasticsearchDriver implements IDBDriver {
   private readonly activeBrowsingReaders = new Set<ElasticsearchPitSession>();
   private connectionEpoch = 0;
   private connectionAbortController?: AbortController;
-  private readonly identitySecret = randomBytes(32);
+  private readonly identityKey: Buffer;
   private readonly rowsWithCompleteSource = new WeakSet<
     Record<string, unknown>
   >();
@@ -420,7 +448,9 @@ export class ElasticsearchDriver implements IDBDriver {
   constructor(
     private readonly config: ConnectionConfig,
     private readonly timeoutSettingsProvider: DriverTimeoutSettingsProvider = getDefaultDriverTimeoutSettings,
-  ) {}
+  ) {
+    this.identityKey = rowIdentityKey(config);
+  }
 
   private get readOnlyPitRegistry(): ReadOnlyPitRegistry {
     return readOnlyPitRegistryFor(this.config.id);
@@ -2800,7 +2830,6 @@ export class ElasticsearchDriver implements IDBDriver {
     table: string,
     checkSource: boolean,
   ): Promise<ElasticsearchPitMetadata> {
-    const epoch = this.connectionEpoch;
     let window = ELASTICSEARCH_READ_BUDGET.hardCap;
     let unknownWindow = false;
     const indexUuids = new Map<string, string>();
@@ -2881,7 +2910,7 @@ export class ElasticsearchDriver implements IDBDriver {
     return {
       window,
       unknownWindow,
-      identity: { table, epoch, indexUuids, completeSourceIndexes },
+      identity: { table, indexUuids, completeSourceIndexes },
     };
   }
 
@@ -3673,8 +3702,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     if (!isElasticsearchIndexUuid(indexUuid)) return null;
     const payload = Buffer.from(
       JSON.stringify([
-        3,
-        identity.epoch,
+        4,
         identity.table,
         hit._index,
         hit._id,
@@ -3689,7 +3717,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
   }
 
   private signRowIdentity(payload: string): string {
-    return createHmac("sha256", this.identitySecret)
+    return createHmac("sha256", this.identityKey)
       .update(payload)
       .digest("base64url");
   }
@@ -3718,10 +3746,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
     } catch {
       throw invalid();
     }
-    if (!Array.isArray(identity) || identity.length !== 10) throw invalid();
+    if (!Array.isArray(identity) || identity.length !== 9) throw invalid();
     const [
       version,
-      epoch,
       readTable,
       index,
       id,
@@ -3732,8 +3759,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       completeSource,
     ] = identity as unknown[];
     if (
-      version !== 3 ||
-      epoch !== this.connectionEpoch ||
+      version !== 4 ||
       readTable !== table ||
       typeof index !== "string" ||
       !index ||

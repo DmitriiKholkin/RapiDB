@@ -9,6 +9,7 @@ import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticse
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import {
   elasticsearchIndexSettings,
   elasticsearchKeys,
@@ -55,11 +56,13 @@ const hits = [
 ];
 const rebuiltUuid = "w2MS3cbPTM6-pYMgj5ds-A";
 
-function fixture() {
+function fixture(config: Partial<ConnectionConfig> = {}) {
   const driver = new ElasticsearchDriver({
     id: "es-identity",
     name: "ES",
     type: "elasticsearch",
+    host: "localhost",
+    ...config,
   });
   const client = {
     search: vi.fn().mockResolvedValue({
@@ -158,6 +161,37 @@ describe("Elasticsearch read-to-mutation identity", () => {
         undefined,
       );
     }
+  });
+
+  it("keeps the identity of an unchanged document across a reconnect and still writes conditionally", async () => {
+    const stale = primaryKeys(await fixture().driver.readTablePage(request));
+    // A reconnect creates a new driver; a new name is not a new target.
+    const { driver, client } = fixture({ name: "Renamed" });
+    expect(primaryKeys(await driver.readTablePage(request))).toEqual(stale);
+    const update = { primaryKeys: stale, changes: { tenant: "edited" } };
+    await driver.updateRows({ ...request, updates: [update] });
+    expect(client.update.mock.calls[0][0]).toMatchObject({
+      index: "records-1",
+      if_seq_no: 3,
+      if_primary_term: 1,
+    });
+
+    client.search.mockResolvedValueOnce({
+      hits: {
+        total: { value: 2 },
+        hits: [hits[0], { ...hits[1], _seq_no: 4 }],
+      },
+    });
+    const changed = primaryKeys(await driver.readTablePage(request));
+    expect(changed._identity).not.toEqual(stale._identity);
+
+    client.indices.get.mockResolvedValue(
+      elasticsearchSourceMetadata("records-1", rebuiltUuid),
+    );
+    await expect(
+      driver.updateRows({ ...request, updates: [update] }),
+    ).rejects.toThrow(/generation changed/);
+    expect(client.update).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -845,7 +879,7 @@ describe("Elasticsearch read-to-mutation identity", () => {
     "routing removed",
     "id mismatch",
     "foreign connection",
-    "old epoch",
+    "edited target",
     "wrong table",
   ];
   it.each(
@@ -869,18 +903,19 @@ describe("Elasticsearch read-to-mutation identity", () => {
     if (kind === "routing removed") {
       const [payload, signature] = String(keys._identity).split(".");
       const parsed = JSON.parse(Buffer.from(payload, "base64url").toString());
-      parsed[5] = null;
+      parsed[4] = null;
       keys._identity = `${Buffer.from(JSON.stringify(parsed)).toString("base64url")}.${signature}`;
     }
     if (kind === "id mismatch") keys._id = "other-id";
-    if (kind === "foreign connection")
+    if (kind === "foreign connection" || kind === "edited target")
       keys = elasticsearchKeys(
-        fixture().driver,
+        fixture(
+          kind === "edited target" ? { host: "other" } : { id: "es-other" },
+        ).driver,
         "same-id",
         "records-1",
         "current",
       );
-    if (kind === "old epoch") Object.assign(driver, { connectionEpoch: 1 });
     if (kind === "wrong table") table = "other";
     for (const operation of ["delete", "update"] as const) {
       await expect(
