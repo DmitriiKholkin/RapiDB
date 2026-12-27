@@ -280,6 +280,8 @@ interface BrowsingSnapshot {
   controller: AbortController;
   /** Page loads that still use it. */
   reads: number;
+  served?: boolean;
+  failed?: boolean;
   count?: { requestKey: string; total: number };
 }
 
@@ -1299,6 +1301,7 @@ export class TablePanel {
   }
 
   private getBrowsingSnapshot(
+    page: number,
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null,
@@ -1310,7 +1313,10 @@ export class TablePanel {
     if (!type || type === "redis" || type === "dynamodb") return undefined;
     const key = this.buildPageRequestKey(0, pageSize, filters, sort);
     const current = this.browsingSnapshot;
-    if (!current || current.key !== key) {
+    // A failed read ends an Elasticsearch snapshot. Starting another one is
+    // safe unless it continues pages that came from the ended one.
+    const startOver = current?.failed && (page === 1 || !current.served);
+    if (!current || current.key !== key || startOver) {
       this.resetBrowsingSnapshot();
       this.browsingSnapshot = {
         key,
@@ -1755,7 +1761,7 @@ export class TablePanel {
     try {
       if (raw.refreshMetadata) this.refreshMetadata();
       if (raw.conflictRefresh || raw.refreshData) this.resetBrowsingSnapshot();
-      scope = this.getBrowsingSnapshot(pageSize, normalizedFilters, sort);
+      scope = this.getBrowsingSnapshot(page, pageSize, normalizedFilters, sort);
       if (scope) scope.reads++;
       const signal = scope?.controller.signal;
       const snapshot = await this.awaitSchemaRefresh();
@@ -1842,6 +1848,7 @@ export class TablePanel {
       if (!isCurrentSession()) return;
       signal?.throwIfAborted();
       if (scope) {
+        scope.served = true;
         scope.count =
           isSnapshotRead || result.totalCountIsLowerBound
             ? undefined
@@ -1936,6 +1943,7 @@ export class TablePanel {
         executionTimeMs: result.executionTimeMs,
       });
     } catch (err: unknown) {
+      if (scope) scope.failed = true;
       if (!isCurrentSession() || this.invalidateIfDriverGone()) return;
       const isFilterError =
         filters.length > 0 &&

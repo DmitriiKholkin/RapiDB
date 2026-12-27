@@ -3039,6 +3039,32 @@ describe("TablePanel", () => {
     expect(dataOnly.aborted).toBe(true);
   });
 
+  it("starts a new Elasticsearch snapshot on a retry only when no page would be skipped", async () => {
+    const { panel } = await openSchemaRefreshPath("elasticsearch");
+    let fetchId = 0;
+    const read = async (page: number, ok = true) => {
+      if (!ok) getPageMock.mockRejectedValueOnce(new Error("connection reset"));
+      await panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId: ++fetchId, page, pageSize: 100 },
+      });
+      return getPageMock.mock.lastCall?.[8]?.browsingSnapshot;
+    };
+    // Never served a page, so the same choice again may start over.
+    const failed = await read(3, false);
+    const first = await read(3);
+    expect(first).not.toBe(failed);
+    expect(first?.aborted).toBe(false);
+    // In the middle of paging the driver has to refuse the ended snapshot.
+    expect(await read(4, false)).toBe(first);
+    expect(await read(4, false)).toBe(first);
+    // Page 1 starts a new sequence, so nothing is skipped or repeated.
+    const restarted = await read(1);
+    expect(restarted).not.toBe(first);
+    expect(first?.aborted).toBe(true);
+    expect(await read(2)).toBe(restarted);
+  });
+
   it("routes deleteRows through mutation preview when prepared plan exists", async () => {
     const connectionManager = createFakeConnectionManager({
       getConnection: vi.fn(() => ({ name: "Main" })),
