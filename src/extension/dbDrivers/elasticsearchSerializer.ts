@@ -99,11 +99,13 @@ export function parseOriginalElasticsearchDocument(text: string): unknown {
   return parsed;
 }
 
+const NUMBER_MARKER = `rapidb-number-${randomUUID()}:`;
+const MARKED_NUMBERS = new RegExp(`"${NUMBER_MARKER}([^"]*)"`, "g");
+
 export function stringifyElasticsearchJson(
   value: unknown,
   space?: number,
 ): string {
-  const marker = `rapidb-number-${randomUUID()}:`;
   let marked = false;
   const json = JSON.stringify(
     value,
@@ -118,13 +120,11 @@ export function stringifyElasticsearchJson(
             : undefined;
       if (text === undefined) return entry;
       marked = true;
-      return `${marker}${text}`;
+      return `${NUMBER_MARKER}${text}`;
     },
     space,
   );
-  return marked
-    ? json.replaceAll(new RegExp(`"${marker}([^"]*)"`, "g"), "$1")
-    : json;
+  return marked ? json.replace(MARKED_NUMBERS, "$1") : json;
 }
 
 export function parseElasticsearchRequestBody(
