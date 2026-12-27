@@ -249,6 +249,22 @@ export async function resolveDynamoDBSshEndpoint(
   };
 }
 
+/** For one driver only: a connection check opens its own target through the same tunnel. */
+export async function claimDynamoDBSshEndpoint(
+  prepared: DynamoDBSshEndpoint,
+  config: ConnectionConfig,
+  signal: AbortSignal,
+): Promise<DynamoDBSshEndpoint> {
+  if (prepared.target.claim()) return prepared;
+  const own = await resolveDynamoDBEndpoint(config, signal);
+  // The tunnel leads to the prepared endpoint only.
+  if (own.url.href !== prepared.url.href) {
+    own.target.dispose();
+    throw new DynamoDBTargetChangedError();
+  }
+  return { ...prepared, ...own };
+}
+
 export function routeDynamoDBStsThroughSsh(
   endpoint: DynamoDBSshEndpoint,
   transport: TcpForward,

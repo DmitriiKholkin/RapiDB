@@ -299,4 +299,95 @@ describe("DynamoDB target binding", () => {
       endpoint.target.dispose();
     }
   });
+
+  it.each([
+    ["AWS", undefined],
+    ["a custom endpoint", "http://dynamo.internal:8000"],
+  ])("checks a connection to %s over SSH without touching the live driver", async (_, endpoint) => {
+    const remoteHost = endpoint
+      ? "dynamo.internal"
+      : "dynamodb.us-east-1.amazonaws.com";
+    const dispose = vi.fn(async () => undefined);
+    const ssh = new ConnectionManager(
+      createExtensionContextStub() as never,
+      store,
+      {
+        createSshRuntime: vi.fn(async () => ({
+          transport: {
+            kind: "tcpForward" as const,
+            localHost: "127.0.0.1" as const,
+            localPort: 1111,
+            remoteHost,
+            remotePort: endpoint ? 8000 : 443,
+            extraForwards: [
+              {
+                localHost: "127.0.0.1" as const,
+                localPort: 2222,
+                remoteHost: "sts.us-east-1.amazonaws.com",
+                remotePort: 443,
+              },
+            ],
+          },
+          verifiedFingerprintSha256: `SHA256:${"A".repeat(43)}`,
+          dispose,
+        })),
+      },
+    );
+    let tunnelDown = false;
+    send.mockImplementation(async (request) => {
+      if (tunnelDown)
+        throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1111"), {
+          code: "ECONNREFUSED",
+        });
+      return request.port === 2222
+        ? awsIdentityResponse(firstAccount)
+        : {
+            response: {
+              statusCode: 200,
+              headers: {},
+              body: Buffer.from('{"TableNames":[]}'),
+            },
+          };
+    });
+    try {
+      await ssh.saveConnection({
+        ...config,
+        ...(endpoint ? { endpoint } : {}),
+        awsCredentialMode: "static",
+        awsAccessKeyId: "key-a",
+        awsSecretAccessKey: "dummy",
+        ssh: {
+          host: "bastion",
+          port: 22,
+          username: "user",
+          authMethod: "password",
+          password: "secret",
+          hostVerificationMode: "manual",
+          hostFingerprintSha256: `SHA256:${"A".repeat(43)}`,
+        },
+      });
+      await ssh.connectTo(config.id);
+      const key = ssh.getQueryTargetSessionKey(config.id);
+      const live = ssh.getDriver(config.id);
+      if (!key || !live) throw new Error("Expected a verified connection");
+      const ports = endpoint ? [1111] : [2222, 1111];
+      for (let check = 0; check < 2; check++) {
+        send.mockClear();
+        await expect(ssh.checkConnection(config.id)).resolves.toBeUndefined();
+        expect(send.mock.calls.map(([request]) => request.port)).toEqual(ports);
+        expect(live.isConnected()).toBe(true);
+        await expect(ssh.getDriverForQuery(config.id, key)).resolves.toBe(live);
+      }
+      await expect(live.listObjects("us-east-1", "")).resolves.toEqual([]);
+
+      if (!endpoint) return;
+      tunnelDown = true;
+      await expect(ssh.checkConnection(config.id)).resolves.toMatchObject({
+        summary: expect.stringMatching(/refused/),
+      });
+    } finally {
+      await ssh.dispose();
+      expect(dispose).toHaveBeenCalledOnce();
+    }
+  });
 });

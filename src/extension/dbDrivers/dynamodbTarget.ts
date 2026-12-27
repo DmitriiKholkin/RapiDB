@@ -225,6 +225,7 @@ export class DynamoDBTarget {
   };
   private checking?: Promise<DynamoCredentials>;
   private changed = false;
+  private claimed = false;
   private initialCredentials?: DynamoCredentials;
   private stsRoute?: DynamoDBStsRoute;
   private readonly stsEndpoint: URL | undefined;
@@ -293,6 +294,16 @@ export class DynamoDBTarget {
         this.checking = undefined;
       });
     return this.checking;
+  }
+
+  /**
+   * True once: a target holds the credentials of one driver, which disposes it.
+   * Another driver of the same prepared config must resolve its own.
+   */
+  claim(): boolean {
+    if (this.claimed) return false;
+    this.claimed = true;
+    return true;
   }
 
   async initialize(): Promise<void> {

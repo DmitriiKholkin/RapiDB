@@ -81,6 +81,7 @@ import {
 } from "./clients/dynamodb";
 import { deleteRowsSequentially, prepareDeleteBatch } from "./deleteOutcomes";
 import {
+  claimDynamoDBSshEndpoint,
   DynamoDBSshRequestHandler,
   resolveDynamoDBEndpoint,
   routeDynamoDBStsThroughSsh,
@@ -957,18 +958,28 @@ export class DynamoDBDriver implements IDBDriver {
 
     const sshAgentTransport = getSshHttpAgentTransport(this.config);
     const sshTcpTransport = getSshTcpForwardTransport(this.config);
-    const sshEndpoint = getRuntimeOverrides(this.config)?.dynamoDBSshEndpoint;
+    const preparedSshEndpoint = getRuntimeOverrides(
+      this.config,
+    )?.dynamoDBSshEndpoint;
     const tlsServername = getTlsServername(this.config);
-    if (Boolean(sshTcpTransport) !== Boolean(sshEndpoint)) {
+    if (Boolean(sshTcpTransport) !== Boolean(preparedSshEndpoint)) {
       throw new Error(
         "[RapiDB] DynamoDB SSH requires a fixed TCP forward and endpoint.",
       );
     }
 
+    const sshEndpoint =
+      preparedSshEndpoint &&
+      (await claimDynamoDBSshEndpoint(
+        preparedSshEndpoint,
+        this.config,
+        signal,
+      ));
     const resolved =
       sshEndpoint ?? (await resolveDynamoDBEndpoint(this.config, signal));
-    this.assertConnectionEpoch(epoch);
     const { target } = resolved;
+    if (epoch !== this.connectionEpoch) target.dispose();
+    this.assertConnectionEpoch(epoch);
     this.pendingTarget = target;
     let client: DynamoDBClient | undefined;
     try {
