@@ -13,6 +13,19 @@ export function isMssqlDmlCompletion(
   return [0xc3, 0xc4, 0xc5, 0xf0, 0x117].includes(metadata?.curCmd ?? -1);
 }
 
+const SELECT_INTO = 0xc2;
+
+/** A statement that writes rows completed, and the server did not say how many. */
+export function omitsMssqlRowCount(
+  metadata: MssqlStatementCompletionMetadata | undefined,
+): boolean {
+  return (
+    metadata?.sqlError === false &&
+    metadata.rowCount === undefined &&
+    (metadata.curCmd === SELECT_INTO || isMssqlDmlCompletion(metadata))
+  );
+}
+
 export function isMssqlNonDmlCompletion(
   metadata: MssqlStatementCompletionMetadata | undefined,
 ): boolean {

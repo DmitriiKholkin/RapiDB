@@ -57,6 +57,7 @@ import {
   isMssqlNonDmlCompletion,
   type MssqlCompletionEvent,
   type MssqlStatementCompletionMetadata,
+  omitsMssqlRowCount,
 } from "./mssqlCompletionMetadata";
 import { mssqlInsertGuard } from "./mssqlInsertGuard";
 import { MssqlQuerySession } from "./mssqlQuerySession";
@@ -3539,8 +3540,10 @@ export class MSSQLDriver extends BaseDBDriver {
         if (event === "done" && pending && isMssqlDmlCompletion(metadata)) {
           dmlCounted = true;
         }
+        // SET NOCOUNT ON: the statement may have changed rows, not zero rows.
+        omittedDmlCount ||=
+          (reportWrite || event === "done") && omitsMssqlRowCount(metadata);
         if (metadata?.sqlError === false && isMssqlDmlCompletion(metadata)) {
-          omittedDmlCount ||= reportWrite && metadata.rowCount === undefined;
           if (metadata.rowCount !== 0) telemetry?.onDmlComplete();
         }
         statementAffectedRows.complete(

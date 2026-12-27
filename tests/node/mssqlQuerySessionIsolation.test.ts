@@ -685,6 +685,32 @@ describe("MSSQL query session isolation", () => {
     expect(result.error).toBe("late failure");
   });
 
+  // Completions as SQL Server sends them: 0xb9 SET, 0xc1 SELECT, 0xc5 UPDATE.
+  it.each<[string, [number, number?][], number | undefined]>([
+    ["SET NOCOUNT ON; UPDATE", [[0xb9], [0xc5]], undefined],
+    ["UPDATE; SET NOCOUNT ON; UPDATE", [[0xc5, 2], [0xb9], [0xc5]], undefined],
+    ["UPDATE of no rows", [[0xc5, 0]], 0],
+    ["SET NOCOUNT ON; SELECT", [[0xb9], [0xc1]], 0],
+  ])("reports the affected rows of %s only when the server counted them", async (sql, completions, affectedRows) => {
+    const { driver, requests, pool } = harness();
+    const tokens = mssqlCompletionTokenHarness(
+      pool.connections[0],
+      requests[0],
+    );
+    requests[0].execute.mockImplementation(async () => {
+      for (const completion of completions)
+        await tokens.complete(...completion);
+      return { recordsets: [], recordset: [], rowsAffected: [], output: {} };
+    });
+
+    const result = await driver.query(sql);
+
+    expect(result.affectedRows).toBe(affectedRows);
+    expect(result.affectedRowsUnknown).toBe(
+      affectedRows === undefined ? true : undefined,
+    );
+  });
+
   it("maps SQL Server numeric result metadata and leaves character data untyped", async () => {
     const { driver, requests } = harness();
     requests[0].execute.mockImplementation(async () => {
