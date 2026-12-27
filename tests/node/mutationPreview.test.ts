@@ -73,4 +73,13 @@ describe("formatMutationPreviewSql", () => {
       }),
     ).toBe(`${previews[0]}\n\n${previews[1]}`);
   });
+
+  it("shows a very big statement as it is and still formats the others", () => {
+    const big = `insert into t values ${Array(4500).fill("(1)").join(", ")}`;
+    expect(
+      formatMutationPreviewSql([big, "delete from t where id = 1"], {
+        sqlDialect: "sqlite",
+      }),
+    ).toBe(`${big};\n\nDELETE FROM t\nWHERE\n  id = 1;`);
+  });
 });

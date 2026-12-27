@@ -8,8 +8,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { format as sqlFormatterFormat } from "sql-formatter";
+import * as sqlFormatter from "sql-formatter";
+import { formatSqlWithinBudget } from "../../shared/sqlFormatBudget";
 import type { ClipboardTextPayload } from "../../shared/webviewContracts";
+import type { QueryEditorSqlDialect } from "../../shared/webviewContracts/query";
 import type { ClipboardWrittenPayload } from "../../shared/webviewContracts/table";
 import type { SchemaObject } from "../store";
 import { cssVar } from "../utils/cssVar";
@@ -59,11 +61,6 @@ type IdentifiedInverseEdit = monaco.editor.IValidEditOperation & {
 interface MessageContribution extends monaco.editor.IEditorContribution {
   showMessage(message: string, position: monaco.IPosition): void;
 }
-
-type SqlFormatterOptions = NonNullable<
-  Parameters<typeof sqlFormatterFormat>[1]
->;
-type SqlFormatterLanguage = NonNullable<SqlFormatterOptions["language"]>;
 
 const monacoWindow = window as MonacoHostWindow;
 const monacoGlobal = self as MonacoHostGlobal;
@@ -359,8 +356,8 @@ export function formatSQLOrError(
     return { result: sql };
   }
   const formatPart = (part: string) =>
-    sqlFormatterFormat(part, {
-      language: dialect as SqlFormatterLanguage,
+    formatSqlWithinBudget(sqlFormatter, part, {
+      language: dialect as QueryEditorSqlDialect,
       tabWidth: 2,
       keywordCase: "upper",
       linesBetweenQueries: 1,
@@ -380,9 +377,10 @@ export function formatSQLOrError(
     const result = formatPart(sql);
     return { result };
   } catch (err: unknown) {
-    return {
-      error: err instanceof Error ? err.message : String(err),
-    };
+    const message = err instanceof Error ? err.message : String(err);
+    // After the first line sql-formatter lists its grammar rules: 78 KB for one
+    // missing bracket, megabytes for nested ones.
+    return { error: message.split("\n", 1)[0].slice(0, 300) };
   }
 }
 
@@ -855,6 +853,16 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         }
       };
 
+      const showNotice = (message: string) => {
+        const position = editor.getPosition();
+        if (position)
+          editor
+            .getContribution<MessageContribution>(
+              "editor.contrib.messageController",
+            )
+            ?.showMessage(message, position);
+      };
+
       const clipboardRecipient = `monaco:${crypto.randomUUID()}`;
       // In the order the user asked for them.
       const pendingEdits: PendingClipboardEdit[] = [];
@@ -951,13 +959,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         } else if (wait) {
           endWait(problem);
         } else if (!failure) {
-          const position = editor.getPosition();
-          if (position)
-            editor
-              .getContribution<MessageContribution>(
-                "editor.contrib.messageController",
-              )
-              ?.showMessage(problem, position);
+          showNotice(problem);
         }
       };
       const requestClipboard = () => {
@@ -1188,6 +1190,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
               return;
             }
             if ("error" in out) {
+              showNotice(out.error);
               return;
             }
             if (out.result === raw) {

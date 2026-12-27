@@ -1,4 +1,5 @@
-import { format } from "sql-formatter";
+import * as sqlFormatter from "sql-formatter";
+import { formatSqlWithinBudget } from "../../shared/sqlFormatBudget";
 import {
   MSSQL_GO_LINE_SOURCE,
   MYSQL_DELIMITER_LINE_SOURCE,
@@ -7,10 +8,6 @@ import {
 import type { QueryEditorSqlDialect } from "../../shared/webviewContracts/query";
 import { formatJsonPreservingTokens, jsonTokenSpans } from "./jsonFormatting";
 import { hasPostgresStringContinuation } from "./postgresStringContinuation";
-
-type SqlLanguage = NonNullable<
-  NonNullable<Parameters<typeof format>[1]>["language"]
->;
 
 const PAIRS: Record<string, string> = {
   "[": "]",
@@ -280,8 +277,8 @@ export function formatStatementForReview(
   if (sqlDialect && sqlDialect !== "sql") {
     if (lineBreaksMatter(statement, sqlDialect)) return undefined;
     try {
-      formatted = format(statement, {
-        language: sqlDialect as SqlLanguage,
+      formatted = formatSqlWithinBudget(sqlFormatter, statement, {
+        language: sqlDialect,
         tabWidth: 2,
         keywordCase: "preserve",
         linesBetweenQueries: 1,

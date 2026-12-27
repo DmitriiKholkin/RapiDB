@@ -37,6 +37,11 @@ describe("formatting a statement for review", () => {
     if (formatted !== undefined) expect(formatted).toContain("'  x  '");
   });
 
+  it("keeps the original of a statement too big to lay out safely", () => {
+    const rows = Array(4500).fill("(1)").join(", ");
+    expect(review(`insert into t values ${rows}`, "mysql")).toBeUndefined();
+  });
+
   it("lays out ordinary SQL without changing its words or case", () => {
     expect(
       review("update docs set note = 'x' where id = 9001", "postgresql"),

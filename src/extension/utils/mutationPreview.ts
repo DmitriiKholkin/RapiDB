@@ -1,3 +1,4 @@
+import { formatSqlWithinBudget } from "../../shared/sqlFormatBudget";
 import type { QueryEditorPresentation } from "../../shared/webviewContracts";
 import { logger } from "./logger";
 
@@ -43,11 +44,12 @@ function formatSqlSafely(
 ): string {
   try {
     if (formatter)
-      return formatter
-        .format(statement, { language, ...FORMATTER_OPTIONS })
-        .trim();
+      return formatSqlWithinBudget(formatter, statement, {
+        language,
+        ...FORMATTER_OPTIONS,
+      }).trim();
   } catch {
-    // The formatter cannot parse every dialect.
+    // The formatter cannot parse every dialect, and refuses a very big text.
   }
   return statement.trim();
 }

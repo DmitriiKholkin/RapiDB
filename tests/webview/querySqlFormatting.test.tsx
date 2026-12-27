@@ -13,7 +13,7 @@ import {
   useQueryStore,
   useSchemaStore,
 } from "../../src/webview/store";
-import { editor as mockMonaco } from "../mocks/monaco-editor";
+import { editor as mockMonaco, mockShowMessage } from "../mocks/monaco-editor";
 import {
   clearPostedMessages,
   dispatchIncomingMessage,
@@ -161,6 +161,74 @@ describe("Oracle query formatting", () => {
   });
 });
 
+describe("formatting a big text", () => {
+  const list = (length: number) => Array(length).fill("1").join(", ");
+
+  // sql-formatter's memory grows with the square of the longest list.
+  it.each([
+    ["a long IN list", `select * from t where a in (${list(9000)})`],
+    [
+      "many rows of VALUES",
+      `insert into t values ${Array(4500).fill("(1)").join(", ")}`,
+    ],
+    ["deep nesting", `select ${"(".repeat(300)}1`],
+  ])("refuses %s instead of using up the memory", (_label, source) => {
+    for (const dialect of ["postgresql", "plsql"]) {
+      expect(formatSQLOrError(source, dialect)).toEqual({
+        error: expect.stringContaining("left as it is"),
+      });
+    }
+  });
+
+  it.each([
+    ["a long literal", `select '${"word ".repeat(50_000)}'`, "SELECT\n  '"],
+    [
+      "many short statements",
+      Array(300).fill("insert into t (a) values (1);").join("\n"),
+      "INSERT INTO\n  t (a)\nVALUES\n  (1);\n\nINSERT",
+    ],
+    [
+      "a CASE with many branches",
+      `select case a ${"when 1 then 2 ".repeat(1500)}end`,
+      "SELECT\n  CASE a\n    WHEN 1 THEN 2\n    WHEN",
+    ],
+  ])("still formats %s", (_label, source, start) => {
+    const formatted = formatSQLOrError(source, "mysql");
+    if (!("result" in formatted)) throw new Error(formatted.error);
+    expect(formatted.result.startsWith(start)).toBe(true);
+  });
+
+  it("reports a syntax error in one line", () => {
+    expect(formatSQLOrError("select (1", "sqlite")).toEqual({
+      error: expect.stringMatching(/^Parse error at token: .{1,60}$/),
+    });
+  });
+
+  it("explains it at the cursor after the shortcut and keeps the text", () => {
+    const create = mockMonaco.create;
+    const addAction = vi.fn<ReturnType<typeof create>["addAction"]>(() => ({
+      dispose: () => {},
+    }));
+    const spy = vi
+      .spyOn(mockMonaco, "create")
+      .mockImplementation((...args) => ({ ...create(...args), addAction }));
+    const ref = createRef<MonacoEditorHandle>();
+    const source = `select ${list(9000)}`;
+    render(<MonacoEditor ref={ref} initialValue={source} dialect="sqlite" />);
+    spy.mockRestore();
+    mockShowMessage.mockClear();
+
+    addAction.mock.calls
+      .find(([action]) => action.id === "rapidb.format")?.[0]
+      .run();
+    expect(mockShowMessage).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("too large"),
+      expect.anything(),
+    );
+    expect(ref.current?.getValue()).toBe(source);
+  });
+});
+
 describe("query panel formatting on open", () => {
   const targetSessionKey = "a".repeat(64);
   beforeEach(() => {
@@ -180,6 +248,11 @@ describe("query panel formatting on open", () => {
 
   it.each([
     { label: "ordinary query", source: "select 1;", expected: "SELECT\n  1;" },
+    {
+      label: "query too big to format",
+      source: `select ${Array(9000).fill("1").join(",")};`,
+      expected: `select ${Array(9000).fill("1").join(",")};`,
+    },
     {
       label: "query with a continued literal",
       source: "select 'a'\n 'b';",
