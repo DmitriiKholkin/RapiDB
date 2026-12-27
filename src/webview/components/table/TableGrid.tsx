@@ -37,6 +37,7 @@ import {
   buildCellSelectionClassName,
   buildGridRowCss,
 } from "../../utils/cellSelectionBorders";
+import { columnLabel } from "../../utils/columnLabel";
 import { injectStyleOnce } from "../../utils/cssVar";
 import { isEditableElement } from "../../utils/editableElement";
 import { onMessage, postMessage } from "../../utils/messaging";
@@ -348,6 +349,13 @@ function TableDataGrid({
     while (columnsMap.has(id)) id += "_";
     return id;
   }, [columnsMap]);
+  // The grid knows columns by name, but TanStack refuses an empty id. Only
+  // TanStack sees this one, and no column of the table has it as its name.
+  const emptyNameId = useMemo(() => {
+    let id = "__empty";
+    while (columnsMap.has(id)) id += "_";
+    return id;
+  }, [columnsMap]);
   const [restoredLayout] = useState(() =>
     layoutRef?.current?.key === layoutKey ? layoutRef.current : null,
   );
@@ -429,7 +437,7 @@ function TableDataGrid({
   const getCellValue = useCallback(
     (rowIndex: number, colIndex: number) => {
       const colId = columnOrderRef.current[colIndex];
-      if (!colId || colId === selectionColumnId) return undefined;
+      if (colId === undefined || colId === selectionColumnId) return undefined;
       if (rowIndex < 0) {
         const draftIdx = rowIndex + newRowsRef.current.length;
         const draft = newRowsRef.current[draftIdx];
@@ -584,7 +592,7 @@ function TableDataGrid({
   const isColumnCollapsed = useCallback(
     (visualColIndex: number) => {
       const colId = columnOrderRef.current[visualColIndex];
-      if (!colId || colId === selectionColumnId) return false;
+      if (colId === undefined || colId === selectionColumnId) return false;
       const size = columnSizing[colId] ?? colSizes[colId] ?? 160;
       return isCollapsedWidth(size);
     },
@@ -728,7 +736,7 @@ function TableDataGrid({
         !isEditableElement(document.activeElement)
       ) {
         const columnId = columnOrderRef.current[selection.range.activeCol];
-        if (columnId) {
+        if (columnId !== undefined) {
           event.preventDefault();
           openCell(selection.range.activeRow, columnId);
         }
@@ -1223,7 +1231,7 @@ function TableDataGrid({
         : []),
       ...columns.map(
         (column): TanColumnDef<Row> => ({
-          id: column.name,
+          id: column.name || emptyNameId,
           accessorFn: (row) =>
             Object.hasOwn(row, column.name) ? row[column.name] : undefined,
           meta: column,
@@ -1238,7 +1246,7 @@ function TableDataGrid({
               title={buildColumnHeaderTitle(column)}
               style={{ display: "flex", alignItems: "center", gap: 4 }}
             >
-              {column.name}
+              {columnLabel(column.name)}
               {column.isPrimaryKey && (
                 <Icon
                   name="key"
@@ -1262,6 +1270,7 @@ function TableDataGrid({
     ],
     [
       selectionColumnId,
+      emptyNameId,
       canSelectAndDeleteRows,
       rowSelectionDisabled,
       selectableRowIndexes,
@@ -1273,10 +1282,22 @@ function TableDataGrid({
     ],
   );
 
+  const tanLayout = useMemo(
+    () =>
+      columnsMap.has("")
+        ? {
+            columnSizing: Object.assign(Object.create(null), columnSizing, {
+              [emptyNameId]: columnSizing[""],
+            }) as Record<string, number>,
+            columnOrder: columnOrder.map((name) => name || emptyNameId),
+          }
+        : { columnSizing, columnOrder },
+    [columnsMap, emptyNameId, columnSizing, columnOrder],
+  );
   const tanTable = useReactTable({
     data: rows,
     columns: tanColumns,
-    state: { columnSizing, columnOrder },
+    state: tanLayout,
     onColumnSizingChange: setColumnSizing,
     onColumnOrderChange: setColumnOrder,
     getCoreRowModel: getCoreRowModel(),
@@ -1317,9 +1338,18 @@ function TableDataGrid({
   const virtualItems = virtualizer.getVirtualItems();
   const totalVirtualHeight = virtualizer.getTotalSize();
 
+  const leafColumns = tanTable.getVisibleLeafColumns();
+  const gridColumns = useMemo(
+    () =>
+      leafColumns.map(({ id, getSize }) => ({
+        id: id === emptyNameId ? "" : id,
+        getSize,
+      })),
+    [leafColumns, emptyNameId],
+  );
   const { slots, reveal } = useGridColumns(
     scrollRef,
-    tanTable.getVisibleLeafColumns(),
+    gridColumns,
     columnSizing,
     editCell?.col,
   );
@@ -1360,7 +1390,8 @@ function TableDataGrid({
           <tr key={headerGroup.id}>
             {headerGroup.headers.map((header, index) => {
               const isSelectionColumn = header.column.id === selectionColumnId;
-              const columnId = header.column.id;
+              const columnId =
+                header.column.id === emptyNameId ? "" : header.column.id;
               const columnMeta = header.column.columnDef.meta as
                 | ColumnMeta
                 | undefined;
@@ -1457,7 +1488,7 @@ function TableDataGrid({
                   </HeaderContent>
                   {!isSelectionColumn && header.column.getCanResize() && (
                     <ColumnResizeHandle
-                      ariaLabel={`Resize ${columnId} column`}
+                      ariaLabel={`Resize ${columnLabel(columnId)} column`}
                       tabIndex={-1}
                       onMouseDown={(event) => {
                         if (event.button !== 0) return;
@@ -1521,7 +1552,9 @@ function TableDataGrid({
         <tr {...{ [KEEPS_FOCUS_WHILE_LOADING]: "" }}>
           {groups[0]?.headers.map((header, index) => {
             const isSelectionColumn = header.column.id === selectionColumnId;
-            const column = columnsMap.get(header.column.id);
+            const columnId =
+              header.column.id === emptyNameId ? "" : header.column.id;
+            const column = columnsMap.get(columnId);
             const headerSize = header.getSize();
             const isCollapsed = isCollapsedWidth(headerSize);
             const displayHeaderSize = getDisplaySize(headerSize);
@@ -1530,7 +1563,7 @@ function TableDataGrid({
               <th
                 key={`${header.id}_f`}
                 aria-colindex={index + 1}
-                data-column-id={header.column.id}
+                data-column-id={columnId}
                 style={{
                   width: displayHeaderSize,
                   height: FILTER_H,
@@ -1553,7 +1586,7 @@ function TableDataGrid({
                 ) : column ? (
                   <GridFilter
                     column={column}
-                    draft={filterDrafts[header.column.id]}
+                    draft={filterDrafts[columnId]}
                     onChange={changeFilter}
                   />
                 ) : null}
@@ -1573,6 +1606,7 @@ function TableDataGrid({
       nonSortableColumnNames,
       sortColumn,
       selectionColumnId,
+      emptyNameId,
       columnsMap,
       filterDrafts,
       changeFilter,

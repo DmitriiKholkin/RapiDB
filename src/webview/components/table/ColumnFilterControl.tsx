@@ -14,6 +14,7 @@ import {
   type ScalarFilterOperator,
 } from "../../../shared/tableTypes";
 import { buildSmallGhostButtonStyle } from "../../utils/buttonStyles";
+import { columnLabel } from "../../utils/columnLabel";
 import { buildTextInputStyle } from "../../utils/controlStyles";
 import { isImeComposing } from "../../utils/ime";
 
@@ -306,7 +307,7 @@ export function ColumnFilterControl({
     <div ref={rootRef} style={rootStyle}>
       <button
         type="button"
-        aria-label={`${column.name} filter operator`}
+        aria-label={`${columnLabel(column.name)} filter operator`}
         aria-expanded={hasMenu ? menuOpen : undefined}
         aria-haspopup={hasMenu ? "menu" : undefined}
         disabled={!hasMenu}
@@ -328,7 +329,7 @@ export function ColumnFilterControl({
       {menuOpen && (
         <div
           role="menu"
-          aria-label={`${column.name} filter operators`}
+          aria-label={`${columnLabel(column.name)} filter operators`}
           style={menuStyle}
         >
           {([CLEAR_FILTER, ...availableOperators] as const).map((operator) => {
@@ -383,7 +384,7 @@ export function ColumnFilterControl({
             return (
               <input
                 key={edge}
-                aria-label={`${column.name} filter ${edge}`}
+                aria-label={`${columnLabel(column.name)} filter ${edge}`}
                 value={betweenValue[index]}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" || isImeComposing(event)) return;
@@ -404,7 +405,7 @@ export function ColumnFilterControl({
         usesExactText ? (
         <textarea
           ref={exactValueRef}
-          aria-label={`${column.name} filter value`}
+          aria-label={`${columnLabel(column.name)} filter value`}
           rows={1}
           wrap="off"
           value={scalarValue}
@@ -426,7 +427,7 @@ export function ColumnFilterControl({
         />
       ) : (
         <input
-          aria-label={`${column.name} filter value`}
+          aria-label={`${columnLabel(column.name)} filter value`}
           onKeyDown={(event) => {
             if (
               !scalarOperator ||

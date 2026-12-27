@@ -33,6 +33,7 @@ import type {
   PendingEdits,
   Row,
 } from "../../types";
+import { columnLabel } from "../../utils/columnLabel";
 import { onMessage, postMessage } from "../../utils/messaging";
 import {
   PASTE_LOADING_MESSAGE,
@@ -1923,12 +1924,12 @@ export function useTableMutationController({
         rowKind,
         rowIdx: rowIdx ?? null,
         column: cellColumn,
-        title: `Cell data: ${column.name}`,
+        title: `Cell data: ${columnLabel(column.name)}`,
         description: readOnly
-          ? `${dataDescription} in ${column.name}. ${rowBlockReason ?? keyChangeBlockReason ?? "This cell is read-only."}`
+          ? `${dataDescription} in ${columnLabel(column.name)}. ${rowBlockReason ?? keyChangeBlockReason ?? "This cell is read-only."}`
           : rowKind === "draft"
-            ? `${dataDescription} in ${column.name}. Apply updates the pending inserted row only.`
-            : `${dataDescription} in ${column.name}. Apply updates the local pending cell edit only.`,
+            ? `${dataDescription} in ${columnLabel(column.name)}. Apply updates the pending inserted row only.`
+            : `${dataDescription} in ${columnLabel(column.name)}. Apply updates the local pending cell edit only.`,
         language: cellValue.language,
         initialText: cellValue.formattedText,
         draftText: cellValue.formattedText,

@@ -274,12 +274,12 @@ function findNeighborUnderCursor(
       const th = elementUnder.closest("th[data-column-id]");
       if (th) {
         const id = th.getAttribute("data-column-id");
-        if (id && id !== excludeId) return id;
+        if (id !== null && id !== excludeId) return id;
       }
       const tdWithId = elementUnder.closest("td[data-column-id]");
       if (tdWithId) {
         const id = tdWithId.getAttribute("data-column-id");
-        if (id && id !== excludeId) return id;
+        if (id !== null && id !== excludeId) return id;
       }
       const td = elementUnder.closest("td[data-col]");
       if (td) {
@@ -287,7 +287,7 @@ function findNeighborUnderCursor(
         if (!Number.isNaN(colIndex)) {
           const order = accessors.getOrder();
           const id = order[colIndex] ?? null;
-          if (id && id !== excludeId) return id;
+          if (id !== null && id !== excludeId) return id;
         }
       }
     }
@@ -304,7 +304,7 @@ function findNeighborUnderCursor(
       clientY <= rect.bottom
     ) {
       const id = th.getAttribute("data-column-id");
-      if (id && id !== excludeId) return id;
+      if (id !== null && id !== excludeId) return id;
       break;
     }
   }

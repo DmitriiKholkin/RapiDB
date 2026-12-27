@@ -1,4 +1,5 @@
 import { getCellPreview } from "./cellPreview";
+import { columnLabel } from "./columnLabel";
 
 let _ctx: CanvasRenderingContext2D | null = null;
 
@@ -64,8 +65,10 @@ export function calcColWidth(
 
   const indicatorWidth =
     (isPrimaryKey ? KEY_ICON_W : 0) + (isForeignKey ? KEY_ICON_W : 0);
+  // Query results (dataKey) keep a nameless column's header blank.
+  const label = dataKey === undefined ? columnLabel(colName) : colName;
   let maxContentW =
-    measureText(getCellPreview(colName).text) + indicatorWidth + SORT_ICON_W;
+    measureText(getCellPreview(label).text) + indicatorWidth + SORT_ICON_W;
 
   const rowKey = dataKey ?? colName;
   const limit = Math.min(rows.length, sampleRows);

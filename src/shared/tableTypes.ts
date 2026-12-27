@@ -692,7 +692,7 @@ export function coerceFilterExpressions(
       const filter = rawFilter as Record<string, unknown>;
       const columnName =
         typeof filter.column === "string" ? filter.column : null;
-      if (!columnName) return [];
+      if (columnName === null) return [];
 
       const operator = filter.operator;
 

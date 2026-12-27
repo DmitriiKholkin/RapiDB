@@ -1,5 +1,6 @@
 import type React from "react";
 import type { TableConnectionAction } from "../../../shared/webviewContracts";
+import { columnLabel } from "../../utils/columnLabel";
 import { isMac } from "../../utils/platform";
 import { Icon } from "../Icon";
 import {
@@ -276,7 +277,11 @@ export function TableMutationStatusBar({
               unmatchablePendingCount < unresolvedPendingCount &&
               ` ${unmatchablePendingCount} of them lost the original row identity and cannot be matched by refreshing.`}
             {unresolvedPendingColumns.length > 0 && (
-              <> Changed fields: {unresolvedPendingColumns.join(", ")}.</>
+              <>
+                {" "}
+                Changed fields:{" "}
+                {unresolvedPendingColumns.map(columnLabel).join(", ")}.
+              </>
             )}
           </span>
           {onDiscardUnresolved && (
@@ -316,7 +321,7 @@ export function TableMutationStatusBar({
                 <ul>
                   {[...entry.changes].map(([column, draft]) => (
                     <li key={column}>
-                      {column}: original{" "}
+                      {columnLabel(column)}: original{" "}
                       <code>
                         {formatConflictValue(
                           entry.originalValues?.get(column),

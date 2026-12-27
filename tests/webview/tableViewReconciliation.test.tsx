@@ -1387,6 +1387,89 @@ describe("TableView", () => {
     expect(headerTitle).toContain("INTEGER, default: 42");
     expect(headerTitle).toContain("Foreign key");
   });
+  it("handles a column with an empty name like any other column", async () => {
+    const user = userEvent.setup({ delay: null });
+    const [id, name] = columns;
+    await initializeCommittedTableData({
+      // The other names look like ids the grid could make up for it.
+      columnDefs: [id, { ...name, name: "" }, { ...name, name: "__empty" }],
+      dataRows: [{ id: 1, "": "Nameless", __empty: "Named" }],
+      totalCount: 50,
+    });
+    expect(getDataHeaderOrder()).toEqual(["id", "", "__empty"]);
+    expect(getHeaderCell("").textContent).toBe("(empty name)");
+
+    const resize = screen.getByRole("button", {
+      name: "Resize (empty name) column",
+    });
+    dragResizeHandle(resize, 40);
+    const width = getHeaderCell("").style.width;
+    expect(width).not.toBe(getHeaderCell("__empty").style.width);
+    dragHeaderToStart("", "id");
+    expect(getDataHeaderOrder()).toEqual(["", "id", "__empty"]);
+    dragHeaderToStart("id", "");
+    dragHeaderToStart("", "id");
+    expect(getDataHeaderOrder()).toEqual(["", "id", "__empty"]);
+    expect(getHeaderCell("").style.width).toBe(width);
+
+    fireEvent.mouseDown(screen.getByText("Nameless"), { button: 0 });
+    fireEvent.mouseUp(document);
+    screen.getByText("Nameless").closest<HTMLElement>("[tabindex]")?.focus();
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "c",
+      ctrlKey: true,
+      metaKey: true,
+    });
+    expect(postedMessagesOfType("writeClipboard").at(-1)?.payload).toEqual({
+      text: "Nameless",
+    });
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "F2" });
+    expect(
+      screen.getByRole("dialog", { name: "Cell data: (empty name)" }),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Changed" },
+    });
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.getByText("Changed")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(getLastPostedMessage()).toMatchObject({
+      type: "applyChanges",
+      payload: {
+        updates: [
+          { changes: { "": "Changed" }, originalValues: { "": "Nameless" } },
+        ],
+      },
+    });
+    await act(async () =>
+      dispatchIncomingMessage("applyResult", { success: true }),
+    );
+    const answer = () =>
+      act(async () =>
+        dispatchIncomingMessage("tableData", {
+          fetchId: lastFetchPayload().fetchId,
+          rows: [{ id: 1, "": "Changed", __empty: "Named" }],
+          totalCount: 50,
+        }),
+      );
+    await answer();
+
+    fireEvent.click(getHeaderCell(""));
+    expect(lastFetchPayload().sort).toEqual({ column: "", direction: "asc" });
+    await answer();
+    const filter = screen.getByLabelText("(empty name) filter value");
+    fireEvent.change(filter, { target: { value: "x" } });
+    fireEvent.keyDown(filter, { key: "Enter" });
+    expect(lastFetchPayload().filters).toEqual([
+      { column: "", operator: "like", value: "x" },
+    ]);
+    await answer();
+    fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
+    fireEvent.click(screen.getByRole("button", { name: /Export visible/ }));
+    expect(postedMessagesOfType("exportJSON").at(-1)?.payload).toMatchObject({
+      columnOrder: ["", "id", "__empty"],
+    });
+  });
   it("collapses and reopens a table column from the resize divider", async () => {
     renderTableView();
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import { TableMutationService } from "../../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../../src/extension/table/tableReadService";
+import { coerceFilterExpressions } from "../../../src/shared/tableTypes";
 import { createFakeConnectionManager } from "../../support/fakeConnectionManager";
 import {
   applyChangesTransactional,
@@ -122,6 +123,52 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     expect(rows.rows).toEqual(
       [1, 2, 3].map(() => ({ __col_0: stored, __col_1: storage })),
     );
+  });
+
+  it("reads, filters, sorts, edits and adds a column with an empty name", async () => {
+    const s = await setup();
+    await s.driver.query(
+      `CREATE TABLE qa_fix_panels_empty (id INTEGER PRIMARY KEY, "" TEXT); INSERT INTO qa_fix_panels_empty VALUES (1, 'b'), (2, 'a'), (3, 'c')`,
+    );
+    const table = [s.config.id, "", "main", "qa_fix_panels_empty"] as const;
+    const read = async (value?: string) =>
+      (
+        await s.service.getPage(
+          ...table,
+          1,
+          10,
+          coerceFilterExpressions(
+            value ? [{ column: "", operator: "eq", value }] : [],
+          ),
+          { column: "", direction: "asc" },
+        )
+      ).rows;
+    expect(await read()).toEqual([
+      { id: 2, "": "a" },
+      { id: 1, "": "b" },
+      { id: 3, "": "c" },
+    ]);
+    expect(await read("c")).toEqual([{ id: 3, "": "c" }]);
+    const result = await applyChangesTransactional(
+      s.manager as never,
+      ...table,
+      [
+        {
+          primaryKeys: { id: 1 },
+          changes: { "": "z" },
+          originalValues: { "": "b" },
+        },
+      ],
+      await s.service.getColumns(...table),
+    );
+    expect(result).toMatchObject({ success: true });
+    await insertTableRow(s.mutations, ...table, { id: 4, "": "d" });
+    expect(await read()).toEqual([
+      { id: 2, "": "a" },
+      { id: 3, "": "c" },
+      { id: 4, "": "d" },
+      { id: 1, "": "z" },
+    ]);
   });
 
   it("saves a REAL value the grid shows, at full double precision", async () => {
