@@ -834,8 +834,12 @@ describe("writes whose connection could not be opened", () => {
 
     if (driver instanceof ElasticsearchDriver) {
       vi.restoreAllMocks();
-      const { update } = await outcomes(driver, statements.elasticsearch);
-      expect(String(update)).toMatch(/not sent.*connect ECONNREFUSED/);
+      const { update, remove } = await outcomes(
+        driver,
+        statements.elasticsearch,
+      );
+      for (const error of [update, remove])
+        expect(String(error)).toMatch(/not sent.*connect ECONNREFUSED/);
     }
   });
 

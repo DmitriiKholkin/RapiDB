@@ -3964,7 +3964,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       throw new MutationNotExecutedError(
         context?.signal.aborted
           ? "Elasticsearch mutation cancelled before sending the document request."
-          : "Elasticsearch could not verify the concrete index generation. Refresh the table and check index metadata permissions.",
+          : error instanceof errors.ResponseError
+            ? "Elasticsearch could not verify the concrete index generation. Refresh the table and check index metadata permissions."
+            : `The write was not sent. ${unopenedConnectionReason(error) ?? errorMessage(error)}`,
         error,
       );
     }
@@ -4003,7 +4005,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       throw new MutationNotExecutedError(
         context?.signal.aborted
           ? "Elasticsearch mutation cancelled before sending the document request."
-          : isServerReportedQueryError(error)
+          : error instanceof errors.ResponseError
             ? ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON
             : `The update was not sent. ${unopenedConnectionReason(error) ?? errorMessage(error)}`,
         error,
