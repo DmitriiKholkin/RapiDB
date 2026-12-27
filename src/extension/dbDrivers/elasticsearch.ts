@@ -39,7 +39,10 @@ import {
   stringifyElasticsearchJson,
 } from "./elasticsearchSerializer";
 import { getMetadataContext } from "./metadataCancellation";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  prepareWrite,
+} from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
@@ -3173,12 +3176,20 @@ export class ElasticsearchDriver implements IDBDriver {
     request: DriverInsertRowRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    context?.signal.throwIfAborted();
     const id = request.values._id;
-    const document = this.resolveDocumentForMutation(request.values);
+    const { client, document } = await prepareWrite(
+      "The insert was not sent.",
+      () => {
+        context?.signal.throwIfAborted();
+        return {
+          client: this.requireClient(),
+          document: this.resolveDocumentForMutation(request.values),
+        };
+      },
+    );
     let result: unknown;
     try {
-      ({ result } = await this.requireClient().index(
+      ({ result } = await client.index(
         {
           index: request.table,
           id:

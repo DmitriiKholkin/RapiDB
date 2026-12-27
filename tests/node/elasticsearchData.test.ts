@@ -1513,6 +1513,12 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       executionState: "not-executed",
       message: expect.stringMatching(/not saved.*ingest pipeline/),
     });
+    // A failure before the request is sent is not an unknown outcome either.
+    Object.assign(driver, { connected: false });
+    await expect(insert()).rejects.toMatchObject({
+      executionState: "not-executed",
+    });
+    Object.assign(driver, { connected: true });
     index.mockResolvedValueOnce("<html>login</html>");
     const unconfirmed = await insert().catch((error: unknown) => error);
     expect(unconfirmed).toMatchObject({

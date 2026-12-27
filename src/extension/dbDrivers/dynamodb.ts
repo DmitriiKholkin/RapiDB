@@ -92,7 +92,10 @@ import {
 } from "./dynamodbTarget";
 import { assertFilterBetweenOrder } from "./filterOperands";
 import { getMetadataContext } from "./metadataCancellation";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  prepareWrite,
+} from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
@@ -1167,6 +1170,29 @@ export class DynamoDBDriver implements IDBDriver {
       }));
   }
 
+  async tableExists(
+    database: string,
+    _schema: string,
+    table: string,
+  ): Promise<boolean> {
+    try {
+      await this.describeTableDefinition(table);
+      return true;
+    } catch (error: unknown) {
+      const name = error instanceof Error ? error.name : undefined;
+      if (name === "ResourceNotFoundException") {
+        this.invalidateCursorCacheForTable(table);
+        return false;
+      }
+      // Not a name a table can have.
+      if (name === "ValidationException") return false;
+      if (name !== "AccessDeniedException") throw error;
+      return (await this.listObjects(database)).some(
+        (object) => object.name === table,
+      );
+    }
+  }
+
   async describeTable(
     _database: string,
     _schema: string,
@@ -1878,18 +1904,30 @@ export class DynamoDBDriver implements IDBDriver {
     request: DriverUpdateRowsRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    context?.signal.throwIfAborted();
-    const schema = await this.getTableSchema(request.table, context);
-    const keys = schema.keys;
-    const partitionKey = schema.partitionKey;
-    if (!partitionKey) {
-      throw new Error("DynamoDB update requires a table partition key.");
-    }
-
-    const inputs = request.updates.flatMap((update, rowIndex) => {
-      const input = this.buildUpdateItemInput(request.table, keys, update);
-      return input ? [{ input, rowIndex }] : [];
-    });
+    const { client, inputs } = await prepareWrite(
+      "The update was not sent.",
+      async () => {
+        context?.signal.throwIfAborted();
+        const { keys } = await this.getTableSchema(request.table, context);
+        if (keys.length === 0) {
+          throw new Error(
+            "DynamoDB key schema is unavailable (DescribeTable denied).",
+          );
+        }
+        context?.signal.throwIfAborted();
+        return {
+          client: this.requireClient(),
+          inputs: request.updates.flatMap((update, rowIndex) => {
+            const input = this.buildUpdateItemInput(
+              request.table,
+              keys,
+              update,
+            );
+            return input ? [{ input, rowIndex }] : [];
+          }),
+        };
+      },
+    );
     const inputRowIndexes = new Set(inputs.map(({ rowIndex }) => rowIndex));
     if (inputs.length > DYNAMODB_MAX_TRANSACT_ITEMS) {
       throw new DriverUpdateRowsError(
@@ -1905,7 +1943,7 @@ export class DynamoDBDriver implements IDBDriver {
     }
     if (inputs.length > 1) {
       try {
-        await this.requireClient().send(
+        await client.send(
           new TransactWriteItemsCommand({
             TransactItems: inputs.map(({ input }) => ({
               Update: {
@@ -1988,7 +2026,7 @@ export class DynamoDBDriver implements IDBDriver {
       for (const { input, rowIndex } of inputs) {
         context?.signal.throwIfAborted();
         try {
-          const response = await this.requireClient().send(
+          const response = await client.send(
             new UpdateItemCommand(input),
             context ? { abortSignal: context.signal } : undefined,
           );
@@ -2045,30 +2083,35 @@ export class DynamoDBDriver implements IDBDriver {
     request: DriverInsertRowRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    context?.signal.throwIfAborted();
-    const schema = await this.getTableSchema(request.table, context);
-    if (schema.keys.length === 0) {
-      throw new MutationNotExecutedError(
-        "DynamoDB key schema is unavailable (DescribeTable denied or table missing); insert was not sent.",
-      );
-    }
-    const missingKey = schema.keys.find(
-      (key) =>
-        request.values[key] === undefined || request.values[key] === null,
-    );
-    if (missingKey !== undefined) {
-      throw new MutationNotExecutedError(
-        `Insert was not sent: key attribute '${missingKey}' needs a value. No item was written.`,
-      );
-    }
-    const input = this.buildPutItemInput(
-      request.table,
-      schema.keys,
-      request.values,
+    const { client, input } = await prepareWrite(
+      "The insert was not sent.",
+      async () => {
+        context?.signal.throwIfAborted();
+        const { keys } = await this.getTableSchema(request.table, context);
+        if (keys.length === 0) {
+          throw new MutationNotExecutedError(
+            "DynamoDB key schema is unavailable (DescribeTable denied); insert was not sent.",
+          );
+        }
+        const missingKey = keys.find(
+          (key) =>
+            request.values[key] === undefined || request.values[key] === null,
+        );
+        if (missingKey !== undefined) {
+          throw new MutationNotExecutedError(
+            `Insert was not sent: key attribute '${missingKey}' needs a value. No item was written.`,
+          );
+        }
+        context?.signal.throwIfAborted();
+        return {
+          client: this.requireClient(),
+          input: this.buildPutItemInput(request.table, keys, request.values),
+        };
+      },
     );
 
     try {
-      await this.requireClient().send(
+      await client.send(
         new PutItemCommand(input),
         context ? { abortSignal: context.signal } : undefined,
       );
@@ -2113,6 +2156,7 @@ export class DynamoDBDriver implements IDBDriver {
         request.primaryKeyValuesList,
         context,
         (criteria) => {
+          const client = this.requireClient();
           const input = this.buildDeleteItemInput(
             request.table,
             keys,
@@ -2120,7 +2164,7 @@ export class DynamoDBDriver implements IDBDriver {
           );
           return async () => {
             try {
-              const response = await this.requireClient().send(
+              const response = await client.send(
                 new DeleteItemCommand(input),
                 context ? { abortSignal: context.signal } : undefined,
               );
@@ -2605,13 +2649,12 @@ export class DynamoDBDriver implements IDBDriver {
       };
     } catch (error: unknown) {
       throwIfReadCancelled(context);
-      if (
-        !(error instanceof Error) ||
-        (error.name !== "ResourceNotFoundException" &&
-          error.name !== "AccessDeniedException")
-      ) {
-        throw error;
+      const name = error instanceof Error ? error.name : undefined;
+      if (name === "ResourceNotFoundException") {
+        // Remembered columns and pages belong to the table that is gone.
+        this.invalidateCursorCacheForTable(table);
       }
+      if (name !== "AccessDeniedException") throw error;
       return {
         keys: [],
         keyRoles: new Map(),

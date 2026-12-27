@@ -3383,6 +3383,101 @@ describe("DynamoDB driver review regressions", () => {
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(1);
   });
 
+  it("says that nothing was written when a table write fails before it is sent", async () => {
+    const { driver, clientSend } = createDriver();
+    const target = {
+      database: "us-east-1",
+      schema: "us-east-1",
+      table: "gone",
+    };
+    const key = { tenant_id: "t", user_id: "1" };
+    const update = () =>
+      driver.updateRows({
+        ...target,
+        updates: [{ primaryKeys: key, changes: { email: "a" } }],
+      });
+    const insert = () => driver.insertRow({ ...target, values: key });
+    const failWith = (error: Error) =>
+      clientSend.mockImplementation(async () => {
+        throw error;
+      });
+
+    failWith(
+      new ResourceNotFoundException({
+        message: "Requested resource not found: Table: gone not found",
+        $metadata: { httpStatusCode: 400, attempts: 1 },
+      }),
+    );
+    for (const write of [update, insert]) {
+      await expect(write()).rejects.toMatchObject({
+        executionState: "not-executed",
+        message: expect.stringMatching(/not sent.*Table: gone not found/),
+      });
+    }
+    failWith(new Error("connect ECONNREFUSED"));
+    await expect(update()).rejects.toMatchObject({
+      executionState: "not-executed",
+    });
+    Object.assign(driver, { connected: false });
+    for (const write of [update, insert]) {
+      await expect(write()).rejects.toMatchObject({
+        executionState: "not-executed",
+        message: expect.stringMatching(/not connected/),
+      });
+    }
+    expect(commandInputs(clientSend, "UpdateItemCommand")).toEqual([]);
+    expect(commandInputs(clientSend, "PutItemCommand")).toEqual([]);
+  });
+
+  it("reports a table deleted elsewhere instead of an empty page and remembered columns", async () => {
+    const { driver, clientSend } = createDriver();
+    // The fixture replaces it; its cache is under test here.
+    Reflect.deleteProperty(driver, "describeColumns");
+    const page = {
+      database: "us-east-1",
+      schema: "us-east-1",
+      table: "users",
+      page: 2,
+      pageSize: 100,
+      filters: [],
+      sort: null,
+      skipCount: true,
+    };
+    clientSend.mockImplementation(async (command: object) =>
+      command.constructor.name === "DescribeTableCommand"
+        ? {
+            Table: {
+              KeySchema: [{ AttributeName: "id", KeyType: "HASH" }],
+              AttributeDefinitions: [
+                { AttributeName: "id", AttributeType: "S" },
+              ],
+            },
+          }
+        : { Items: [marshall({ id: "1" })] },
+    );
+    // Reads to the end, so the second page is known to be empty.
+    expect((await driver.readTablePage(page)).rows).toEqual([]);
+    await expect(
+      driver.tableExists("us-east-1", "us-east-1", "users"),
+    ).resolves.toBe(true);
+
+    clientSend.mockImplementation(async () => {
+      throw new ResourceNotFoundException({
+        message: "Requested resource not found",
+        $metadata: { httpStatusCode: 400, attempts: 1 },
+      });
+    });
+    clientSend.mockClear();
+    await expect(driver.readTablePage(page)).rejects.toThrow(/not found/);
+    expect(clientSend).toHaveBeenCalledOnce();
+    await expect(
+      driver.tableExists("us-east-1", "us-east-1", "users"),
+    ).resolves.toBe(false);
+    await expect(
+      driver.describeColumns("us-east-1", "us-east-1", "users"),
+    ).rejects.toThrow(/not found/);
+  });
+
   it("does not send an insert when the key schema is unavailable", async () => {
     const { driver, clientSend } = createDriver();
     clientSend.mockRejectedValueOnce(
@@ -3401,7 +3496,7 @@ describe("DynamoDB driver review regressions", () => {
     ).rejects.toMatchObject({
       name: "MutationNotExecutedError",
       message:
-        "DynamoDB key schema is unavailable (DescribeTable denied or table missing); insert was not sent.",
+        "DynamoDB key schema is unavailable (DescribeTable denied); insert was not sent.",
     });
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(0);
   });

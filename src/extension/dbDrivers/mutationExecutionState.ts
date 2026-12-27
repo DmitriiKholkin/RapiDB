@@ -14,3 +14,19 @@ export class MutationNotExecutedError extends Error {
     this.name = "MutationNotExecutedError";
   }
 }
+
+/** For the part of a write before its first write request: a failure there wrote nothing. */
+export async function prepareWrite<T>(
+  notSent: string,
+  prepare: () => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await prepare();
+  } catch (error) {
+    if (isMutationNotExecutedError(error)) throw error;
+    throw new MutationNotExecutedError(
+      `${notSent} ${error instanceof Error ? error.message : String(error)}`,
+      error,
+    );
+  }
+}
