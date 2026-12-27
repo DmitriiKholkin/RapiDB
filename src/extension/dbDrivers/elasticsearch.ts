@@ -10,6 +10,7 @@ import { ELASTICSEARCH_READ_BUDGET } from "../../shared/safetyContracts";
 import { isRecord } from "../../shared/webviewContracts/shared";
 import type { ConnectionConfig } from "../connectionManager";
 import {
+  getRuntimeOverrides,
   getSshHttpAgentTransport,
   getTlsServername,
 } from "../driverRuntimeConfig";
@@ -418,15 +419,17 @@ const ROW_IDENTITY_SECRET = randomBytes(32);
  * find their row again. Another connection or an edited target gets another key.
  */
 function rowIdentityKey(config: ConnectionConfig): Buffer {
+  // Over SSH the config names a local port that changes with every tunnel.
+  const target = getRuntimeOverrides(config)?.configuredTarget ?? config;
   return createHmac("sha256", ROW_IDENTITY_SECRET)
     .update(
       JSON.stringify([
         config.id,
         config.cloudId ?? null,
-        config.connectionUri ?? null,
-        config.endpoint ?? null,
-        config.host ?? null,
-        config.port ?? null,
+        target.connectionUri ?? null,
+        target.endpoint ?? null,
+        target.host ?? null,
+        target.port ?? null,
         isConnectionTlsEnabled(resolveConnectionTlsMode(config)),
         // A proxy can choose the cluster by this name.
         config.tls?.serverNameOverride ?? null,

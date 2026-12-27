@@ -7,6 +7,11 @@ export interface ConnectionRuntimeOverrides {
   dynamoDBSshEndpoint?: DynamoDBSshEndpoint;
   tlsServername?: string;
   mssqlServerName?: string;
+  /** What the user configured, where the config itself names the SSH tunnel's local end. */
+  configuredTarget?: Pick<
+    ConnectionConfig,
+    "connectionUri" | "endpoint" | "host" | "port"
+  >;
 }
 
 export type DriverConnectionConfig = ConnectionConfig & {

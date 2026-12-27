@@ -2546,7 +2546,15 @@ export class ConnectionManager
       case "elasticsearch":
         return {
           ...baseConfig,
-          runtimeOverrides: withTlsServername,
+          runtimeOverrides: {
+            ...withTlsServername,
+            configuredTarget: {
+              connectionUri: config.connectionUri,
+              endpoint: config.endpoint,
+              host: config.host,
+              port: config.port,
+            },
+          },
           connectionUri: toLocal(config.connectionUri),
           endpoint: toLocal(config.endpoint),
         };

@@ -1,5 +1,6 @@
 import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
+import { ConnectionManager } from "../../src/extension/connectionManager";
 import {
   buildDeleteResult,
   getDeleteEvidence,
@@ -21,9 +22,18 @@ import {
 } from "../support/elasticsearchPitMock";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import {
+  createExtensionContextStub,
+  FakeConnectionManagerStore,
+} from "../support/fakeConnectionManagerStore";
+import {
   applyChangesTransactional,
   insertTableRow,
 } from "../support/tableMutations";
+
+vi.mock("vscode", async () => {
+  const { MockEventEmitter } = await import("../support/mockVscode");
+  return { EventEmitter: MockEventEmitter, window: {} };
+});
 
 const request: DriverTablePageRequest = {
   database: "default",
@@ -198,6 +208,75 @@ describe("Elasticsearch read-to-mutation identity", () => {
       driver.updateRows({ ...request, updates: [update] }),
     ).rejects.toThrow(/generation changed/);
     expect(client.update).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["host", { host: "es-a.internal" }, { host: "es-b.internal" }],
+    [
+      "endpoint",
+      { endpoint: "http://es-a.internal:9200" },
+      { endpoint: "http://es-b.internal:9200" },
+    ],
+  ])("ties the identity over SSH to the configured %s, not to the tunnel's local port", async (_, target, otherTarget) => {
+    let localPort = 40_000;
+    const manager = new ConnectionManager(
+      createExtensionContextStub() as never,
+      new FakeConnectionManagerStore(),
+      {
+        createSshRuntime: vi.fn(async () => ({
+          transport: {
+            kind: "tcpForward" as const,
+            localHost: "127.0.0.1" as const,
+            localPort: localPort++,
+            remoteHost: "es-a.internal",
+            remotePort: 9200,
+          },
+          verifiedFingerprintSha256: "SHA256:test",
+          dispose: vi.fn(async () => undefined),
+        })),
+      },
+    );
+    const identity = async (
+      overrides: Partial<ConnectionConfig> = {},
+      sshHost = "bastion",
+    ) => {
+      const { config } = await (
+        manager as unknown as {
+          prepareDriverConfig(
+            config: ConnectionConfig,
+          ): Promise<{ config: ConnectionConfig }>;
+        }
+      ).prepareDriverConfig({
+        id: "es-identity",
+        name: "ES",
+        type: "elasticsearch",
+        ...target,
+        ...overrides,
+        ssh: {
+          host: sshHost,
+          port: 22,
+          username: "user",
+          authMethod: "password",
+          password: "secret",
+          hostVerificationMode: "manual",
+          hostFingerprintSha256: `SHA256:${"A".repeat(43)}`,
+        },
+      });
+      const { driver } = fixture(config);
+      return primaryKeys(await driver.readTablePage(request))._identity;
+    };
+    try {
+      const first = await identity();
+      expect(await identity()).toBe(first);
+      expect(await identity(otherTarget)).not.toBe(first);
+      expect(await identity({}, "other-bastion")).not.toBe(first);
+      expect(
+        primaryKeys(await fixture(target).driver.readTablePage(request))
+          ._identity,
+      ).not.toBe(first);
+    } finally {
+      await manager.dispose();
+    }
   });
 
   it.each([
