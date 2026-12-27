@@ -114,6 +114,7 @@ import {
 } from "./nosqlUtils";
 import {
   findServerReportedQueryError,
+  isQueryNotSent,
   isServerReportedQueryError,
   markQueryNoEffect,
   markQueryNotSent,
@@ -3630,7 +3631,42 @@ export class MongoDBDriver implements IDBDriver {
     }
   }
 
+  /** How many pooled connections each client has handed out so far. */
+  private readonly checkouts = new WeakMap<MongoClient, number>();
+
+  /**
+   * Whether nothing can have been sent since this call. Every command takes a
+   * connection from the pool first, also a retry. Another operation at the
+   * same time makes the answer false.
+   */
+  private nothingSentCheck(): () => boolean {
+    const client = this.client;
+    const before = client ? this.checkouts.get(client) : undefined;
+    return () =>
+      client !== null &&
+      before !== undefined &&
+      this.checkouts.get(client) === before;
+  }
+
+  private async sendWrite<T>(notSent: string, write: () => Promise<T>) {
+    const nothingSent = this.nothingSentCheck();
+    try {
+      return await write();
+    } catch (error) {
+      throw nothingSent()
+        ? new MutationNotExecutedError(
+            `${notSent} There was no connection to the MongoDB server: ${errorMessage(error)}`,
+            error,
+          )
+        : error;
+    }
+  }
+
   private watchTopology(client: MongoClient): void {
+    this.checkouts.set(client, 0);
+    client.on("connectionCheckedOut", () =>
+      this.checkouts.set(client, (this.checkouts.get(client) ?? 0) + 1),
+    );
     client.on("topologyDescriptionChanged", (event) => {
       if (this.client !== client || !this.connected) return;
       const topology = lostTopology(event.newDescription.servers);
@@ -4013,6 +4049,7 @@ export class MongoDBDriver implements IDBDriver {
       throw markQueryNotSent(error);
     }
 
+    const nothingSent = this.nothingSentCheck();
     const executeOperation = async (
       operation: MongoshOperation,
       rowBudget = MONGODB_QUERY_HARD_CAP,
@@ -4386,6 +4423,7 @@ export class MongoDBDriver implements IDBDriver {
           try {
             result = await mongoCollection.insertMany(docs, ...sdkArgs);
           } catch (error) {
+            if (nothingSent()) throw error;
             if (isMongoBulkTransportFailure(error)) {
               const inserted =
                 error instanceof MongoBulkWriteError
@@ -4587,6 +4625,7 @@ export class MongoDBDriver implements IDBDriver {
       try {
         return await executeOperation(operation, availableSlots);
       } catch (error) {
+        if (nothingSent()) throw markQueryNotSent(error);
         markMongoNoEffect(error, operation);
         if (
           isServerReportedQueryError(error) &&
@@ -4669,6 +4708,7 @@ export class MongoDBDriver implements IDBDriver {
       try {
         result = await runOperation(operation, availableSlots);
       } catch (error: unknown) {
+        if (isQueryNotSent(error)) throw error;
         const aborted = isQueryAbort(error, options?.signal);
         if (
           !completedWrite &&
@@ -5868,13 +5908,15 @@ export class MongoDBDriver implements IDBDriver {
         }
         const criteria = buildMongoTableUpdateCriteria(update);
         writeMayHaveApplied = true;
-        const result = await collection.updateOne(
-          criteria,
-          { $set: update.changes },
-          {
-            ...this.getMutationTimeoutOptions(context),
-            collation: MONGO_EXACT_COLLATION,
-          },
+        const result = await this.sendWrite("The update was not sent.", () =>
+          collection.updateOne(
+            criteria,
+            { $set: update.changes },
+            {
+              ...this.getMutationTimeoutOptions(context),
+              collation: MONGO_EXACT_COLLATION,
+            },
+          ),
         );
         writeMayHaveApplied = false;
         const knownMatchCount =
@@ -5917,9 +5959,11 @@ export class MongoDBDriver implements IDBDriver {
     const options = this.getMutationTimeoutOptions(context);
     let result: Awaited<ReturnType<typeof collection.insertOne>>;
     try {
-      result = options
-        ? await collection.insertOne(request.values, options)
-        : await collection.insertOne(request.values);
+      result = await this.sendWrite("The insert was not sent.", () =>
+        options
+          ? collection.insertOne(request.values, options)
+          : collection.insertOne(request.values),
+      );
     } catch (error) {
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(errorMessage(error), error);
@@ -5973,9 +6017,11 @@ export class MongoDBDriver implements IDBDriver {
         >[0];
         return async () => {
           const options = this.getMutationTimeoutOptions(context);
-          const result = options
-            ? await collection.deleteOne(filter, options)
-            : await collection.deleteOne(filter);
+          const result = await this.sendWrite("The delete was not sent.", () =>
+            options
+              ? collection.deleteOne(filter, options)
+              : collection.deleteOne(filter),
+          );
           return result.acknowledged !== true
             ? "unknown"
             : result.deletedCount > 0
@@ -6054,10 +6100,14 @@ export class MongoDBDriver implements IDBDriver {
           (_identity, index) => {
             if (client !== this.client) throw reject();
             return async () => {
-              const result = await collection.deleteOne(filters[index], {
-                ...this.getMutationTimeoutOptions(context),
-                collation,
-              });
+              const result = await this.sendWrite(
+                "The delete was not sent.",
+                () =>
+                  collection.deleteOne(filters[index], {
+                    ...this.getMutationTimeoutOptions(context),
+                    collation,
+                  }),
+              );
               return result.acknowledged !== true ||
                 ![0, 1].includes(result.deletedCount)
                 ? "unknown"

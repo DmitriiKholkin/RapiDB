@@ -9,6 +9,8 @@ import {
 } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
+import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
 const config = {
@@ -554,6 +556,78 @@ describe("MongoDB Query Editor writes on a connection with w=0", () => {
     } finally {
       await driver.disconnect();
       await fixture.close();
+    }
+  });
+});
+
+describe("MongoDB writes while the server cannot be reached", () => {
+  it("are not executed only when no connection was available for them", async () => {
+    let cut = false;
+    const sent: string[] = [];
+    const fixture = await startMongoWireFixture((command, socket) => {
+      if (command.insert) sent.push("insert");
+      if (cut) {
+        socket.destroy();
+        return undefined;
+      }
+      return {
+        ok: 1,
+        cursor: { id: Long.ZERO, ns: "test.items", firstBatch: [] },
+      };
+    });
+    const driver = new MongoDBDriver({
+      ...config,
+      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test?serverSelectionTimeoutMS=50`,
+    });
+    const failure = (operation: Promise<unknown>) =>
+      operation.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    const insertRow = () =>
+      failure(
+        driver.insertRow({
+          database: "test",
+          schema: "",
+          table: "items",
+          values: { _id: 1 },
+        }),
+      );
+    const queries = [
+      "db.items.insertOne({a: 1})",
+      "db.items.insertMany([{a: 1}])",
+      "db.items.insertOne({a: 1}); db.items.insertOne({a: 2})",
+    ];
+    await driver.connect();
+    try {
+      cut = true;
+      expect(isMutationNotExecutedError(await insertRow())).toBe(false);
+      expect(sent).toHaveLength(1);
+      cut = false;
+      await driver.disconnect();
+      await driver.connect();
+      cut = true;
+      expect(isQueryNotSent(await failure(driver.query(queries[0])))).toBe(
+        false,
+      );
+      expect(sent).toHaveLength(2);
+
+      await fixture.close();
+      sent.length = 0;
+      // Notices that the server is gone.
+      await failure(driver.query("db.items.find({})"));
+      const refused = await insertRow();
+      expect(isMutationNotExecutedError(refused)).toBe(true);
+      expect(String(refused)).toMatch(/not sent\. There was no connection/);
+      for (const query of queries)
+        expect(isQueryNotSent(await failure(driver.query(query)))).toBe(true);
+
+      const closing = insertRow();
+      await driver.disconnect();
+      expect(isMutationNotExecutedError(await closing)).toBe(true);
+      expect(sent).toEqual([]);
+    } finally {
+      await driver.disconnect();
     }
   });
 });
