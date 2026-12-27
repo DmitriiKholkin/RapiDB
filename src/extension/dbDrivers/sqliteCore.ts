@@ -1227,8 +1227,8 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (!change || (change === "missing" && use === "read")) return;
     const error = new MutationNotExecutedError(
       change === "replaced"
-        ? "[RapiDB] Another file is now at the path of this SQLite database, and this connection still has the old one open. Nothing was sent. Disconnect and connect again to open the current file. If you need the old data, save it first with VACUUM INTO 'new-file.db'."
-        : "[RapiDB] The file of this SQLite database was deleted or moved while it was open. Nothing was sent. Put the file back, or save the data with VACUUM INTO 'new-file.db' before you disconnect: the data of a deleted file is then gone.",
+        ? "[RapiDB] Another file is now at the path of this SQLite database, and this connection still has the old one open. Nothing was sent. Disconnect and connect again to open the current file. If you need the old data, save it first with VACUUM INTO '/full/path/new-file.db'."
+        : "[RapiDB] The file of this SQLite database was deleted or moved while it was open. Nothing was sent. Put the file back, or save the data with VACUUM INTO '/full/path/new-file.db' before you disconnect: the data of a deleted file is then gone.",
     );
     markQueryNotSent(error);
     throw error;
