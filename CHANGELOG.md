@@ -105,6 +105,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query editor: a result cut at the 10,000-row ceiling no longer suggests raising **RapiDB: Query Row Limit**, which cannot lift it.
 - ERD: when **Hide non-focus** or **Hide isolated** changes which tables are shown, the view fits the remaining tables. Typing that leaves the same tables shown does not move the view.
 - MySQL: rollback refusals say "an INSERT trigger" and "an UPDATE trigger".
+- MCP: when a call runs into the time limit in `rapidb.dbOperationTimeoutSeconds`, the error names the limit and the setting instead of giving a general error.
 - MCP log: a lost connection is logged once, without a mutation outcome for reads.
 - The usage notes explain the `json-null` and `json-value` markers in JSON exports.
 - Oracle: a Table Viewer write the server rejects (for example a violated constraint) is reported as not executed only when no enabled trigger for that kind of write could have run. A trigger that completed before the error may have committed work in an autonomous transaction, so the outcome is now unknown in that case. When every statement sent matched no row, only a statement-level trigger makes it unknown, since row triggers did not fire. A write that fails verification after a trigger ran is unknown in the same way.
