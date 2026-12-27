@@ -3,6 +3,7 @@ import {
   ConnectionLossError,
   classifyConnectionLoss,
   connectionLossSummary,
+  unopenedConnectionReason,
 } from "../../src/extension/utils/connectionLoss";
 import { normalizeUnknownError } from "../../src/extension/utils/errorHandling";
 
@@ -543,4 +544,33 @@ describe("connection loss messages", () => {
 
     expect(normalized.cause).toMatchObject({ code: "EADDRNOTAVAIL" });
   });
+});
+
+it("calls a request unsent only when its connection was never opened", () => {
+  const failure = (code: string, syscall?: string) =>
+    Object.assign(new Error(`${syscall} ${code}`), { code, syscall });
+  const wrapped = new Error("connection failed", {
+    cause: new AggregateError(
+      [failure("ECONNREFUSED", "connect"), failure("ETIMEDOUT", "connect")],
+      "",
+    ),
+  });
+  expect(unopenedConnectionReason(wrapped)).toBe(
+    "connect ECONNREFUSED; connect ETIMEDOUT",
+  );
+  for (const code of [
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "UND_ERR_CONNECT_TIMEOUT",
+  ])
+    expect(unopenedConnectionReason(failure(code))).toBeDefined();
+  for (const unproven of [
+    failure("ECONNRESET", "read"),
+    failure("ETIMEDOUT", "read"),
+    new AggregateError([
+      failure("ECONNREFUSED", "connect"),
+      failure("ECONNRESET", "read"),
+    ]),
+    new Error("other side closed"),
+  ])
+    expect(unopenedConnectionReason(unproven)).toBeUndefined();
 });

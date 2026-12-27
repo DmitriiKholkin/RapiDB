@@ -416,6 +416,55 @@ export function toConnectionLossError(
     : undefined;
 }
 
+const CERTIFICATE_REFUSALS: ReadonlySet<unknown> = new Set([
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "CERT_SIGNATURE_FAILURE",
+  "CERT_UNTRUSTED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "INVALID_PURPOSE",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+function connectFailure(error: unknown): string | undefined {
+  const nested = field(error, "errors");
+  if (Array.isArray(nested) && nested.length > 0) {
+    // A host with several addresses: every one of them must have failed.
+    const reasons = nested.map(connectFailure);
+    return reasons.includes(undefined) ? undefined : reasons.join("; ");
+  }
+  const code = field(error, "code");
+  const syscall = field(error, "syscall");
+  const kind = networkFailureKind(code);
+  return ((syscall === "connect" || syscall === "getaddrinfo") &&
+    kind !== undefined &&
+    kind !== "closed") ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    CERTIFICATE_REFUSALS.has(code)
+    ? connectionLossDetail(error)
+    : undefined;
+}
+
+/**
+ * Why the connection for a request was never opened, so that no byte of the
+ * request left. Undefined when that is not proven: a reset, a closed socket or
+ * a request timeout says nothing. Valid only for a client that never retries.
+ */
+export function unopenedConnectionReason(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < MAX_DEPTH && current; depth += 1) {
+    const reason = connectFailure(current);
+    if (reason !== undefined) return reason;
+    current = field(current, "cause");
+  }
+  return undefined;
+}
+
 export function connectionLossDetail(error: unknown): string {
   const loss =
     typeof error === "object" && error !== null

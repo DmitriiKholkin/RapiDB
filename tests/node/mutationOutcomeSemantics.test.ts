@@ -1,6 +1,15 @@
+import { createServer as createHttpServer } from "node:http";
+import {
+  type AddressInfo,
+  createServer as createTcpServer,
+  type Socket,
+} from "node:net";
 import mssql from "mssql";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ConnectionConfig } from "../../src/extension/connectionManager";
 import { DatabaseError } from "../../src/extension/dbDrivers/clients/pg";
+import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
+import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import {
   isMutationNotExecutedError,
@@ -9,12 +18,15 @@ import {
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { isQueryNotSent } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import { markQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import { TransactionVerificationError } from "../../src/extension/dbDrivers/transactionVerification";
 import { TableMutationPreviewController } from "../../src/extension/panels/tableMutationPreviewController";
 import type { PreparedInsertPlan } from "../../src/extension/table/tableDataContracts";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { classifyConnectionLoss } from "../../src/extension/utils/connectionLoss";
+import { elasticsearchKeys } from "../support/elasticsearchIdentity";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const config = { id: "insert-outcome", name: "insert-outcome" };
@@ -648,5 +660,211 @@ describe("a write whose session is lost", () => {
     });
     await expect(insert).rejects.toSatisfy(isMutationNotExecutedError);
     await expect(insert).rejects.toThrow("connect ECONNREFUSED");
+  });
+});
+
+describe("writes whose connection could not be opened", () => {
+  const item = { id: "1" };
+  const cleanups: (() => unknown)[] = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  });
+
+  async function startServer(type: "elasticsearch" | "dynamodb" | "redis") {
+    let cut = false;
+    const sockets = new Set<Socket>();
+    const server =
+      type === "redis"
+        ? createTcpServer((socket) => {
+            socket.on("data", (data) => {
+              const commands = data.toString().match(/^\*\d+\r$/gm) ?? [];
+              if (/\r\n(?:SET|DEL)\r\n/.test(data.toString())) socket.destroy();
+              else socket.write("+OK\r\n".repeat(commands.length));
+            });
+          })
+        : createHttpServer((_request, response) => {
+            response.setHeader("x-elastic-product", "Elasticsearch");
+            response.setHeader("content-type", "application/json");
+            response.end('{"TableNames":[]}');
+          });
+    server.prependListener("connection", (socket: Socket) => {
+      sockets.add(socket);
+      socket.on("error", () => undefined);
+      if (cut) socket.destroy();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const dropAll = () => {
+      for (const socket of sockets) socket.destroy();
+    };
+    const stop = async () => {
+      if (server.listening)
+        await new Promise((resolve) => {
+          server.close(resolve);
+          dropAll();
+        });
+    };
+    cleanups.push(stop);
+    return {
+      port: (server.address() as AddressInfo).port,
+      stop,
+      /** Like a tunnel whose far end is gone: the connect succeeds, then the socket closes. */
+      cut: () => {
+        cut = true;
+        dropAll();
+      },
+    };
+  }
+
+  async function connectDriver(type: "elasticsearch" | "dynamodb" | "redis") {
+    const server = await startServer(type);
+    const base = { id: type, name: type, type };
+    const driver =
+      type === "elasticsearch"
+        ? new ElasticsearchDriver({
+            ...base,
+            host: "localhost",
+            port: server.port,
+          } as ConnectionConfig)
+        : type === "dynamodb"
+          ? new DynamoDBDriver({
+              ...base,
+              endpoint: `http://localhost:${server.port}`,
+              awsRegion: "local",
+              awsCredentialSource: "static",
+              awsAccessKeyId: "a",
+              awsSecretAccessKey: "b",
+            } as ConnectionConfig)
+          : new RedisDriver({
+              ...base,
+              host: "127.0.0.1",
+              port: server.port,
+            } as ConnectionConfig);
+    await driver.connect();
+    cleanups.push(() => driver.disconnect());
+    if (driver instanceof ElasticsearchDriver) {
+      // Reads made before the write would fail first and hide the write.
+      const checks = driver as unknown as Record<string, () => Promise<void>>;
+      vi.spyOn(checks, "checkMutationSource").mockResolvedValue();
+      vi.spyOn(checks, "checkMutationIndexGeneration").mockResolvedValue();
+    }
+    if (driver instanceof DynamoDBDriver)
+      vi.spyOn(
+        driver as unknown as { getTableSchema(): Promise<unknown> },
+        "getTableSchema",
+      ).mockResolvedValue({ keys: ["id"] });
+    return { driver, server };
+  }
+
+  const target = { database: "", schema: "", table: "t" };
+  const outcomes = async (
+    driver: ElasticsearchDriver | DynamoDBDriver,
+    statement: string,
+  ) => {
+    const failure = (operation: Promise<unknown>) =>
+      operation.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    const keys =
+      driver instanceof ElasticsearchDriver
+        ? elasticsearchKeys(driver, "1", "t")
+        : item;
+    const values =
+      driver instanceof ElasticsearchDriver ? { _source: "{}" } : item;
+    const changes =
+      driver instanceof ElasticsearchDriver ? { _source: "{}" } : { a: "2" };
+    return {
+      insert: await failure(driver.insertRow({ ...target, values })),
+      update: await failure(
+        driver.updateRows({
+          ...target,
+          updates: [{ primaryKeys: keys, changes }],
+        }),
+      ),
+      remove: await failure(
+        driver.deleteRows({ ...target, primaryKeyValuesList: [keys, keys] }),
+      ),
+      query: await failure(
+        driver.query(statement, undefined, { nativeWriteIntent: true }),
+      ),
+    };
+  };
+  const statements = {
+    elasticsearch: 'PUT /t/_doc/1\n{"a":1}',
+    dynamodb: '{"TableName":"t","Item":{"id":{"S":"1"}}}',
+  };
+
+  it.each([
+    "elasticsearch",
+    "dynamodb",
+  ] as const)("reports %s writes as not sent only when the connection was refused", async (type) => {
+    const { driver, server } = await connectDriver(type);
+    const nosql = driver as ElasticsearchDriver | DynamoDBDriver;
+
+    server.cut();
+    const cut = await outcomes(nosql, statements[type]);
+    expect(isMutationNotExecutedError(cut.insert)).toBe(false);
+    expect(cut.update).toMatchObject({
+      result: { updateRowOutcomes: [{ status: "unknown" }] },
+    });
+    expect(cut.remove).toMatchObject({
+      deleteResult: { rowOutcomes: [{ status: "unknown" }, {}] },
+    });
+    expect(isQueryNotSent(cut.query)).toBe(false);
+
+    await server.stop();
+    const refused = await outcomes(nosql, statements[type]);
+    expect(refused.insert).toMatchObject({
+      executionState: "not-executed",
+      message: expect.stringMatching(/not sent.*connect ECONNREFUSED/),
+    });
+    expect(refused.update).toMatchObject({
+      result: { updateRowOutcomes: [{ status: "not_applied" }] },
+    });
+    expect(refused.remove).toMatchObject({
+      deleteResult: {
+        rowOutcomes: [{ status: "failed" }, { status: "skipped" }],
+      },
+    });
+    expect(isQueryNotSent(refused.query)).toBe(true);
+    for (const error of [refused.insert, refused.update, refused.query])
+      expect(classifyConnectionLoss(error)).toMatchObject({ confirmed: true });
+  });
+
+  it("reports Redis writes as not sent only while its connection is down", async () => {
+    const { driver, server } = await connectDriver("redis");
+    const redis = driver as RedisDriver;
+    const insert = (database = "") =>
+      redis
+        .insertRow({ ...target, database, values: { key: "k", value: "v" } })
+        .catch((error: unknown) => error);
+    const remove = () =>
+      redis
+        .deleteRows({ ...target, primaryKeyValuesList: [{ key: "k" }] })
+        .catch((error: unknown) => error);
+
+    // The server takes the command and closes the connection without a reply.
+    const lost = await insert();
+    expect(lost).toBeInstanceOf(Error);
+    expect(isMutationNotExecutedError(lost)).toBe(false);
+
+    await server.stop();
+    // No connection to this database yet.
+    expect(await insert("db1")).toMatchObject({
+      executionState: "not-executed",
+      message: expect.stringMatching(/not sent.*ECONNREFUSED/),
+    });
+    // Queued on the connection that is being reopened, until the driver gives up.
+    await vi.waitFor(() => expect(redis.isConnected()).toBe(false));
+    const queued = [insert(), remove()];
+    await new Promise((resolve) => setImmediate(resolve));
+    await redis.disconnect();
+    const [inserted, removed] = await Promise.all(queued);
+    expect(inserted).toMatchObject({ executionState: "not-executed" });
+    expect(removed).toMatchObject({
+      deleteResult: { rowOutcomes: [{ status: "failed" }] },
+    });
   });
 });

@@ -2,6 +2,7 @@ import type {
   DeleteResultPayload,
   DeleteRowOutcome,
 } from "../../shared/webviewContracts";
+import { unopenedConnectionReason } from "../utils/connectionLoss";
 import { isMutationNotExecutedError } from "./mutationExecutionState";
 import { throwIfTransactionCancelled } from "./timeout";
 import type { DriverMutationResult, DriverOperationContext } from "./types";
@@ -117,7 +118,8 @@ export async function prepareDeleteBatch<T>(
     return prepared;
   } catch (error) {
     throw new DeleteMutationError(
-      error instanceof Error ? error.message : String(error),
+      unopenedConnectionReason(error) ??
+        (error instanceof Error ? error.message : String(error)),
       evidence,
     );
   }

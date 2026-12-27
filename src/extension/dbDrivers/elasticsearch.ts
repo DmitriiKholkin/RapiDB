@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { ConnectionOptions as TlsConnectionOptions } from "node:tls";
-import { HttpConnection } from "@elastic/transport";
+import { HttpConnection, UndiciConnection } from "@elastic/transport";
 import {
   getElasticsearchTlsEndpointError,
   isConnectionTlsEnabled,
@@ -16,6 +16,7 @@ import {
 } from "../driverRuntimeConfig";
 import { resolveConnectionTlsSettings } from "../services/connectionTls";
 import { createOwnedSshConnectionAgentFactory } from "../services/sshConnectionAgent";
+import { unopenedConnectionReason } from "../utils/connectionLoss";
 import { errorMessage } from "../utils/errorHandling";
 import { JsonNumericPrecisionError } from "../utils/jsonWriteSafety";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
@@ -42,6 +43,7 @@ import { getMetadataContext } from "./metadataCancellation";
 import {
   MutationNotExecutedError,
   prepareWrite,
+  writeNeverSent,
 } from "./mutationExecutionState";
 import {
   applyFilters,
@@ -58,6 +60,7 @@ import {
 } from "./nosqlUtils";
 import {
   firstScriptRequestFailure,
+  isQueryNotSent,
   isServerReportedQueryError,
   markQueryNoEffect,
   markQueryNotSent,
@@ -124,6 +127,38 @@ const ELASTICSEARCH_ENTITY_MANIFEST: DriverEntityManifest = {
 };
 
 type ElasticsearchRestMethod = "GET" | "POST" | "PUT" | "DELETE";
+
+/** The client keeps only the text of a failed connect; this keeps the error itself as the cause. */
+class DirectConnection extends UndiciConnection {
+  override async request(params: never, options: never): Promise<never> {
+    let failure: unknown;
+    const { pool } = this;
+    const traced = Object.create(this, {
+      pool: {
+        value: {
+          request: async (...sent: Parameters<typeof pool.request>) => {
+            try {
+              return await pool.request(...sent);
+            } catch (error) {
+              failure = error;
+              throw error;
+            }
+          },
+        },
+      },
+    }) as this;
+    try {
+      return (await super.request.apply(traced, [params, options])) as never;
+    } catch (error) {
+      const reason = unopenedConnectionReason(failure);
+      if (reason !== undefined && error instanceof Error) {
+        error.message = reason;
+        error.cause = failure;
+      }
+      throw error;
+    }
+  }
+}
 
 class SshTlsHttpConnection extends HttpConnection {
   override buildRequestObject(
@@ -514,7 +549,7 @@ export class ElasticsearchDriver implements IDBDriver {
       client = new Client({
         Serializer: ElasticsearchSerializer,
         maxRetries: 0,
-        ...(sshAgentTransport ? { Connection: SshTlsHttpConnection } : {}),
+        Connection: sshAgentTransport ? SshTlsHttpConnection : DirectConnection,
         node: this.config.cloudId ? undefined : node,
         headers: ELASTICSEARCH_COMPATIBILITY_HEADERS,
         cloud: this.config.cloudId
@@ -1237,6 +1272,7 @@ export class ElasticsearchDriver implements IDBDriver {
       try {
         result = await this.executeRestCommand(command, startedAt, options);
       } catch (error) {
+        this.markNeverSentWrite(command, error);
         this.markRejectedAsWhole(command, error);
         throw error;
       }
@@ -1268,6 +1304,7 @@ export class ElasticsearchDriver implements IDBDriver {
         result = await this.executeRestCommand(command, startedAt, options);
       } catch (error: unknown) {
         const aborted = isQueryAbort(error, options?.signal);
+        if (index === 0 && this.markNeverSentWrite(command, error)) throw error;
         if (
           index === 0 &&
           total > 1 &&
@@ -1471,11 +1508,24 @@ export class ElasticsearchDriver implements IDBDriver {
     return "possible";
   }
 
+  private markNeverSentWrite(
+    command: ElasticsearchRestCommand,
+    error: unknown,
+  ): boolean {
+    if (
+      this.isReadOnlyRestCommand(command) ||
+      unopenedConnectionReason(error) === undefined
+    )
+      return false;
+    markQueryNotSent(error);
+    return true;
+  }
+
   private markRejectedAsWhole(
     command: ElasticsearchRestCommand,
     error: unknown,
   ): void {
-    if (!isServerReportedQueryError(error)) return;
+    if (isQueryNotSent(error) || !isServerReportedQueryError(error)) return;
     const kind = this.resolveRestCommandKind(command);
     const singleTarget = !/[,*]/.test(command.pathSegments[0] ?? "");
     if (
@@ -3142,6 +3192,10 @@ export class ElasticsearchDriver implements IDBDriver {
         const versionConflict = this.isVersionConflict(error);
         const serverRejected =
           writeMayHaveApplied && isServerReportedQueryError(error);
+        const neverSent =
+          writeMayHaveApplied && rowIndex === 0
+            ? writeNeverSent("The update was not sent.", error)
+            : undefined;
         if (writeMayHaveApplied && versionConflict) {
           updateRowOutcomes.push({
             rowIndex,
@@ -3158,7 +3212,7 @@ export class ElasticsearchDriver implements IDBDriver {
                   : errorMessage(error),
                 error,
               )
-            : error,
+            : (neverSent ?? error),
           request.updates.length,
           updateRowOutcomes,
           rowIndex,
@@ -3217,7 +3271,7 @@ export class ElasticsearchDriver implements IDBDriver {
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(errorMessage(error), error);
       }
-      throw error;
+      throw writeNeverSent("The insert was not sent.", error) ?? error;
     }
     if (result === "noop")
       throw new MutationNotExecutedError(ELASTICSEARCH_DOCUMENT_DROPPED);
@@ -3235,7 +3289,7 @@ export class ElasticsearchDriver implements IDBDriver {
     return deleteRowsSequentially(
       request.primaryKeyValuesList,
       context,
-      async (entry) => {
+      async (entry, index) => {
         const identity = this.resolveMutationIdentity(request.table, entry);
         const client = this.requireClient();
         await this.checkMutationIndexGeneration(client, identity, context);
@@ -3265,7 +3319,11 @@ export class ElasticsearchDriver implements IDBDriver {
                 error,
               );
             }
-            throw error;
+            throw (
+              (index === 0 &&
+                writeNeverSent("The delete was not sent.", error)) ||
+              error
+            );
           }
         };
       },

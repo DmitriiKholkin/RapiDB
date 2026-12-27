@@ -1,3 +1,5 @@
+import { unopenedConnectionReason } from "../utils/connectionLoss";
+
 export function isMutationNotExecutedError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const state = error as { code?: unknown; executionState?: unknown };
@@ -41,8 +43,22 @@ export async function prepareWrite<T>(
   } catch (error) {
     if (isMutationNotExecutedError(error)) throw error;
     throw new MutationNotExecutedError(
-      `${notSent} ${error instanceof Error ? error.message : String(error)}`,
+      `${notSent} ${unopenedConnectionReason(error) ?? (error instanceof Error ? error.message : String(error))}`,
       error,
     );
   }
+}
+
+/** For the first write request of an operation; later ones follow a write that may have applied. */
+export function writeNeverSent(
+  notSent: string,
+  error: unknown,
+): MutationNotExecutedError | undefined {
+  const reason = unopenedConnectionReason(error);
+  return reason === undefined
+    ? undefined
+    : new MutationNotExecutedError(
+        `${notSent} The connection could not be opened: ${reason}`,
+        error,
+      );
 }

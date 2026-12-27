@@ -28,6 +28,7 @@ import {
   getSshTcpForwardTransport,
   getTlsServername,
 } from "../driverRuntimeConfig";
+import { unopenedConnectionReason } from "../utils/connectionLoss";
 import { errorMessage } from "../utils/errorHandling";
 import {
   isRawNumberToken,
@@ -95,6 +96,7 @@ import { getMetadataContext } from "./metadataCancellation";
 import {
   MutationNotExecutedError,
   prepareWrite,
+  writeNeverSent,
 } from "./mutationExecutionState";
 import {
   applyFilters,
@@ -1496,6 +1498,12 @@ export class DynamoDBDriver implements IDBDriver {
         const aborted = isQueryAbort(error, options?.signal);
         if (
           index === 0 &&
+          isMutation &&
+          unopenedConnectionReason(error) !== undefined
+        )
+          throw markQueryNotSent(error);
+        if (
+          index === 0 &&
           total > 1 &&
           options?.retainScriptFailure &&
           !aborted
@@ -1980,7 +1988,9 @@ export class DynamoDBDriver implements IDBDriver {
             })),
           );
         }
+        const neverSent = writeNeverSent("The update was not sent.", error);
         const notApplied =
+          neverSent !== undefined ||
           this.isTransactionCanceled(error) ||
           this.isValidationException(error) ||
           this.isWriteThrottled(error);
@@ -1988,7 +1998,7 @@ export class DynamoDBDriver implements IDBDriver {
           this.invalidateCursorCacheForTable(request.table);
         }
         throw new DriverUpdateRowsError(
-          errorMessage(error),
+          errorMessage(neverSent ?? error),
           {
             affectedRows: 0,
             updateRowOutcomes: request.updates.map((_, rowIndex) => ({
@@ -2059,9 +2069,11 @@ export class DynamoDBDriver implements IDBDriver {
               false,
             );
           }
-          tableMayHaveChanged = true;
+          // Two or more edits go out as one transaction, so this is the only request.
+          const neverSent = writeNeverSent("The update was not sent.", error);
+          tableMayHaveChanged = neverSent === undefined;
           throw failedDriverUpdateRows(
-            error,
+            neverSent ?? error,
             request.updates.length,
             completedOutcomes,
             rowIndex,
@@ -2136,6 +2148,8 @@ export class DynamoDBDriver implements IDBDriver {
           error,
         );
       }
+      const neverSent = writeNeverSent("The insert was not sent.", error);
+      if (neverSent) throw neverSent;
       this.invalidateCursorCacheForTable(request.table);
       throw error;
     }
@@ -2155,7 +2169,7 @@ export class DynamoDBDriver implements IDBDriver {
       return await deleteRowsSequentially(
         request.primaryKeyValuesList,
         context,
-        (criteria) => {
+        (criteria, index) => {
           const client = this.requireClient();
           const input = this.buildDeleteItemInput(
             request.table,
@@ -2177,7 +2191,11 @@ export class DynamoDBDriver implements IDBDriver {
                   error,
                 );
               }
-              throw error;
+              throw (
+                (index === 0 &&
+                  writeNeverSent("The delete was not sent.", error)) ||
+                error
+              );
             }
           };
         },

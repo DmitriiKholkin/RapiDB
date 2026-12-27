@@ -43,7 +43,10 @@ import {
   invalidTypedFilterValueError,
 } from "./filterOperands";
 import { getMetadataContext } from "./metadataCancellation";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  prepareWrite,
+} from "./mutationExecutionState";
 import {
   applyFilters,
   applySort,
@@ -522,6 +525,13 @@ interface RedisClientEntry {
   cancelled: boolean;
   openingSettled: boolean;
   abort: AbortController;
+}
+
+interface RedisSocketState {
+  open: boolean;
+  /** How many times a connection was opened, counting reconnects. */
+  opened: number;
+  lastError?: unknown;
 }
 
 interface RedisConnectionAttempt {
@@ -2201,7 +2211,19 @@ export class RedisDriver implements IDBDriver {
     client.on("ready", () => {
       hasBeenReady = true;
     });
+    const socketState: RedisSocketState = { open: false, opened: 0 };
+    this.socketStates.set(client, socketState);
+    client.on("connect", () => {
+      socketState.open = true;
+      socketState.opened += 1;
+    });
+    // "error" is no proof of a closed socket: the client also emits it for a bad reply.
+    for (const closed of ["reconnecting", "end"])
+      client.on(closed, () => {
+        socketState.open = false;
+      });
     client.on("error", (error: unknown) => {
+      socketState.lastError = error;
       if (
         signal.aborted &&
         error instanceof Error &&
@@ -2211,6 +2233,33 @@ export class RedisDriver implements IDBDriver {
       logger.error("Redis client error", error);
     });
     return client;
+  }
+
+  private readonly socketStates = new WeakMap<RedisClient, RedisSocketState>();
+
+  /**
+   * For the first write command of an operation. While its connection is down
+   * the client only queues commands, so a command that failed before the next
+   * connection was opened never left.
+   */
+  private async sendFirstWrite<T>(
+    baseClient: RedisClient,
+    notSent: string,
+    send: () => Promise<T>,
+  ): Promise<T> {
+    const socket = this.socketStates.get(baseClient);
+    const openedBefore = socket && !socket.open ? socket.opened : 0;
+    try {
+      return await send();
+    } catch (error) {
+      if (!socket || !openedBefore || socket.opened !== openedBefore)
+        throw error;
+      const reason = socket.lastError ?? error;
+      throw new MutationNotExecutedError(
+        `${notSent} The connection to Redis was down: ${errorMessage(reason)}`,
+        reason,
+      );
+    }
   }
 
   private destroyClient(client: RedisClient): unknown {
@@ -3361,11 +3410,10 @@ export class RedisDriver implements IDBDriver {
     request: DriverUpdateRowsRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    context?.signal.throwIfAborted();
-    const baseClient = await this.getDatabaseClient(
-      request.database,
-      context?.signal,
-    );
+    const baseClient = await prepareWrite("The update was not sent.", () => {
+      context?.signal.throwIfAborted();
+      return this.getDatabaseClient(request.database, context?.signal);
+    });
     const client = context
       ? baseClient.withAbortSignal(context.signal)
       : baseClient;
@@ -3494,8 +3542,8 @@ export class RedisDriver implements IDBDriver {
               )
           : "";
         writeMayHaveApplied = true;
-        const result = Number(
-          await this.sendRedisEdit(client, [
+        const edit = () =>
+          this.sendRedisEdit(client, [
             "EVAL",
             REDIS_ATOMIC_EDIT_SCRIPT,
             "3",
@@ -3516,7 +3564,11 @@ export class RedisDriver implements IDBDriver {
               : String(ttlSeconds),
             hasOriginalValue ? "1" : "0",
             ...(observedType ? [observedType] : []),
-          ]),
+          ]);
+        const result = Number(
+          await (rowIndex === 0
+            ? this.sendFirstWrite(baseClient, "The update was not sent.", edit)
+            : edit()),
         );
         if (result === -1) {
           writeMayHaveApplied = false;
@@ -3592,18 +3644,29 @@ export class RedisDriver implements IDBDriver {
     request: DriverInsertRowRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    context?.signal.throwIfAborted();
-    const plan = this.buildRedisInsertPlan(request.values);
-    const baseClient = await this.getDatabaseClient(
-      request.database,
-      context?.signal,
+    const { plan, baseClient } = await prepareWrite(
+      "The insert was not sent.",
+      async () => {
+        context?.signal.throwIfAborted();
+        return {
+          plan: this.buildRedisInsertPlan(request.values),
+          baseClient: await this.getDatabaseClient(
+            request.database,
+            context?.signal,
+          ),
+        };
+      },
     );
     const client = context
       ? baseClient.withAbortSignal(context.signal)
       : baseClient;
     let result: string | null;
     try {
-      result = await client[plan.command](...plan.args, plan.options);
+      result = await this.sendFirstWrite(
+        baseClient,
+        "The insert was not sent.",
+        () => client[plan.command](...plan.args, plan.options),
+      );
     } catch (error) {
       if (error instanceof ErrorReply) {
         throw new MutationNotExecutedError(error.message, error);
@@ -3640,8 +3703,13 @@ export class RedisDriver implements IDBDriver {
     return deleteRowsSequentially(
       request.primaryKeyValuesList,
       context,
-      (_entry, index) => async () =>
-        (await client.del(keys[index])) > 0 ? "deleted" : "notfound",
+      (_entry, index) => async () => {
+        const remove = () => client.del(keys[index]);
+        const deleted = await (index === 0
+          ? this.sendFirstWrite(baseClient, "The delete was not sent.", remove)
+          : remove());
+        return deleted > 0 ? "deleted" : "notfound";
+      },
     );
   }
 
@@ -3749,16 +3817,24 @@ export class RedisDriver implements IDBDriver {
             const { key, type, expiry, bytes, visibleHash } = states[index];
             return async () => {
               try {
-                const result = await client.sendCommand<unknown>([
-                  "EVAL",
-                  REDIS_COMPARE_DELETE,
-                  "1",
-                  key,
-                  type,
-                  String(expiry),
-                  bytes,
-                  ...(visibleHash ? [visibleHash] : []),
-                ]);
+                const remove = () =>
+                  client.sendCommand<unknown>([
+                    "EVAL",
+                    REDIS_COMPARE_DELETE,
+                    "1",
+                    key,
+                    type,
+                    String(expiry),
+                    bytes,
+                    ...(visibleHash ? [visibleHash] : []),
+                  ]);
+                const result = await (index === 0
+                  ? this.sendFirstWrite(
+                      baseClient,
+                      "The delete was not sent.",
+                      remove,
+                    )
+                  : remove());
                 return result === 1
                   ? "deleted"
                   : result === 0
