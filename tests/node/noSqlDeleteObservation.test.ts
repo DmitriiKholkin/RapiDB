@@ -16,6 +16,10 @@ import {
   REDIS_COMPARE_DELETE,
   REDIS_OBSERVE_DELETE,
 } from "../../src/extension/dbDrivers/redisDeleteObservation";
+import {
+  createDriverTimeoutSettingsSnapshot,
+  createTimeoutAwareDriver,
+} from "../../src/extension/dbDrivers/timeout";
 import type {
   ColumnTypeMeta,
   IDBDriver,
@@ -288,6 +292,37 @@ describe("MongoDB observed grid delete", () => {
       h.preview([mongoKeys()], page.noSqlDeleteObservations ?? []),
     ).rejects.toThrow(/exact BSON/);
     expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  it("ends with an unknown outcome when the server never answers", async () => {
+    const h = mongoHarness(doc());
+    h.replaceDriver(
+      createTimeoutAwareDriver(h.driver, () =>
+        createDriverTimeoutSettingsSnapshot({ dbOperationTimeoutSeconds: 1 }),
+      ),
+    );
+    const plan = await h.preview(
+      [mongoKeys()],
+      (await h.read()).noSqlDeleteObservations ?? [],
+    );
+    if (!plan) throw new Error("Expected an observed delete plan");
+    vi.useFakeTimers();
+    try {
+      h.remove.mockReturnValue(new Promise(() => {}));
+      const outcome = h.mutations
+        .executePreparedDeletePlan(plan)
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.remove).toHaveBeenCalledOnce();
+      expect(await outcome).toMatchObject({
+        deleteResult: {
+          outcomeUnknown: true,
+          rowOutcomes: [{ status: "unknown" }],
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rechecks topology after preview and does not attempt a write through a router", async () => {

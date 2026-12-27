@@ -402,6 +402,8 @@ export interface DriverDeleteRowsRequest {
   schema: string;
   table: string;
   primaryKeyValuesList: Record<string, unknown>[];
+  /** From `prepareObservedDelete` of the same driver, for the same keys. */
+  observed?: PreparedObservedDelete;
 }
 
 export interface NoSqlDeleteObservation {

@@ -59,6 +59,7 @@ import {
   MongoOperationTimeoutError,
   MongoServerError,
   MongoServerSelectionError,
+  MongoTopologyClosedError,
   MongoWriteConcernError,
   ObjectId,
   Timestamp,
@@ -3450,6 +3451,19 @@ function buildMongoTableUpdateCriteria(update: {
   return criteria;
 }
 
+function isMongoWithoutConnection(error: unknown): boolean {
+  return (
+    error instanceof MongoServerSelectionError ||
+    error instanceof MongoTopologyClosedError
+  );
+}
+
+function unsentReason(error: unknown): string {
+  return isMongoWithoutConnection(error)
+    ? `There was no connection to the MongoDB server: ${errorMessage(error)}`
+    : errorMessage(error);
+}
+
 export class MongoDBDriver implements IDBDriver {
   private readonly tableRowRawDocuments = new WeakMap<
     Record<string, unknown>,
@@ -3655,7 +3669,7 @@ export class MongoDBDriver implements IDBDriver {
     } catch (error) {
       throw nothingSent()
         ? new MutationNotExecutedError(
-            `${notSent} There was no connection to the MongoDB server: ${errorMessage(error)}`,
+            `${notSent} ${unsentReason(error)}`,
             error,
           )
         : error;
@@ -4625,7 +4639,17 @@ export class MongoDBDriver implements IDBDriver {
       try {
         return await executeOperation(operation, availableSlots);
       } catch (error) {
-        if (nothingSent()) throw markQueryNotSent(error);
+        if (nothingSent())
+          throw markQueryNotSent(
+            isMongoWithoutConnection(error)
+              ? new Error(
+                  `The statement was not sent. ${unsentReason(error)}`,
+                  {
+                    cause: error,
+                  },
+                )
+              : error,
+          );
         markMongoNoEffect(error, operation);
         if (
           isServerReportedQueryError(error) &&
@@ -5977,6 +6001,7 @@ export class MongoDBDriver implements IDBDriver {
     request: DriverDeleteRowsRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
+    if (request.observed) return request.observed.execute(context);
     const collection = await prepareDeleteBatch(
       request.primaryKeyValuesList,
       context,

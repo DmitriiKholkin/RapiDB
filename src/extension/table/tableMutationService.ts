@@ -737,16 +737,18 @@ export class TableMutationService {
       const { uniqueIndexes, uniquePositions } =
         uniquePrimaryKeyIdentities(primaryKeyValuesList);
       try {
-        const result = plan.observedDelete
-          ? await plan.observedDelete.plan.execute()
-          : await driver.deleteRows({
-              database: plan.database,
-              schema: plan.schema,
-              table: plan.table,
-              primaryKeyValuesList: uniqueIndexes.map(
-                (index) => primaryKeyValuesList[index],
-              ),
-            });
+        // Always through the driver: its wrapper adds the time limit.
+        const result = await driver.deleteRows({
+          database: plan.database,
+          schema: plan.schema,
+          table: plan.table,
+          primaryKeyValuesList: uniqueIndexes.map(
+            (index) => primaryKeyValuesList[index],
+          ),
+          ...(plan.observedDelete
+            ? { observed: plan.observedDelete.plan }
+            : {}),
+        });
         const outcome = buildDeleteResult(
           identities,
           expandUniqueDeleteEvidence(result, uniquePositions),

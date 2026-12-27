@@ -3686,6 +3686,7 @@ export class RedisDriver implements IDBDriver {
     request: DriverDeleteRowsRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
+    if (request.observed) return request.observed.execute(context);
     const { keys, baseClient } = await prepareDeleteBatch(
       request.primaryKeyValuesList,
       context,

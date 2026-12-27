@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import { classifyConnectionLoss } from "../../src/extension/utils/connectionLoss";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
 const config = {
@@ -621,6 +622,12 @@ describe("MongoDB writes while the server cannot be reached", () => {
       expect(String(refused)).toMatch(/not sent\. There was no connection/);
       for (const query of queries)
         expect(isQueryNotSent(await failure(driver.query(query)))).toBe(true);
+
+      const unsent = await failure(driver.query(queries[0]));
+      expect(String(unsent)).toMatch(/not sent\. There was no connection/);
+      expect(classifyConnectionLoss(unsent)).toEqual(
+        classifyConnectionLoss((unsent as Error).cause),
+      );
 
       const closing = insertRow();
       await driver.disconnect();
