@@ -83,5 +83,6 @@ export interface SQLiteWorkerResponse {
     engineCode?: string;
     openTransactionRollback?: OpenTransactionRollback;
     noEffectReason?: string;
+    notSent?: boolean;
   };
 }

@@ -769,9 +769,11 @@ function writeOutcomeUnknown(
       : unreachableSummary !== undefined ||
           (error !== undefined && driver.isConnected() === false)
         ? "the connection was lost"
-        : error === undefined
-          ? "RapiDB could not read the driver's answer"
-          : "the driver ended with an error the database did not report for the statement itself (for example a lost connection, a cancellation, or a failed cleanup of the session)";
+        : error instanceof Error && error.name === "SQLiteFileLeftError"
+          ? "the SQLite file was replaced, deleted or moved meanwhile, so any change went to the old file and not to the one now at its path"
+          : error === undefined
+            ? "RapiDB could not read the driver's answer"
+            : "the driver ended with an error the database did not report for the statement itself (for example a lost connection, a cancellation, or a failed cleanup of the session)";
   return writeOutcomeUnknownMessage({
     sending: "possible",
     cause,

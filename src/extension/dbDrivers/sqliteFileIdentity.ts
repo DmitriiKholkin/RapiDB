@@ -9,3 +9,48 @@ export function sqliteFileIdentity(path: string): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * The file an open database's path names now: null for none, undefined if it
+ * cannot be told (in memory, another error, no inodes). Windows refuses to
+ * replace or delete an open database, so nothing is compared there.
+ */
+export function sqliteFileAtPath(
+  path: string | null | undefined,
+): string | null | undefined {
+  if (!path || path === ":memory:" || process.platform === "win32")
+    return undefined;
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return ino === 0n ? undefined : `${dev}:${ino}`;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
+  }
+}
+
+/**
+ * Whether the path of an open database names another file now, or none. SQLite
+ * compares the inode in the same way before a write, but not in WAL mode: there
+ * a write to the replaced file succeeds and is lost.
+ */
+export function sqliteFileChange(
+  path: string,
+  openedFile: string,
+): "replaced" | "missing" | undefined {
+  const current = sqliteFileAtPath(path);
+  if (current === undefined || current === openedFile) return undefined;
+  return current === null ? "missing" : "replaced";
+}
+
+/** An operation finished on a file that its path no longer names. */
+export class SQLiteFileLeftError extends Error {
+  readonly executionState = "unknown" as const;
+
+  constructor() {
+    super(
+      "[RapiDB] The SQLite file was replaced, deleted or moved while this ran. Any change went to the old file, not to the one now at this path. Disconnect and connect again to see the current file.",
+    );
+    this.name = "SQLiteFileLeftError";
+  }
+}

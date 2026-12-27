@@ -459,44 +459,42 @@ export class SQLiteWorkerClient {
         return;
       }
       this.active = undefined;
-      this.finish(
-        current,
-        response.error
-          ? response.error.verificationFailure
-            ? Object.assign(
-                new TransactionVerificationError(
-                  response.error.verificationFailure,
-                ),
-                {
-                  rollbackConfirmed: response.error.rollbackConfirmed === true,
-                },
+      const error = response.error
+        ? response.error.verificationFailure
+          ? Object.assign(
+              new TransactionVerificationError(
+                response.error.verificationFailure,
+              ),
+              {
+                rollbackConfirmed: response.error.rollbackConfirmed === true,
+              },
+            )
+          : response.error.openTransactionRollback
+            ? new OpenTransactionRolledBackError(
+                response.error.message,
+                response.error.openTransactionRollback,
               )
-            : response.error.openTransactionRollback
-              ? new OpenTransactionRolledBackError(
-                  response.error.message,
-                  response.error.openTransactionRollback,
-                )
-              : (markQueryNoEffectIf(
-                  Object.assign(new Error(response.error.message), {
-                    name: response.error.name,
-                    ...(response.error.executionState
-                      ? { executionState: response.error.executionState }
-                      : {}),
-                    ...(response.error.executionState === "not-executed"
-                      ? { code: "NOT_EXECUTED" }
-                      : {}),
-                    ...(response.error.engineReported === true
-                      ? {
-                          sqliteEngineReported: true,
-                          sqliteEngineCode: response.error.engineCode,
-                        }
-                      : {}),
-                  }),
-                  response.error.noEffectReason,
-                ) as Error)
-          : undefined,
-        response.value,
-      );
+            : (markQueryNoEffectIf(
+                Object.assign(new Error(response.error.message), {
+                  name: response.error.name,
+                  ...(response.error.executionState
+                    ? { executionState: response.error.executionState }
+                    : {}),
+                  ...(response.error.executionState === "not-executed"
+                    ? { code: "NOT_EXECUTED" }
+                    : {}),
+                  ...(response.error.engineReported === true
+                    ? {
+                        sqliteEngineReported: true,
+                        sqliteEngineCode: response.error.engineCode,
+                      }
+                    : {}),
+                }),
+                response.error.noEffectReason,
+              ) as Error)
+        : undefined;
+      if (response.error?.notSent) markQueryNotSent(error);
+      this.finish(current, error, response.value);
       this.dispatch();
     });
     child.on("error", (error) => {

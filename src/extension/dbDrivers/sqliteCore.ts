@@ -21,6 +21,7 @@ import { literalContainsPattern } from "./literalContains";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
   markQueryNoEffect,
+  markQueryNotSent,
   OpenTransactionRolledBackError,
   reportedQueryErrorOf,
   withReportedQueryError,
@@ -29,9 +30,11 @@ import { markRequestRefusal } from "./requestRefusal";
 import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   SQLITE_ATTACHMENT_CHANGED,
+  SQLITE_ATTACHMENT_FILE_LEFT,
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
+import { sqliteFileAtPath, sqliteFileChange } from "./sqliteFileIdentity";
 import { isSqliteInterrupt } from "./sqliteQueryError";
 import { openSQLiteDatabase, type SQLiteDatabase } from "./sqliteRuntime";
 import type { SQLiteWorkerConfig } from "./sqliteWorkerProtocol";
@@ -1165,8 +1168,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   private db: SQLiteDatabase | null = null;
   private readonly attachmentGenerations = new Map<
     string,
-    { generation: string; file: string | null }
+    { generation: string; file: string | null; openedFile?: string }
   >();
+  private openedFile?: { path: string; file: string };
   private readonly config: SQLiteWorkerConfig;
   constructor(
     config: SQLiteWorkerConfig,
@@ -1188,6 +1192,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       this.db = null;
     }
     this.attachmentGenerations.clear();
+    const { filePath } = this.config;
+    const fileBefore = sqliteFileAtPath(filePath);
+    this.openedFile = undefined;
     this.db = await openSQLiteDatabase(
       {
         filePath: this.config.filePath,
@@ -1198,6 +1205,28 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       this.managedRuntimePackage,
       beforeOpen,
     );
+    const file = sqliteFileAtPath(filePath);
+    // Two answers for one file: this file system has no lasting identities.
+    if (filePath && file && (fileBefore === null || fileBefore === file))
+      this.openedFile = { path: filePath, file };
+  }
+  fileChange(): ReturnType<typeof sqliteFileChange> {
+    return (
+      this.openedFile &&
+      sqliteFileChange(this.openedFile.path, this.openedFile.file)
+    );
+  }
+  /** Refuses to work on a file that, for example, a backup has replaced. */
+  assertFileInPlace(): void {
+    const change = this.fileChange();
+    if (!change) return;
+    const error = new MutationNotExecutedError(
+      change === "replaced"
+        ? "[RapiDB] Another file is now at the path of this SQLite database, and this connection still has the old one open. Nothing was sent. Disconnect and connect again to open the current file."
+        : "[RapiDB] The file of this SQLite database was deleted or moved while it was open. Nothing was sent. Put the file back, or disconnect.",
+    );
+    markQueryNotSent(error);
+    throw error;
   }
   private requireDb(): SQLiteDatabase {
     if (!this.db?.isOpen) {
@@ -1235,7 +1264,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       current.add(key);
       const existing = this.attachmentGenerations.get(key);
       if (!existing || existing.file !== file) {
-        this.attachmentGenerations.set(key, { file, generation: randomUUID() });
+        this.attachmentGenerations.set(key, {
+          file,
+          generation: randomUUID(),
+          openedFile: sqliteFileAtPath(file) ?? undefined,
+        });
       }
     }
     for (const key of this.attachmentGenerations.keys()) {
@@ -1255,11 +1288,16 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   private assertSQLiteAttachmentTarget(target?: SQLiteAttachmentTarget): void {
     if (!target) return;
     this.syncAttachmentGenerations();
-    if (
-      this.attachmentGenerations.get(target.schema)?.generation !==
-      target.generation
-    ) {
+    const attachment = this.attachmentGenerations.get(target.schema);
+    if (attachment?.generation !== target.generation) {
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_CHANGED);
+    }
+    if (
+      attachment.file &&
+      attachment.openedFile &&
+      sqliteFileChange(attachment.file, attachment.openedFile)
+    ) {
+      throw new MutationNotExecutedError(SQLITE_ATTACHMENT_FILE_LEFT);
     }
   }
   private resolveSqliteSchema(database: string, schema: string): string {

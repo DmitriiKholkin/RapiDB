@@ -14,6 +14,7 @@ import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { markQueryBatchRolledBack } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
+import { SQLiteFileLeftError } from "../../src/extension/dbDrivers/sqliteFileIdentity";
 import { DriverTimeoutError } from "../../src/extension/dbDrivers/timeout";
 import {
   DEFAULT_DRIVER_ENTITY_MANIFEST,
@@ -1063,6 +1064,12 @@ describe("execute_write", () => {
       expect(parse(await write(harness)).error).toMatch(
         /cannot tell whether it took effect: the driver's own time limit ran out before the database answered\./,
       );
+
+      harness.driver.query.mockRejectedValueOnce(new SQLiteFileLeftError());
+      expect(parse(await write(harness))).toEqual({
+        outcome: "unknown",
+        error: expect.stringContaining("any change went to the old file"),
+      });
 
       harness.driver.query.mockRejectedValueOnce(
         pgError("could not extend file", "53100"),

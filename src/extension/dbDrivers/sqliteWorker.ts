@@ -1,9 +1,12 @@
+import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
 import { MutationNotExecutedError } from "./mutationExecutionState";
 import {
+  isQueryNotSent,
   openTransactionRollbackOf,
   queryNoEffectReason,
 } from "./queryOutcomeMarks";
 import { SQLiteCoreDriver } from "./sqliteCore";
+import { SQLiteFileLeftError } from "./sqliteFileIdentity";
 import {
   readSQLiteJournalMode,
   SQLITE_WORKER_METHODS,
@@ -22,6 +25,17 @@ function sqliteCause(error: unknown): (Error & { code?: string }) | undefined {
     if (current.name === "SqliteError") return current;
   }
   return undefined;
+}
+
+/** A read of the old file is only stale: the next operation says so. */
+function mayWrite({ method, args }: SQLiteWorkerRequest): boolean {
+  return (
+    method === "runTransaction" ||
+    (method === "query" &&
+      splitSQLiteScript(String(args[0])).some(
+        (statement) => !/^(?:SELECT|VALUES|EXPLAIN)\b/i.test(statement),
+      ))
+  );
 }
 
 let driver: SQLiteCoreDriver | undefined;
@@ -60,6 +74,7 @@ process.on("message", (request: SQLiteWorkerRequest) => {
         } else {
           if (!driver || !SQLITE_WORKER_METHODS.includes(request.method))
             throw new Error("Invalid SQLite worker operation");
+          driver.assertFileInPlace();
           if (request.method === "runTransaction") {
             request.args[1] = {
               signal: new AbortController().signal,
@@ -76,6 +91,8 @@ process.on("message", (request: SQLiteWorkerRequest) => {
             driver,
             request.args,
           );
+          if (driver.fileChange() && mayWrite(request))
+            throw new SQLiteFileLeftError();
         }
       } catch (error) {
         const engineError = sqliteCause(error);
@@ -103,6 +120,7 @@ process.on("message", (request: SQLiteWorkerRequest) => {
           ...(openTransactionRollbackOf(error)
             ? { openTransactionRollback: openTransactionRollbackOf(error) }
             : {}),
+          ...(isQueryNotSent(error) ? { notSent: true } : {}),
           ...(queryNoEffectReason(error) !== undefined
             ? { noEffectReason: queryNoEffectReason(error) }
             : {}),

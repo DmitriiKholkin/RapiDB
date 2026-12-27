@@ -1,5 +1,8 @@
+import { access, rename, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isMutationNotExecutedError } from "../../../src/extension/dbDrivers/mutationExecutionState";
+import { isQueryNotSent } from "../../../src/extension/dbDrivers/queryOutcomeMarks";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import {
   createDriverTimeoutSettingsSnapshot,
@@ -270,3 +273,121 @@ describe("SQLite off-host execution", () => {
     expect(workerPid(bad)).toBeUndefined();
   });
 });
+
+// Windows refuses to replace or delete an open database file.
+describe.skipIf(process.platform === "win32")(
+  "SQLite file replaced while it is open",
+  () => {
+    /** An open database with one row, and another file with a different row. */
+    async function openWithBackup(journalMode: "WAL" | "DELETE") {
+      const directory = await createProjectTempDir("sqlite-replaced-file");
+      const path = join(directory, "db.sqlite");
+      const backup = join(directory, "backup.sqlite");
+      const driver = await createDriver(path, false, 10);
+      await driver.connect();
+      await driver.query(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'backup')",
+      );
+      await driver.query(`VACUUM INTO '${backup}'`);
+      await driver.query(`PRAGMA journal_mode = ${journalMode}`);
+      await driver.query("UPDATE t SET v = 'current'");
+      return { driver, directory, path, backup };
+    }
+    const update = {
+      sql: "UPDATE t SET v = 'edited' WHERE id = 1",
+      expectedAffectedRows: 1,
+    };
+
+    it.each([
+      "WAL",
+      "DELETE",
+    ] as const)("sends nothing to the old file in %s mode until the connection is opened again", async (journalMode) => {
+      const { driver, path, backup } = await openWithBackup(journalMode);
+      await rename(backup, path);
+      await rm(`${path}-wal`, { force: true });
+      await rm(`${path}-shm`, { force: true });
+
+      const edit = await driver.runTransaction([update]).catch((e) => e);
+      expect(isMutationNotExecutedError(edit)).toBe(true);
+      for (const operation of [
+        () => driver.query("SELECT v FROM t"),
+        () => driver.query(update.sql),
+        () => driver.describeColumns("", "main", "t"),
+      ]) {
+        const error = await operation().catch((e: unknown) => e);
+        expect(isQueryNotSent(error)).toBe(true);
+        expect(String(error)).toContain("Another file is now at the path");
+      }
+
+      await driver.disconnect();
+      await driver.connect();
+      expect(await value(driver, "SELECT v FROM t")).toBe("backup");
+      await driver.runTransaction([update]);
+      expect(await value(driver, "SELECT v FROM t")).toBe("edited");
+    });
+
+    it("reports a deleted or moved file and continues when it is back", async () => {
+      const { driver, path } = await openWithBackup("DELETE");
+      await rename(path, `${path}.moved`);
+      await expect(driver.query("SELECT v FROM t")).rejects.toThrow(
+        /deleted or moved.*Put the file back/,
+      );
+      await rename(`${path}.moved`, path);
+      expect(await value(driver, "SELECT v FROM t")).toBe("current");
+    });
+
+    it("does not report success for a write that ended on the old file", async () => {
+      const { driver, path, backup } = await openWithBackup("DELETE");
+      const write = driver
+        .query(
+          "INSERT INTO t WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<400000) SELECT x, 'new' FROM n",
+        )
+        .catch((error: unknown) => error);
+      await vi.waitFor(() => access(`${path}-journal`), { interval: 1 });
+      await rename(backup, path);
+      const error = await write;
+      expect(error).toMatchObject({
+        name: "SQLiteFileLeftError",
+        executionState: "unknown",
+        message: expect.stringContaining("went to the old file"),
+      });
+      expect(isQueryNotSent(error)).toBe(false);
+    });
+
+    it("refuses only the attached database whose file was replaced", async () => {
+      const { driver, directory, backup } = await openWithBackup("WAL");
+      const attached = join(directory, "attached.sqlite");
+      await driver.query(`VACUUM INTO '${attached}'`);
+      await driver.query(`ATTACH '${attached}' AS extra`);
+      const sqliteAttachmentTarget =
+        await driver.getSQLiteAttachmentTarget("extra");
+      const edit = { ...update, sql: "UPDATE extra.t SET v = 'edited'" };
+      const scope = { sqliteAttachmentTarget };
+      await driver.runTransaction([edit], undefined, scope);
+
+      await rename(backup, attached);
+      const error = await driver
+        .runTransaction([edit], undefined, scope)
+        .catch((e: unknown) => e);
+      expect(isMutationNotExecutedError(error)).toBe(true);
+      expect(String(error)).toContain("ATTACH the current file");
+      expect(await value(driver, "SELECT v FROM t")).toBe("current");
+      await driver.query("DETACH extra");
+    });
+
+    it("keeps working through a symlink, a checkpoint and VACUUM", async () => {
+      const { driver, directory, path } = await openWithBackup("WAL");
+      await driver.disconnect();
+      const link = join(directory, "link.sqlite");
+      await symlink(path, link);
+      const linked = await createDriver(link, false, 10);
+      await linked.connect();
+      await linked.runTransaction([update]);
+      await linked.query("PRAGMA wal_checkpoint(TRUNCATE)");
+      await linked.query("VACUUM");
+      await linked.query("PRAGMA journal_mode = DELETE");
+      await linked.query("VACUUM");
+      expect(await value(linked, "SELECT v FROM t")).toBe("edited");
+    });
+  },
+);
