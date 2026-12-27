@@ -1,6 +1,7 @@
 import { errors } from "@elastic/elasticsearch";
 import { describe, expect, it, vi } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
+import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import {
   isRequestRefusal,
   isRetryableRequestRefusal,
@@ -1496,6 +1497,78 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       updateRowOutcomes: [
         { rowIndex: 0, status: "not_applied", conflict: true },
       ],
+    });
+  });
+
+  // Replies of Elasticsearch 8.13 when an ingest pipeline drops the document.
+  const dropped = { _id: "doc-1", _version: -3, result: "noop" };
+
+  it("does not report a table insert or edit as saved when an ingest pipeline dropped it", async () => {
+    const { driver, update, index } = createDriver();
+    const target = { database: "default", schema: "indices", table: "users" };
+    const insert = () =>
+      driver.insertRow({ ...target, values: { _source: '{"a":1}' } });
+    index.mockResolvedValueOnce({ ...dropped, _version: -4 });
+    await expect(insert()).rejects.toMatchObject({
+      executionState: "not-executed",
+      message: expect.stringMatching(/not saved.*ingest pipeline/),
+    });
+    index.mockResolvedValueOnce("<html>login</html>");
+    const unconfirmed = await insert().catch((error: unknown) => error);
+    expect(unconfirmed).toMatchObject({
+      message: expect.stringMatching(/did not confirm/),
+    });
+    expect(isMutationNotExecutedError(unconfirmed)).toBe(false);
+
+    for (const changes of [{ _source: '{"a":2}' }, { a: 2 }]) {
+      update
+        .mockResolvedValueOnce({ result: "updated" })
+        .mockResolvedValueOnce(dropped);
+      await expect(
+        driver.updateRows({
+          ...target,
+          updates: ["doc-0", "doc-1", "doc-2"].map((id) => ({
+            primaryKeys: elasticsearchKeys(driver, id),
+            changes,
+            ...("_source" in changes
+              ? { originalValues: { _source: '{"a":1}' } }
+              : {}),
+          })),
+        }),
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/not saved.*ingest pipeline/),
+        result: {
+          affectedRows: 1,
+          updateRowOutcomes: [
+            { rowIndex: 0, status: "applied" },
+            { rowIndex: 1, status: "not_applied" },
+            { rowIndex: 2, status: "not_applied" },
+          ],
+        },
+      });
+    }
+  });
+
+  it("says in the query result that an ingest pipeline dropped a document", async () => {
+    const { driver, update, index } = createDriver();
+    const warning = expect.stringMatching(/not saved.*ingest pipeline/);
+    index.mockResolvedValue({ ...dropped, _version: -4 });
+    await expect(
+      driver.query('PUT /users/_doc/doc-1\n{"a":1}'),
+    ).resolves.toMatchObject({
+      affectedRows: 0,
+      warnings: [warning],
+      writeReport: { status: "failed", summary: warning },
+    });
+    update.mockResolvedValueOnce(dropped);
+    await expect(
+      driver.query(
+        'POST /users/_update/doc-2\n{"doc":{"a":1}}\nPOST /users/_update/doc-1\n{"doc":{"a":1}}',
+      ),
+    ).resolves.toMatchObject({
+      affectedRows: 1,
+      warnings: [expect.stringMatching(/^Statement 1: .*ingest pipeline/)],
+      writeReport: { status: "partial" },
     });
   });
 

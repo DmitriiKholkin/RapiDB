@@ -344,6 +344,17 @@ function elasticsearchIdsQuery(
     : undefined;
 }
 
+const ELASTICSEARCH_DOCUMENT_DROPPED =
+  'The document was not saved: Elasticsearch accepted the request but answered "noop" and stored nothing. Most likely an ingest pipeline of the index dropped the document.';
+
+/** Unlike a noop update, a dropped document has a negative version. */
+function wasDocumentDropped(response: {
+  result?: unknown;
+  _version?: unknown;
+}): boolean {
+  return response.result === "noop" && Number(response._version) < 0;
+}
+
 const ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON =
   "Elasticsearch updates require a complete stored _source. Refresh the table and check the concrete index's source configuration and metadata permissions.";
 
@@ -1223,6 +1234,7 @@ export class ElasticsearchDriver implements IDBDriver {
     const statementSets: DriverQueryResultSet[] = [];
     const responseMetadata: Record<string, unknown>[] = [];
     const reports: QueryWriteReport[] = [];
+    const warnings: string[] = [];
     const statements: NonNullable<QueryWriteReport["statements"]> = [];
     let affectedRows = 0;
     let counted = false;
@@ -1304,6 +1316,8 @@ export class ElasticsearchDriver implements IDBDriver {
       for (const metadata of result.responseMetadata ?? []) {
         responseMetadata.push({ ...metadata, request: index + 1 });
       }
+      for (const warning of result.warnings ?? [])
+        warnings.push(`Statement ${index + 1}: ${warning}`);
       affectedRows += result.affectedRows ?? 0;
       counted ||= result.affectedRows !== undefined;
       if (result.writeReport) {
@@ -1380,6 +1394,7 @@ export class ElasticsearchDriver implements IDBDriver {
         counted ? affectedRows : undefined,
       ),
       ...(responseMetadata.length > 0 ? { responseMetadata } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
       ...(partialError !== undefined ? { error: partialError } : {}),
       ...(partialError !== undefined && serverReportedError
         ? { serverReportedError: true }
@@ -2013,14 +2028,14 @@ export class ElasticsearchDriver implements IDBDriver {
         },
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildDocumentWriteResult(
         {
           result: response.result,
           index: response._index,
           id: response._id,
         },
+        response.result === "noop",
         startedAt,
-        1,
       );
     }
 
@@ -2035,14 +2050,14 @@ export class ElasticsearchDriver implements IDBDriver {
         } as never,
         ...transportArgs,
       );
-      return this.buildSingleRowQueryResult(
+      return this.buildDocumentWriteResult(
         {
           result: response.result,
           index: firstSegment,
           id: thirdSegment,
         },
+        wasDocumentDropped(response),
         startedAt,
-        response.result === "noop" ? 0 : 1,
       );
     }
 
@@ -2201,6 +2216,28 @@ export class ElasticsearchDriver implements IDBDriver {
     throw new Error(
       `Unsupported Elasticsearch REST command: ${command.method} ${command.path}`,
     );
+  }
+
+  private buildDocumentWriteResult(
+    row: { result: unknown; index: unknown; id: unknown },
+    dropped: boolean,
+    startedAt: number,
+  ): QueryResult {
+    const result = this.buildSingleRowQueryResult(
+      row,
+      startedAt,
+      row.result === "noop" ? 0 : 1,
+    );
+    return dropped
+      ? {
+          ...result,
+          warnings: [ELASTICSEARCH_DOCUMENT_DROPPED],
+          writeReport: {
+            status: "failed",
+            summary: ELASTICSEARCH_DOCUMENT_DROPPED,
+          },
+        }
+      : result;
   }
 
   private buildMetadataWriteResult(
@@ -3066,6 +3103,11 @@ export class ElasticsearchDriver implements IDBDriver {
                 context ? { signal: context.signal } : undefined,
               );
         writeMayHaveApplied = false;
+        if (
+          wasDocumentDropped(response) ||
+          (response.result === "noop" && replace && !conditional)
+        )
+          throw new MutationNotExecutedError(ELASTICSEARCH_DOCUMENT_DROPPED);
         if (response.result === "noop" && conditional) {
           updateRowOutcomes.push({
             rowIndex,
@@ -3131,8 +3173,9 @@ export class ElasticsearchDriver implements IDBDriver {
     context?.signal.throwIfAborted();
     const id = request.values._id;
     const document = this.resolveDocumentForMutation(request.values);
+    let result: unknown;
     try {
-      await this.requireClient().index(
+      ({ result } = await this.requireClient().index(
         {
           index: request.table,
           id:
@@ -3147,13 +3190,19 @@ export class ElasticsearchDriver implements IDBDriver {
           refresh: "wait_for",
         },
         context ? { signal: context.signal } : undefined,
-      );
+      ));
     } catch (error) {
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(errorMessage(error), error);
       }
       throw error;
     }
+    if (result === "noop")
+      throw new MutationNotExecutedError(ELASTICSEARCH_DOCUMENT_DROPPED);
+    if (result !== "created" && result !== "updated")
+      throw new Error(
+        "Elasticsearch did not confirm that the document was saved.",
+      );
     return { affectedRows: 1 };
   }
 
