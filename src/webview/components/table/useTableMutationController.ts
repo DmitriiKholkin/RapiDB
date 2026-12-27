@@ -90,6 +90,7 @@ interface UseTableMutationControllerParams {
   mongoRowIdentity?: boolean;
   canEditRows: boolean;
   canInsertRows?: boolean;
+  loading?: boolean;
   loadingRef: MutableRefObject<boolean>;
   metadataBlockedRef?: MutableRefObject<boolean>;
   committedColumnNamesRef?: MutableRefObject<ReadonlySet<string>>;
@@ -115,6 +116,31 @@ interface ReconciliationState {
   operationId?: string;
   applyConflict?: true;
   conflictView?: PersistedTableViewState;
+}
+
+/** Changes of successful Applies that no read has brought to the grid yet. */
+interface UnloadedSave {
+  updatedRows: ReadonlySet<number>;
+  insertedRows: number;
+  /** The read after the Apply ended without rows. */
+  readFailed: boolean;
+}
+
+function countRows(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function unloadedSaveMessage(save: UnloadedSave | null): string | null {
+  if (!save?.readFailed) return null;
+  const saved = [
+    ...(save.updatedRows.size > 0
+      ? [`the changes to ${countRows(save.updatedRows.size, "row")}`]
+      : []),
+    ...(save.insertedRows > 0 ? [countRows(save.insertedRows, "new row")] : []),
+  ].join(" and ");
+  const verb =
+    save.updatedRows.size === 0 && save.insertedRows === 1 ? "was" : "were";
+  return `${saved.charAt(0).toUpperCase()}${saved.slice(1)} ${verb} saved, but the table could not be reloaded, so the saved data is not shown yet. Do not enter it again; reload the table to see it.`;
 }
 
 /** The status says what an earlier Apply did; only a Refresh can settle that. */
@@ -358,6 +384,7 @@ export function useTableMutationController({
   mongoRowIdentity = false,
   canEditRows,
   canInsertRows = canEditRows,
+  loading = false,
   loadingRef,
   metadataBlockedRef,
   committedColumnNamesRef,
@@ -420,6 +447,13 @@ export function useTableMutationController({
           }
         : null,
     );
+  const [unloadedSave, setUnloadedSave] = useState<UnloadedSave | null>(null);
+  // Covers every way the read can end without rows: an error, a lost
+  // connection, or a schema change that holds it back.
+  useEffect(() => {
+    if (!loading && unloadedSave && !unloadedSave.readFailed)
+      setUnloadedSave({ ...unloadedSave, readFailed: true });
+  }, [loading, unloadedSave]);
   const [persistedMutation, setPersistedMutation] = useState(
     initialDraft?.mutation,
   );
@@ -842,6 +876,7 @@ export function useTableMutationController({
       setMutationError((current) =>
         current?.untilRowsCommit ? null : current,
       );
+      setUnloadedSave(null);
       const recovery = reconciliationRef.current;
       const restoreSource =
         pendingRestoreRef.current ??
@@ -1092,6 +1127,24 @@ export function useTableMutationController({
         setReconciliation(null);
         history.clear();
         pasteStructureEpochRef.current++;
+        const insertedRows = newRowsRef.current.length;
+        const updatedRows = applyRowIndexesRef.current.filter((_, index) =>
+          rowOutcomes?.length
+            ? rowOutcomes.some(
+                ({ rowIndex, status }) =>
+                  rowIndex === index && status === "applied",
+              )
+            : !failedRows?.includes(index),
+        );
+        if (insertedRows > 0 || updatedRows.length > 0)
+          setUnloadedSave((previous) => ({
+            updatedRows: new Set([
+              ...(previous?.updatedRows ?? []),
+              ...updatedRows,
+            ]),
+            insertedRows: (previous?.insertedRows ?? 0) + insertedRows,
+            readFailed: false,
+          }));
         setNewRows([]);
         const nextPending = getRetainedPendingEdits(
           applyPendingSnapshotRef.current,
@@ -2192,6 +2245,7 @@ export function useTableMutationController({
         history.canRedo,
     }),
     applying,
+    unloadedSaveNotice: unloadedSaveMessage(unloadedSave),
     applyStatus,
     applyStatusNeedsRefresh: applyStatusNeedsRefresh(reconciliation),
     applyConflictRefreshRequired: reconciliation?.applyConflict === true,

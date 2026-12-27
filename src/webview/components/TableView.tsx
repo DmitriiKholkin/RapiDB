@@ -18,6 +18,7 @@ import type { ExportFormat } from "./table/TableExportActions";
 import { TableFooter } from "./table/TableFooter";
 import { TableGrid, type TableGridLayout } from "./table/TableGrid";
 import {
+  SavedNoticeBanner,
   TableMutationStatusBar,
   TableStatusBanners,
 } from "./table/TableStatusBanners";
@@ -195,6 +196,7 @@ export function TableView({
     mongoRowIdentity,
     canEditRows,
     canInsertRows: !data.readOnlyTable,
+    loading: data.loading,
     loadingRef: data.loadingRef,
     metadataBlockedRef: data.metadataBlockedRef,
     committedColumnNamesRef: data.committedColumnNamesRef,
@@ -346,6 +348,9 @@ export function TableView({
     if (data.loadingRef.current) return;
     data.fetchPage({ refreshMetadata: true, reconnect: true });
   };
+  const savedNotice = (
+    <SavedNoticeBanner message={mutation.unloadedSaveNotice} />
+  );
   const statusBanners = (
     <TableStatusBanners
       schemaWarning={data.schemaWarning}
@@ -369,7 +374,7 @@ export function TableView({
   );
 
   if (data.error) {
-    return (
+    const errorBox = (
       <div
         style={{
           margin: 12,
@@ -417,6 +422,12 @@ export function TableView({
         )}
       </div>
     );
+    return (
+      <>
+        {savedNotice}
+        {errorBox}
+      </>
+    );
   }
 
   if (!data.hasCommittedData) {
@@ -434,6 +445,7 @@ export function TableView({
           position: "relative",
         }}
       >
+        {savedNotice}
         {waitingForConnection ? (
           statusBanners
         ) : (
@@ -464,6 +476,7 @@ export function TableView({
         />
       )}
 
+      {savedNotice}
       {statusBanners}
 
       <TableToolbar

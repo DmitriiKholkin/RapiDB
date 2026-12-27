@@ -875,6 +875,78 @@ describe("TableView", () => {
       expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
       expect(lastFetchPayload()).toMatchObject({ page: 3, filters: [] });
     });
+    const savedNotice = () => screen.queryByText(/could not be reloaded/);
+    it.each([
+      [1, 0, "The changes to 1 row were saved"],
+      [0, 1, "1 new row was saved"],
+      [2, 2, "The changes to 2 rows and 2 new rows were saved"],
+    ])("says that %i changed and %i new rows were saved when the reload fails", async (changed, added, text) => {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData();
+      for (let index = 0; index < changed; index++) {
+        await user.dblClick(getBodyCell("name", index));
+        fireEvent.change(screen.getByLabelText("Cell data"), {
+          target: { value: "Changed" },
+        });
+        await user.click(screen.getByRole("button", { name: "Apply" }));
+      }
+      for (let index = 0; index < added; index++)
+        await user.click(screen.getByRole("button", { name: "Add Row" }));
+      await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+      await answerApply({
+        success: true,
+        rowOutcomes: Array.from({ length: changed }, (_, rowIndex) => ({
+          rowIndex,
+          success: true,
+          status: "applied",
+        })),
+      });
+      expect(savedNotice()).toBeNull();
+      await answer("tableError", { error: "connect ETIMEDOUT" });
+      expect(savedNotice()?.textContent).toContain(`${text}, but the table`);
+      expect(screen.getByText("connect ETIMEDOUT")).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(savedNotice()).toBeTruthy();
+      await answerRows();
+      expect(savedNotice()).toBeNull();
+    });
+    it("keeps the saved notice through a reconnect until a read succeeds", async () => {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData();
+      await applyEdit(user);
+      await answerApply(applied);
+      await answer("tableConnectionInvalidated", { message: "Lost." });
+      expect(savedNotice()).toBeTruthy();
+      expect(screen.getByText("Lost.")).toBeTruthy();
+      await answer("tableInit", {
+        columns,
+        primaryKeyColumns: ["id"],
+        intent: "connectionRefresh",
+      });
+      await answer("tableError", { error: "connect ECONNREFUSED" });
+      // No rows are left on screen now, only the error with Retry.
+      expect(savedNotice()).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      await answerRows();
+      expect(savedNotice()).toBeNull();
+    });
+    it("does not count unchanged rows as saved, nor mention a reload that worked", async () => {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData();
+      await applyEdit(user);
+      await answerApply({
+        success: true,
+        rowOutcomes: [{ rowIndex: 0, success: true, status: "skipped" }],
+      });
+      await answer("tableError", { error: "connect ETIMEDOUT" });
+      expect(savedNotice()).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await answerRows();
+      await applyEdit(user);
+      await answerApply(applied);
+      await answerRows();
+      expect(savedNotice()).toBeNull();
+    });
     function answerApply(payload: Record<string, unknown>) {
       return act(async () => dispatchIncomingMessage("applyResult", payload));
     }

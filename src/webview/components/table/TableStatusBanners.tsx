@@ -73,6 +73,15 @@ const CONNECTION_ACTION_LABELS: Record<TableConnectionAction, string> = {
   reload: "Reload",
 };
 
+export function SavedNoticeBanner({ message }: { message: string | null }) {
+  return message ? (
+    <div role="alert" style={warningBannerStyle}>
+      <Icon name="warning" size={13} style={{ flexShrink: 0 }} />
+      <span>{message}</span>
+    </div>
+  ) : null;
+}
+
 interface TableStatusBannersProps {
   schemaWarning?: string | null;
   schemaWarningAction?: TableConnectionAction | null;
