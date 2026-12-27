@@ -429,3 +429,15 @@ describe("getStructuredCellDraftValidationError", () => {
     ).toBeNull();
   });
 });
+
+it("accepts a PostgreSQL array literal for a domain over an array", () => {
+  const column = {
+    category: "array",
+    nativeType: "public.scores",
+    postgresDomainBase: "integer[]",
+  } as const;
+  expect(getStructuredCellDraftValidationError("{1,2}", column)).toBeNull();
+  expect(getStructuredCellDraftValidationError("{1,2", column)).toMatch(
+    /valid PostgreSQL array literal/,
+  );
+});

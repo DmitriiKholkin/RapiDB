@@ -11,6 +11,7 @@ import { createFakeConnectionManager } from "../../support/fakeConnectionManager
 import { rowsFromQuery } from "../../support/liveDbHarness";
 import {
   applyChangesTransactional,
+  deleteTableRows,
   insertTableRow,
 } from "../../support/tableMutations";
 
@@ -361,6 +362,58 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
         ),
       ),
     ).toEqual([{ b: "10101010", one: "0", vb: "10" }]);
+  });
+
+  it("edits, filters and deletes domains over bytea and an array like their base types", async () => {
+    const table = "domains";
+    const scope = [config.id, database(), schema, table] as const;
+    await driver.query(`CREATE DOMAIN ${q("bytes")} AS bytea;
+      CREATE DOMAIN ${q("key")} AS ${q("bytes")} CHECK (octet_length(VALUE) = 1);
+      CREATE DOMAIN ${q("scores")} AS numeric(6,2)[];
+      CREATE TABLE ${q(table)} (id ${q("key")} PRIMARY KEY, v ${q("bytes")}, s ${q("scores")});
+      INSERT INTO ${q(table)} VALUES ('\\x01', '\\x01', '{1}'), ('\\x02', NULL, NULL)`);
+    const page = (filters: FilterExpression[] = []) =>
+      service.getPage(...scope, 1, 10, filters);
+    const { rows, columns } = await page();
+    expect(rows[0]).toEqual({ id: "0x01", v: "0x01", s: "[1.00]" });
+    const update = (row: number, changes: Record<string, unknown>) =>
+      applyChangesTransactional(
+        manager as never,
+        ...scope,
+        [
+          {
+            primaryKeys: { id: rows[row].id },
+            changes,
+            originalValues: rows[row],
+          },
+        ],
+        columns,
+      );
+    expect(await update(0, { v: "0xBEEF", s: "[2.5,3]" })).toMatchObject({
+      success: true,
+    });
+    expect((await update(0, { v: "0x99" })).error).toMatch(
+      /modified or deleted/,
+    );
+    expect((await update(1, { id: "0x0A0B" })).error).toMatch(
+      /violates check constraint/,
+    );
+    expect((await update(1, { s: "[1.005]" })).success).toBe(false);
+    await insertTableRow(mutations, ...scope, { id: "0x03", v: "0xAB" });
+    expect(
+      (await page([{ column: "v", operator: "eq", value: "0xAB" }])).rows,
+    ).toEqual([{ id: "0x03", v: "0xab", s: null }]);
+    await deleteTableRows(mutations, ...scope, [
+      { id: "0x02" },
+      { id: "0x03" },
+    ]);
+    expect(
+      rowsFromQuery(
+        await driver.query(
+          `SELECT id::text, v::text, s::text FROM ${q(table)}`,
+        ),
+      ),
+    ).toEqual([{ id: "\\x01", v: "\\xbeef", s: "{2.50,3.00}" }]);
   });
 
   it("saves valid non-canonical network and text-search input", async () => {

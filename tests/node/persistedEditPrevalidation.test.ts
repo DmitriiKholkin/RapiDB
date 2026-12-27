@@ -395,4 +395,16 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(check("b")).toBeNull();
     expect(check("\\351")).toBeNull();
   });
+
+  it.each([
+    ["numeric(10,2)", "1.005", "1.01"],
+    ["real", "1.23456789", "1.5"],
+  ])("limits a domain over %s like the type itself", (base, refused, accepted) => {
+    const { driver } = setup();
+    const domain = column("public.d", { postgresDomainBase: base });
+    expect(driver.checkPersistedEdit(domain, refused)).toMatchObject({
+      ok: false,
+    });
+    expect(driver.checkPersistedEdit(domain, accepted)).toBeNull();
+  });
 });

@@ -87,7 +87,11 @@ export function getStructuredCellDraftValidationError(
   draftText: string,
   column: Pick<
     ColumnMeta,
-    "category" | "nativeType" | "redisValue" | "postgresArrayDelimiter"
+    | "category"
+    | "nativeType"
+    | "redisValue"
+    | "postgresArrayDelimiter"
+    | "postgresDomainBase"
   >,
   isNull = false,
 ): string | null {
@@ -110,7 +114,8 @@ export function getStructuredCellDraftValidationError(
     if (nativeError !== undefined) return nativeError;
   }
   const supportsPostgresLiteral =
-    structuredKind === "array" && normalizedNativeType.endsWith("[]");
+    structuredKind === "array" &&
+    (column.postgresDomainBase ?? normalizedNativeType).endsWith("[]");
   const trimmed = draftText.trim();
   if (
     supportsPostgresLiteral &&

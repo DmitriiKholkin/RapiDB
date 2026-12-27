@@ -1108,12 +1108,24 @@ function postgresArrayElementKind(
   return "other";
 }
 
+/** PostgreSQL stores and compares a domain's values as those of the type under it. */
+function postgresStorageType(
+  column: Pick<ColumnTypeMeta, "nativeType" | "postgresDomainBase">,
+): string {
+  return column.postgresDomainBase ?? column.nativeType;
+}
+
 function postgresArrayDelimiter(
-  column: Pick<ColumnTypeMeta, "nativeType" | "postgresArrayDelimiter">,
+  column: Pick<
+    ColumnTypeMeta,
+    "nativeType" | "postgresArrayDelimiter" | "postgresDomainBase"
+  >,
 ): string {
   return (
     column.postgresArrayDelimiter ??
-    (postgresArrayElementType(column.nativeType) === "box" ? ";" : ",")
+    (postgresArrayElementType(postgresStorageType(column)) === "box"
+      ? ";"
+      : ",")
   );
 }
 
@@ -1194,12 +1206,16 @@ function postgresArrayElementCanonicalizer(
 }
 
 function postgresArrayComparisonType(
-  column: Pick<ColumnTypeMeta, "nativeType" | "baseType">,
+  column: Pick<
+    ColumnTypeMeta,
+    "nativeType" | "baseType" | "postgresDomainBase"
+  >,
 ): string | null {
   if (column.baseType !== undefined) return column.baseType;
-  return postgresArrayElementType(column.nativeType)?.includes(".")
+  const storageType = postgresStorageType(column);
+  return postgresArrayElementType(storageType)?.includes(".")
     ? null
-    : column.nativeType;
+    : storageType;
 }
 
 function canonicalizePostgresArrayElements(
@@ -2199,6 +2215,7 @@ export class PostgresDriver extends BaseDBDriver {
       is_enum?: boolean | null;
       citext_schema?: string | null;
       domain_enum_base?: string | null;
+      domain_base?: string | null;
       array_delimiter?: string | null;
       interval_kind?: "scalar" | "array" | null;
       array_base_type: string | null;
@@ -2233,13 +2250,17 @@ export class PostgresDriver extends BaseDBDriver {
          array_type.typtype = 'e'                 AS is_enum,
          CASE
            WHEN array_type.typcategory = 'A'
-           THEN element_type.typdelim::text
+           THEN COALESCE(element_type.typdelim, column_base.element_delimiter)::text
          END                                      AS array_delimiter,
          column_base.citext_schema                AS citext_schema,
          CASE
            WHEN array_type.typtype = 'd' AND column_base.base_is_enum
            THEN column_base.base_type
          END                                      AS domain_enum_base,
+         CASE
+           WHEN array_type.typtype = 'd'
+           THEN column_base.storage_type
+         END                                      AS domain_base,
           interval_base.kind                       AS interval_kind,
          array_base.base_type                     AS array_base_type,
          array_base.base_is_array                 AS array_base_is_array,
@@ -2321,16 +2342,25 @@ export class PostgresDriver extends BaseDBDriver {
           FROM interval_type_chain WHERE oid = 'pg_catalog.interval'::pg_catalog.regtype
         ) interval_base ON TRUE
         LEFT JOIN LATERAL (
-          WITH RECURSIVE base_chain(type_oid, depth) AS (
-            SELECT a.atttypid, 0
+          WITH RECURSIVE base_chain(type_oid, type_mod, depth) AS (
+            SELECT a.atttypid, a.atttypmod, 0
             UNION ALL
-            SELECT chain_type.typbasetype, base_chain.depth + 1
+            SELECT chain_type.typbasetype, chain_type.typtypmod, base_chain.depth + 1
             FROM base_chain
             JOIN pg_catalog.pg_type chain_type ON chain_type.oid = base_chain.type_oid
             WHERE chain_type.typtype = 'd' AND base_chain.depth < 32
           )
           SELECT base_type.typtype = 'e' AS base_is_enum,
                  pg_catalog.format('%I.%I', base_ns.nspname, base_type.typname) AS base_type,
+                 CASE
+                   WHEN base_type.typcategory = 'A'
+                     AND base_element.typnamespace <> 'pg_catalog'::pg_catalog.regnamespace
+                     AND pg_catalog.pg_type_is_visible(base_element.oid)
+                   THEN pg_catalog.format('%I.%s[]', base_element_ns.nspname,
+                          pg_catalog.format_type(base_element.oid, base_chain.type_mod))
+                   ELSE pg_catalog.format_type(base_type.oid, base_chain.type_mod)
+                 END AS storage_type,
+                 base_element.typdelim AS element_delimiter,
                  CASE
                    WHEN base_type.typname = 'citext' AND EXISTS (
                      SELECT 1
@@ -2347,6 +2377,8 @@ export class PostgresDriver extends BaseDBDriver {
           FROM base_chain
           JOIN pg_catalog.pg_type base_type ON base_type.oid = base_chain.type_oid
           JOIN pg_catalog.pg_namespace base_ns ON base_ns.oid = base_type.typnamespace
+          LEFT JOIN pg_catalog.pg_type base_element ON base_element.oid = base_type.typelem
+          LEFT JOIN pg_catalog.pg_namespace base_element_ns ON base_element_ns.oid = base_element.typnamespace
           WHERE base_type.typtype <> 'd'
           LIMIT 1
         ) column_base ON TRUE
@@ -2422,6 +2454,9 @@ export class PostgresDriver extends BaseDBDriver {
           : {}),
         ...(typeof r.domain_enum_base === "string"
           ? { postgresDomainEnumBase: r.domain_enum_base }
+          : {}),
+        ...(typeof r.domain_base === "string"
+          ? { postgresDomainBase: r.domain_base }
           : {}),
         nullable: isPgTrue(r.is_nullable),
         defaultValue,
@@ -4282,11 +4317,18 @@ export class PostgresDriver extends BaseDBDriver {
   }
   protected override enrichColumn(column: ColumnMeta): ColumnTypeMeta {
     const enriched = super.enrichColumn(column);
+    const domainCategory =
+      column.postgresDomainBase === undefined
+        ? undefined
+        : this.mapTypeCategory(column.postgresDomainBase);
     const category = column.postgresEnum
       ? "enum"
       : column.postgresCitextSchema !== undefined
         ? "text"
-        : undefined;
+        : // Written in a form of their own, not as the text that is shown.
+          domainCategory === "binary" || domainCategory === "array"
+          ? domainCategory
+          : undefined;
     if (!category) return enriched;
     return {
       ...enriched,
@@ -4446,12 +4488,12 @@ export class PostgresDriver extends BaseDBDriver {
     paramIndex: number,
   ): string {
     const name = this.quoteIdentifier(column.name);
-    const type = column.nativeType.toLowerCase();
+    const type = postgresStorageType(column).toLowerCase();
     if (type === "json" || type === "xml") {
       return `${name}::text = $${paramIndex}::text`;
     }
     if (
-      column.category === "spatial" ||
+      this.mapTypeCategory(type) === "spatial" ||
       // interval '1 mon' = '30 days' is true, but the two add to dates differently.
       column.postgresInterval ||
       type === "json[]" ||
@@ -4633,7 +4675,7 @@ export class PostgresDriver extends BaseDBDriver {
       if (column.category === "array") {
         return normalizePostgresArrayTextForDisplay(
           value,
-          column.nativeType,
+          postgresStorageType(column),
           postgresArrayDelimiter(column),
         );
       }
@@ -4646,7 +4688,7 @@ export class PostgresDriver extends BaseDBDriver {
       if (column.category === "array" && Array.isArray(value)) {
         return serializeArrayPreservingRawTokens(
           value,
-          postgresArrayElementKind(column.nativeType) === "numeric",
+          postgresArrayElementKind(postgresStorageType(column)) === "numeric",
         );
       }
       const formattedInterval = formatPostgresIntervalLikeValue(value);
@@ -4672,6 +4714,19 @@ export class PostgresDriver extends BaseDBDriver {
     expectedValue: unknown,
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
+    if (column.category === "other" && column.postgresDomainBase) {
+      // Only refused up front, not read back: that would need a primary key.
+      const check = this.checkPersistedEdit(
+        {
+          ...column,
+          nativeType: column.postgresDomainBase,
+          category: this.mapTypeCategory(column.postgresDomainBase),
+          postgresDomainBase: undefined,
+        },
+        expectedValue,
+      );
+      return check?.ok === false ? check : null;
+    }
     const baseType = baseTypeName(column.nativeType);
     if (
       baseType === '"char"' &&
@@ -4765,7 +4820,11 @@ export class PostgresDriver extends BaseDBDriver {
       const arrayColumn =
         comparisonType === column.nativeType
           ? column
-          : { ...column, nativeType: comparisonType };
+          : {
+              ...column,
+              nativeType: comparisonType,
+              postgresDomainBase: undefined,
+            };
       const elementKind = postgresArrayElementKind(comparisonType);
       if (elementKind === "temporal" || elementKind === "geometric") {
         return {
@@ -4921,9 +4980,10 @@ export class PostgresDriver extends BaseDBDriver {
         return null;
       }
       const arrayValue = typeof val === "string" ? val : val[0];
-      const elementKind = postgresArrayElementKind(column.nativeType);
+      const storageType = postgresStorageType(column);
+      const elementKind = postgresArrayElementKind(storageType);
       const displayed =
-        postgresArrayElementType(column.nativeType) === "box"
+        postgresArrayElementType(storageType) === "box"
           ? `${col}::text`
           : `CASE WHEN left(${col}::text, 1) = '[' THEN ${col}::text ELSE to_json(${
               elementKind === "numeric" || elementKind === "boolean"

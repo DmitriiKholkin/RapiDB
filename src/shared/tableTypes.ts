@@ -300,6 +300,8 @@ export interface ColumnMeta {
   postgresArrayDelimiter?: string;
   postgresCitextSchema?: string;
   postgresDomainEnumBase?: string;
+  /** Type under a PostgreSQL domain, with its length or precision: `numeric(10,2)`. */
+  postgresDomainBase?: string;
   mysqlTimestampPrimaryKey?: boolean;
   mssqlSqlVariantPrimaryKey?: boolean;
   oracleTemporalPrimaryKey?: boolean;
