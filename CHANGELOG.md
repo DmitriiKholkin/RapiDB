@@ -41,10 +41,27 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
 - Table Viewer: after a page failed to load, edits stay attached to their rows when you reconnect, and applying or deleting rows keeps you on the page of those rows.
 - Table Viewer: **Refresh** also reconnects a disconnected tab while a write still needs to be verified or a conflict reviewed.
-- Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect.
+- Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect, also over SSH.
 - SQLite: **Reconnect** and **Refresh** in the Table Viewer work after a stopped query, or after a disconnect during one. The banner says what was lost with the session.
 - Export: an export that ends because the connection was disconnected or lost says so, and says that no file was written. After a disconnect it ended without a message before, and **Export Anyway** did nothing when the connection had ended meanwhile.
 - Elasticsearch: a connection closed by the server or a proxy during a request is reported as such. The raw library text was shown before.
+- PostgreSQL: a bit string of the wrong length is refused. `101` typed into a `bit(8)` column was saved as `10100000` before, and a longer one was cut, without a message.
+- PostgreSQL: columns with a domain type are edited and checked like the type under the domain. A domain over `bytea` stored the wrong bytes before, one over an array could not be edited, and one over `numeric` rounded without a message.
+- Elasticsearch: numbers keep the spelling you typed. `10.0` was sent as `10` before, so a new index could map the field as whole numbers and calculate wrong sums.
+- Elasticsearch: a request or `_source` with the same key twice in one object is refused instead of silently keeping the last one.
+- Elasticsearch: when an ingest pipeline drops a document, RapiDB says that it was not saved. Add Row reported success before, and an edit reported a conflict.
+- Elasticsearch: a page that is still loading is no longer cancelled when a request in the query editor changes an index.
+- Elasticsearch: after a page size or sort failed to load, choosing it again loads the table instead of saying that the browsing snapshot ended.
+- SQLite: RapiDB notices when an open database file was replaced, deleted or moved, and no longer reports edits to the old file as saved. This does not cover Windows, or a copy written over the same file.
+- Table Viewer: if your changes were saved but the table could not be reloaded, a message says so, so that you do not enter them twice.
+- Table Viewer: when the connection is lost before a change is sent, RapiDB says that nothing was changed instead of "outcome may be unknown".
+- Table Viewer: a table or collection with a column whose name is empty opens instead of crashing. The column is shown as `(empty name)`.
+- Query editor: Cmd/Ctrl+Enter and F5 in the Find and Replace boxes no longer run the SQL.
+- Query editor: formatting a very large SQL text, or opening one from the history, no longer crashes RapiDB's tabs. The text stays as it is, and **Format** says why. Lists of more than about 3,600 rows or values are no longer formatted.
+- SQL Server: with `SET NOCOUNT ON`, the query editor says that the affected row count is unavailable instead of showing 0.
+- DynamoDB over SSH: a request that takes longer than 10 seconds no longer breaks the connection or loses its result.
+- DynamoDB: applying an edit to a table that no longer exists says that nothing was written, and MCP reports the table as not found.
+- Read-only mode and MCP refuse more PostgreSQL and MySQL functions that change the server, and MCP refuses more PostgreSQL functions that read server files.
 - Table Viewer and export: a read that fails on a silent network, or reaches the time limit on SQLite, no longer says that data may have changed.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
 - PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
