@@ -5,6 +5,11 @@ import {
 } from "../utils/connectionLoss";
 import { logger } from "../utils/logger";
 import {
+  isMutationNotExecutedError,
+  MutationNotExecutedError,
+} from "./mutationExecutionState";
+import { isQueryNotSent, markQueryNotSent } from "./queryOutcomeMarks";
+import {
   isCancellableMutationMethod,
   isDbOperationMethod,
   isGeneratedTableSelect,
@@ -30,6 +35,13 @@ function stoppedByCheck(
         note: MUTATION_OUTCOME_UNKNOWN,
       })
     : unreachable;
+}
+
+/** The explained loss must not hide that the statement was never sent. */
+function withSendState(loss: ConnectionLossError, error: unknown): unknown {
+  if (isMutationNotExecutedError(error))
+    return new MutationNotExecutedError(loss.message, loss);
+  return isQueryNotSent(error) ? markQueryNotSent(loss) : loss;
 }
 
 export function watchConnectionLoss<T extends object>(
@@ -105,7 +117,7 @@ export function watchConnectionLoss<T extends object>(
             void checkReachable().then((unreachable) => {
               const confirmed =
                 unreachable && confirmLossByCheck(unreachable, error);
-              reject(confirmed ?? error);
+              reject(confirmed ? withSendState(confirmed, error) : error);
               if (confirmed) reportLost(confirmed);
             });
           }

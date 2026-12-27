@@ -1,13 +1,20 @@
+import mssql from "mssql";
 import { describe, expect, it, vi } from "vitest";
 import { DatabaseError } from "../../src/extension/dbDrivers/clients/pg";
+import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import {
   isMutationNotExecutedError,
   MutationNotExecutedError,
 } from "../../src/extension/dbDrivers/mutationExecutionState";
+import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
+import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
+import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { markQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
 import { TransactionVerificationError } from "../../src/extension/dbDrivers/transactionVerification";
 import { TableMutationPreviewController } from "../../src/extension/panels/tableMutationPreviewController";
 import type { PreparedInsertPlan } from "../../src/extension/table/tableDataContracts";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
+import { classifyConnectionLoss } from "../../src/extension/utils/connectionLoss";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const config = { id: "insert-outcome", name: "insert-outcome" };
@@ -494,5 +501,152 @@ describe("mutation outcome semantics", () => {
       },
     });
     expect(result?.payload).not.toHaveProperty("insertApplied");
+  });
+});
+
+describe("a write whose session is lost", () => {
+  const lost = () =>
+    // What Node reports for a host with several addresses: no text of its own.
+    new AggregateError([
+      Object.assign(new Error("connect ECONNREFUSED ::1:9"), {
+        code: "ECONNREFUSED",
+      }),
+    ]);
+  const write = [{ sql: "UPDATE t SET a = 1" }];
+  /** A session that fails at `failing`, and at everything after it. */
+  function session(failing: RegExp) {
+    let dead = false;
+    const sent: string[] = [];
+    const send = async (sql: string | { sql: string }) => {
+      const text = typeof sql === "string" ? sql : sql.sql;
+      sent.push(text);
+      dead ||= failing.test(text);
+      if (dead) throw lost();
+      return Object.assign([{ affectedRows: 1, warningStatus: 0 }, []], {
+        rows: [],
+        rowCount: 1,
+        rowsAffected: 1,
+      });
+    };
+    return { sent, send };
+  }
+  type Drivers = Record<
+    "pg" | "mysql" | "mssql" | "oracle",
+    (send: ReturnType<typeof session>["send"] | undefined) => {
+      runTransaction(operations: typeof write): Promise<void>;
+    }
+  >;
+  const drivers: Drivers = {
+    pg: (send) => {
+      const driver = new PostgresDriver({ id: "l", name: "l", type: "pg" });
+      const client = { query: send, release() {}, on() {}, off() {} };
+      const connect = async () => {
+        if (!send) throw lost();
+        return client;
+      };
+      Reflect.set(driver, "pool", { connect, totalCount: 0, idleCount: 1 });
+      return driver;
+    },
+    mysql: (send) => {
+      const driver = new MySQLDriver({ id: "l", name: "l", type: "mysql" });
+      const connection = {
+        connection: {},
+        query: send,
+        beginTransaction: () => send?.("BEGIN"),
+        commit: () => send?.("COMMIT"),
+        destroy() {},
+        release() {},
+      };
+      const getConnection = async () => {
+        if (!send) throw lost();
+        return connection;
+      };
+      Reflect.set(driver, "pool", { getConnection });
+      return driver;
+    },
+    mssql: (send) => {
+      const driver = new MSSQLDriver({ id: "l", name: "l", type: "mssql" });
+      Reflect.set(driver, "pool", { connected: true });
+      const { prototype } = mssql.Transaction;
+      vi.spyOn(prototype, "begin").mockImplementation((async () => {
+        if (!send) throw lost();
+        await send("BEGIN");
+      }) as never);
+      vi.spyOn(prototype, "rollback").mockImplementation((async () =>
+        send?.("ROLLBACK")) as never);
+      vi.spyOn(prototype, "request").mockReturnValue({
+        query: send,
+        cancel() {},
+        on() {},
+        input() {},
+      } as never);
+      return driver;
+    },
+    oracle: (send) => {
+      const driver = new OracleDriver({ id: "l", name: "l", type: "oracle" });
+      const connection = {
+        execute: (sql: string) =>
+          send?.(sql.startsWith("UPDATE") ? sql : "BEGIN"),
+        rollback: () => send?.("ROLLBACK"),
+        close: async () => undefined,
+      };
+      const getConnection = async () => {
+        if (!send) throw lost();
+        return connection;
+      };
+      const pool = { getConnection, connectionsOpen: 1, connectionsInUse: 0 };
+      Reflect.set(driver, "pool", pool);
+      return driver;
+    },
+  };
+
+  it.each(
+    Object.keys(drivers) as (keyof Drivers)[],
+  )("is not executed on %s until the write itself was sent", async (engine) => {
+    const failure = async (send?: ReturnType<typeof session>["send"]) => {
+      try {
+        await drivers[engine](send).runTransaction(write);
+      } catch (error) {
+        return error;
+      }
+      throw new Error("Expected a failure");
+    };
+
+    const refused = await failure();
+    expect(isMutationNotExecutedError(refused)).toBe(true);
+    expect(refused).toMatchObject({ message: "connect ECONNREFUSED ::1:9" });
+    expect(classifyConnectionLoss(refused)).toMatchObject({ confirmed: true });
+
+    const beforeWrite = session(/^BEGIN/);
+    expect(isMutationNotExecutedError(await failure(beforeWrite.send))).toBe(
+      true,
+    );
+    expect(beforeWrite.sent).not.toContain(write[0].sql);
+
+    const atWrite = session(/^UPDATE/);
+    expect(isMutationNotExecutedError(await failure(atWrite.send))).toBe(false);
+  });
+
+  it("reports an insert that was never sent as not executed", async () => {
+    const error = markQueryNotSent(new Error("connect ECONNREFUSED"));
+    const driver = { query: vi.fn().mockRejectedValue(error) };
+    const mutations = new TableMutationService(
+      createFakeConnectionManager({
+        getConnection: () => ({ ...config, type: "mssql", readOnly: false }),
+        getDriver: () => driver,
+      }) as never,
+      { getColumns: async () => [] },
+    );
+    const insert = mutations.executePreparedInsertPlan({
+      connectionId: config.id,
+      database: "db",
+      schema: "",
+      table: "items",
+      operation: { sql: "INSERT INTO items", params: [] },
+      previewStatements: [],
+      verificationCriteria: null,
+    });
+    await expect(insert).rejects.toSatisfy(isMutationNotExecutedError);
+    await expect(insert).rejects.toThrow("connect ECONNREFUSED");
   });
 });

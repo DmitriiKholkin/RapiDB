@@ -521,10 +521,10 @@ describe("B01 PostgreSQL database scope (mock pools)", () => {
     expect(result).toMatchObject({
       success: false,
       error: expect.stringContaining(
-        "Transaction failed; its outcome may be unknown.",
+        'Transaction was not executed; no changes were made. database "missing_qa_database" does not exist',
       ),
-      changesPossible: true,
-      outcomeUnknown: true,
+      changesPossible: false,
+      outcomeUnknown: false,
     });
     expect(result.error).not.toContain(
       "PostgreSQL rejected the statement and rolled back the transaction",

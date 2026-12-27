@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  isMutationNotExecutedError,
+  mutationNotSent,
+} from "../../src/extension/dbDrivers/mutationExecutionState";
 import type { DriverTimeoutSettingsProvider } from "../../src/extension/dbDrivers/timeout";
 import type {
   IDBDriver,
@@ -278,6 +282,21 @@ describe("connection loss detection", () => {
       summary: REFUSED,
       detail: "terminating connection due to administrator command",
     });
+  });
+
+  it("keeps a write that was not executed marked as such when the check explains the loss", async () => {
+    const { driver } = await connectedManager();
+    transactionBehavior = async () => {
+      throw mutationNotSent(backendKilled());
+    };
+    connectBehaviors.push(async () => {
+      throw networkError("ECONNREFUSED", "connect ECONNREFUSED 10.0.0.5:5432");
+    });
+
+    const write = driver.runTransaction([], undefined, undefined);
+
+    await expect(write).rejects.toSatisfy(isMutationNotExecutedError);
+    await expect(write).rejects.toThrow(REFUSED);
   });
 
   it("disconnects after a suspected loss reported while idle only when the check fails", async () => {

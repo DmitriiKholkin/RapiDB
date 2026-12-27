@@ -64,7 +64,10 @@ import {
   mssqlSqlVariantDisplayExpression,
   mssqlSqlVariantPrimaryKeyExpression,
 } from "./mssqlSqlVariantIdentity";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  mutationNotSent,
+} from "./mutationExecutionState";
 import {
   isMssqlTriggerEndedTransaction,
   isServerReportedQueryError,
@@ -4850,11 +4853,9 @@ export class MSSQLDriver extends BaseDBDriver {
       : "";
     return `CREATE TYPE ${this.qualifiedTableName("", schema, name)} AS TABLE (\n${tableDefinitions.join(",\n")}\n)${memoryOptimized};`;
   }
-  async runTransaction(
-    operations: import("./types").TransactionOperation[],
+  private async beginTransaction(
     context?: import("./types").TransactionContext,
-    scope?: import("./types").TransactionOptions,
-  ): Promise<void> {
+  ): Promise<mssql.Transaction> {
     throwIfTransactionCancelled(context);
     const tx = new mssql.Transaction(this.requirePool());
     try {
@@ -4865,11 +4866,22 @@ export class MSSQLDriver extends BaseDBDriver {
       } catch (cleanupError) {
         throw new AggregateError(
           [error, cleanupError],
-          "MSSQL transaction begin and session cleanup failed.",
+          `MSSQL transaction begin and session cleanup failed. ${normalizeUnknownError(error).message}`,
         );
       }
       throw error;
     }
+    return tx;
+  }
+  async runTransaction(
+    operations: import("./types").TransactionOperation[],
+    context?: import("./types").TransactionContext,
+    scope?: import("./types").TransactionOptions,
+  ): Promise<void> {
+    const tx = await this.beginTransaction(context).catch((error) => {
+      throw mutationNotSent(error);
+    });
+    let dmlSent = false;
     let activeRequest: mssql.Request | undefined;
     let commitAttempted = false;
     let commitFence: MssqlRollbackFence | undefined;
@@ -4942,6 +4954,7 @@ export class MSSQLDriver extends BaseDBDriver {
           req.output(affectedRowsParameter, mssql.Int);
         }
         activeRequest = req;
+        dmlSent = true;
         const res = await this.executeTrackedRequest(
           req,
           async (trackedReq) => {
@@ -5101,6 +5114,7 @@ export class MSSQLDriver extends BaseDBDriver {
       try {
         await tx.rollback();
       } catch (rollbackError) {
+        if (!dmlSent) throw mutationNotSent(error);
         if (triggerEndedTransaction) {
           throw new AggregateError(
             [error, rollbackError],

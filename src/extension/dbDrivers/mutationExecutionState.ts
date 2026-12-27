@@ -6,6 +6,22 @@ export function isMutationNotExecutedError(error: unknown): boolean {
   );
 }
 
+function reasonOf(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  if (error.message.trim()) return error.message;
+  // Node reports a host with several addresses, all refused, without a text.
+  return error instanceof AggregateError && error.errors.length > 0
+    ? error.errors.map(reasonOf).join("; ")
+    : error.name;
+}
+
+/** For a write that failed before a statement that can write was sent. */
+export function mutationNotSent(error: unknown): Error {
+  return error instanceof Error && isMutationNotExecutedError(error)
+    ? error
+    : new MutationNotExecutedError(reasonOf(error), error);
+}
+
 export class MutationNotExecutedError extends Error {
   readonly executionState = "not-executed" as const;
 

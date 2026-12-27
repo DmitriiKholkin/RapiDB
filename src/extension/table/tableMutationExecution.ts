@@ -20,6 +20,7 @@ import type {
 } from "../dbDrivers/types";
 import { isSqlDriver } from "../dbDrivers/types";
 import { DriverUpdateRowsError } from "../dbDrivers/updateRowOutcomes";
+import { normalizeUnknownError } from "../utils/errorHandling";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
 import {
   oracleCapturedIdentityComparison,
@@ -730,7 +731,7 @@ export function notExecutedTransactionMessage(
     error,
   ),
 ): string {
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = normalizeUnknownError(error).message;
   return postgresRejectedAndRolledBack
     ? `PostgreSQL rejected the statement and rolled back the transaction; no changes were made. ${detail}`
     : `Transaction was not executed; no changes were made. ${detail}`;

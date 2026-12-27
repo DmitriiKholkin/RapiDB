@@ -53,7 +53,10 @@ import {
   runWithMetadataCancellation,
   withMetadataResource,
 } from "./metadataCancellation";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  mutationNotSent,
+} from "./mutationExecutionState";
 import {
   createMysqlStreamingQuery,
   discardMysqlResultHistory,
@@ -278,10 +281,6 @@ function mayMysqlServerHaveRolledBackTransaction(error: unknown): boolean {
 
 function mysqlErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function mysqlMutationNotExecuted(error: unknown): MutationNotExecutedError {
-  return new MutationNotExecutedError(mysqlErrorMessage(error), error);
 }
 
 function mysqlEngineRollbackRisk(
@@ -5951,8 +5950,7 @@ export class MySQLDriver extends BaseDBDriver {
         ? await this.checkoutFreshMutationConnection(pool, context)
         : await this.checkout(pool, context?.signal);
     } catch (error) {
-      if (guarded) throw mysqlMutationNotExecuted(error);
-      throw error;
+      throw mutationNotSent(error);
     }
     this.activeTransactionConnections.add(conn);
     this.openReplacement(pool);
@@ -6111,16 +6109,16 @@ export class MySQLDriver extends BaseDBDriver {
       commitAttempted = true;
       await conn.commit();
     } catch (error) {
-      const notWritten = guarded && !writeAttempted && !commitAttempted;
+      const notWritten = !writeAttempted;
       if (notWritten) {
         if (!this.activeTransactionConnections.has(conn)) {
-          throw mysqlMutationNotExecuted(error);
+          throw mutationNotSent(error);
         }
         if (
           Reflect.get(Object(error), "code") === "PROTOCOL_SEQUENCE_TIMEOUT"
         ) {
           cancel();
-          throw mysqlMutationNotExecuted(error);
+          throw mutationNotSent(error);
         }
       }
       let rollbackResult: ResultSetHeader;
@@ -6136,7 +6134,7 @@ export class MySQLDriver extends BaseDBDriver {
             ? `MySQL preflight failed and rollback could not be confirmed; the connection was discarded. ${mysqlErrorMessage(error)}`
             : "MySQL transaction and rollback failed; the connection was discarded.",
         );
-        throw notWritten ? mysqlMutationNotExecuted(failure) : failure;
+        throw notWritten ? mutationNotSent(failure) : failure;
       }
       if (rollbackResult?.warningStatus !== 0) {
         discardTransactionConnection = true;
@@ -6149,7 +6147,7 @@ export class MySQLDriver extends BaseDBDriver {
               : " (ROLLBACK warning metadata was unavailable)"
           }. ${notWritten ? "" : "Some changes may persist; "}The connection was discarded. ${detail}`,
         );
-        throw notWritten ? mysqlMutationNotExecuted(failure) : failure;
+        throw notWritten ? mutationNotSent(failure) : failure;
       }
       if (!commitAttempted && error instanceof TransactionVerificationError) {
         error.rollbackConfirmed = true;
@@ -6159,7 +6157,7 @@ export class MySQLDriver extends BaseDBDriver {
         (notWritten || !mayMysqlServerHaveRolledBackTransaction(error)) &&
         !(error instanceof TransactionVerificationError)
       ) {
-        throw mysqlMutationNotExecuted(error);
+        throw mutationNotSent(error);
       }
       throw error;
     } finally {

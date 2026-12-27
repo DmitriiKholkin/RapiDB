@@ -53,7 +53,10 @@ import {
   getMetadataContext,
   withMetadataResource,
 } from "./metadataCancellation";
-import { MutationNotExecutedError } from "./mutationExecutionState";
+import {
+  MutationNotExecutedError,
+  mutationNotSent,
+} from "./mutationExecutionState";
 import {
   oracleTemporalIdentityComparison,
   oracleTemporalIdentityKind,
@@ -2547,10 +2550,12 @@ export class OracleDriver extends BaseDBDriver {
       } catch (setupError) {
         setupAnswered = isServerReportedQueryError(setupError);
         check();
+        // A dead session: fail here, while nothing of the caller's was sent.
+        if (!setupAnswered)
+          throw pool === this.pool ? setupError : oracleClosedError(setupError);
         const session = oracleSession(connection);
         if (session && this.unprovenReads.has(session)) {
           if (pool !== this.pool) throw oracleClosedError(setupError);
-          if (!setupAnswered) throw setupError;
           proven = false;
         }
       }
@@ -5289,9 +5294,14 @@ END;`,
     context?: import("./types").TransactionContext,
     scope?: import("./types").TransactionOptions,
   ): Promise<void> {
-    throwIfTransactionCancelled(context);
     const pool = this.pool;
-    const conn = await this.getConnection();
+    let conn: oracledb.Connection;
+    try {
+      throwIfTransactionCancelled(context);
+      conn = await this.getConnection();
+    } catch (error) {
+      throw mutationNotSent(error);
+    }
     let dropConnection = false;
     // The database answered the session's last round trip (see dropSession).
     let sessionAnswered = true;
@@ -5443,6 +5453,7 @@ END;`,
         }
       } catch (rollbackError) {
         sessionAnswered = isServerReportedQueryError(rollbackError);
+        if (!dmlSent) throw mutationNotSent(e);
         throw new AggregateError(
           [e, rollbackError],
           `Oracle transaction and rollback failed; the outcome may be unknown. ${normalizeUnknownError(e).message}; rollback: ${normalizeUnknownError(rollbackError).message}`,
@@ -5475,7 +5486,7 @@ END;`,
         }
         throw new MutationNotExecutedError(oracleErrorMessage(e), e);
       }
-      throw e;
+      throw dmlSent ? e : mutationNotSent(e);
     } finally {
       context?.signal.removeEventListener("abort", cancel);
       try {

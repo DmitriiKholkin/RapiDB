@@ -16,8 +16,12 @@ import {
 import {
   isMutationNotExecutedError,
   MutationNotExecutedError,
+  mutationNotSent,
 } from "../dbDrivers/mutationExecutionState";
-import { isServerReportedQueryError } from "../dbDrivers/queryErrorOutcome";
+import {
+  isQueryNotSent,
+  isServerReportedQueryError,
+} from "../dbDrivers/queryErrorOutcome";
 import {
   buildSqlDeleteSnapshot,
   sqlDeleteSnapshotComparison,
@@ -70,10 +74,6 @@ import {
 
 const DELETE_VERIFICATION_CONCURRENCY_LIMIT = 8;
 const DELETE_VERIFICATION_BATCH_SIZE = 64;
-
-function notExecuted(error: unknown): MutationNotExecutedError {
-  return new MutationNotExecutedError(errorMessage(error), error);
-}
 
 function coerceTableEditRecord(
   driver: IDBDriver,
@@ -179,6 +179,7 @@ async function singleInsertRejection(
   plan: Pick<PreparedInsertPlan, "database" | "schema" | "table">,
   error: unknown,
 ): Promise<unknown> {
+  if (isQueryNotSent(error)) return mutationNotSent(error);
   if (!isServerReportedQueryError(error) || !driver.getFailedWriteEffectRisk) {
     return error;
   }
@@ -192,7 +193,7 @@ async function singleInsertRejection(
   } catch {
     return error;
   }
-  return notExecuted(error);
+  return mutationNotSent(error);
 }
 
 export class TableMutationService {
@@ -350,7 +351,7 @@ export class TableMutationService {
     try {
       driver = this.requireWritableDriver(plan.connectionId, "insert data");
     } catch (error) {
-      throw notExecuted(error);
+      throw mutationNotSent(error);
     }
     if (plan.mode === "driver") {
       if (!driver.insertRow) {
@@ -398,7 +399,7 @@ export class TableMutationService {
           "insert data",
         );
       } catch (error) {
-        throw notExecuted(error);
+        throw mutationNotSent(error);
       }
       const verification = plan.verification;
       await runLockedTableTransaction(

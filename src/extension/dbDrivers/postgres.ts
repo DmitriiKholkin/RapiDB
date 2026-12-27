@@ -63,6 +63,7 @@ import {
 import {
   isMutationNotExecutedError,
   MutationNotExecutedError,
+  mutationNotSent,
 } from "./mutationExecutionState";
 import { numberWithoutTrailingZeros } from "./numericUtils";
 import {
@@ -4064,11 +4065,11 @@ export class PostgresDriver extends BaseDBDriver {
     context?: import("./types").TransactionContext,
     scope?: import("./types").TransactionOptions,
   ): Promise<void> {
-    throwIfTransactionCancelled(context);
     const waitOperation: PostgresPoolWaitOperation = { cancelled: false };
     let client: PoolClient | undefined;
     let transactionPool: Pool | undefined;
     let transactionStarted = false;
+    let dmlSent = false;
     let commitAttempted = false;
     let rollbackConfirmed = false;
     let discardTransactionClient = false;
@@ -4176,6 +4177,8 @@ export class PostgresDriver extends BaseDBDriver {
       await queryTransaction("BEGIN");
       const identities = new TransactionIdentityStore();
       for (const [index, op] of operations.entries()) {
+        assertActive();
+        dmlSent = true;
         const res = await queryTransaction(op.sql, op.params ?? []);
         assertTransactionAffectedRows(op, res.rowCount ?? 0);
         await identities.capture(
@@ -4226,8 +4229,14 @@ export class PostgresDriver extends BaseDBDriver {
         transactionStarted &&
         this.activeTransactionClients.has(client)
       ) {
-        rollbackConfirmed = await undoTransaction(client, error);
+        try {
+          rollbackConfirmed = await undoTransaction(client, error);
+        } catch (undoError) {
+          if (dmlSent) throw undoError;
+        }
       }
+      // BEGIN goes out alone and is answered before the first statement.
+      if (!dmlSent) throw mutationNotSent(error);
       if (rollbackConfirmed && isPostgresStatementRejection(error)) {
         throw new PostgresStatementRejectedAndRolledBackError(error);
       }
