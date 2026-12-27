@@ -273,6 +273,16 @@ function droppedDraftWarning(subject: string, reason: string): string {
   return `[RapiDB] ${subject} was reopened without its unsaved changes because ${reason}. The changes were discarded so they cannot be applied to a different database.`;
 }
 
+/** The pages of one view: they share a total or an Elasticsearch snapshot. */
+interface BrowsingSnapshot {
+  /** Undefined once retired: running reads finish, a new one starts over. */
+  key: string | undefined;
+  controller: AbortController;
+  /** Page loads that still use it. */
+  reads: number;
+  count?: { requestKey: string; total: number };
+}
+
 export class TablePanel {
   private static readonly viewType = "rapidb.tablePanel";
 
@@ -313,11 +323,7 @@ export class TablePanel {
   private connectionGeneration = 0;
   private metadataInvalidated = false;
   private pageReadAbortController = new AbortController();
-  private browsingSnapshot?: {
-    key: string;
-    controller: AbortController;
-    count?: { requestKey: string; total: number };
-  };
+  private browsingSnapshot?: BrowsingSnapshot;
   private readonly inFlightPageRequests = new Map<string, Promise<TablePage>>();
   private readonly noSqlDeletePages: Array<
     Map<string, NoSqlDeleteObservation>
@@ -1272,22 +1278,47 @@ export class TablePanel {
     this.inFlightPageRequests.clear();
   }
 
+  /**
+   * No later page may use the total or the Elasticsearch snapshot. A read that
+   * is running still finishes: only a newer read of the grid replaces it.
+   */
+  private retireBrowsingSnapshot(): void {
+    if (!this.browsingSnapshot?.reads) {
+      this.resetBrowsingSnapshot();
+      return;
+    }
+    this.browsingSnapshot.key = undefined;
+    this.inFlightPageRequests.clear();
+  }
+
+  private releaseBrowsingSnapshot(scope: BrowsingSnapshot): void {
+    scope.reads--;
+    if (scope.reads > 0 || scope.key !== undefined) return;
+    if (this.browsingSnapshot === scope) this.resetBrowsingSnapshot();
+    else scope.controller.abort();
+  }
+
   private getBrowsingSnapshot(
     pageSize: number,
     filters: FilterExpression[],
     sort: SortConfig | null,
-  ): AbortSignal | undefined {
+  ): BrowsingSnapshot | undefined {
     const type = this.connectionType();
     // Redis counts the materialized keys; DynamoDB owns its cursor/count
     // cache. The scope includes the sort, so a total is reused only while
     // the user pages; a new sort, filter or page size counts again.
     if (!type || type === "redis" || type === "dynamodb") return undefined;
     const key = this.buildPageRequestKey(0, pageSize, filters, sort);
-    if (this.browsingSnapshot?.key !== key) {
+    const current = this.browsingSnapshot;
+    if (!current || current.key !== key) {
       this.resetBrowsingSnapshot();
-      this.browsingSnapshot = { key, controller: new AbortController() };
+      this.browsingSnapshot = {
+        key,
+        controller: new AbortController(),
+        reads: 0,
+      };
     }
-    return this.browsingSnapshot.controller.signal;
+    return this.browsingSnapshot;
   }
 
   static disposeAll(): void {
@@ -1475,7 +1506,7 @@ export class TablePanel {
   private refreshMetadata(): void {
     if (this.heldTarget || (this.initialized && this.metadataInvalidated))
       return;
-    this.resetBrowsingSnapshot();
+    this.retireBrowsingSnapshot();
     this.reads.clearForConnection(this.connectionId);
     const generation = ++this.schemaRefreshGeneration;
     this.schemaRefreshPromise = this.loadTableColumns()
@@ -1720,18 +1751,16 @@ export class TablePanel {
     const filters = coerceFilterExpressions(raw.filters);
     const sort = raw.sort ?? null;
     const normalizedFilters = filters as FilterExpression[];
-    let browsingSnapshot: AbortSignal | undefined;
+    let scope: BrowsingSnapshot | undefined;
     try {
       if (raw.refreshMetadata) this.refreshMetadata();
       if (raw.conflictRefresh || raw.refreshData) this.resetBrowsingSnapshot();
-      browsingSnapshot = this.getBrowsingSnapshot(
-        pageSize,
-        normalizedFilters,
-        sort,
-      );
+      scope = this.getBrowsingSnapshot(pageSize, normalizedFilters, sort);
+      if (scope) scope.reads++;
+      const signal = scope?.controller.signal;
       const snapshot = await this.awaitSchemaRefresh();
       if (!isCurrentSession()) return;
-      browsingSnapshot?.throwIfAborted();
+      signal?.throwIfAborted();
       this.getSQLiteAttachmentScope();
       if ([...this.deleteOperations.values()].includes("executing")) {
         throw new Error(
@@ -1752,10 +1781,8 @@ export class TablePanel {
       );
       const freshRead =
         raw.refreshMetadata || raw.conflictRefresh || raw.refreshData;
-      const scope =
-        this.connectionType() === "elasticsearch"
-          ? undefined
-          : this.browsingSnapshot;
+      // Elasticsearch counts once per snapshot itself.
+      const isSnapshotRead = this.connectionType() === "elasticsearch";
       const cached =
         !freshRead && scope?.count?.requestKey !== requestKey
           ? scope?.count?.total
@@ -1776,20 +1803,22 @@ export class TablePanel {
             normalizedSort,
             {
               signal:
-                scope?.controller.signal ?? this.pageReadAbortController.signal,
+                signal && !isSnapshotRead
+                  ? signal
+                  : this.pageReadAbortController.signal,
               ...(skipCount ? { skipCount: true } : {}),
               observeSqlDelete: this.canObserveSqlDelete(),
               conflictRefresh:
                 this.connectionType() === "dynamodb"
                   ? freshRead
                   : raw.conflictRefresh,
-              browsingSnapshot: scope ? undefined : browsingSnapshot,
+              browsingSnapshot: isSnapshotRead ? signal : undefined,
             },
           );
         const pageRequest = read(cached !== undefined)
           .then((result) => {
             if (cached === undefined) return result;
-            scope?.controller.signal.throwIfAborted();
+            signal?.throwIfAborted();
             const expected = Math.max(
               0,
               Math.min(pageSize, cached - (page - 1) * pageSize),
@@ -1811,11 +1840,12 @@ export class TablePanel {
 
       const result = await inFlightRequest;
       if (!isCurrentSession()) return;
-      browsingSnapshot?.throwIfAborted();
+      signal?.throwIfAborted();
       if (scope) {
-        scope.count = result.totalCountIsLowerBound
-          ? undefined
-          : { requestKey, total: result.totalCount };
+        scope.count =
+          isSnapshotRead || result.totalCountIsLowerBound
+            ? undefined
+            : { requestKey, total: result.totalCount };
       }
       const snapshotColumnNames = new Set(
         this.schemaSnapshot.columns.map((column) => column.name),
@@ -1922,6 +1952,8 @@ export class TablePanel {
           ? { refused: true }
           : {}),
       });
+    } finally {
+      if (scope) this.releaseBrowsingSnapshot(scope);
     }
   }
 
@@ -2670,7 +2702,7 @@ export class TablePanel {
       result.payload.outcomeUnknown ||
       (result.type === "applyResult" && result.payload.insertApplied)
     ) {
-      this.resetBrowsingSnapshot();
+      this.retireBrowsingSnapshot();
     }
     if (result.type === "deleteResult" && !this.disposed) {
       this.inFlightPageRequests.clear();

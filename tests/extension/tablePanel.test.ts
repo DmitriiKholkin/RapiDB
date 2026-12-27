@@ -11,6 +11,10 @@ import type { IDBDriver } from "../../src/extension/dbDrivers/types";
 import { TABLE_PROJECTION } from "../../src/extension/dbDrivers/types";
 import { QueryPanelController } from "../../src/extension/panels/queryPanelController";
 import { TablePanel } from "../../src/extension/panels/tablePanel";
+import type {
+  TablePage,
+  TablePageReadOptions,
+} from "../../src/extension/table/tableDataContracts";
 import type { TableReadService } from "../../src/extension/table/tableReadService";
 import type { ChunkedExportData } from "../../src/extension/utils/exportService";
 import {
@@ -422,10 +426,10 @@ describe("TablePanel", () => {
     createWebviewShellMock.mockClear();
   });
 
-  async function openSchemaRefreshPath() {
+  async function openSchemaRefreshPath(type = "pg") {
     let refreshListener: ((connectionId?: string) => void) | undefined;
     const connectionManager = createFakeConnectionManager({
-      getConnection: vi.fn(() => ({ name: "Main", type: "pg" })),
+      getConnection: vi.fn(() => ({ name: "Main", type })),
       getConnectionLoss: () => undefined,
       onDidDisconnect: vi.fn(() => ({ dispose: vi.fn() })),
       onDidRefreshSchemas: vi.fn(
@@ -1632,6 +1636,68 @@ describe("TablePanel", () => {
       type: "tableData",
       payload: expect.objectContaining({ fetchId: 3, totalCount: 0 }),
     });
+  });
+
+  it.each([
+    "pg",
+    "mongodb",
+    "elasticsearch",
+  ])("lets a running %s page load survive a metadata refresh, but not its total", async (type) => {
+    const { panel, connectionManager } = await openSchemaRefreshPath(type);
+    const pending = [0, 1].map(() => deferred<TablePage>());
+    const rows = [{ id: 1 }];
+    const load = async (fetchId: number, page: number, options = {}) => {
+      const calls = getPageMock.mock.calls.length;
+      const done = panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId, page, pageSize: 1, ...options },
+      });
+      await vi.waitFor(() =>
+        expect(getPageMock).toHaveBeenCalledTimes(calls + 1),
+      );
+      const read = getPageMock.mock.lastCall?.[8];
+      return { done, read, aborted: () => isAborted(read) };
+    };
+    const isAborted = (read?: TablePageReadOptions) =>
+      Boolean(read?.signal?.aborted || read?.browsingSnapshot?.aborted);
+    const refresh = () => connectionManager.refreshSchemaCache("conn-1");
+
+    getPageMock.mockReturnValueOnce(pending[0].promise);
+    const running = await load(1, 1);
+    refresh();
+    expect(running.aborted()).toBe(false);
+    pending[0].resolve({ rows, columns: [], totalCount: 8 });
+    await running.done;
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "tableData",
+      payload: expect.objectContaining({ fetchId: 1, rows, totalCount: 8 }),
+    });
+    expect(running.read?.browsingSnapshot?.aborted).toBe(
+      type === "elasticsearch" ? true : undefined,
+    );
+
+    getPageMock.mockResolvedValueOnce({ rows, columns: [], totalCount: 9 });
+    const counted = await load(2, 2);
+    await counted.done;
+    expect(counted.read?.skipCount).not.toBe(true);
+
+    // A read the refresh left running still ends with a new view and the tab.
+    getPageMock.mockReturnValueOnce(pending[1].promise);
+    const left = await load(3, 3);
+    refresh();
+    expect(left.aborted()).toBe(false);
+    const sorted = await load(4, 1, {
+      sort: { column: "id", direction: "desc" },
+    });
+    expect(left.aborted()).toBe(true);
+    await sorted.done;
+    pending[1].resolve({ rows, columns: [], totalCount: 10 });
+    await left.done;
+    getPageMock.mockReturnValueOnce(new Promise(() => undefined));
+    const last = await load(5, 2);
+    refresh();
+    panel.dispose();
+    expect(last.aborted()).toBe(true);
   });
 
   it("forwards Mongo page fields missing from the schema sample and cancels reads on dispose", async () => {
