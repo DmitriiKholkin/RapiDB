@@ -110,6 +110,12 @@ describe("read-only guard: functions that run SQL given as text", () => {
 describe("server file access finder", () => {
   it.each([
     ["postgresql", "SELECT pg_read_file('/etc/passwd')", "pg_read_file()"],
+    [
+      "postgresql",
+      "SELECT pg_read_file_old('/etc/hostname', 0, 64)",
+      "pg_read_file_old()",
+    ],
+    ["postgresql", "SELECT * FROM pg_hba_file_rules()", "pg_hba_file_rules()"],
     ["postgresql", "SELECT * FROM pg_ls_dir('/')", "pg_ls_dir()"],
     [
       "postgresql",
@@ -150,6 +156,7 @@ describe("server file access finder", () => {
   it.each([
     ["postgresql", "SELECT 'pg_read_file(''/etc/passwd'')'"],
     ["postgresql", "SELECT 1 -- pg_read_file('/etc/passwd')"],
+    ["postgresql", "SELECT pg_read_file_old FROM t"],
     ["sqlite", "PRAGMA table_info(database_list)"],
     ["sqlite", "PRAGMA \"table_info\"('database_list')"],
     ["sqlite", "SELECT 1, 'pragma_database_list' FROM t"],

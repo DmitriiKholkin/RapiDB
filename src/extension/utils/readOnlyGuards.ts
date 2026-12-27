@@ -148,7 +148,15 @@ const SQL_MUTATING_FUNCTIONS = wordSet(`
   run_command_on_shards run_command_on_placements
   run_command_on_colocated_placements run_command_on_all_nodes
   run_command_on_coordinator master_run_on_worker query_export_to_s3 openrowset
-  openquery opendatasource
+  openquery opendatasource brin_summarize_new_values brin_summarize_range
+  brin_desummarize_range gin_clean_pending_list pg_import_system_collations
+  pg_rotate_logfile_old pg_nextoid pg_stop_making_pinned_objects
+  pg_extension_config_dump lo_truncate64 pg_truncate_visibility_map
+  heap_force_kill heap_force_freeze autoprewarm_start_worker
+  autoprewarm_dump_now pg_log_standby_snapshot pg_sync_replication_slots
+  pg_restore_relation_stats pg_restore_attribute_stats pg_clear_relation_stats
+  pg_clear_attribute_stats pg_buffercache_evict pg_buffercache_evict_relation
+  pg_buffercache_evict_all
 `);
 
 const SQL_TEXT_SESSION_FUNCTIONS = wordSet(`
@@ -161,7 +169,9 @@ const SQL_TEXT_FUNCTION_SAFE_ARGUMENT_COUNTS: Readonly<Record<string, number>> =
   { ts_rewrite: 3 };
 
 const SQL_SERVER_FILE_FUNCTIONS = wordSet(`
-  pg_read_file pg_read_binary_file pg_stat_file pg_current_logfile pg_file_read
+  pg_read_file pg_read_file_old pg_read_binary_file pg_stat_file
+  pg_current_logfile pg_hba_file_rules pg_ident_file_mappings
+  pg_show_all_file_settings pg_file_read
   pg_file_length pg_file_write pg_file_rename pg_file_unlink pg_file_sync
   pg_logdir_ls lo_import lo_export load_file readfile writefile fsdir
   load_extension
@@ -207,11 +217,37 @@ const SQL_MUTATING_FUNCTION_PREFIXES = [
   "pg_stat_reset",
   "pg_replication_origin_",
 ];
-const MYSQL_SESSION_MUTATING_FUNCTIONS = new Set([
-  "get_lock",
-  "release_lock",
-  "release_all_locks",
-]);
+const MYSQL_MUTATING_FUNCTIONS = wordSet(`
+  get_lock release_lock release_all_locks service_get_read_locks
+  service_get_write_locks service_release_locks
+  asynchronous_connection_failover_add_managed
+  asynchronous_connection_failover_add_source
+  asynchronous_connection_failover_delete_managed
+  asynchronous_connection_failover_delete_source
+  asynchronous_connection_failover_reset group_replication_disable_member_action
+  group_replication_enable_member_action group_replication_reset_member_actions
+  group_replication_set_as_primary group_replication_set_communication_protocol
+  group_replication_set_write_concurrency
+  group_replication_switch_to_multi_primary_mode
+  group_replication_switch_to_single_primary_mode innodb_redo_log_archive_start
+  innodb_redo_log_archive_stop innodb_redo_log_archive_flush
+  innodb_redo_log_consumer_advance innodb_redo_log_consumer_register
+  innodb_redo_log_consumer_unregister innodb_redo_log_sharp_checkpoint
+  innodb_set_open_files_limit audit_api_message_emit_udf
+  audit_log_encryption_password_set audit_log_filter_flush
+  audit_log_filter_remove_filter audit_log_filter_remove_user
+  audit_log_filter_set_filter audit_log_filter_set_user audit_log_rotate
+  firewall_group_delist firewall_group_enlist mysql_firewall_flush_status
+  read_firewall_group_allowlist read_firewall_groups read_firewall_users
+  read_firewall_whitelist set_firewall_group_mode set_firewall_mode
+  flush_rewrite_rules load_rewrite_rules gen_dictionary_drop gen_dictionary_load
+  masking_dictionaries_flush masking_dictionary_remove
+  masking_dictionary_term_add masking_dictionary_term_remove
+  keyring_aws_rotate_cmk keyring_aws_rotate_keys keyring_hashicorp_update_config
+  keyring_key_generate keyring_key_remove keyring_key_store version_tokens_delete
+  version_tokens_edit version_tokens_lock_exclusive version_tokens_lock_shared
+  version_tokens_set version_tokens_unlock
+`);
 
 function isMutatingFunctionCall(tokens: string[], index: number): boolean {
   const keyword = tokens[index]?.toLowerCase() ?? "";
@@ -339,8 +375,7 @@ function isKnownMutatingFunctionName(
       keyword.startsWith(prefix),
     ) ||
     (dialect === "mysql" &&
-      (MYSQL_SESSION_MUTATING_FUNCTIONS.has(keyword) ||
-        keyword === "last_insert_id"))
+      (MYSQL_MUTATING_FUNCTIONS.has(keyword) || keyword === "last_insert_id"))
   );
 }
 
@@ -1295,7 +1330,7 @@ function hasMysqlSessionSideEffect(
   for (let index = 0; index < tokens.length; index += 1) {
     const keyword = tokens[index]?.toLowerCase();
     if (
-      MYSQL_SESSION_MUTATING_FUNCTIONS.has(keyword ?? "") &&
+      MYSQL_MUTATING_FUNCTIONS.has(keyword ?? "") &&
       tokens[index + 1] === "("
     ) {
       return true;

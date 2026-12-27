@@ -198,6 +198,20 @@ describe("readOnly bypass regressions (stage 1)", () => {
     );
   });
 
+  it.each([
+    ["postgresql", "brin_summarize_new_values('i')"],
+    ["postgresql", "pg_catalog.gin_clean_pending_list('i')"],
+    ["postgresql", "\"heap_force_kill\"('t', ARRAY['(0,1)']::tid[])"],
+    ["mysql", "innodb_redo_log_archive_start('l')"],
+  ] as const)("denies the %s maintenance function in SELECT %s but not its name", (dialect, call) => {
+    const allowed = (sql: string) =>
+      sqlReadOnlyQueryGuard(sql, dialect).allowed;
+    const name = call.slice(0, call.indexOf("("));
+    expect(allowed(`SELECT ${call}`)).toBe(false);
+    expect(allowed(`SELECT ${name} FROM t`)).toBe(true);
+    expect(allowed(`SELECT * FROM ${name}`)).toBe(true);
+  });
+
   it("denies PostgreSQL large-object creation and modification in read-only queries", () => {
     const guard = pgGuard();
     const mutatingQueries = [
