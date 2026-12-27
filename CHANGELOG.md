@@ -52,12 +52,12 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Elasticsearch: when an ingest pipeline drops a document, RapiDB says that it was not saved. Add Row reported success before, and an edit reported a conflict.
 - Elasticsearch: a page that is still loading is no longer cancelled when a request in the query editor changes an index.
 - Elasticsearch: after a page size or sort failed to load, choosing it again loads the table instead of saying that the browsing snapshot ended.
-- SQLite: RapiDB notices when an open database file was replaced, deleted or moved, and no longer reports edits to the old file as saved. This does not cover Windows, or a copy written over the same file.
+- SQLite: RapiDB notices when an open database file was replaced, deleted or moved, and no longer reports edits to the old file as saved. You can still save the old data with `VACUUM INTO`. This does not cover Windows, attached databases in the query editor, or a copy written over the same file.
 - Table Viewer: if your changes were saved but the table could not be reloaded, a message says so, so that you do not enter them twice.
 - Table Viewer: when the connection is lost before a change is sent, or cannot be opened, RapiDB says that nothing was changed and why, instead of "outcome may be unknown".
 - Table Viewer: a table or collection with a column whose name is empty opens instead of crashing. The column is shown as `(empty name)`.
 - Query editor: Cmd/Ctrl+Enter and F5 in the Find and Replace boxes no longer run the SQL.
-- Query editor: formatting a very large SQL text, or opening one from the history, no longer crashes RapiDB's tabs. The text stays as it is, and **Format** says why. Lists of more than about 3,600 rows or values are no longer formatted.
+- Query editor: formatting a very large SQL text, or opening one from the history, no longer crashes RapiDB's tabs. The text stays as it is, and **Format** says why. A `VALUES` or `IN` list of more than about 3,600 elements, or a statement with some thousand joins, conditions or columns, is no longer formatted.
 - SQL Server: with `SET NOCOUNT ON`, the query editor says that the affected row count is unavailable instead of showing 0.
 - DynamoDB over SSH: a request that takes longer than 10 seconds no longer breaks the connection or loses its result.
 - DynamoDB: applying an edit to a table that no longer exists says that nothing was written, and MCP reports the table as not found.

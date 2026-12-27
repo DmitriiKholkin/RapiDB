@@ -318,6 +318,7 @@ describe.skipIf(process.platform === "win32")(
         expect(isQueryNotSent(error)).toBe(true);
         expect(String(error)).toContain("Another file is now at the path");
       }
+      await driver.query(`VACUUM INTO '${path}.old'`);
 
       await driver.disconnect();
       await driver.connect();
@@ -326,14 +327,24 @@ describe.skipIf(process.platform === "win32")(
       expect(await value(driver, "SELECT v FROM t")).toBe("edited");
     });
 
-    it("reports a deleted or moved file and continues when it is back", async () => {
-      const { driver, path } = await openWithBackup("DELETE");
+    it("lets the data of a deleted or moved file be read and saved, but not changed", async () => {
+      const { driver, directory, path } = await openWithBackup("WAL");
       await rename(path, `${path}.moved`);
-      await expect(driver.query("SELECT v FROM t")).rejects.toThrow(
+      await expect(driver.query(update.sql)).rejects.toThrow(
         /deleted or moved.*Put the file back/,
       );
-      await rename(`${path}.moved`, path);
+      const edit = await driver.runTransaction([update]).catch((e) => e);
+      expect(isMutationNotExecutedError(edit)).toBe(true);
       expect(await value(driver, "SELECT v FROM t")).toBe("current");
+      const rescue = join(directory, "rescue.sqlite");
+      await driver.query(`VACUUM INTO '${rescue}'`);
+      const copy = await createDriver(rescue, true, 10);
+      await copy.connect();
+      expect(await value(copy, "SELECT v FROM t")).toBe("current");
+
+      await rename(`${path}.moved`, path);
+      await driver.runTransaction([update]);
+      expect(await value(driver, "SELECT v FROM t")).toBe("edited");
     });
 
     it("does not report success for a write that ended on the old file", async () => {

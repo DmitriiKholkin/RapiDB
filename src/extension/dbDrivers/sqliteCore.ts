@@ -1216,14 +1216,19 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       sqliteFileChange(this.openedFile.path, this.openedFile.file)
     );
   }
-  /** Refuses to work on a file that, for example, a backup has replaced. */
-  assertFileInPlace(): void {
+  /**
+   * Refuses to work on a file that, for example, a backup has replaced. The
+   * open connection can hold the last copy of the old data, so it can still be
+   * saved, and read as long as no other file is at the path.
+   */
+  assertFileInPlace(use: "read" | "copy" | "write"): void {
+    if (use === "copy") return;
     const change = this.fileChange();
-    if (!change) return;
+    if (!change || (change === "missing" && use === "read")) return;
     const error = new MutationNotExecutedError(
       change === "replaced"
-        ? "[RapiDB] Another file is now at the path of this SQLite database, and this connection still has the old one open. Nothing was sent. Disconnect and connect again to open the current file."
-        : "[RapiDB] The file of this SQLite database was deleted or moved while it was open. Nothing was sent. Put the file back, or disconnect.",
+        ? "[RapiDB] Another file is now at the path of this SQLite database, and this connection still has the old one open. Nothing was sent. Disconnect and connect again to open the current file. If you need the old data, save it first with VACUUM INTO 'new-file.db'."
+        : "[RapiDB] The file of this SQLite database was deleted or moved while it was open. Nothing was sent. Put the file back, or save the data with VACUUM INTO 'new-file.db' before you disconnect: the data of a deleted file is then gone.",
     );
     markQueryNotSent(error);
     throw error;
