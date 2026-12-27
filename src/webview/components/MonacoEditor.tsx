@@ -442,6 +442,17 @@ interface ContextMenuState {
   readOnly: boolean;
 }
 
+/** Whether an event belongs to a widget, as the Find box, not to the text. */
+function isWidgetTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    (target.closest(".overlayWidgets, .contentWidgets") !== null ||
+      target instanceof HTMLInputElement ||
+      (target instanceof HTMLTextAreaElement &&
+        !target.matches(".inputarea, .ime-text-area")))
+  );
+}
+
 export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
   function MonacoEditor(
     {
@@ -1028,14 +1039,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       };
 
       const domNode = editor.getDomNode();
-      const isWidgetClipboardTarget = (target: EventTarget | null) =>
-        target instanceof Element &&
-        (target.closest(".overlayWidgets, .contentWidgets") !== null ||
-          target instanceof HTMLInputElement ||
-          (target instanceof HTMLTextAreaElement &&
-            !target.matches(".inputarea, .ime-text-area")));
       const nativePaste = (e: ClipboardEvent) => {
-        if (readOnlyRef.current || isWidgetClipboardTarget(e.target)) {
+        if (readOnlyRef.current || isWidgetTarget(e.target)) {
           return;
         }
         e.preventDefault();
@@ -1090,7 +1095,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       pasteClipboardRef.current = pasteClipboard;
 
       const nativeCopy = (e: ClipboardEvent) => {
-        if (isWidgetClipboardTarget(e.target)) {
+        if (isWidgetTarget(e.target)) {
           return;
         }
         if (!copySelection()) {
@@ -1100,7 +1105,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         e.stopImmediatePropagation();
       };
       const nativeCut = (e: ClipboardEvent) => {
-        if (isWidgetClipboardTarget(e.target)) {
+        if (isWidgetTarget(e.target)) {
           return;
         }
         if (!cutSelection()) {
@@ -1158,6 +1163,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter,
             monaco.KeyCode.F5,
           ],
+          // Not in the Find widget, where Cmd/Ctrl+Enter means Replace All.
+          keybindingContext: "editorTextFocus",
           run: () => {
             if (readOnlyRef.current) {
               return;
@@ -1172,6 +1179,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           keybindings: [
             monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF,
           ],
+          keybindingContext: "editorTextFocus",
           run: () => {
             if (readOnlyRef.current || !allowFormattingRef.current) {
               return;
@@ -1276,6 +1284,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       }
 
       const handleContextMenu = (event: MouseEvent) => {
+        // Our menu edits the SQL. VS Code's own menu serves the Find box.
+        if (isWidgetTarget(event.target)) return;
         event.preventDefault();
 
         const menuWidth = 100;

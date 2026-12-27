@@ -142,7 +142,6 @@ describe("MonacoEditor lifecycle regressions", () => {
       KeyMod.CtrlCmd | KeyCode.KeyV,
       KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.KeyV,
     ]);
-    expect(paste?.keybindingContext).toBe("editorTextFocus");
     expect(
       main.actions.map(({ id, label, precondition }) => ({
         id,
@@ -175,6 +174,12 @@ describe("MonacoEditor lifecycle regressions", () => {
     expect(
       main.actions.find((action) => action.id === "rapidb.format")?.keybindings,
     ).toEqual([KeyMod.Shift | KeyMod.Alt | KeyCode.KeyF]);
+
+    // Every shortcut belongs to the text: in the Find and Replace boxes
+    // Cmd+Enter is Monaco's Replace All, and must not run the SQL.
+    for (const action of [...main.actions, ...dialog.actions]) {
+      expect(action.keybindingContext).toBe("editorTextFocus");
+    }
 
     secondary.unmount();
     expect(dialog.disposeAction).toHaveBeenCalledTimes(dialog.actions.length);

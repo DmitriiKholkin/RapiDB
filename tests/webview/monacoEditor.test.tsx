@@ -892,6 +892,9 @@ describe("MonacoEditor", () => {
     );
     expect(widgetEvents.every(Boolean)).toBe(true);
     expect(clipboardMessages()).toEqual([]);
+    // Our menu would paste into the SQL instead of the Find box.
+    expect(fireEvent.contextMenu(findInput)).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
 
     const editorInput = document.createElement("textarea");
     editorInput.className = "inputarea";
