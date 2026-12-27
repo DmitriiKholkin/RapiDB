@@ -54,7 +54,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Elasticsearch: after a page size or sort failed to load, choosing it again loads the table instead of saying that the browsing snapshot ended.
 - SQLite: RapiDB notices when an open database file was replaced, deleted or moved, and no longer reports edits to the old file as saved. This does not cover Windows, or a copy written over the same file.
 - Table Viewer: if your changes were saved but the table could not be reloaded, a message says so, so that you do not enter them twice.
-- Table Viewer: when the connection is lost before a change is sent, RapiDB says that nothing was changed instead of "outcome may be unknown".
+- Table Viewer: when the connection is lost before a change is sent, or cannot be opened, RapiDB says that nothing was changed and why, instead of "outcome may be unknown".
 - Table Viewer: a table or collection with a column whose name is empty opens instead of crashing. The column is shown as `(empty name)`.
 - Query editor: Cmd/Ctrl+Enter and F5 in the Find and Replace boxes no longer run the SQL.
 - Query editor: formatting a very large SQL text, or opening one from the history, no longer crashes RapiDB's tabs. The text stays as it is, and **Format** says why. Lists of more than about 3,600 rows or values are no longer formatted.
