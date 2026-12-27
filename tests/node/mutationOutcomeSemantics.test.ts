@@ -831,6 +831,12 @@ describe("writes whose connection could not be opened", () => {
     expect(isQueryNotSent(refused.query)).toBe(true);
     for (const error of [refused.insert, refused.update, refused.query])
       expect(classifyConnectionLoss(error)).toMatchObject({ confirmed: true });
+
+    if (driver instanceof ElasticsearchDriver) {
+      vi.restoreAllMocks();
+      const { update } = await outcomes(driver, statements.elasticsearch);
+      expect(String(update)).toMatch(/not sent.*connect ECONNREFUSED/);
+    }
   });
 
   it("reports Redis writes as not sent only while its connection is down", async () => {

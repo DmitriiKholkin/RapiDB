@@ -4003,7 +4003,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       throw new MutationNotExecutedError(
         context?.signal.aborted
           ? "Elasticsearch mutation cancelled before sending the document request."
-          : ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON,
+          : isServerReportedQueryError(error)
+            ? ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON
+            : `The update was not sent. ${unopenedConnectionReason(error) ?? errorMessage(error)}`,
         error,
       );
     }
