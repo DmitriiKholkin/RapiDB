@@ -459,6 +459,8 @@ export class ElasticsearchDriver implements IDBDriver {
   private connectionEpoch = 0;
   private connectionAbortController?: AbortController;
   private readonly identityKey: Buffer;
+  /** The registry is shared by connection id, also with the driver of a connection check. */
+  private usedReadOnlyPits = false;
   private readonly rowsWithCompleteSource = new WeakSet<
     Record<string, unknown>
   >();
@@ -607,7 +609,9 @@ export class ElasticsearchDriver implements IDBDriver {
         ),
         100,
       ),
-      client ? this.closeReadOnlyPits(client) : undefined,
+      client && this.usedReadOnlyPits
+        ? this.closeReadOnlyPits(client)
+        : undefined,
     ]);
     if (client) {
       // close() waits for running requests and gives no way to end them.
@@ -849,6 +853,7 @@ export class ElasticsearchDriver implements IDBDriver {
       command.queryParams.get("keep_alive") ?? READ_ONLY_PIT_DEFAULT_KEEP_ALIVE;
     const keepAliveMs = this.readOnlyKeepAliveMs(keepAlive, label);
     const registry = this.readOnlyPitRegistry;
+    this.usedReadOnlyPits = true;
     registry.opening += 1;
     const opened = (async () => {
       let response: T;
@@ -897,7 +902,10 @@ export class ElasticsearchDriver implements IDBDriver {
     this.pruneReadOnlyPits();
     const id = isRecord(body) && isRecord(body.pit) ? body.pit.id : undefined;
     const pit = typeof id === "string" ? this.readOnlyPits.get(id) : undefined;
-    if (pit) pit.pinned += 1;
+    if (pit) {
+      pit.pinned += 1;
+      this.usedReadOnlyPits = true;
+    }
     try {
       const response = await search();
       if (pit) this.followReadOnlyPit(pit, body, response);

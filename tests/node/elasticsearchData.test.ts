@@ -1500,6 +1500,26 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     });
   });
 
+  it("leaves the point in time of a live connection open when a connection check of it ends", async () => {
+    const fixtureOf = () => {
+      const { driver } = createDriver();
+      const { client } = driver as unknown as {
+        client: Record<"closePointInTime" | "close", ReturnType<typeof vi.fn>>;
+      };
+      client.close = vi.fn(async () => undefined);
+      return { driver, client };
+    };
+    const live = fixtureOf();
+    await live.driver.query("POST /users/_pit?keep_alive=1m", undefined, {
+      readOnly: true,
+    });
+    const check = fixtureOf();
+    await check.driver.disconnect();
+    expect(check.client.closePointInTime).not.toHaveBeenCalled();
+    await live.driver.disconnect();
+    expect(live.client.closePointInTime).toHaveBeenCalledOnce();
+  });
+
   // Replies of Elasticsearch 8.13 when an ingest pipeline drops the document.
   const dropped = { _id: "doc-1", _version: -3, result: "noop" };
 
