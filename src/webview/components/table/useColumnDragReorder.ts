@@ -208,7 +208,7 @@ function attemptSwap(
     accessors,
     state.ghost,
   );
-  if (!target || accessors.isExcluded(target)) return;
+  if (target === null || accessors.isExcluded(target)) return;
 
   const targetIndex = currentOrder.indexOf(target);
   if (targetIndex === -1 || targetIndex === draggedIndex) return;

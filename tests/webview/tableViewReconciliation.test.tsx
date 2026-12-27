@@ -1408,6 +1408,7 @@ describe("TableView", () => {
     dragHeaderToStart("", "id");
     expect(getDataHeaderOrder()).toEqual(["", "id", "__empty"]);
     dragHeaderToStart("id", "");
+    expect(getDataHeaderOrder()).toEqual(["id", "", "__empty"]);
     dragHeaderToStart("", "id");
     expect(getDataHeaderOrder()).toEqual(["", "id", "__empty"]);
     expect(getHeaderCell("").style.width).toBe(width);
