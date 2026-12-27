@@ -322,6 +322,47 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
     ).toEqual([{ d: "two\nlines" }]);
   });
 
+  it("refuses a bit string of another length instead of padding or cutting it", async () => {
+    const table = "bits";
+    const scope = [config.id, database(), schema, table] as const;
+    await driver.query(
+      `CREATE TABLE ${q(table)} (id integer PRIMARY KEY, b bit(8), one bit, vb varbit(4))`,
+    );
+    await driver.query(
+      `INSERT INTO ${q(table)} VALUES (1, '00000001', '0', '1')`,
+    );
+    const { rows, columns } = await service.getPage(...scope, 1, 10, []);
+    const update = (changes: Record<string, string>) =>
+      applyChangesTransactional(
+        manager as never,
+        ...scope,
+        [{ primaryKeys: { id: 1 }, changes, originalValues: rows[0] }],
+        columns,
+      );
+    for (const [changes, message] of [
+      [{ b: "101" }, /length 3 does not match type bit\(8\)/],
+      [{ one: "10" }, /length 2 does not match type bit\(1\)/],
+      [{ vb: "101011" }, /too long for type bit varying\(4\)/],
+    ] as const) {
+      const result = await update(changes);
+      expect(result).toMatchObject({ success: false, outcomeUnknown: false });
+      expect(result.error).toMatch(message);
+      await expect(
+        insertTableRow(mutations, ...scope, { id: "2", ...changes }),
+      ).rejects.toThrow(message);
+    }
+    expect(await update({ b: "10101010", vb: "10" })).toMatchObject({
+      success: true,
+    });
+    expect(
+      rowsFromQuery(
+        await driver.query(
+          `SELECT b::text, one::text, vb::text FROM ${q(table)}`,
+        ),
+      ),
+    ).toEqual([{ b: "10101010", one: "0", vb: "10" }]);
+  });
+
   it("saves valid non-canonical network and text-search input", async () => {
     const table = "canon";
     const scope = [config.id, database(), schema, table] as const;

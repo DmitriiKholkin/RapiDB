@@ -4353,6 +4353,21 @@ export class PostgresDriver extends BaseDBDriver {
     }
     return parameter;
   }
+  /**
+   * Leaves the conversion to the assignment: an explicit cast pads or cuts a
+   * bit string of another length, where the column refuses it.
+   */
+  buildMutationValueExpr(
+    column: ColumnTypeMeta,
+    value: unknown,
+    _operation: "insert" | "update",
+    _originalValue: unknown,
+    paramIndex: number,
+  ): MutationSqlExpression | null {
+    return column.category === "other"
+      ? { sql: `$${paramIndex}`, params: [value] }
+      : null;
+  }
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string | null {
     if (column.postgresIntervalPrimaryKey) {
       return this.postgresIntervalKeyBytes(column);
@@ -4658,6 +4673,18 @@ export class PostgresDriver extends BaseDBDriver {
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
     const baseType = baseTypeName(column.nativeType);
+    if (
+      baseType === '"char"' &&
+      typeof expectedValue === "string" &&
+      Buffer.byteLength(expectedValue) > 1 &&
+      !/^\\[0-7]{3}$/.test(expectedValue)
+    ) {
+      return {
+        ok: false,
+        shouldVerify: false,
+        message: `Column "${column.name}" holds a single byte.`,
+      };
+    }
     if (column.category === "integer") {
       return this.checkExactNumericPersistedEdit(
         column,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
 import {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
@@ -345,5 +346,53 @@ describe("B01 raw persisted-edit prevalidation", () => {
     });
     expect(s.coerce).not.toHaveBeenCalled();
     expect(s.preview).not.toHaveBeenCalled();
+  });
+});
+
+describe("PostgreSQL values that an assignment refuses and a cast changes", () => {
+  const column = (nativeType: string, extra: Partial<ColumnTypeMeta> = {}) =>
+    ({
+      ...columns[1],
+      name: "v",
+      type: nativeType,
+      nativeType,
+      category: "other",
+      ...extra,
+    }) satisfies ColumnTypeMeta;
+
+  it("writes a bit string without a cast that would pad or cut it", () => {
+    const { driver } = setup();
+    const cols = [columns[0], column("bit(8)")];
+    expect(
+      buildUpdateRowSql(
+        driver,
+        "db",
+        "public",
+        "items",
+        { id: 1 },
+        { v: "101" },
+        cols,
+        { v: "00000001" },
+      )?.sql,
+    ).toContain('SET "v" = $1 WHERE "id" = $2 AND "v" = $3::bit(8)');
+    expect(
+      buildInsertRowOperation(
+        driver,
+        "db",
+        "public",
+        "items",
+        { v: "101" },
+        cols,
+      ).sql,
+    ).toMatch(/VALUES \(\$1\)$/);
+  });
+
+  it('refuses text longer than the one byte of a "char"', () => {
+    const { driver } = setup();
+    const check = (value: string) =>
+      driver.checkPersistedEdit(column('"char"'), value);
+    expect(check("bc")).toMatchObject({ ok: false });
+    expect(check("b")).toBeNull();
+    expect(check("\\351")).toBeNull();
   });
 });
