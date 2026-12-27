@@ -16,11 +16,7 @@ import {
 import { resolveConnectionTlsSettings } from "../services/connectionTls";
 import { createOwnedSshConnectionAgentFactory } from "../services/sshConnectionAgent";
 import { errorMessage } from "../utils/errorHandling";
-import {
-  isRoundTripJsonNumberToken,
-  JsonNumericPrecisionError,
-  parseJsonForWrite,
-} from "../utils/jsonWriteSafety";
+import { JsonNumericPrecisionError } from "../utils/jsonWriteSafety";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
 import {
   formatDatetimeForDisplay,
@@ -35,7 +31,10 @@ import {
 } from "./elasticsearchPitSession";
 import {
   ElasticsearchSerializer,
+  JsonDuplicateKeyError,
+  parseElasticsearchDocument,
   parseElasticsearchRequestBody,
+  parseOriginalElasticsearchDocument,
   stringifyElasticsearchJson,
 } from "./elasticsearchSerializer";
 import { getMetadataContext } from "./metadataCancellation";
@@ -3383,7 +3382,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
         error instanceof JsonNumericPrecisionError &&
         typeof value === "string"
       ) {
-        return JSON.parse(value.trim()) as unknown;
+        return parseOriginalElasticsearchDocument(value.trim());
       }
       throw error;
     }
@@ -3397,13 +3396,17 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
           return {};
         }
         try {
-          const parsed = parseJsonForWrite(trimmed, isRoundTripJsonNumberToken);
+          const parsed = parseElasticsearchDocument(trimmed);
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             throw new Error();
           }
           return parsed;
         } catch (error) {
-          if (error instanceof JsonNumericPrecisionError) throw error;
+          if (
+            error instanceof JsonNumericPrecisionError ||
+            error instanceof JsonDuplicateKeyError
+          )
+            throw error;
           throw new Error(
             'Elasticsearch field "_source" must be a valid JSON object.',
           );
@@ -3942,7 +3945,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       if (!trimmed) {
         return {};
       }
-      const parsed = parseJsonForWrite(trimmed, isRoundTripJsonNumberToken);
+      const parsed = parseElasticsearchDocument(trimmed);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error(
           'Elasticsearch field "_source" must be a valid JSON object.',

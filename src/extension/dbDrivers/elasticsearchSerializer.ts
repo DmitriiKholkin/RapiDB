@@ -7,30 +7,136 @@ import {
 } from "../utils/jsonWriteSafety";
 import { errors, Serializer } from "./clients/elasticsearch";
 
+/**
+ * How the numbers of a parsed JSON text were spelled, by the object or array
+ * that holds them. JSON.parse keeps only the value, so 10.0 would be sent as
+ * 10 and a new index would map the field as a whole number. The values stay
+ * plain numbers: checks and classification see what they always saw.
+ */
+const numberSpellings = new WeakMap<object, Map<string, string>>();
+
+function setNumberSpelling(holder: object, key: string, token: string): void {
+  const value = Number(token);
+  const spellings = numberSpellings.get(holder);
+  // Elasticsearch reads -0 as the integer 0; it is always sent as -0.0.
+  if (String(value) === token || token === "-0") spellings?.delete(key);
+  else if (spellings) spellings.set(key, token);
+  else numberSpellings.set(holder, new Map([[key, token]]));
+}
+
+export class JsonDuplicateKeyError extends Error {
+  constructor(key: string) {
+    super(
+      `The JSON has the key ${JSON.stringify(key.slice(0, 100))} more than once in one object. Elasticsearch refuses such JSON. Keep one of them.`,
+    );
+    this.name = "JsonDuplicateKeyError";
+  }
+}
+
+/** `value` must be what JSON.parse returned for `text`. */
+function rememberNumberSpellings(
+  text: string,
+  value: unknown,
+  allowDuplicateKeys = false,
+): void {
+  const tokens = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],]/g;
+  const frames: Array<{
+    holder: unknown;
+    keys?: Set<string>;
+    key: string;
+    index: number;
+    expectsKey: boolean;
+  }> = [];
+  for (const [token] of text.matchAll(tokens)) {
+    const frame = frames.at(-1);
+    if (token === "{" || token === "[") {
+      const object = token === "{";
+      frames.push({
+        holder: frame ? heldValue(frame.holder, frame.key) : value,
+        ...(object ? { keys: new Set<string>() } : {}),
+        key: object ? "" : "0",
+        index: 0,
+        expectsKey: object,
+      });
+    } else if (token === "}" || token === "]") {
+      frames.pop();
+    } else if (!frame) {
+      return;
+    } else if (token === ",") {
+      if (frame.keys) frame.expectsKey = true;
+      else frame.key = String(++frame.index);
+    } else if (token.startsWith('"')) {
+      if (!frame.keys || !frame.expectsKey) continue;
+      frame.key = JSON.parse(token) as string;
+      frame.expectsKey = false;
+      if (frame.keys.has(frame.key) && !allowDuplicateKeys)
+        throw new JsonDuplicateKeyError(frame.key);
+      frame.keys.add(frame.key);
+    } else if (frame.holder !== null && typeof frame.holder === "object") {
+      setNumberSpelling(frame.holder, frame.key, token);
+    }
+  }
+}
+
+function heldValue(holder: unknown, key: string): unknown {
+  return holder !== null &&
+    typeof holder === "object" &&
+    Object.hasOwn(holder, key)
+    ? (holder as Record<string, unknown>)[key]
+    : undefined;
+}
+
+export function parseElasticsearchDocument(text: string): unknown {
+  const parsed = parseJsonForWrite(text, isRoundTripJsonNumberToken);
+  rememberNumberSpellings(text, parsed);
+  return parsed;
+}
+
+/** Only for the document a condition compares with, never for one to write. */
+export function parseOriginalElasticsearchDocument(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  rememberNumberSpellings(text, parsed, true);
+  return parsed;
+}
+
 export function stringifyElasticsearchJson(
   value: unknown,
   space?: number,
 ): string {
-  const marker = `rapidb-negative-zero-${randomUUID()}`;
-  let hasNegativeZero = false;
+  const marker = `rapidb-number-${randomUUID()}:`;
+  let marked = false;
   const json = JSON.stringify(
     value,
-    (_key, entry: unknown) => {
-      if (Object.is(entry, -0)) {
-        hasNegativeZero = true;
-        return marker;
-      }
-      return entry;
+    function (this: object, key: string, entry: unknown) {
+      if (typeof entry !== "number") return entry;
+      const spelling = numberSpellings.get(this)?.get(key);
+      const text =
+        spelling !== undefined && Object.is(Number(spelling), entry)
+          ? spelling
+          : Object.is(entry, -0)
+            ? "-0.0"
+            : undefined;
+      if (text === undefined) return entry;
+      marked = true;
+      return `${marker}${text}`;
     },
     space,
   );
-  return hasNegativeZero ? json.replaceAll(`"${marker}"`, "-0.0") : json;
+  return marked
+    ? json.replaceAll(new RegExp(`"${marker}([^"]*)"`, "g"), "$1")
+    : json;
 }
 
 export function parseElasticsearchRequestBody(
   text: string,
   search: boolean,
 ): unknown {
+  const body = parseRequestBodyValues(text, search);
+  rememberNumberSpellings(text, body);
+  return body;
+}
+
+function parseRequestBodyValues(text: string, search: boolean): unknown {
   const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
   if (!search || rawJson === undefined)
     return parseJsonForWrite(text, isRoundTripJsonNumberToken);
@@ -117,6 +223,7 @@ export class ElasticsearchSerializer extends Serializer {
       const token = match[0];
       scanned = tokens.lastIndex;
       const frame = frames[frames.length - 1];
+      const slot = frame?.object ? frame.key : String(frame?.index);
       const mode =
         frame === undefined
           ? "strict"
@@ -127,6 +234,8 @@ export class ElasticsearchSerializer extends Serializer {
         frames.push({
           object: token === "{",
           mode,
+          holder: frame ? heldValue(frame.holder, slot ?? "") : parsed,
+          index: 0,
           slot: frame?.object ? frame.key : undefined,
           key: undefined,
           expectsKey: token === "{",
@@ -135,6 +244,7 @@ export class ElasticsearchSerializer extends Serializer {
         frames.pop();
       } else if (token === ",") {
         if (frame?.object) frame.expectsKey = true;
+        else if (frame) frame.index += 1;
       } else if (token.startsWith('"')) {
         if (frame?.object && frame.expectsKey) {
           frame.key = token.includes("\\")
@@ -142,7 +252,15 @@ export class ElasticsearchSerializer extends Serializer {
             : token.slice(1, -1);
           frame.expectsKey = false;
         }
-      } else if (/^-?\d/.test(token) && !isRoundTripJsonNumberToken(token)) {
+      } else if (/^-?\d/.test(token) && isRoundTripJsonNumberToken(token)) {
+        if (
+          mode === "source" &&
+          slot !== undefined &&
+          frame?.holder !== null &&
+          typeof frame?.holder === "object"
+        )
+          setNumberSpelling(frame.holder, slot, token);
+      } else if (/^-?\d/.test(token)) {
         if (mode === "lenient" || (mode === "exact" && rawJson === undefined))
           lenientTokens.push([match.index, scanned, ""]);
         else if (
@@ -164,18 +282,22 @@ export class ElasticsearchSerializer extends Serializer {
       cursor = end;
     }
     const result = super.deserialize<T>(text + json.slice(cursor));
-    if (!rawTokens || rawJson === undefined) return result;
-    const restore = (value: unknown): unknown => {
-      if (typeof value === "string" && value.startsWith(rawMarker))
-        return rawJson(value.slice(rawMarker.length));
+    const restore = (value: unknown, first: unknown): unknown => {
+      if (rawTokens && typeof value === "string" && value.startsWith(rawMarker))
+        return rawJson?.(value.slice(rawMarker.length));
       if (value !== null && typeof value === "object") {
+        const spellings =
+          first !== null && typeof first === "object"
+            ? numberSpellings.get(first)
+            : undefined;
+        if (spellings) numberSpellings.set(value, spellings);
         const entries = value as Record<string, unknown>;
         for (const key of Object.keys(entries))
-          entries[key] = restore(entries[key]);
+          entries[key] = restore(entries[key], heldValue(first, key));
       }
       return value;
     };
-    return restore(result) as T;
+    return restore(result, parsed) as T;
   }
 }
 
@@ -184,6 +306,8 @@ type NumericMode = "strict" | "source" | "lenient" | "exact";
 type Frame = {
   object: boolean;
   mode: NumericMode;
+  holder: unknown;
+  index: number;
   slot: string | undefined;
   key: string | undefined;
   expectsKey: boolean;

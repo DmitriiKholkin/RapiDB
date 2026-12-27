@@ -1,13 +1,17 @@
 import { Decimal128, Long } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
+import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticsearchSerializer";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { parseJsonForWrite } from "../../src/extension/utils/jsonWriteSafety";
 import { NUMERIC_COMPARISON_LIMITS } from "../../src/shared/numericNormalization";
-import { elasticsearchKeys } from "../support/elasticsearchIdentity";
+import {
+  elasticsearchKeys,
+  elasticsearchSourceMetadata,
+} from "../support/elasticsearchIdentity";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockStandaloneMongoClient } from "../support/mockStandaloneMongoClient";
 import { applyChangesTransactional } from "../support/tableMutations";
@@ -217,6 +221,115 @@ describe("JSON numeric write safety", () => {
     ).rejects.toThrow(/numeric precision/);
     expect(index).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
+  });
+
+  const elasticsearch = () => {
+    const driver = new ElasticsearchDriver({
+      id: "es",
+      name: "es",
+      type: "elasticsearch",
+    });
+    const index = vi.fn().mockResolvedValue({ result: "created" });
+    const update = vi.fn().mockResolvedValue({ result: "updated" });
+    const get = vi.fn(async ({ index: name }: { index: string }) =>
+      elasticsearchSourceMetadata(name),
+    );
+    Object.assign(driver, {
+      connected: true,
+      client: { index, update, indices: { get } },
+    });
+    const sent = (value: unknown) =>
+      new ElasticsearchSerializer().serialize(value as Record<string, unknown>);
+    return { driver, index, update, sent };
+  };
+
+  it("sends the numbers of an Elasticsearch request in the spelling they were typed in", async () => {
+    const { driver, index, update, sent } = elasticsearch();
+    const body =
+      '{"price":10.0,"nested":[{"a":1.50},1e3,[1E+2,0.10]],"__proto__":{"x":2.0},"big":1000000000000000000000,"zero":-0.0,"text":"1.0","same":10}';
+    await driver.query(
+      `PUT /items/_doc/1\n${body}\nPOST /items/_update/1\n{"doc":${body}}`,
+    );
+    expect(sent(index.mock.calls[0][0].document)).toBe(body);
+    expect(sent(update.mock.calls[0][0].body)).toBe(`{"doc":${body}}`);
+    const { items } = ElasticsearchDriver.describeQueryRequests(
+      'PUT /items/_doc/1\n{"price":10.0}',
+    );
+    expect(items[0]).toContain('"price": 10.0');
+  });
+
+  it("keeps the spelling of untouched and typed numbers in Elasticsearch table edits and inserts", async () => {
+    const { driver, index, update, sent } = elasticsearch();
+    const stored =
+      '{"price":1.0,"list":[2.50,{"x":1e3}],"big":9007199254740993}';
+    const hit = (
+      new ElasticsearchSerializer().deserialize(
+        `{"hits":{"hits":[{"_id":"1","_source":${stored}}]}}`,
+      ) as { hits: { hits: { _source: unknown }[] } }
+    ).hits.hits[0];
+    const [row] = (
+      driver as unknown as {
+        hitsToRows(hits: unknown[]): { _source: string }[];
+      }
+    ).hitsToRows([hit]);
+    expect(row._source).toBe(stored);
+
+    const manager = createFakeConnectionManager({
+      getConnection: () => ({ id: "es", readOnly: false }),
+      getDriver: () => driver,
+    });
+    const columns = await driver.describeColumns("db", "", "items");
+    const next = '{"price":1.0,"list":[2.50,{"x":7.0}]}';
+    const result = await applyChangesTransactional(
+      manager,
+      "es",
+      "db",
+      "",
+      "items",
+      [
+        {
+          primaryKeys: elasticsearchKeys(driver, "1", "items"),
+          changes: { _source: next },
+          originalValues: { _source: row._source },
+        },
+      ],
+      columns,
+    );
+    expect(result.success).toBe(true);
+    const { params } = update.mock.calls[0][0].script;
+    expect(sent(params)).toBe(`{"original":${stored},"next":${next}}`);
+
+    const service = new TableMutationService(manager, {
+      getColumns: async () => columns,
+    });
+    const plan = await service.prepareInsertRow("es", "db", "", "items", {
+      _source: '{"price":7.0}',
+    });
+    expect(JSON.stringify(plan)).toContain('\\"price\\": 7.0');
+    await service.executePreparedInsertPlan(plan);
+    expect(sent(index.mock.calls[0][0].document)).toBe('{"price":7.0}');
+  });
+
+  it("refuses a repeated JSON key before anything is sent to Elasticsearch", async () => {
+    const { driver, index } = elasticsearch();
+    await expect(
+      driver.query('PUT /items/_doc/1\n{"a":[{"b":1.0,"\\u0062":2}]}'),
+    ).rejects.toThrow(/key "b" more than once/);
+    expect(index).not.toHaveBeenCalled();
+    expect(() => driver.coerceInputValue('{"a":1,"a":2}', column)).toThrow(
+      /key "a" more than once/,
+    );
+    expect(
+      driver
+        .getCapabilities()
+        .readOnlyQueryGuard(
+          'POST /items/_search\n{"size":1,"size":2,"query":{}}',
+        ),
+    ).toMatchObject({ allowed: false });
+    // The same key in different objects is fine.
+    expect(
+      driver.coerceInputValue('{"a":{"a":1},"b":[{"a":1},{"a":2}]}', column),
+    ).toEqual({ a: { a: 1 }, b: [{ a: 1 }, { a: 2 }] });
   });
 
   it("retains Mongo syntax fallback without swallowing precision errors, and preserves display", () => {
