@@ -408,7 +408,12 @@ export function useTableMutationController({
     PendingRestoreEntry[]
   >([]);
   const [editCell, setEditCell] = useState<EditTarget | null>(null);
-  const [inlineEditorDirty, setInlineEditorDirty] = useState(false);
+  const [inlineEditorDirty, setInlineEditorDirtyState] = useState(false);
+  const inlineEditorDirtyRef = useRef(false);
+  const setInlineEditorDirty = useCallback((dirty: boolean) => {
+    inlineEditorDirtyRef.current = dirty;
+    setInlineEditorDirtyState(dirty);
+  }, []);
   const [applying, setApplying] = useState(false);
   const [applyStatus, setApplyStatus] = useState<TableApplyStatus | null>(
     initialDraft?.mutation?.kind === "apply"
@@ -1717,7 +1722,19 @@ export function useTableMutationController({
         )
       )
         return;
-      setEditCell(null);
+      // The clipboard can answer after the user opened an editor. Its text is
+      // newer than this paste and is committed after it. Only an untouched
+      // editor of a pasted cell closes: it would put the old value back.
+      const open = editCellRef.current;
+      if (
+        open &&
+        !inlineEditorDirtyRef.current &&
+        (open.kind === "draft" ? draftEdits : persistedEdits).some(
+          ({ rowIdx, column }) =>
+            rowIdx === open.rowIdx && column.name === open.col,
+        )
+      )
+        setEditCell(null);
 
       const currentRows = newRowsRef.current;
       const currentPending = pendingEditsRef.current;

@@ -391,6 +391,69 @@ describe("TableView", () => {
       });
     }
   });
+  it.each([
+    // The paste covers name and score of row 1.
+    [
+      "another cell",
+      1,
+      "27",
+      { 1: { name: "Eve", score: "5" }, 2: { score: "27" } },
+    ],
+    ["a pasted cell", 0, "27", { 1: { name: "Eve", score: "27" } }],
+    [
+      "a pasted cell without typing",
+      0,
+      null,
+      { 1: { name: "Eve", score: "5" } },
+    ],
+  ])("keeps what was typed in %s while a paste waited for the clipboard", async (_, row, typed, changes) => {
+    const user = userEvent.setup({ delay: null });
+    const score: ColumnTypeMeta = {
+      ...columns[0],
+      name: "score",
+      isPrimaryKey: false,
+      primaryKeyOrdinal: undefined,
+    };
+    await initializeCommittedTableData({
+      columnDefs: [...columns, score],
+      dataRows: rows.map((data) => ({ ...data, score: 10 })),
+    });
+    await user.click(getBodyCell("name"));
+    fireEvent.paste(window);
+    const request = getLastPostedMessage();
+    expect(request?.type).toBe("readClipboard");
+    await user.dblClick(getBodyCell("score", row));
+    const editor = () => screen.queryByLabelText("Cell value");
+    if (typed !== null)
+      fireEvent.input(editor() as HTMLElement, { target: { value: typed } });
+    act(() =>
+      dispatchIncomingMessage("clipboardText", {
+        ...(request?.payload as object),
+        text: "Eve\t5",
+      }),
+    );
+    expect(getBodyCell("name").textContent).toBe("Eve");
+    if (typed === null) expect(editor()).toBeNull();
+    else {
+      expect(document.activeElement).toBe(editor());
+      fireEvent.keyDown(editor() as HTMLElement, { key: "Enter" });
+      expect(getBodyCell("score", row).textContent).toBe(typed);
+      // The typed value came last, so it is undone first.
+      await user.click(screen.getByRole("button", { name: "Undo" }));
+      expect(getBodyCell("name").textContent).toBe("Eve");
+      expect(getBodyCell("score", row).textContent).toBe(row ? "10" : "5");
+      await user.click(screen.getByRole("button", { name: "Redo" }));
+    }
+    await user.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const { updates } = getLastPostedMessage()?.payload as {
+      updates: { primaryKeys: { id: number }; changes: object }[];
+    };
+    expect(
+      Object.fromEntries(
+        updates.map(({ primaryKeys, changes }) => [primaryKeys.id, changes]),
+      ),
+    ).toEqual(changes);
+  });
   it("uses view-style readonly behavior for readonly connections", async () => {
     renderTableView({ connectionReadOnly: true });
 
