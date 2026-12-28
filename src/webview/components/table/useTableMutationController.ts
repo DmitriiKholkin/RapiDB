@@ -2309,6 +2309,13 @@ export function useTableMutationController({
       fetchPageRef.current({ refreshData: true, reconnect: true });
       return true;
     },
+    // The user's own Refresh ended without its rows: whatever is read next was
+    // not asked for, so it does not count as that Refresh.
+    handleReadReplaced: () => {
+      const recovery = reconciliationRef.current;
+      if (recovery?.explicitReadRequested && !recovery.verified)
+        setReconciliation({ ...recovery, explicitReadRequested: false });
+    },
     handleRowsDropped: history.clear,
     handleReadFailed: () => {
       const recovery = reconciliationRef.current;
@@ -2317,11 +2324,11 @@ export function useTableMutationController({
         if (didHydrateDraftRef.current) pendingRestoreRef.current = null;
         return;
       }
-      if (recovery.kind === "delete" && recovery.unknown) {
+      if (recovery.unknown) {
         setReconciliation({
           ...recovery,
-          requiresExplicitRead: true,
           explicitReadRequested: false,
+          ...(recovery.kind === "delete" && { requiresExplicitRead: true }),
         });
       }
       const failedReadMessage =

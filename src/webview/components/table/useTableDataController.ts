@@ -101,6 +101,8 @@ interface UseTableDataControllerParams {
   };
   isFilterNavigationBlocked: () => boolean;
   onReadFailed: () => void;
+  /** The running or awaited read gave way to another one. */
+  onReadReplaced: () => void;
   /** The rows are gone: a step that belongs to them cannot be redone. */
   onRowsDropped: () => void;
   onRowsCommitted: (
@@ -327,6 +329,8 @@ function fetchTriggerOf(
 
 const FAILED_FILTER_UNDONE =
   "The last filter change could not be loaded and was undone, so the rows you are changing stay on screen.";
+const REFUSED_FILTER_UNDONE =
+  "The last filter was refused, so it was removed: the table must be read again to check the last change.";
 
 function reserveTableReadEpoch(previousEpoch: number): number {
   const vscode = window.__vscode;
@@ -366,6 +370,7 @@ export function useTableDataController({
   getMetadataRefreshState,
   isFilterNavigationBlocked,
   onReadFailed,
+  onReadReplaced,
   onRowsDropped,
   onRowsCommitted,
 }: UseTableDataControllerParams) {
@@ -460,6 +465,7 @@ export function useTableDataController({
   );
   const onTableInitRef = useRef(onTableInit);
   const onReadFailedRef = useRef(onReadFailed);
+  const onReadReplacedRef = useRef(onReadReplaced);
   const onRowsDroppedRef = useRef(onRowsDropped);
   const onRowsCommittedRef = useRef(onRowsCommitted);
   const tableInitSignatureRef = useRef<string | null>(null);
@@ -489,6 +495,7 @@ export function useTableDataController({
   const requestedViewMissedRef = useRef(false);
   // The trigger of a view that went back to the rows on screen: no read needed.
   const settledTriggerRef = useRef<string | null>(null);
+  const undoRefusedFilterRef = useRef<() => void>(() => undefined);
 
   const replaceFilterDrafts = useCallback(
     (nextDrafts: FilterDraftMap, debounce: boolean) => {
@@ -763,6 +770,7 @@ export function useTableDataController({
   readOnlyTableRef.current = readOnlyTable;
   onTableInitRef.current = onTableInit;
   onReadFailedRef.current = onReadFailed;
+  onReadReplacedRef.current = onReadReplaced;
   onRowsDroppedRef.current = onRowsDropped;
   onRowsCommittedRef.current = onRowsCommitted;
   rowsRef.current = rows;
@@ -788,6 +796,9 @@ export function useTableDataController({
       }
 
       const mutationState = metadataStateRef.current();
+      // With a refused filter the check of a write could never succeed, and
+      // until it does the filter cannot be changed.
+      if (mutationState.reconciliationPending) undoRefusedFilterRef.current();
       // Row edits belong to the page on screen, not to a requested one that failed.
       const snapshot =
         options?.conflictRefresh ||
@@ -804,6 +815,7 @@ export function useTableDataController({
         : null;
       conflictFetchIdRef.current = options?.conflictRefresh ? epoch : null;
 
+      if (fetchSnapshotsRef.current.size > 0) onReadReplacedRef.current();
       fetchSnapshotsRef.current.clear();
       fetchSnapshotsRef.current.set(epoch, snapshot);
       requestedViewMissedRef.current = false;
@@ -918,8 +930,11 @@ export function useTableDataController({
             primaryKeyColumns,
           };
           metadataBlockedRef.current = true;
-          if (connectionRefresh || fetchSnapshotsRef.current.size > 0)
+          if (fetchSnapshotsRef.current.size > 0) {
             deferredReadRef.current = true;
+            onReadReplacedRef.current();
+          }
+          if (connectionRefresh) deferredReadRef.current = true;
           if (advanceFetchEpoch() === null) return;
           fetchSnapshotsRef.current.clear();
           loadingRef.current = false;
@@ -1040,6 +1055,7 @@ export function useTableDataController({
         metadataNeedsReadRef.current = false;
         metadataBlockedRef.current = true;
         deferredReadRef.current = true;
+        onReadReplacedRef.current();
         if (advanceFetchEpoch() === null) return;
         fetchSnapshotsRef.current.clear();
         reconciliationFetchIdRef.current = null;
@@ -1567,14 +1583,26 @@ export function useTableDataController({
   // Without this they would ask for a page that failed to load before.
   const settleOnShownView = () => {
     const shown = committedSnapshotRef.current;
-    const requested = getRequestedSnapshot();
     // A refused filter leaves an empty page 1 that is no committed read.
+    if (shown && sameValue(shown.filters, committedFilters))
+      returnToView(shown, FAILED_FILTER_UNDONE);
+  };
+
+  undoRefusedFilterRef.current = () => {
+    const shown = committedSnapshotRef.current;
     if (
       !shown ||
-      sameValue(shown, requested) ||
-      !sameValue(shown.filters, committedFilters)
+      sameValue(shown.filters, committedFilters) ||
+      !sameValue(getRequestedSnapshot().filters, committedFilters)
     )
       return;
+    setFilterError(null);
+    returnToView(shown, REFUSED_FILTER_UNDONE);
+  };
+
+  const returnToView = (shown: FetchSnapshot, filterUndone: string) => {
+    const requested = getRequestedSnapshot();
+    if (sameValue(shown, requested)) return;
     let nextFilters = debouncedFilterDraftsRef.current;
     if (!sameValue(shown.filters, requested.filters)) {
       nextFilters = toFilterDrafts(shown.filters);
@@ -1585,7 +1613,7 @@ export function useTableDataController({
         const nextDrafts = { ...filterDraftsRef.current };
         for (const { column } of requested.filters) delete nextDrafts[column];
         replaceFilterDrafts({ ...nextDrafts, ...nextFilters }, false);
-        setFilterNotice(FAILED_FILTER_UNDONE);
+        setFilterNotice(filterUndone);
       }
     }
     requestedPageRef.current = shown.page;

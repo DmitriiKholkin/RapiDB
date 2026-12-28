@@ -477,6 +477,114 @@ describe("TableView", () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(savedDraft()).not.toHaveProperty("tableDraft");
   });
+  describe("the Refresh that must settle an unknown outcome", () => {
+    const click = (name: string) =>
+      fireEvent.click(screen.getByRole("button", { name }));
+    const answer = (type: string, payload: Record<string, unknown>) =>
+      act(async () =>
+        dispatchIncomingMessage(type, {
+          fetchId: lastFetchPayload().fetchId,
+          ...payload,
+        }),
+      );
+    const fail = () => answer("tableError", { error: "Read failed" });
+    const load = () => answer("tableData", { rows, totalCount: rows.length });
+    const newColumns = () =>
+      answer("tableInit", {
+        intent: "metadataRefresh",
+        columns: [...columns, { ...columns[1], name: "another" }],
+        primaryKeyColumns: ["id"],
+      });
+    const unknown = {
+      success: false,
+      error: "Write lost.",
+      changesPossible: true,
+      outcomeUnknown: true,
+      rowOutcomes: [{ rowIndex: 0, success: false, status: "unknown" }],
+    };
+    const writes = {
+      Apply: {
+        start: async () => {
+          fireEvent.doubleClick(getBodyCell("name"));
+          fireEvent.change(screen.getByLabelText("Cell data"), {
+            target: { value: "Changed" },
+          });
+          click("Apply");
+          click("Apply Changes");
+          await answer("applyResult", unknown);
+          await fail();
+          click("Revert All");
+        },
+        settled: () =>
+          screen
+            .getByRole("button", { name: "Dismiss warning" })
+            .getAttribute("aria-disabled") === "false",
+      },
+      Delete: {
+        start: async () => {
+          fireEvent.click(screen.getByLabelText("Select row 1"));
+          click("Delete (1)");
+          await answer("deleteResult", { ...unknown, affectedRows: 0 });
+          await fail();
+        },
+        settled: () =>
+          screen.queryByRole("button", {
+            name: "Acknowledge delete warning",
+          }) !== null,
+      },
+    };
+
+    it.each([
+      ["Apply", "failed"],
+      ["Apply", "was replaced"],
+      ["Delete", "failed"],
+      ["Delete", "was replaced"],
+    ] as const)("does not count another read after an %s when it %s", async (kind, end) => {
+      const { start, settled } = writes[kind];
+      await initializeCommittedTableData();
+      await start();
+      click("Refresh");
+      const refresh = lastFetchPayload().fetchId;
+      if (end === "failed") await fail();
+      await newColumns();
+      expect(lastFetchPayload().fetchId).not.toBe(refresh);
+      await load();
+      expect(settled()).toBe(false);
+
+      click("Refresh");
+      await load();
+      expect(settled()).toBe(true);
+    });
+
+    it("can succeed after the filter of the view was refused", async () => {
+      await initializeCommittedTableData();
+      const filter = () =>
+        screen.getByLabelText<HTMLInputElement>("id filter value");
+      fireEvent.change(filter(), { target: { value: "bad" } });
+      fireEvent.keyDown(filter(), { key: "Enter" });
+      await answer("tableError", {
+        error: "Not a number",
+        isFilterError: true,
+        refused: true,
+      });
+      click("Add Row");
+      click("Apply Changes");
+      clearPostedMessages();
+      await act(async () =>
+        dispatchIncomingMessage("applyResult", {
+          ...unknown,
+          rowOutcomes: undefined,
+        }),
+      );
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(lastFetchPayload().filters).toEqual([]);
+      expect(filter().value).toBe("");
+      expect(screen.getByText(/filter was refused/)).toBeTruthy();
+      await load();
+      expect(screen.getByText("Alice")).toBeTruthy();
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    });
+  });
   it("does not permit editing new persisted columns against an unread old-row snapshot", async () => {
     const user = await stageMetadataWork();
     await act(async () =>
