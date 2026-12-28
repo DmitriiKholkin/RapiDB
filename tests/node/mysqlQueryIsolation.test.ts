@@ -220,6 +220,7 @@ function pausedScan(
       hardCap: 1,
       allowShortRead: true,
       readOnly: true,
+      requestToken: 7,
     });
   return { ...h, pause, resume, side, open, verified, kills, run };
 }
@@ -319,6 +320,62 @@ it("never resumes a scan whose KILL got no answer, and never KILLs after a late 
     expect(late.kills()).toBe(0);
   } finally {
     late.open.mockRestore();
+  }
+});
+
+it.each([
+  ["cancel", "SQL query cancelled."],
+  ["time limit", "timed out"],
+  ["unanswered KILL", "did not confirm"],
+])("answers at once and frees a scan that ends while paused: %s", async (end, message) => {
+  vi.useFakeTimers();
+  const scan = pausedScan((text) => {
+    if (!text.includes("information_schema.tables")) {
+      return text.startsWith("KILL") && end === "unanswered KILL"
+        ? Promise.reject(new Error("Query inactivity timeout"))
+        : Promise.resolve(scan.verified);
+    }
+    return end === "unanswered KILL"
+      ? Promise.resolve(scan.verified)
+      : new Promise(() => undefined);
+  }, vi.fn());
+  const stream = { destroy: vi.fn() };
+  const native = Object.assign(scan.connection.connection, { stream });
+  const opened = new Set([native]);
+  (
+    scan.driver as unknown as { poolConnections: Map<unknown, unknown> }
+  ).poolConnections.set(scan.tracked.pool, opened);
+  const answer = scan.connection.query.getMockImplementation();
+  // Nothing sent behind a paused read is ever answered.
+  scan.connection.query.mockImplementation((options) =>
+    scan.pause.mock.calls.length
+      ? new Promise(() => undefined)
+      : (answer?.(options) ?? Promise.reject(new Error("no answer"))),
+  );
+  try {
+    const failure = scan.run().then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    await vi.waitFor(() => expect(scan.pause).toHaveBeenCalledOnce());
+    if (end === "cancel")
+      await scan.driver.cancelCurrentOperation({
+        operationName: "query",
+        requestToken: 7,
+        reason: "cancel",
+      } as never);
+    await vi.advanceTimersByTimeAsync(end === "time limit" ? 1000 : 0);
+    expect(await Promise.race([failure, Promise.resolve("pending")])).toContain(
+      message,
+    );
+    expect(scan.tracked.activeQueryConnectionSlots).toBe(0);
+    expect(scan.connection.query).toHaveBeenCalledTimes(1);
+    expect(scan.resume).not.toHaveBeenCalled();
+    expect(scan.connection.destroy).toHaveBeenCalledOnce();
+    expect(stream.destroy).toHaveBeenCalledOnce();
+    expect(opened.size).toBe(0);
+  } finally {
+    scan.open.mockRestore();
   }
 });
 

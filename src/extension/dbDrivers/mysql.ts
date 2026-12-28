@@ -2851,8 +2851,24 @@ export class MySQLDriver extends BaseDBDriver {
     }
   }
 
-  private interruptAndDestroyConnection(connection: PoolConnection): void {
+  /**
+   * `paused`: nothing reads this connection any more, so the server's side of
+   * the socket never closes and mysql2 never reports its end.
+   */
+  private interruptAndDestroyConnection(
+    connection: PoolConnection,
+    paused = false,
+  ): void {
     const native = Reflect.get(connection, "connection");
+    const destroy = () => {
+      connection.destroy();
+      if (!paused) return;
+      const paired = native as unknown as NativeMysqlConnection & {
+        stream?: { destroy(): void };
+      };
+      paired.stream?.destroy();
+      for (const opened of this.poolConnections.values()) opened.delete(paired);
+    };
     const target =
       native && typeof native === "object"
         ? this.killTargets.get(native)
@@ -2862,10 +2878,10 @@ export class MySQLDriver extends BaseDBDriver {
         ? this.killServerQuery(target)
         : undefined;
     if (!kill) {
-      connection.destroy();
+      destroy();
       return;
     }
-    void kill.finally(() => connection.destroy());
+    void kill.finally(destroy);
   }
 
   // A check that fails or runs past its deadline sends no KILL. Once KILL is
@@ -4316,6 +4332,7 @@ export class MySQLDriver extends BaseDBDriver {
           });
           let settled = false;
           let killedScan = false;
+          let paused = false;
           const timeoutMs = this.getDbOperationTimeoutMs();
           const timer = setTimeout(
             () =>
@@ -4368,8 +4385,9 @@ export class MySQLDriver extends BaseDBDriver {
               }
             } else {
               this.activeQueryConnections.delete(connection);
-              if (Reflect.get(error, "fatal") === true) connection.destroy();
-              else this.interruptAndDestroyConnection(connection);
+              if (Reflect.get(error, "fatal") === true && !paused)
+                connection.destroy();
+              else this.interruptAndDestroyConnection(connection, paused);
             }
             reject(error);
           };
@@ -4430,6 +4448,7 @@ export class MySQLDriver extends BaseDBDriver {
                 this.activeQueryConnections.has(connection),
             );
             if (!probe) return;
+            paused = true;
             native.pause();
             // Resume to drain the packets in flight to EOF or ERR before the
             // usual ROLLBACK/DO 0. A declined check resumes the full read; a
@@ -4442,6 +4461,7 @@ export class MySQLDriver extends BaseDBDriver {
                   return;
                 }
                 killedScan = outcome === "killed";
+                paused = false;
                 native.resume();
               },
             );
@@ -4805,6 +4825,9 @@ export class MySQLDriver extends BaseDBDriver {
     try {
       result = await operation();
     } catch (error) {
+      // A discarded connection answers nothing more (a paused one never does),
+      // and the server rolls its transaction back.
+      if (!this.activeQueryConnections.has(connection)) throw error;
       operationFailed = true;
       operationError = error;
     }
