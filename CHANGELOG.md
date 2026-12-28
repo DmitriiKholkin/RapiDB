@@ -9,7 +9,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - When VS Code starts, RapiDB loads in about 40 ms instead of about 370 ms. Database clients load when you first use them.
 - Table Viewer, ERD and connection form tabs open in about 40 ms instead of about 250 ms, and the query editor in about 180 ms instead of about 290 ms.
 - Tabs in the background use less memory: 10 Table Viewers and 5 query tabs together took less than half as much as before.
-- Table Viewer: the next page of an ordinary table takes 1 request to the server instead of 6 on PostgreSQL and 8 on MySQL, 2 instead of 8 on SQL Server, and 3 instead of 12 on Oracle. Opening, sorting and filtering a table also take fewer requests.
+- Table Viewer: while you page through an ordinary table, the next page takes 1 round trip to the server instead of 6 on PostgreSQL and 8 on MySQL, 2 instead of 8 on SQL Server, and 3 instead of 12 on Oracle. After a pause, a check of the connection can add one. Opening, sorting and filtering a table also take fewer round trips.
 - Table Viewer: applying many edits to integer and decimal columns at once is faster on SQL databases, because RapiDB checks the saved rows in groups. An update of 1,000 rows took about half the time on PostgreSQL, MySQL and SQL Server, and about a third of the time on Oracle.
 - Explorer: expanding a connection or a schema on a SQL database shows the names first and loads the columns after them. In a schema with 1,000 tables the names appeared in under 0.1 seconds instead of 0.2 to 0.9 seconds, depending on the database.
 - ERD: a diagram of 300 tables loaded 4 to 8 times faster on PostgreSQL, MySQL, SQL Server and Oracle. Layout and search are faster in schemas with many unconnected tables.
@@ -17,7 +17,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query results and the Table Viewer respond faster when you select cells or resize columns, most of all with hundreds of columns.
 - SQL autocomplete is faster in schemas with thousands of tables.
 - DynamoDB: a filtered table opens, pages and exports with far fewer requests. In a test with 3,000 items and 24 matches the first page took 7 requests instead of 352. A filter with few matches read the table almost one item at a time before, and could time out.
-- PostgreSQL and SQL Server: idle connections stay open for 2 minutes instead of 30 seconds, so the first click after a short pause does not wait for a new one.
+- PostgreSQL and SQL Server: idle connections stay open for up to 2 minutes instead of 30 seconds, on PostgreSQL only those to the connection's own database, so the first click after a short pause does not wait for a new one.
 
 ### Changed
 
@@ -47,7 +47,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Elasticsearch: a connection closed by the server or a proxy during a request is reported as such. The raw library text was shown before.
 - PostgreSQL: a bit string of the wrong length is refused. `101` typed into a `bit(8)` column was saved as `10100000` before, and a longer one was cut, without a message.
 - PostgreSQL: columns with a domain type are edited and checked like the type under the domain. A domain over `bytea` stored the wrong bytes before, one over an array could not be edited, and one over `numeric` rounded without a message.
-- Elasticsearch: numbers keep the spelling you typed. `10.0` was sent as `10` before, so a new index could map the field as whole numbers and calculate wrong sums.
+- Elasticsearch: numbers in the documents you save keep the spelling you typed. `10.0` was sent as `10` before, so a new index could map the field as whole numbers and calculate wrong sums.
 - Elasticsearch: a request or `_source` with the same key twice in one object is refused instead of silently keeping the last one.
 - Elasticsearch: when an ingest pipeline drops a document, RapiDB says that it was not saved. Add Row reported success before, and an edit reported a conflict.
 - Elasticsearch: a page that is still loading is no longer cancelled when a request in the query editor changes an index.
