@@ -463,11 +463,70 @@ describe.skipIf(process.platform === "win32")(
       const opening = whileOpening(step, step, step);
       try {
         await expect(driver.connect()).rejects.toThrow(
-          /replaced, deleted or moved while it was being opened/,
+          /(deleted|replaced, deleted) or moved while it was being opened/,
         );
         expect(driver.isConnected()).toBe(false);
       } finally {
         opening.mockRestore();
+      }
+    });
+
+    it("follows the last of several replacements that look alike", async () => {
+      const directory = await createProjectTempDir("sqlite-alike-opening");
+      const [path, second, third] = ["1st", "2nd", "3rd"].map((value) => {
+        const file = createFile(join(directory, `${value}.sqlite`), value);
+        fs.utimesSync(file, 1_700_000_000, 1_700_000_000);
+        return file;
+      });
+      const driver = new SQLiteCoreDriver({ filePath: path } as never);
+      const opening = whileOpening(
+        () => renameSync(second, path),
+        () => renameSync(third, path),
+      );
+      try {
+        await driver.connect();
+        expect((await driver.query("SELECT v FROM t")).rows).toEqual([
+          { __col_0: "3rd" },
+        ]);
+        await rename(path, second);
+        expect(driver.fileChange()).toBe("missing");
+      } finally {
+        opening.mockRestore();
+        await driver.disconnect();
+      }
+    });
+
+    it("does not connect to a file that only passed by, nor to an empty one in the place of a file that left", async () => {
+      const directory = await createProjectTempDir("sqlite-passing-file");
+      const path = join(directory, "db.sqlite");
+      const passing = createFile(join(directory, "passing.sqlite"), "old");
+      const driver = new SQLiteCoreDriver({ filePath: path } as never);
+      const appear = vi.fn().mockImplementationOnce(() => {
+        renameSync(passing, path);
+      });
+      const opening = whileOpening(() => renameSync(path, passing));
+      try {
+        await expect(driver.connect(appear)).rejects.toThrow(
+          /deleted or moved while it was being opened/,
+        );
+      } finally {
+        opening.mockRestore();
+      }
+
+      await rename(passing, path);
+      const { existsSync } = fs;
+      // better-sqlite3 looks at the folder right before SQLite opens the file.
+      const folderCheck = vi
+        .spyOn(fs, "existsSync")
+        .mockImplementation((at) => {
+          if (at === directory && existsSync(path)) renameSync(path, passing);
+          return existsSync(at);
+        });
+      try {
+        await expect(driver.connect()).rejects.toThrow(/An empty file is now/);
+        expect(driver.isConnected()).toBe(false);
+      } finally {
+        folderCheck.mockRestore();
       }
     });
 

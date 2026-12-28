@@ -37,10 +37,12 @@ import {
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
 import {
+  openFiles,
   SQLiteFileLeftError,
   sqliteFileAtPath,
   sqliteFileChange,
   sqliteFileSnapshot,
+  sqliteOpenedFile,
 } from "./sqliteFileIdentity";
 import { isSqliteInterrupt } from "./sqliteQueryError";
 import { openSQLiteDatabase, type SQLiteDatabase } from "./sqliteRuntime";
@@ -1148,6 +1150,12 @@ function quoteSqliteIdentifier(identifier: string): string {
 
 const SQLITE_OPEN_ATTEMPTS = 3;
 
+/** The path of the main database file; empty for a database in memory. */
+function sqliteMainFile(db: SQLiteDatabase): string {
+  const list = db.all("PRAGMA database_list") as SQLiteDatabaseListRow[];
+  return list.find(({ name }) => name === "main")?.file ?? "";
+}
+
 class SQLiteRollbackFailure extends AggregateError {
   constructor(operationError: unknown, rollbackError: unknown) {
     super(
@@ -1215,6 +1223,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   ): Promise<SQLiteDatabase> {
     for (let attempt = 1; ; attempt++) {
       const before = sqliteFileSnapshot(filePath);
+      const filesBefore = openFiles();
       const db = await openSQLiteDatabase(
         {
           filePath,
@@ -1232,15 +1241,21 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         this.openedFile = { path: filePath, file: after.file };
         return db;
       }
-      // Nothing to compare: in memory, Windows, no inodes.
-      if (after === undefined || (after === null && !before)) return db;
-      // The same file under a new number each time: this file system has no
-      // lasting identities.
-      if (attempt > 1 && before && before.state === after?.state) return db;
+      if (before && before.size > 0n && after?.size === 0n) {
+        db.close();
+        throw new Error(
+          "[RapiDB] The SQLite file was deleted, moved or replaced by an empty one while it was being opened. An empty file is now at its path. Put your file back before you connect again.",
+        );
+      }
+      // SQLite resolves the path itself, for example without outer spaces.
+      const path = after ? filePath : sqliteMainFile(db);
+      const file = path ? sqliteOpenedFile(path, filesBefore) : undefined;
+      if (file !== false) {
+        if (path && file) this.openedFile = { path, file };
+        return db;
+      }
       db.close();
-      // A file that was not there before is most likely the one just created,
-      // but only a second opening can prove it.
-      if (after === null || attempt === SQLITE_OPEN_ATTEMPTS)
+      if (attempt === SQLITE_OPEN_ATTEMPTS)
         throw new Error(
           "[RapiDB] The SQLite file was replaced, deleted or moved while it was being opened. Nothing was changed. Connect again to open the current file.",
         );
