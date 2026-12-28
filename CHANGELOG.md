@@ -45,7 +45,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that RapiDB can prove only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout. On SQL Server this covers a single plain `SELECT`; scripts and some functions and table hints still count as unknown.
 - Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
 - Table Viewer: after a page failed to load, edits stay attached to their rows when you reconnect, and applying or deleting rows keeps you on the page of those rows.
-- Table Viewer: on MySQL, SQLite and PostgreSQL, the next page notices columns that another program added, renamed or dropped while the table is open, and the grid shows them.
+- Table Viewer: the next page notices columns that another program renamed or dropped while the table is open, and the grid shows the current ones. On MySQL, SQLite and PostgreSQL it also notices added columns, and on MySQL a filter then uses the current column types.
 - Table Viewer: a delete on a SQL database is refused, with nothing changed, if another program added a column after the rows were loaded. The row was deleted before, although it could hold data you had not seen.
 - Table Viewer: **Refresh** also reconnects a disconnected tab while a write still needs to be verified or a conflict reviewed.
 - Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect, also over SSH.
@@ -61,12 +61,12 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Elasticsearch: a page that is still loading is no longer cancelled when a request in the query editor changes an index.
 - Elasticsearch: after a page size or sort failed to load, choosing it again loads the table instead of saying that the browsing snapshot ended.
 - SQLite: RapiDB notices when an open database file was replaced, deleted or moved, and no longer reports edits to the old file as saved. You can still save the old data with `VACUUM INTO`. This does not cover Windows, attached databases in the query editor, or a copy written over the same file.
-- SQLite: if the database file is replaced while RapiDB is opening it, RapiDB opens the current file or reports an error. Before, a later edit could damage the new file.
+- SQLite: if the database file is replaced while RapiDB is opening it, RapiDB opens the current file or reports an error. Before, a later edit could damage the new file. The same holds for a file replaced during `ATTACH`: the Table Viewer does not edit it and asks you to attach it again.
 - SQLite: an edit, a delete or a new row in the Table Viewer of an attached database is no longer reported as saved when the attached file was replaced or deleted meanwhile.
 - Table Viewer: if your changes were saved but the table could not be reloaded, a message says so, so that you do not enter them twice.
 - Table Viewer: when the connection is lost before a change is sent, or cannot be opened, RapiDB says that nothing was changed and why, instead of "outcome may be unknown".
 - MongoDB and Redis: deleting rows in the Table Viewer ends at the operation time limit when the server does not answer, and says that the data may have changed. Before, "Deleting…" stayed until you disconnected.
-- MongoDB: when the connection is lost during a write and the server refuses the automatic retry, RapiDB says that the outcome is unknown.
+- MongoDB: when the connection is lost during a write and the automatic retry is refused or cannot log in, RapiDB says that the outcome is unknown. `insertMany` states an exact number of inserted documents only when the server confirmed it.
 - MongoDB: a delete that the server refused is reported as not executed instead of unknown.
 - Table Viewer: a table or collection with a column whose name is empty opens instead of crashing. The column is shown as `(empty name)`.
 - Query editor: Cmd/Ctrl+Enter and F5 in the Find and Replace boxes no longer run the SQL.
