@@ -420,11 +420,13 @@ function TableDataGrid({
   const [pasteErrors, setPasteErrors] = useState<PasteError[]>([]);
   const [copyBlocked, setCopyBlocked] = useState(false);
   const newRowsRef = useRef(newRows);
+  const pendingEditsRef = useRef(pendingEdits);
   const scrollToCellRef = useRef<(row: number, col: number) => void>(() => {});
 
   useLayoutEffect(() => {
     newRowsRef.current = newRows;
-  }, [newRows]);
+    pendingEditsRef.current = pendingEdits;
+  }, [newRows, pendingEdits]);
 
   const dataColCount = columns.length;
   const selColOffset = canSelectAndDeleteRows ? 1 : 0;
@@ -481,6 +483,8 @@ function TableDataGrid({
         context: { row: number; col: number } | null;
         fetchEpoch: number;
         structureEpoch: number | undefined;
+        edits: PendingEdits;
+        drafts: InsertDraftRow[];
       }
     | { requestId: string; blockedReason: string }
     | null
@@ -575,6 +579,8 @@ function TableDataGrid({
         context: contextCell ?? null,
         fetchEpoch: fetchEpochRef.current,
         structureEpoch: pasteStructureEpochRef?.current,
+        edits: pendingEditsRef.current,
+        drafts: newRowsRef.current,
       };
       postMessage("readClipboard", {
         requestId,
@@ -833,6 +839,32 @@ function TableDataGrid({
         return;
       }
       const { range: requestedRange, context: requestedContext } = request;
+      // The clipboard can answer after the user edited a cell of this paste:
+      // such a cell is left out, and here the user is told.
+      const finishPaste = (
+        errors: PasteError[] | undefined,
+        skipped: number,
+      ) => {
+        setPasteErrors(
+          errors?.length || skipped === 0
+            ? (errors ?? [])
+            : [
+                {
+                  kind: "skipped",
+                  message:
+                    skipped === 1
+                      ? "1 cell was edited after this paste was asked for, so it kept its newer value."
+                      : `${skipped} cells were edited after this paste was asked for, so they kept their newer values.`,
+                },
+              ],
+        );
+        if (
+          !errors?.length &&
+          requestedContext &&
+          selection.contextMenuCellRef.current === requestedContext
+        )
+          selection.contextMenuCellRef.current = null;
+      };
 
       const pasteData = parseTsv(text);
       if (pasteData.rows.length === 0) return;
@@ -974,16 +1006,15 @@ function TableDataGrid({
           newVal: formatNormalizedPasteValue(cell.value, cell.normalized),
         }));
 
-        const commitErrors =
-          draftEdits.length > 0 ? onMixedBatchEdit(draftEdits, []) : undefined;
-        setPasteErrors(commitErrors ?? []);
-        if (
-          !commitErrors?.length &&
-          requestedContext &&
-          selection.contextMenuCellRef.current === requestedContext
-        )
-          selection.contextMenuCellRef.current = null;
-
+        const current = draftEdits.filter(
+          ({ rowIdx, column }) =>
+            request.drafts[rowIdx]?.[column.name]?.value ===
+            newRowsRef.current[rowIdx]?.[column.name]?.value,
+        );
+        finishPaste(
+          current.length > 0 ? onMixedBatchEdit(current, []) : undefined,
+          draftEdits.length - current.length,
+        );
         return;
       }
 
@@ -1033,14 +1064,12 @@ function TableDataGrid({
         }
       }
 
-      const commitErrors = onBatchCellEdit(edits);
-      setPasteErrors(commitErrors ?? []);
-      if (
-        !commitErrors?.length &&
-        requestedContext &&
-        selection.contextMenuCellRef.current === requestedContext
-      )
-        selection.contextMenuCellRef.current = null;
+      const current = edits.filter(
+        ({ rowIdx, column }) =>
+          request.edits.get(rowIdx)?.get(column.name) ===
+          pendingEditsRef.current.get(rowIdx)?.get(column.name),
+      );
+      finishPaste(onBatchCellEdit(current), edits.length - current.length);
     };
 
     const unsubscribe = onMessage<ClipboardTextPayload>(
@@ -1749,10 +1778,14 @@ function TableDataGrid({
           dismissTitle="Dismiss"
           onDismiss={() => setPasteErrors([])}
         >
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>
-            Paste failed: {pasteErrors.length} error
-            {pasteErrors.length > 1 ? "s" : ""}
-          </div>
+          {pasteErrors.every(
+            (error) => !("kind" in error) || error.kind !== "skipped",
+          ) && (
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              Paste failed: {pasteErrors.length} error
+              {pasteErrors.length > 1 ? "s" : ""}
+            </div>
+          )}
           <div style={{ opacity: 0.9, maxHeight: 60, overflow: "auto" }}>
             {pasteErrors.slice(0, 3).map((error) =>
               "kind" in error ? (

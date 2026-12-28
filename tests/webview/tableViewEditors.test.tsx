@@ -454,6 +454,57 @@ describe("TableView", () => {
       ),
     ).toEqual(changes);
   });
+  it.each([
+    "existing",
+    "new",
+  ])("does not paste over a cell of an %s row that was edited after the paste was asked for", async (kind) => {
+    const user = userEvent.setup({ delay: null });
+    const score: ColumnTypeMeta = {
+      ...columns[0],
+      name: "score",
+      isPrimaryKey: false,
+      primaryKeyOrdinal: undefined,
+    };
+    await initializeCommittedTableData({
+      columnDefs: [...columns, score],
+      dataRows: rows.map((data) => ({ ...data, score: 10 })),
+    });
+    if (kind === "new")
+      await user.click(screen.getByRole("button", { name: "Add Row" }));
+    const values = () =>
+      ["name", "score"].map((name) => getBodyCell(name).textContent);
+    const before = values();
+    const pasteLate = async (typed: string, text: string) => {
+      await user.click(getBodyCell("name"));
+      fireEvent.paste(window);
+      const request = getLastPostedMessage();
+      expect(request?.type).toBe("readClipboard");
+      await user.dblClick(getBodyCell("score"));
+      const editor = screen.getByLabelText("Cell value");
+      fireEvent.input(editor, { target: { value: typed } });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      act(() =>
+        dispatchIncomingMessage("clipboardText", {
+          ...(request?.payload as object),
+          text,
+        }),
+      );
+    };
+    await pasteLate("27", "Eve\t5");
+    expect(values()).toEqual(["Eve", "27"]);
+    expect(screen.getByText(/1 cell .*kept its newer value/)).toBeTruthy();
+    expect(screen.queryByText(/Paste failed/)).toBeNull();
+    // An older value of the cell is no newer edit.
+    await pasteLate("27", "Ann\t6");
+    expect(values()).toEqual(["Ann", "6"]);
+    expect(screen.queryByText(/newer value/)).toBeNull();
+    // The paste is undone first, and leaves the typed value alone.
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(values()).toEqual([before[0], "27"]);
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(values()).toEqual(before);
+  });
   it("uses view-style readonly behavior for readonly connections", async () => {
     renderTableView({ connectionReadOnly: true });
 

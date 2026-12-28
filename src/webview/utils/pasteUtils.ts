@@ -104,7 +104,7 @@ export interface PasteValidationError {
 
 export type PasteError =
   | PasteValidationError
-  | { kind: "blocked"; message: string };
+  | { kind: "blocked" | "skipped"; message: string };
 
 export const PASTE_LOADING_MESSAGE =
   "Wait for the table to finish loading, then paste again.";
