@@ -45,6 +45,7 @@ import {
   BSONRegExp,
   BSONSymbol,
   Code,
+  type Collection,
   DBRef,
   Decimal128,
   type Document,
@@ -1689,9 +1690,13 @@ const MONGODB_READ_ONLY_CHAIN_OPS = new Set([
 const MONGO_PARSE_REFUSAL_CODES = new Set([
   9, 13, 26, 27, 40, 59, 72, 73, 115, 166, 168,
 ]);
-function isMongoRequestParseError(error: MongoServerError): boolean {
-  return /^(?:BSON field '|Enumeration value '|Unrecognized pipeline stage name: ')/.test(
-    error.message,
+/** The server refused the request before it ran any part of it. */
+function isMongoParseRefusal(error: MongoServerError): boolean {
+  return (
+    MONGO_PARSE_REFUSAL_CODES.has(mongoErrorCode(error) ?? -1) ||
+    /^(?:BSON field '|Enumeration value '|Unrecognized pipeline stage name: ')/.test(
+      error.message,
+    )
   );
 }
 const MONGO_MULTI_DOCUMENT_OPERATIONS = new Set([
@@ -1756,7 +1761,9 @@ function isMongoOutOnlyAggregate(operation: MongoshOperation): boolean {
 
 function markMongoNoEffect(error: unknown, operation: MongoshOperation): void {
   if (!isServerReportedQueryError(error)) return;
-  if (
+  if (hasNoWritesLabel(error)) {
+    markQueryNoEffect(error, "MongoDB reports that it wrote nothing.");
+  } else if (
     isMongoSingleTargetOperation(operation) ||
     isReadOnlyMongoOperation(operation)
   ) {
@@ -1767,8 +1774,7 @@ function markMongoNoEffect(error: unknown, operation: MongoshOperation): void {
   } else if (
     error instanceof MongoServerError &&
     (MONGO_MULTI_DOCUMENT_OPERATIONS.has(operation.op)
-      ? MONGO_PARSE_REFUSAL_CODES.has(mongoErrorCode(error) ?? -1) ||
-        isMongoRequestParseError(error)
+      ? isMongoParseRefusal(error)
       : MONGO_REFUSED_BEFORE_RUNNING_CODES.has(mongoErrorCode(error) ?? -1))
   ) {
     markQueryNoEffect(
@@ -3371,6 +3377,29 @@ function mongoConfirmedBulkInserts(error: MongoBulkWriteError): number {
   return accumulated + unmerged;
 }
 
+/**
+ * How many batches the SDK completed before the one with this document, found
+ * by splitting the documents again. Every one of them was sent at least once.
+ */
+function mongoBatchesBefore(
+  collection: Collection,
+  documents: readonly Document[],
+  index: number,
+): number {
+  try {
+    const bulk = collection.initializeOrderedBulkOp();
+    for (const document of documents) bulk.insert(document);
+    let end = 0;
+    return bulk.batches.filter((batch) => {
+      end += batch.operations.length;
+      return end <= index;
+    }).length;
+  } catch {
+    // For example without a connection: the outcome then stays unknown.
+    return 0;
+  }
+}
+
 function mongoIdKey(id: unknown): string {
   return Buffer.from(BSON.serialize({ id })).toString("hex");
 }
@@ -3686,12 +3715,15 @@ export class MongoDBDriver implements IDBDriver {
        * Whether the server's refusal covers all attempts: only one was sent and
        * this is its answer (not, for example, a refused login for the second
        * one), or none of them wrote. The SDK gives the connection back before it
-       * reports an error, so the count is complete.
+       * reports an error, so the count is complete. For a later batch of
+       * insertMany, `earlier` batches were sent before it.
        */
-      coveredBy: (refusal: unknown) =>
-        own.sent === 0 ||
-        (own.sent === 1 && own.connected) ||
+      coveredBy: (refusal: unknown, earlier = 0) =>
+        own.sent <= earlier ||
+        (own.sent === earlier + 1 && own.connected) ||
         hasNoWritesLabel(refusal),
+      onlyOneSent: () => own.sent <= 1 && own.connected,
+      sentAfter: (earlier: number) => own.sent > earlier,
     };
   }
 
@@ -4118,6 +4150,7 @@ export class MongoDBDriver implements IDBDriver {
     const nothingSent = () => counts.every((count) => count.nothingSent());
     const executeOperation = async (
       operation: MongoshOperation,
+      requests: ReturnType<typeof this.countRequests>,
       rowBudget = MONGODB_QUERY_HARD_CAP,
     ): Promise<QueryResult> => {
       throwIfQueryCancelled(options);
@@ -4519,11 +4552,67 @@ export class MongoDBDriver implements IDBDriver {
                 : [];
             if (
               !(error instanceof MongoBulkWriteError) ||
-              writeErrors.length === 0 ||
               error.err !== undefined ||
               error.result?.getWriteConcernError?.() !== undefined
             ) {
               throw error;
+            }
+            // The error is about the last batch only. Earlier ones are counted.
+            const earlier = requests.onlyOneSent()
+              ? 0
+              : mongoBatchesBefore(
+                  mongoCollection,
+                  docs,
+                  mongoReplyInteger(writeErrors[0]?.index) ??
+                    mongoConfirmedBulkInserts(error),
+                );
+            const covered = requests.coveredBy(error, earlier);
+            if (writeErrors.length === 0 || !covered) {
+              const confirmed = mongoConfirmedBulkInserts(error);
+              if (confirmed === 0 && writeErrors.length === 0) throw error;
+              const exact =
+                covered &&
+                (!requests.sentAfter(earlier) ||
+                  hasNoWritesLabel(error) ||
+                  isMongoParseRefusal(error));
+              const inserted = exact
+                ? ` It inserted ${confirmed} document(s) before that.`
+                : confirmed > 0
+                  ? ` Its replies confirmed ${confirmed} inserted document(s); the total is unknown.`
+                  : " The number of inserted documents is unknown.";
+              const code = writeErrors[0]?.code ?? mongoErrorCode(error);
+              return withReportedQueryError<QueryResult>(
+                {
+                  columns: [],
+                  rows: [],
+                  rowCount: 0,
+                  executionTimeMs: Date.now() - startedAt,
+                  ...(exact
+                    ? { affectedRows: confirmed }
+                    : { affectedRowsUnknown: true }),
+                  error: `The server reported an error (code ${mongoReplyInteger(code) ?? "unknown"}).${inserted}`,
+                  serverReportedError: true,
+                  writeReport: {
+                    status: confirmed > 0 ? "partial" : "unknown",
+                    summary: `${
+                      exact
+                        ? "MongoDB refused a later request of insertMany as a whole."
+                        : covered
+                          ? "MongoDB stopped insertMany at an error that does not say whether the last request wrote anything."
+                          : "The first attempt of a request of insertMany got no clear answer, and the next one failed. The first one may have taken effect."
+                    }${inserted}`,
+                    ...(exact
+                      ? { counts: { insertedCount: confirmed } }
+                      : confirmed > 0
+                        ? { counts: { confirmedInsertedCount: confirmed } }
+                        : {}),
+                    ...(writeErrors.length > 0
+                      ? { itemErrors: mongoWriteItemErrors(writeErrors) }
+                      : {}),
+                  },
+                },
+                error,
+              );
             }
             const inserted = error.result?.insertedCount;
             return {
@@ -4692,7 +4781,7 @@ export class MongoDBDriver implements IDBDriver {
       counts.push(requests);
       try {
         return await requests.run(() =>
-          executeOperation(operation, availableSlots),
+          executeOperation(operation, requests, availableSlots),
         );
       } catch (error) {
         if (nothingSent())

@@ -657,6 +657,13 @@ describe("MongoDB writes that the server refused", () => {
     errmsg: "time limit",
     errorLabels: ["RetryableWriteError"],
   };
+  const one = { ok: 1, n: 1 };
+  const invalid = {
+    ok: 0,
+    code: 9,
+    errmsg: "parse error",
+    errorLabels: ["NoWritesPerformed"],
+  };
   const overloaded = {
     ok: 0,
     code: 462,
@@ -881,6 +888,32 @@ describe("MongoDB writes that the server refused", () => {
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(Error);
       expect(isQueryNotSent(error)).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    ["only an unclear batch", [unclear, duplicate], "unknown", undefined],
+    ["a batch, then an unclear one", [one, unclear, duplicate], "partial", {}],
+    ["a batch, then a refused one", [one, invalid], "partial", { exact: 1 }],
+    ["a batch, then a duplicate", [one, duplicate], "partial", { exact: 1 }],
+  ])("count what insertMany wrote after %s", async (_label, answers, status, count:
+    | { exact?: number }
+    | undefined) => {
+    const { driver, close } = await connectTo([...answers]);
+    try {
+      const result = await driver.query(
+        "db.items.insertMany([{_id: 1}, {_id: 2}, {_id: 3}])",
+      );
+      expect(result.writeReport?.status).toBe(status);
+      expect(result.affectedRows).toBe(count?.exact);
+      expect(result.affectedRowsUnknown === true).toBe(!count?.exact);
+      expect(result.writeReport?.counts?.confirmedInsertedCount).toBe(
+        count && !count.exact ? 1 : undefined,
+      );
+      expect(result.error).toMatch(/server reported/);
+      expect(result.error).not.toMatch(/inserted 0/);
     } finally {
       await close();
     }
