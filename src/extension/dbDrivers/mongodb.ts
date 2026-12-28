@@ -3466,6 +3466,22 @@ function unsentReason(error: unknown): string {
     : errorMessage(error);
 }
 
+interface MongoRequestCount {
+  /** All attempts that got a connection. */
+  sent: number;
+  /** Whether the last attempt got a connection. */
+  connected: boolean;
+}
+
+/** The SDK throws an error with this label only if no attempt wrote anything. */
+function hasNoWritesLabel(error: unknown): boolean {
+  const reported = findServerReportedQueryError(error);
+  return (
+    reported instanceof MongoServerError &&
+    reported.hasErrorLabel("NoWritesPerformed")
+  );
+}
+
 export class MongoDBDriver implements IDBDriver {
   private readonly tableRowRawDocuments = new WeakMap<
     Record<string, unknown>,
@@ -3647,71 +3663,53 @@ export class MongoDBDriver implements IDBDriver {
     }
   }
 
-  /** How many pooled connections each client has handed out so far. */
-  private readonly checkouts = new WeakMap<MongoClient, number>();
+  /** The clients whose requests are counted. */
+  private readonly countedClients = new WeakSet<MongoClient>();
+
+  /** The operation that runs in this asynchronous context. */
+  private readonly requests = new AsyncLocalStorage<MongoRequestCount>();
 
   /**
-   * Whether nothing can have been sent since this call. Every command takes a
-   * connection from the pool first, also a retry. Another operation at the
-   * same time makes the answer false.
+   * Counts what one operation sends, whatever other operations do. With
+   * retryable writes the driver sends a write again after a lost answer and
+   * shows only the last error, which says nothing about the first attempt.
    */
-  private nothingSentCheck(): () => boolean {
+  private countRequests() {
     const client = this.client;
-    const before = client ? this.checkouts.get(client) : undefined;
-    return () =>
-      client !== null &&
-      before !== undefined &&
-      this.checkouts.get(client) === before;
-  }
-
-  /** The attempts of the write that runs in this asynchronous context. */
-  private readonly attempts = new AsyncLocalStorage<{ started: number }>();
-
-  /**
-   * With retryable writes the driver sends a write again after a lost answer,
-   * and shows only the last error. The server's refusal of the second attempt
-   * says nothing about the first. An attempt starts by asking the pool for a
-   * connection, in the write's own context, so other operations do not count;
-   * one that got no connection sent nothing.
-   */
-  private trackAttempts() {
-    const client = this.client;
-    const checkouts = () => (client && this.checkouts.get(client)) ?? 0;
-    const before = checkouts();
-    const own = { started: 0 };
+    const counted = client !== null && this.countedClients.has(client);
+    const own: MongoRequestCount = { sent: 0, connected: true };
     return {
-      run: <T>(write: () => Promise<T>) => this.attempts.run(own, write),
-      /** Whether an attempt before the refused one may have been applied. */
-      mayHaveApplied: (refusal: unknown) => {
-        const reported = findServerReportedQueryError(refusal);
-        return (
-          Math.min(own.started, checkouts() - before) > 1 &&
-          // The driver throws an error with this label only if no attempt wrote.
-          !(
-            reported instanceof MongoServerError &&
-            reported.hasErrorLabel("NoWritesPerformed")
-          )
-        );
-      },
+      run: <T>(operation: () => Promise<T>) =>
+        this.requests.run(own, operation),
+      nothingSent: () => counted && own.sent === 0,
+      /**
+       * Whether the server's refusal covers all attempts: only one was sent and
+       * this is its answer (not, for example, a refused login for the second
+       * one), or none of them wrote. The SDK gives the connection back before it
+       * reports an error, so the count is complete.
+       */
+      coveredBy: (refusal: unknown) =>
+        own.sent === 0 ||
+        (own.sent === 1 && own.connected) ||
+        hasNoWritesLabel(refusal),
     };
   }
 
   private async sendWrite<T>(notSent: string, write: () => Promise<T>) {
-    const nothingSent = this.nothingSentCheck();
-    const attempts = this.trackAttempts();
+    const requests = this.countRequests();
     try {
-      return await attempts.run(write);
+      return await requests.run(write);
     } catch (error) {
-      if (nothingSent())
+      if (requests.nothingSent())
         throw new MutationNotExecutedError(
           `${notSent} ${unsentReason(error)}`,
           error,
         );
       if (!isServerReportedQueryError(error)) throw error;
-      if (attempts.mayHaveApplied(error))
+      if (!requests.coveredBy(error))
         throw Object.assign(
           new Error(
-            `The first attempt got no clear answer and may have been applied. Refresh and check before you repeat the change. MongoDB refused the second attempt: ${errorMessage(error)}`,
+            `The first attempt got no clear answer and may have been applied. Refresh and check before you repeat the change. The next attempt failed: ${errorMessage(error)}`,
             { cause: error },
           ),
           { executionState: "unknown" as const },
@@ -3721,15 +3719,19 @@ export class MongoDBDriver implements IDBDriver {
   }
 
   private watchTopology(client: MongoClient): void {
-    this.checkouts.set(client, 0);
-    // Runs in the context of the operation that asks for the connection.
+    this.countedClients.add(client);
+    // Both events come in the context of the operation that sends the request.
+    // One that got no connection sends nothing and gives none back.
     client.on("connectionCheckOutStarted", () => {
-      const attempts = this.attempts.getStore();
-      if (attempts) attempts.started += 1;
+      const own = this.requests.getStore();
+      if (own) own.connected = false;
     });
-    client.on("connectionCheckedOut", () =>
-      this.checkouts.set(client, (this.checkouts.get(client) ?? 0) + 1),
-    );
+    client.on("connectionCheckedIn", () => {
+      const own = this.requests.getStore();
+      if (!own) return;
+      own.sent += 1;
+      own.connected = true;
+    });
     client.on("topologyDescriptionChanged", (event) => {
       if (this.client !== client || !this.connected) return;
       const topology = lostTopology(event.newDescription.servers);
@@ -4112,7 +4114,8 @@ export class MongoDBDriver implements IDBDriver {
       throw markQueryNotSent(error);
     }
 
-    const nothingSent = this.nothingSentCheck();
+    const counts: ReturnType<typeof this.countRequests>[] = [];
+    const nothingSent = () => counts.every((count) => count.nothingSent());
     const executeOperation = async (
       operation: MongoshOperation,
       rowBudget = MONGODB_QUERY_HARD_CAP,
@@ -4685,9 +4688,10 @@ export class MongoDBDriver implements IDBDriver {
       operation: MongoshOperation,
       availableSlots?: number,
     ): Promise<QueryResult> => {
-      const attempts = this.trackAttempts();
+      const requests = this.countRequests();
+      counts.push(requests);
       try {
-        return await attempts.run(() =>
+        return await requests.run(() =>
           executeOperation(operation, availableSlots),
         );
       } catch (error) {
@@ -4705,13 +4709,13 @@ export class MongoDBDriver implements IDBDriver {
         if (
           !isReadOnlyMongoOperation(operation) &&
           isServerReportedQueryError(error) &&
-          attempts.mayHaveApplied(error)
+          !requests.coveredBy(error)
         )
           return mongoUnknownAfterServerError(
             error,
             operation,
             startedAt,
-            `The MongoDB driver sent ${operation.op} in more than one request, for example again after a lost connection, and the server refused the last one. An earlier request may have taken effect.`,
+            `The first attempt of ${operation.op} got no clear answer, and the next one failed. The first one may have taken effect.`,
           );
         markMongoNoEffect(error, operation);
         if (

@@ -1,5 +1,7 @@
+import type { Socket } from "node:net";
 import {
   type BulkWriteResult,
+  type Document,
   Long,
   MongoBulkWriteError,
   MongoNetworkError,
@@ -668,14 +670,30 @@ describe("MongoDB writes that the server refused", () => {
   };
 
   /** A replica set that gives these answers to writes, one after another. */
-  async function connectTo(answers: object[]) {
+  async function connectTo(
+    answers: (object | "drop")[],
+    {
+      options = "",
+      login = "",
+      respond = (
+        _command: Document,
+        _socket: Socket,
+      ): object | "silent" | undefined => undefined,
+    } = {},
+  ) {
     const writes: string[] = [];
     const fixture = await startMongoWireFixture(
-      (command) => {
+      (command, socket) => {
         const [name] = Object.keys(command);
+        const special = respond(command, socket);
+        if (special === "silent" || socket.destroyed) return undefined;
+        if (special) return special;
         if (["insert", "update", "delete"].includes(name)) {
           writes.push(name);
-          return answers.shift();
+          const answer = answers.shift();
+          if (answer !== "drop") return answer;
+          socket.destroy();
+          return undefined;
         }
         return {
           ok: 1,
@@ -688,11 +706,16 @@ describe("MongoDB writes that the server refused", () => {
           },
         };
       },
-      { setName: "rs", logicalSessionTimeoutMinutes: 30 },
+      {
+        setName: "rs",
+        logicalSessionTimeoutMinutes: 30,
+        // The driver then sends each document of insertMany in its own batch.
+        maxWriteBatchSize: 2,
+      },
     );
     const driver = new MongoDBDriver({
       ...config,
-      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test?directConnection=true&serverSelectionTimeoutMS=2000`,
+      connectionUri: `mongodb://${login}127.0.0.1:${fixture.port}/test?directConnection=true&serverSelectionTimeoutMS=2000&minHeartbeatFrequencyMS=1${options}`,
     });
     await driver.connect();
     return {
@@ -780,12 +803,86 @@ describe("MongoDB writes that the server refused", () => {
             error: expect.stringContaining("code 13"),
             writeReport: {
               status: "unknown",
-              summary: expect.stringContaining("more than one request"),
+              summary: expect.stringContaining("may have"),
             },
           });
       } finally {
         await close();
       }
+    }
+  });
+
+  it("are unknown when the second attempt could not log in", async () => {
+    let refuseLogin = false;
+    for (const [name, write] of tableWrites) {
+      refuseLogin = false;
+      const { driver, writes, close } = await connectTo(["drop"], {
+        login: "user:local@",
+        options: "&authMechanism=PLAIN&authSource=%24external",
+        respond: (command) =>
+          command.saslStart &&
+          (refuseLogin
+            ? { ok: 0, code: 18, errmsg: "login refused" }
+            : { ok: 1, done: true }),
+      });
+      try {
+        await driver.query("db.items.find({})");
+        refuseLogin = true;
+        const error = await write(driver).catch((e: unknown) => e);
+        expect.soft(notApplied(error), name).toBe(false);
+        expect.soft(String(error)).toMatch(/login refused/);
+        expect(writes).toEqual([name]);
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  it("are not executed when they were sent once, after waiting for a lost connection", async () => {
+    let reads = 0;
+    const { driver, writes, close } = await connectTo([duplicate, duplicate], {
+      options: "&maxPoolSize=1",
+      respond: (command, socket) => {
+        if (command.find && ++reads === 1) socket.destroy();
+        return undefined;
+      },
+    });
+    const [, , [, remove]] = tableWrites;
+    try {
+      const [, insert] = await Promise.all([
+        driver.query("db.items.find({})"),
+        driver.query("db.items.insertOne({_id: 1})").catch((e: unknown) => e),
+      ]);
+      expect(queryNoEffectReason(insert)).toBeDefined();
+      expect(notApplied(await remove(driver).catch((e: unknown) => e))).toBe(
+        true,
+      );
+      expect(writes).toEqual(["insert", "delete"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    'db.items.aggregate([{$match: {}}, {$out: "copy"}])',
+    "db.items.updateMany({}, {$set: {a: 1}})",
+  ])("are not called unsent when stopped before the answer: %s", async (statement) => {
+    const stop = new AbortController();
+    const { driver, close } = await connectTo([], {
+      respond: (command) => {
+        if (!command.aggregate && !command.update) return undefined;
+        stop.abort();
+        return "silent";
+      },
+    });
+    try {
+      const error = await driver
+        .query(statement, [], { signal: stop.signal })
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(isQueryNotSent(error)).toBe(false);
+    } finally {
+      await close();
     }
   });
 
