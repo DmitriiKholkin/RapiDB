@@ -36,6 +36,8 @@ export async function startMongoWireFixture(
     command: Document,
     socket: Socket,
   ) => Document | Uint8Array | undefined,
+  /** Added to the answer to hello, for example the name of a replica set. */
+  hello: Document = {},
 ) {
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
@@ -60,6 +62,7 @@ export async function startMongoWireFixture(
                 helloOk: true,
                 minWireVersion: 0,
                 maxWireVersion: 21,
+                ...hello,
               }
             : respond(command, socket);
         if (!reply) continue;

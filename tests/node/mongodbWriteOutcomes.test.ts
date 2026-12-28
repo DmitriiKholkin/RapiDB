@@ -10,7 +10,10 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
-import { isQueryNotSent } from "../../src/extension/dbDrivers/queryOutcomeMarks";
+import {
+  isQueryNotSent,
+  queryNoEffectReason,
+} from "../../src/extension/dbDrivers/queryOutcomeMarks";
 import { classifyConnectionLoss } from "../../src/extension/utils/connectionLoss";
 import { startMongoWireFixture } from "../support/mongodbWireFixture";
 
@@ -635,6 +638,169 @@ describe("MongoDB writes while the server cannot be reached", () => {
       expect(sent).toEqual([]);
     } finally {
       await driver.disconnect();
+    }
+  });
+});
+
+describe("MongoDB writes that the server refused", () => {
+  const refusal = { ok: 0, code: 13, errmsg: "not authorized" };
+  const duplicate = {
+    ok: 1,
+    n: 0,
+    writeErrors: [{ index: 0, code: 11000, errmsg: "E11000 duplicate key" }],
+  };
+  const unclear = {
+    ok: 0,
+    code: 262,
+    errmsg: "time limit",
+    errorLabels: ["RetryableWriteError"],
+  };
+  const overloaded = {
+    ok: 0,
+    code: 462,
+    errmsg: "overloaded",
+    baseBackoffMS: 1,
+    errorLabels: [
+      "SystemOverloadedError",
+      "RetryableError",
+      "NoWritesPerformed",
+    ],
+  };
+
+  /** A replica set that gives these answers to writes, one after another. */
+  async function connectTo(answers: object[]) {
+    const writes: string[] = [];
+    const fixture = await startMongoWireFixture(
+      (command) => {
+        const [name] = Object.keys(command);
+        if (["insert", "update", "delete"].includes(name)) {
+          writes.push(name);
+          return answers.shift();
+        }
+        return {
+          ok: 1,
+          cursor: {
+            id: Long.ZERO,
+            ns: "test.items",
+            firstBatch: command.aggregate
+              ? [{ ns: "test.items", host: "localhost" }]
+              : [],
+          },
+        };
+      },
+      { setName: "rs", logicalSessionTimeoutMinutes: 30 },
+    );
+    const driver = new MongoDBDriver({
+      ...config,
+      connectionUri: `mongodb://127.0.0.1:${fixture.port}/test?directConnection=true&serverSelectionTimeoutMS=2000`,
+    });
+    await driver.connect();
+    return {
+      driver,
+      writes,
+      async close() {
+        await driver.disconnect();
+        await fixture.close();
+      },
+    };
+  }
+  const target = { database: "test", schema: "", table: "items" };
+  const tableWrites: [string, (driver: MongoDBDriver) => Promise<unknown>][] = [
+    [
+      "update",
+      (driver) =>
+        driver.updateRows({
+          ...target,
+          updates: [{ primaryKeys: { _id: 1 }, changes: { a: 2 } }],
+        }),
+    ],
+    ["insert", (driver) => driver.insertRow({ ...target, values: { _id: 1 } })],
+    [
+      "delete",
+      (driver) =>
+        driver.deleteRows({ ...target, primaryKeyValuesList: [{ _id: 1 }] }),
+    ],
+  ];
+  /** Whether a failed table write says that nothing was written. */
+  function notApplied(error: unknown): boolean {
+    const { result, deleteResult } = error as {
+      result?: { updateRowOutcomes?: { status: string }[] };
+      deleteResult?: { rowOutcomes?: { status: string }[] };
+    };
+    const [row] = result?.updateRowOutcomes ?? deleteResult?.rowOutcomes ?? [];
+    return row
+      ? ["not_applied", "failed"].includes(row.status)
+      : isMutationNotExecutedError(error);
+  }
+
+  it.each([
+    ["refused at once", [refusal], true, 1],
+    ["refused as a duplicate", [duplicate], true, 1],
+    [
+      "refused after an answer that says nothing about the first",
+      [unclear, refusal],
+      false,
+      2,
+    ],
+    [
+      "refused each time with the label that nothing was written",
+      [overloaded, overloaded, overloaded],
+      true,
+      3,
+    ],
+  ])("are reported truthfully by table writes %s", async (_label, answers, proven, attempts) => {
+    for (const [name, write] of tableWrites) {
+      const { driver, writes, close } = await connectTo([...answers]);
+      try {
+        const error = await write(driver).catch((e: unknown) => e);
+        expect.soft(notApplied(error), name).toBe(proven);
+        expect
+          .soft(String(error))
+          .toMatch(/not authorized|duplicate|overloaded/);
+        expect(writes).toEqual(Array(attempts).fill(name));
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  it("are unknown in the query editor only after a second attempt", async () => {
+    for (const statement of [
+      "db.items.updateOne({_id: 1}, {$set: {a: 2}})",
+      "db.items.insertMany([{_id: 1}])",
+      "db.items.deleteOne({_id: 1})",
+    ]) {
+      const { driver, close } = await connectTo([refusal, unclear, refusal]);
+      try {
+        const once = await driver.query(statement).catch((e: unknown) => e);
+        expect.soft(queryNoEffectReason(once), statement).toBeDefined();
+        expect
+          .soft(await driver.query(statement).catch((e: unknown) => e))
+          .toMatchObject({
+            error: expect.stringContaining("code 13"),
+            writeReport: {
+              status: "unknown",
+              summary: expect.stringContaining("more than one request"),
+            },
+          });
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  it("are not executed also while other operations use the connection", async () => {
+    const { driver, writes, close } = await connectTo([refusal]);
+    const [, update] = tableWrites[0];
+    try {
+      const [error] = await Promise.all([
+        update(driver).catch((e: unknown) => e),
+        ...Array.from({ length: 8 }, () => driver.query("db.items.find({})")),
+      ]);
+      expect(notApplied(error)).toBe(true);
+      expect(writes).toHaveLength(1);
+    } finally {
+      await close();
     }
   });
 });

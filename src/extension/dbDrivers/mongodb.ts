@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP, isIPv6 } from "node:net";
 import { checkServerIdentity } from "node:tls";
 import vm from "node:vm";
@@ -1791,6 +1792,7 @@ function mongoUnknownAfterServerError(
   error: unknown,
   operation: MongoshOperation,
   startedAt: number,
+  summary = `MongoDB stopped ${operation.op} at an error. What it wrote before the error, if anything, stays; the server's error does not say whether it wrote anything.`,
 ): QueryResult {
   const reported = findServerReportedQueryError(error);
   const code =
@@ -1806,7 +1808,7 @@ function mongoUnknownAfterServerError(
       serverReportedError: true,
       writeReport: {
         status: "unknown",
-        summary: `MongoDB stopped ${operation.op} at an error. What it wrote before the error, if anything, stays; the server's error does not say whether it wrote anything.`,
+        summary,
       },
     },
     error,
@@ -3662,22 +3664,69 @@ export class MongoDBDriver implements IDBDriver {
       this.checkouts.get(client) === before;
   }
 
+  /** The attempts of the write that runs in this asynchronous context. */
+  private readonly attempts = new AsyncLocalStorage<{ started: number }>();
+
+  /**
+   * With retryable writes the driver sends a write again after a lost answer,
+   * and shows only the last error. The server's refusal of the second attempt
+   * says nothing about the first. An attempt starts by asking the pool for a
+   * connection, in the write's own context, so other operations do not count;
+   * one that got no connection sent nothing.
+   */
+  private trackAttempts() {
+    const client = this.client;
+    const checkouts = () => (client && this.checkouts.get(client)) ?? 0;
+    const before = checkouts();
+    const own = { started: 0 };
+    return {
+      run: <T>(write: () => Promise<T>) => this.attempts.run(own, write),
+      /** Whether an attempt before the refused one may have been applied. */
+      mayHaveApplied: (refusal: unknown) => {
+        const reported = findServerReportedQueryError(refusal);
+        return (
+          Math.min(own.started, checkouts() - before) > 1 &&
+          // The driver throws an error with this label only if no attempt wrote.
+          !(
+            reported instanceof MongoServerError &&
+            reported.hasErrorLabel("NoWritesPerformed")
+          )
+        );
+      },
+    };
+  }
+
   private async sendWrite<T>(notSent: string, write: () => Promise<T>) {
     const nothingSent = this.nothingSentCheck();
+    const attempts = this.trackAttempts();
     try {
-      return await write();
+      return await attempts.run(write);
     } catch (error) {
-      throw nothingSent()
-        ? new MutationNotExecutedError(
-            `${notSent} ${unsentReason(error)}`,
-            error,
-          )
-        : error;
+      if (nothingSent())
+        throw new MutationNotExecutedError(
+          `${notSent} ${unsentReason(error)}`,
+          error,
+        );
+      if (!isServerReportedQueryError(error)) throw error;
+      if (attempts.mayHaveApplied(error))
+        throw Object.assign(
+          new Error(
+            `The first attempt got no clear answer and may have been applied. Refresh and check before you repeat the change. MongoDB refused the second attempt: ${errorMessage(error)}`,
+            { cause: error },
+          ),
+          { executionState: "unknown" as const },
+        );
+      throw new MutationNotExecutedError(errorMessage(error), error);
     }
   }
 
   private watchTopology(client: MongoClient): void {
     this.checkouts.set(client, 0);
+    // Runs in the context of the operation that asks for the connection.
+    client.on("connectionCheckOutStarted", () => {
+      const attempts = this.attempts.getStore();
+      if (attempts) attempts.started += 1;
+    });
     client.on("connectionCheckedOut", () =>
       this.checkouts.set(client, (this.checkouts.get(client) ?? 0) + 1),
     );
@@ -4636,8 +4685,11 @@ export class MongoDBDriver implements IDBDriver {
       operation: MongoshOperation,
       availableSlots?: number,
     ): Promise<QueryResult> => {
+      const attempts = this.trackAttempts();
       try {
-        return await executeOperation(operation, availableSlots);
+        return await attempts.run(() =>
+          executeOperation(operation, availableSlots),
+        );
       } catch (error) {
         if (nothingSent())
           throw markQueryNotSent(
@@ -4649,6 +4701,17 @@ export class MongoDBDriver implements IDBDriver {
                   },
                 )
               : error,
+          );
+        if (
+          !isReadOnlyMongoOperation(operation) &&
+          isServerReportedQueryError(error) &&
+          attempts.mayHaveApplied(error)
+        )
+          return mongoUnknownAfterServerError(
+            error,
+            operation,
+            startedAt,
+            `The MongoDB driver sent ${operation.op} in more than one request, for example again after a lost connection, and the server refused the last one. An earlier request may have taken effect.`,
           );
         markMongoNoEffect(error, operation);
         if (
@@ -5960,9 +6023,7 @@ export class MongoDBDriver implements IDBDriver {
         });
       } catch (error: unknown) {
         throw failedDriverUpdateRows(
-          writeMayHaveApplied && isServerReportedQueryError(error)
-            ? new MutationNotExecutedError(errorMessage(error), error)
-            : error,
+          error,
           request.updates.length,
           updateRowOutcomes,
           rowIndex,
@@ -5981,19 +6042,11 @@ export class MongoDBDriver implements IDBDriver {
     context?.signal.throwIfAborted();
     const collection = this.requireWriteCollection(request);
     const options = this.getMutationTimeoutOptions(context);
-    let result: Awaited<ReturnType<typeof collection.insertOne>>;
-    try {
-      result = await this.sendWrite("The insert was not sent.", () =>
-        options
-          ? collection.insertOne(request.values, options)
-          : collection.insertOne(request.values),
-      );
-    } catch (error) {
-      if (isServerReportedQueryError(error)) {
-        throw new MutationNotExecutedError(errorMessage(error), error);
-      }
-      throw error;
-    }
+    const result = await this.sendWrite("The insert was not sent.", () =>
+      options
+        ? collection.insertOne(request.values, options)
+        : collection.insertOne(request.values),
+    );
     return { affectedRows: result.acknowledged ? 1 : 0 };
   }
 
