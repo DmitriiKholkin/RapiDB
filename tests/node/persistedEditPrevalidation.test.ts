@@ -541,6 +541,23 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
       expect(check(value)).toMatchObject({ ok: true, keyOptional: true });
   });
 
+  it("adds a row with an array or binary domain to a table without a primary key", () => {
+    const { driver } = setup();
+    for (const [category, base, value] of [
+      ["array", "integer[]", "{1,2}"],
+      ["binary", "bytea", "\\x0102"],
+    ] as const) {
+      const domain = column("public.d", { category, postgresDomainBase: base });
+      expect(driver.checkPersistedEdit(domain, value)).toMatchObject({
+        shouldVerify: true,
+        keyOptional: true,
+      });
+      expect(
+        driver.checkPersistedEdit(column(base, { category }), value),
+      ).toEqual({ ok: true, shouldVerify: true });
+    }
+  });
+
   it("refuses a domain over name that is certainly cut, also without a primary key", () => {
     const { driver } = setup();
     const domain = column("public.d", { postgresDomainBase: "name" });

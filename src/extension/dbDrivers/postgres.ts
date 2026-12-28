@@ -4793,6 +4793,16 @@ export class PostgresDriver extends BaseDBDriver {
     expectedValue: unknown,
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
+    const check = this.checkStoredValue(column, expectedValue, options);
+    return column.postgresDomainBase && check?.shouldVerify
+      ? { ...check, keyOptional: true }
+      : check;
+  }
+  private checkStoredValue(
+    column: ColumnTypeMeta,
+    expectedValue: unknown,
+    options?: PersistedEditCheckOptions,
+  ): PersistedEditCheckResult | null {
     const normalizedType = postgresServerNormalizedType(column);
     if (normalizedType) {
       if (
@@ -4824,7 +4834,7 @@ export class PostgresDriver extends BaseDBDriver {
           message: `Column "${column.name}" holds at most ${POSTGRES_NAME_MAX_BYTES} bytes.`,
         };
       }
-      const check = this.checkPersistedEdit(
+      return this.checkStoredValue(
         {
           ...column,
           nativeType: column.postgresDomainBase,
@@ -4834,7 +4844,6 @@ export class PostgresDriver extends BaseDBDriver {
         expectedValue,
         options,
       );
-      return check?.shouldVerify ? { ...check, keyOptional: true } : check;
     }
     const baseType = baseTypeName(column.nativeType);
     if (
