@@ -2263,6 +2263,7 @@ export class PostgresDriver extends BaseDBDriver {
       table_name: string;
       relation_kind: string;
       reusable: boolean;
+      returning: boolean;
       is_partition: boolean;
       column_name: string | null;
       data_type: string;
@@ -2291,6 +2292,9 @@ export class PostgresDriver extends BaseDBDriver {
          c.relkind                                AS relation_kind,
          (c.relkind = 'r' AND NOT c.relrowsecurity
            AND NOT c.relhasrules AND array_type.typnamespace = 'pg_catalog'::pg_catalog.regnamespace) AS reusable,
+         (c.relkind IN ('r', 'p') AND NOT c.relhasrules
+           AND NOT pg_catalog.row_security_active(c.oid)
+           AND pg_catalog.has_column_privilege(c.oid, a.attnum, 'SELECT')) AS returning,
          c.relispartition                         AS is_partition,
          a.attname                                AS column_name,
          CASE
@@ -2485,6 +2489,7 @@ export class PostgresDriver extends BaseDBDriver {
             }
           : {}),
         name: r.column_name,
+        ...(r.returning === true ? { postgresReturning: true } : {}),
         type: r.data_type as string,
         ...(r.data_type === "name" && r.server_encoding
           ? { characterSet: r.server_encoding }

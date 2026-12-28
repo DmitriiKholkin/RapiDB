@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
 import { prepareInsertVerification } from "../../src/extension/table/insertVerification";
@@ -527,6 +528,96 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     // The server answers with the written text when both are equal.
     expect(stored("10.0.0.1/32")).toMatchObject({ ok: true });
     expect(stored("10.0.0.9/32")).toMatchObject({ ok: false });
+  });
+
+  it("verifies the row under the key a trigger left, not under the requested one", async () => {
+    const s = setup();
+    const key = { ...columns[0], postgresReturning: true as const };
+    const plan = (changes: Record<string, unknown>, cols = [key, columns[1]]) =>
+      prepareApplyChangesPlan(
+        s.manager as never,
+        "prevalidation",
+        "db",
+        "public",
+        "items",
+        [{ primaryKeys: { id: 1 }, changes }],
+        cols,
+      );
+    const verify = async (prepared: ReturnType<typeof plan>) => {
+      if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+      s.transaction.mockClear();
+      await executePreparedApplyPlan(s.manager as never, prepared.plan);
+      const [operations, , options] = s.transaction.mock.calls[0];
+      return { sql: operations[0].sql, check: options?.verifications?.[0] };
+    };
+    const captured = await verify(plan({ id: 2 }));
+    expect(captured.sql).toMatch(/ RETURNING "id" AS "__col_0"$/);
+    expect(captured.check).toMatchObject({
+      params: [null],
+      identity: { operationIndex: 0, parameterIndexes: [0] },
+    });
+    const other = await verify(plan({ amount: "1" }));
+    expect(other.sql).not.toContain("RETURNING");
+    // A rule or a policy can refuse RETURNING: the old key must be gone.
+    const refused = await verify(plan({ id: 2 }, columns));
+    expect(refused.sql).not.toContain("RETURNING");
+    expect(refused.check?.sql).toMatch(
+      /WHERE "id" = \$1 AND NOT EXISTS \(SELECT 1 FROM .* WHERE "id" = \$2 AND NOT \("id" = \$3\)\)$/,
+    );
+    expect(refused.check?.params).toEqual([2, 1, 2]);
+  });
+
+  it("does not take a key that another edited row took over for a leftover", () => {
+    const { manager } = setup();
+    const prepared = prepareApplyChangesPlan(
+      manager as never,
+      "prevalidation",
+      "db",
+      "public",
+      "items",
+      [
+        { primaryKeys: { id: 1 }, changes: { id: 5 } },
+        { primaryKeys: { id: 2 }, changes: { id: "01" } },
+      ],
+      columns,
+    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    expect(
+      prepared.plan.verificationTargets.map((target) => target.replacedKey),
+    ).toEqual([undefined, { id: 2 }]);
+  });
+
+  it("captures an Oracle key that a trigger can keep, and still uses the index", async () => {
+    const driver = new OracleDriver({ id: "o", name: "o", type: "oracle" });
+    const transaction = vi.spyOn(driver, "runTransaction").mockResolvedValue();
+    const manager = createFakeConnectionManager({
+      getDriver: () => driver,
+      getConnection: () => ({ id: "o", type: "oracle" }),
+    });
+    const number = { ...columns[0], name: "N", nativeType: "NUMBER" };
+    const text = column("CHAR(5)", { name: "C", category: "text" });
+    const prepared = prepareApplyChangesPlan(
+      manager as never,
+      "o",
+      "",
+      "APP",
+      "ITEMS",
+      [{ primaryKeys: { N: 1, C: "a" }, changes: { N: 2, C: "b" } }],
+      [number, { ...text, isPrimaryKey: true }],
+    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    await executePreparedApplyPlan(manager as never, prepared.plan);
+    const [operations, , options] = transaction.mock.calls[0];
+    expect(operations[0].sql).toMatch(
+      / RETURNING TO_CHAR\("N".*\), "C" INTO :5, :6$/,
+    );
+    expect(options?.verifications?.[0]).toMatchObject({
+      sql: expect.stringMatching(
+        / WHERE "N" = :1 AND TO_CHAR\("N".*\) = :2 AND "C" = :3$/,
+      ),
+      params: [2, null, null],
+      identity: { parameterIndexes: [1, 2] },
+    });
   });
 
   it("refuses a tsvector that the server would cut", () => {

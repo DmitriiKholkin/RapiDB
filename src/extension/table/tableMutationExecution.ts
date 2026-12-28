@@ -4,6 +4,7 @@ import type {
 } from "../../shared/webviewContracts";
 import type { ConnectionManager } from "../connectionManager";
 import { isMutationNotExecutedError } from "../dbDrivers/mutationExecutionState";
+import { canonicalizeExactNumeric } from "../dbDrivers/numericUtils";
 import { isPostgresStatementRejectedAndRolledBack } from "../dbDrivers/postgresStatementRejection";
 import { sqliteTableSchema } from "../dbDrivers/sqliteAttachmentTarget";
 import { TransactionVerificationError } from "../dbDrivers/transactionVerification";
@@ -23,6 +24,7 @@ import { DriverUpdateRowsError } from "../dbDrivers/updateRowOutcomes";
 import { normalizeUnknownError } from "../utils/errorHandling";
 import { assertConnectionWritable } from "../utils/readOnlyGuards";
 import {
+  capturedKeyExpression,
   oracleCapturedIdentityComparison,
   oracleInsertIdentity,
 } from "./insertIdentitySql";
@@ -415,6 +417,10 @@ export function prepareApplyChangesPlan(
   const hasOracleTemporalKey =
     backend === "oracle" &&
     keyColumns.some((column) => driver.buildTablePrimaryKeyExpr?.(column));
+  const capturesPostgresKey =
+    backend === "pg" && keyColumns.every((column) => column.postgresReturning);
+  const oracleIdentity =
+    backend === "oracle" ? oracleKeyIdentity(driver, keyColumns) : undefined;
   const hasSQLiteKey =
     backend === "sqlite" &&
     Boolean(driver.buildPrimaryKeyComparison) &&
@@ -469,31 +475,26 @@ export function prepareApplyChangesPlan(
       continue;
     }
     const captureSQLiteRowid = sqliteNullKeyColumns.length > 0;
+    const keyEdited = keyColumns.some((column) =>
+      Object.hasOwn(changes, column.name),
+    );
+    // A trigger can keep the old key, and the requested one can be another
+    // row's: read back the row under the key it really has.
     const captureColumns =
       !captureSQLiteRowid &&
       verificationValues.length > 0 &&
       (hasPostgresExactKey ||
-        (hasOracleTemporalKey &&
-          keyColumns.some((column) => Object.hasOwn(changes, column.name))) ||
-        (hasSQLiteKey &&
-          keyColumns.some((column) => Object.hasOwn(changes, column.name))))
+        (keyEdited && (hasSQLiteKey || capturesPostgresKey || oracleIdentity)))
         ? keyColumns
         : undefined;
     const operationIndex = operations.length;
-    const oracleReturning =
-      hasOracleTemporalKey && captureColumns
-        ? captureColumns.map((column) =>
-            oracleInsertIdentity(column, driver.quoteIdentifier(column.name)),
-          )
-        : undefined;
+    const oracleReturning = captureColumns ? oracleIdentity : undefined;
     const sql = oracleReturning
       ? `${operation.sql} RETURNING ${oracleReturning.map(({ expression }) => expression).join(", ")} INTO ${oracleReturning.map((_, index) => `:${operation.params.length + index + 1}`).join(", ")}`
       : captureColumns
         ? `${operation.sql} RETURNING ${captureColumns
             .map((column, index) => {
-              const expr =
-                driver.buildTablePrimaryKeyExpr?.(column) ??
-                driver.quoteIdentifier(column.name);
+              const expr = capturedKeyExpression(driver, backend, column);
               return hasSQLiteKey
                 ? expr
                 : `${expr} AS ${driver.quoteIdentifier(`__col_${index}`)}`;
@@ -561,10 +562,24 @@ export function prepareApplyChangesPlan(
               operationIndex,
               sqlite: hasSQLiteKey,
               ...(captureSQLiteRowid ? { sqliteNullKeyColumns } : {}),
-              ...(oracleReturning ? { oracle: true } : {}),
+              ...(oracleReturning
+                ? {
+                    oracle: true,
+                    writtenColumns: hasOracleTemporalKey
+                      ? []
+                      : keyColumns.flatMap(({ name }, index) =>
+                          oracleReturning[index].expression ===
+                          driver.quoteIdentifier(name)
+                            ? []
+                            : [name],
+                        ),
+                  }
+                : {}),
             },
           }
-        : {}),
+        : keyEdited && backend !== "sqlite" && !mysqlKeyGuard
+          ? { replacedKey: primaryKeys }
+          : {}),
       ...(Object.keys(writtenKeyComparisons).length > 0
         ? { writtenKeyComparisons }
         : {}),
@@ -574,6 +589,7 @@ export function prepareApplyChangesPlan(
   if (operations.length === 0) {
     return noChangesToApply(updates);
   }
+  dropReusedKeys(verificationTargets, keyColumns);
   return {
     executable: true,
     plan: {
@@ -589,6 +605,47 @@ export function prepareApplyChangesPlan(
       verificationTargets,
     },
   };
+}
+
+/** Undefined when Oracle cannot return one of the key columns as text. */
+function oracleKeyIdentity(
+  driver: SqlDriver,
+  keyColumns: readonly ColumnTypeMeta[],
+) {
+  try {
+    return keyColumns.map((column) =>
+      oracleInsertIdentity(column, driver.quoteIdentifier(column.name)),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Another edited row may take over a key, which is then not a leftover. */
+function dropReusedKeys(
+  targets: readonly VerificationTarget[],
+  keyColumns: readonly ColumnTypeMeta[],
+): void {
+  const text = (key: Record<string, unknown>) =>
+    JSON.stringify(
+      keyColumns.map(({ name }) => {
+        const value = key[name];
+        return (
+          canonicalizeExactNumeric(value, null)?.canonical ??
+          String(value).trim().toLowerCase()
+        );
+      }),
+    );
+  const written = new Map(
+    targets
+      .filter((target) => target.replacedKey)
+      .map((target) => [text(target.primaryKeys), target]),
+  );
+  for (const target of written.size > 1 ? targets : []) {
+    if (!target.replacedKey) continue;
+    const heir = written.get(text(target.replacedKey));
+    if (heir && heir !== target) delete target.replacedKey;
+  }
 }
 
 export async function executePreparedApplyPlan(
@@ -1046,15 +1103,21 @@ function buildTransactionOptions(
       continue;
     }
     const parameters: unknown[] = [];
-    const whereParts = target.capturedIdentity
-      ? []
-      : buildVerificationKeyWhereParts(
-          driver,
-          columnMetaByName,
-          target.primaryKeys,
-          parameters,
-          target.writtenKeyComparisons,
-        );
+    const whereParts = buildVerificationKeyWhereParts(
+      driver,
+      columnMetaByName,
+      captured
+        ? Object.fromEntries(
+            (captured.writtenColumns ?? []).map((name) => [
+              name,
+              target.primaryKeys[name],
+            ]),
+          )
+        : target.primaryKeys,
+      parameters,
+      target.writtenKeyComparisons,
+    );
+    const capturedFrom = parameters.length;
     if (captured && !captured.sqlite) {
       captured.columns.forEach((column) => {
         if (captured.oracle) {
@@ -1073,17 +1136,31 @@ function buildTransactionOptions(
         );
       });
     }
+    const from = tableDataReference(driver, database, schema, table, columns);
+    if (target.replacedKey) {
+      const [replaced, written] = [target.replacedKey, target.primaryKeys].map(
+        (key) =>
+          buildVerificationKeyWhereParts(
+            driver,
+            columnMetaByName,
+            key,
+            parameters,
+          ).join(" AND "),
+      );
+      whereParts.push(
+        `NOT EXISTS (SELECT 1 FROM ${from} WHERE ${replaced} AND NOT (${written}))`,
+      );
+    }
     const keyBinds = parameters.length;
     const projection = verificationProjection(
       driver,
       target.values,
       parameters,
     );
-    const from = tableDataReference(driver, database, schema, table, columns);
     const sql = `SELECT ${projection || "1"} FROM ${from}${captured?.sqlite ? "" : ` WHERE ${whereParts.join(" AND ")}`}`;
     const parameterIndexes = sqliteNullKeyColumns
       ? [0]
-      : (captured?.columns.map((_, index) => index) ?? []);
+      : (captured?.columns.map((_, index) => capturedFrom + index) ?? []);
     const verification: TransactionVerification = {
       rowIndex: target.rowIndex,
       ...(captured?.sqlite ? { mutation: "update" as const } : {}),
@@ -1129,6 +1206,7 @@ function buildTransactionOptions(
       flush();
     if (
       captured ||
+      target.replacedKey ||
       target.writtenKeyComparisons ||
       parameters.length > keyBinds ||
       size > VERIFICATION_BATCH_BYTES ||

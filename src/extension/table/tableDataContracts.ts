@@ -103,7 +103,11 @@ export interface VerificationTarget {
     sqlite: boolean;
     sqliteNullKeyColumns?: string[];
     oracle?: boolean;
+    /** Also compared with the written value: the captured text uses no index. */
+    writtenColumns?: string[];
   };
+  /** The key before the edit. A row that still has it was not the one renamed. */
+  replacedKey?: Record<string, unknown>;
   values: Array<{
     column: ColumnTypeMeta;
     expectedValue: unknown;

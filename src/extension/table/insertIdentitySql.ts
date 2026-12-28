@@ -5,7 +5,23 @@ import {
   oracleTemporalIdentityKind,
   oracleTemporalIdentityProjection,
 } from "../dbDrivers/oracleTemporalIdentity";
-import type { ColumnTypeMeta } from "../dbDrivers/types";
+import type { ColumnTypeMeta, SqlDriver } from "../dbDrivers/types";
+
+/** A key column in RETURNING. */
+export function capturedKeyExpression(
+  driver: SqlDriver,
+  backend: string | undefined,
+  column: ColumnTypeMeta,
+): string {
+  const name = driver.quoteIdentifier(column.name);
+  return (
+    driver.buildTablePrimaryKeyExpr?.(column) ??
+    // A JavaScript number loses NaN and cannot be trusted for 1e20.
+    (backend === "pg" && column.category === "float"
+      ? `${name}::pg_catalog.text`
+      : name)
+  );
+}
 
 export function oracleInsertIdentity(
   column: ColumnTypeMeta,

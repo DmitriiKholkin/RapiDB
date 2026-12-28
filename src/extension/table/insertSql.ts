@@ -6,6 +6,7 @@ import type {
   TransactionOperation,
 } from "../dbDrivers/types";
 import {
+  capturedKeyExpression,
   mssqlInsertIdentityCollation,
   mssqlInsertIdentityExpression,
   mssqlInsertIdentityType,
@@ -156,7 +157,7 @@ function withReturning(
     operation.sql += ` RETURNING ${expressions.join(", ")} INTO ${columns.map((_, index) => `:${start + index + 1}`).join(", ")}`;
     operation.captureIdentity.oracleOutTypes = types;
   } else {
-    operation.sql += ` RETURNING ${columns.map((column, index) => `${driver.buildTablePrimaryKeyExpr?.(column) ?? driver.quoteIdentifier(column.name)} AS ${aliases[index]}`).join(", ")}`;
+    operation.sql += ` RETURNING ${columns.map((column, index) => `${capturedKeyExpression(driver, backend, column)} AS ${aliases[index]}`).join(", ")}`;
   }
   operation.expectedAffectedRows = 1;
   return operation;

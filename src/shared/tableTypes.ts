@@ -302,6 +302,8 @@ export interface ColumnMeta {
   postgresDomainEnumBase?: string;
   /** Type under a PostgreSQL domain, with its length or precision: `numeric(10,2)`. */
   postgresDomainBase?: string;
+  /** A write can return this column: a rule, a policy or a missing right would refuse it. */
+  postgresReturning?: true;
   mysqlTimestampPrimaryKey?: boolean;
   mssqlSqlVariantPrimaryKey?: boolean;
   oracleTemporalPrimaryKey?: boolean;
