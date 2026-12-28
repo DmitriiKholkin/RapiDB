@@ -1,4 +1,4 @@
-import { act, fireEvent, render, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -246,6 +246,11 @@ function answerPaste(
 }
 
 /** Pastes with the edits made between the request and the answer. */
+function paste() {
+  runAction("rapidb.paste");
+  return lastPayload<object>("readClipboard");
+}
+
 function pasteWhile(edit: (typing: MultiCursorEditor) => void) {
   runAction("rapidb.paste");
   act(() => edit(editor()));
@@ -361,10 +366,6 @@ describe("MonacoEditor multi-cursor clipboard", () => {
 
   it("does every paste and cut in the order asked, before the first answer", () => {
     render(<MonacoEditor initialValue="one two" />);
-    const paste = () => {
-      runAction("rapidb.paste");
-      return lastPayload<object>("readClipboard");
-    };
     // Over a selection, twice, and one after a typed character.
     editor().setSelections([range(1, 1, 1, 4)]);
     const first = paste();
@@ -447,6 +448,43 @@ describe("MonacoEditor multi-cursor clipboard", () => {
       else answerPaste(answer);
       expect(await finished).toMatch(message);
       expect(editor().getValue()).toBe("one");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    [
+      "one that failed before",
+      /only 1 of 3 pastes/,
+      () => {
+        const first = paste();
+        const second = paste();
+        paste();
+        answerPaste("1", first);
+        answerPaste("", second);
+      },
+    ],
+    [
+      "a paste with its own text",
+      /only 1 of 2 pastes/,
+      () => {
+        paste();
+        fireEvent.paste(screen.getByTestId("mock-monaco-dom"), {
+          clipboardData: { getData: () => "1" },
+        });
+      },
+    ],
+  ])("counts %s when the host never answers", async (_, message, edit) => {
+    vi.useFakeTimers();
+    try {
+      const ref = createRef<MonacoEditorHandle>();
+      render(<MonacoEditor ref={ref} initialValue="" />);
+      edit();
+      const finished = ref.current?.finishClipboard(() => {});
+      vi.advanceTimersByTime(5000);
+      expect(await finished).toMatch(message);
+      expect(editor().getValue()).toBe("1");
     } finally {
       vi.useRealTimers();
     }

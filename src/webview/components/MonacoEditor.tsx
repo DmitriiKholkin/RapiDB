@@ -885,8 +885,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       const clipboardRecipient = `monaco:${crypto.randomUUID()}`;
       // In the order the user asked for them.
       const pendingEdits: PendingClipboardEdit[] = [];
-      // Done since the queue was last empty: a problem with another one must
-      // not say that nothing was pasted.
+      // Asked for and done since the queue was last empty: a problem with one
+      // must not say that nothing was pasted.
+      let askedEdits = 0;
       let doneEdits = 0;
       let applyingEdit: PendingClipboardEdit | null = null;
       let wait: {
@@ -912,7 +913,8 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       ) => {
         // Asked for after Apply or Run, so not part of what they act on.
         endWaitForChange();
-        if (pendingEdits.length === 0) doneEdits = 0;
+        if (pendingEdits.length === 0) askedEdits = doneEdits = 0;
+        askedEdits++;
         const model = editor.getModel();
         const requestId = crypto.randomUUID();
         const offsetAt = (lineNumber: number, column: number) =>
@@ -1044,14 +1046,13 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             timers: [
               setTimeout(onSlow, CLIPBOARD_SLOW_MS),
               setTimeout(() => {
-                const total = doneEdits + pendingEdits.length;
                 // A later answer must not change the text behind the user's back.
                 pendingEdits.length = 0;
                 endWait(
                   `VS Code did not answer within ${CLIPBOARD_TIMEOUT_MS / 1000} seconds, so ${
                     doneEdits === 0
                       ? "nothing was pasted or cut"
-                      : `only ${doneEdits} of ${total} pastes and cuts ${doneEdits === 1 ? "was" : "were"} done`
+                      : `only ${doneEdits} of ${askedEdits} pastes and cuts ${doneEdits === 1 ? "was" : "were"} done`
                   }.`,
                 );
               }, CLIPBOARD_TIMEOUT_MS),
@@ -1070,8 +1071,11 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         // The event has the text (on Linux also that of a middle click, which
         // the host cannot read): no need to wait for the host.
         const text = e.clipboardData?.getData("text/plain");
-        if (text) insertText(text, getInsertRanges(), false);
-        else requestClipboard();
+        if (text) {
+          insertText(text, getInsertRanges(), false);
+          askedEdits++;
+          doneEdits++;
+        } else requestClipboard();
       };
 
       const getExecText = () => getSelectionOrValueFromEditor(editor);
