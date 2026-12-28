@@ -715,6 +715,23 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(check("other")).toMatchObject({ ok: false });
   });
 
+  it.each([
+    ["money", "12.345", "ARRAY[$1::pg_catalog.text]"],
+    ["money[]", "{5.555}", "$1::pg_catalog.text::pg_catalog.text[]"],
+  ])("compares the digits of %s too, which the server rounds", (nativeType, value, elements) => {
+    const { driver } = setup();
+    const compared = (type: string) =>
+      driver.buildVerificationComparison(
+        column(type, { category: type.endsWith("[]") ? "array" : "other" }),
+        value,
+        1,
+      )?.sql;
+    expect(compared(nativeType)).toContain(
+      `NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(${elements})`,
+    );
+    expect(compared("inet")).not.toContain("NOT EXISTS");
+  });
+
   it("refuses a tsvector that the server would cut", () => {
     const { driver } = setup();
     const target = column("tsvector", { category: "text" });

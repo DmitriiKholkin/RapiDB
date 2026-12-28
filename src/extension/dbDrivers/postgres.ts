@@ -1222,6 +1222,19 @@ function postgresServerNormalizedType(
 }
 
 /**
+ * How many digits money keeps depends on lc_monetary, and so does the meaning
+ * of a point or a comma. Rounding always changes the digits themselves.
+ */
+function keepsPostgresMoneyDigits(written: string, isArray: boolean): string {
+  const digits = (text: string) =>
+    `pg_catalog.btrim(pg_catalog.regexp_replace(${text}, '[^0-9]', '', 'g'), '0')`;
+  const elements = isArray
+    ? `${written}::pg_catalog.text[]`
+    : `ARRAY[${written}]`;
+  return `NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(${elements}) AS e(v) WHERE ${digits("e.v")} <> ${digits("e.v::pg_catalog.money::pg_catalog.text")})`;
+}
+
+/**
  * The value of an interval domain in a spelling that means the same without
  * its fields: `2` in `interval day` is two days, `1:30` in `interval minute to
  * second` a minute and a half. A cast to the fields would also cut the value.
@@ -4570,8 +4583,11 @@ export class PostgresDriver extends BaseDBDriver {
       if (spelled !== text) params.push(spelled);
     }
     const read = `$${paramIndex + params.length - 1}::pg_catalog.text`;
+    const exact = /^money(?:\[\])?$/.test(type)
+      ? ` AND ${keepsPostgresMoneyDigits(written, type !== "money")}`
+      : "";
     return {
-      sql: `CASE WHEN ${stored} IS NOT DISTINCT FROM ${read}::pg_catalog.${type}::pg_catalog.text THEN ${written} ELSE ${stored} END`,
+      sql: `CASE WHEN ${stored} IS NOT DISTINCT FROM ${read}::pg_catalog.${type}::pg_catalog.text${exact} THEN ${written} ELSE ${stored} END`,
       params,
     };
   }
