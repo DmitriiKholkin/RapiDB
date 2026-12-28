@@ -737,7 +737,10 @@ export function useTableDataController({
       // so a refusal of that read still explains what is on screen.
       if (
         requestedPageRef.current === 1 &&
-        sameValue(nextFilters, debouncedFilterDraftsRef.current)
+        sameValue(
+          serializeFilterDrafts(columnsRef.current, nextFilters),
+          getRequestedSnapshot().filters,
+        )
       )
         return;
       setFilterError(null);
@@ -749,7 +752,7 @@ export function useTableDataController({
       setRequestedPage(1);
       setDebouncedFilterDrafts(nextFilters);
     },
-    [columnsRef, getVisibleFilterDraftError],
+    [columnsRef, getRequestedSnapshot, getVisibleFilterDraftError],
   );
 
   const retryPendingFilter = useCallback(() => {

@@ -437,8 +437,12 @@ describe("TableView", () => {
           expect(nameFilters()).toHaveLength(1);
         };
         expectRefusal();
-        // Neither Enter afterwards nor the text typed back clears it.
+        // Neither Enter afterwards nor the text typed back clears it, and
+        // neither does a space that is not sent.
         fireEvent.keyDown(idFilter(), { key: "Enter" });
+        setId("bad ");
+        settleFilter();
+        expectRefusal();
         setId("bad2");
         setId("bad");
         settleFilter();
