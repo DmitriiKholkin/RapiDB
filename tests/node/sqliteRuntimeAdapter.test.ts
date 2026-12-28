@@ -1,6 +1,6 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import {
   allowSQLiteDevelopmentRuntime,
@@ -592,6 +592,11 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
       ],
       { rank: 1, id: 2, label: "two" },
     ],
+    [
+      "renamed the key column",
+      ["ALTER TABLE items RENAME COLUMN id TO key_id"],
+      { key_id: 2, rank: 1, label: "two" },
+    ],
   ])("reads the next page with its own columns after another program %s", async (_label, ddl, expected) => {
     const { driver, filePath } = await createDriver();
     await driver.connect();
@@ -622,7 +627,9 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     );
     expect(result.rows).toEqual([expected]);
     expect(result.sqliteRowIdentities).toEqual([
-      { id: { $rapidbSqliteKey: "i:2" } },
+      {
+        ["key_id" in expected ? "key_id" : "id"]: { $rapidbSqliteKey: "i:2" },
+      },
     ]);
     expect(result.sqlDeleteObservations?.[0]).not.toBeNull();
 
@@ -630,6 +637,35 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     expect((await driver.query("SELECT * FROM items")).columns).toContain(
       "title",
     );
+  });
+  it("shows the original error once when a page read fails and the columns are the same", async () => {
+    const { driver } = await createDriver();
+    await driver.connect();
+    await driver.query("CREATE TABLE items (id INTEGER PRIMARY KEY)");
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "sqlite", type: "sqlite" }),
+        getDriver: () => driver,
+      }),
+    );
+    const scope = ["sqlite", "main", "main", "items"] as const;
+    await service.getColumns(...scope);
+    const describe = vi.spyOn(driver, "describeColumns");
+    const query = vi.spyOn(driver, "query");
+    await expect(
+      service.getPage(
+        ...scope,
+        1,
+        5,
+        [],
+        { column: "gone", direction: "asc" },
+        { skipCount: true },
+      ),
+    ).rejects.toThrow(/no such column.*gone/);
+    expect(describe).toHaveBeenCalledOnce();
+    expect(
+      query.mock.calls.filter(([sql]) => /LIMIT/.test(String(sql))),
+    ).toHaveLength(1);
   });
   it("exports the columns the table has now and stops when they change under it", async () => {
     const { driver } = await createDriver();

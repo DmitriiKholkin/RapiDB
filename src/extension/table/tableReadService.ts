@@ -5,6 +5,7 @@ import { isOracleTemporalPrimaryKeyValue } from "../../shared/oracleTemporalRowI
 import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresIntervalRowIdentity";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
 import type { ConnectionManager } from "../connectionManager";
+import { isServerReportedQueryError } from "../dbDrivers/queryErrorOutcome";
 import {
   buildSqlDeleteSnapshot,
   readSqlDeleteObservations,
@@ -379,21 +380,49 @@ export class TableReadService {
       return result;
     }
 
-    return this.readFallbackPage(
-      connectionId,
-      database,
-      schema,
-      table,
-      page,
-      pageSize,
-      filters,
-      sort,
-      skipCount,
-      columns,
-      assertExportSession,
-      signal,
-      { observeSqlDelete },
-    );
+    const cached =
+      columns ??
+      this.columnCache.get(
+        this.columnCacheKey(connectionId, database, schema, table),
+      );
+    const read = (knownColumns?: ColumnTypeMeta[]) =>
+      this.readFallbackPage(
+        connectionId,
+        database,
+        schema,
+        table,
+        page,
+        pageSize,
+        filters,
+        sort,
+        skipCount,
+        knownColumns,
+        assertExportSession,
+        signal,
+        { observeSqlDelete },
+      );
+    try {
+      return await read(cached);
+    } catch (error) {
+      if (!cached || !isServerReportedQueryError(error)) throw error;
+      assertExportSession?.();
+      signal?.throwIfAborted();
+      // Perhaps another program renamed or dropped a column the read names.
+      const current = await this.rereadColumns(
+        connectionId,
+        database,
+        schema,
+        table,
+      ).catch(() => cached);
+      signal?.throwIfAborted();
+      if (
+        current.length === 0 ||
+        JSON.stringify(current) === JSON.stringify(cached)
+      )
+        throw error;
+      if (columns) validateFilterExpressions(filters, current);
+      return read(current);
+    }
   }
 
   /** The reason to show for an export whose connection went away under it. */
