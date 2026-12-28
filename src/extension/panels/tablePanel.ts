@@ -2348,11 +2348,6 @@ export class TablePanel {
             return column ? [column] : [];
           })
         : undefined;
-    // MongoDB projects each document onto the selection itself, which would
-    // drop a field the table view has never shown before reorderChunks can
-    // refuse it. reorderChunks projects onto columnOrder instead.
-    const driverColumnSelection =
-      connectionType === "mongodb" ? undefined : columnOrder;
     const pageMayLackSnapshot =
       connectionType === "mysql" ||
       connectionType === "mssql" ||
@@ -2414,7 +2409,7 @@ export class TablePanel {
                 sort,
                 filterExpressions,
                 signal,
-                driverColumnSelection,
+                columnOrder,
                 assertSession,
                 format,
               )
@@ -2427,7 +2422,7 @@ export class TablePanel {
                 sort,
                 filterExpressions,
                 signal,
-                driverColumnSelection,
+                columnOrder,
                 format,
               ),
           columnOrder,
@@ -2561,6 +2556,8 @@ export class TablePanel {
         }
         return column;
       });
+      // MongoDB writes only the selection: a hidden value may have no JSON form.
+      chunk.sourceFieldNames?.forEach(assertShown);
       for (const row of chunk.rows) {
         for (const name of Object.keys(row)) assertShown(name);
       }

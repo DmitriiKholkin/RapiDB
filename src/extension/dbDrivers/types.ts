@@ -374,6 +374,8 @@ export type DriverTableExportChunk = Pick<
   "columns" | "rows"
 > & {
   missingCells?: QueryMissingCell[];
+  /** Every field of the source documents, when rows hold only a selection. */
+  sourceFieldNames?: readonly string[];
 };
 
 export type DriverTableExportFormat = "csv" | "json";

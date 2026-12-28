@@ -1868,6 +1868,53 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    "exportJSON",
+    "exportCSV",
+  ])("leaves a hidden MongoDB field out of %s even when it cannot be written", async (type) => {
+    const { panel, connectionManager, refresh } = await openSchemaRefreshPath();
+    await refresh([
+      { name: "_id", isPrimaryKey: true },
+      { name: "hidden", isPrimaryKey: false },
+    ]);
+    connectionManager.getConnection.mockReturnValue({
+      name: "Main",
+      type: "mongodb",
+    });
+    const driver = new MongoDBDriver({ id: "qa", name: "QA", type: "mongodb" });
+    connectionManager.getDriver.mockReturnValue(driver as never);
+    const row = Reflect.get(driver, "toRow").call(
+      driver,
+      BSON.deserialize(
+        BSON.serialize({ _id: "one", hidden: { $oid: "literal" } }),
+        { promoteValues: false },
+      ),
+    );
+    const columns = ["_id", "hidden"].map((name) => ({
+      name,
+      nativeType: "string",
+      category: "text",
+    }));
+    getPageMock.mockResolvedValueOnce({
+      columns,
+      rows: [row],
+      totalCount: 1,
+    } as never);
+    const rows: unknown[] = [];
+    exportTableDataMock.mockImplementationOnce(async ({ loadChunks }) => {
+      for await (const chunk of loadChunks(new AbortController().signal))
+        rows.push(...chunk.rows);
+    });
+    await panel.webview.dispatchMessage({
+      type,
+      payload: {
+        limitToPage: { page: 1, pageSize: 25 },
+        columnOrder: ["_id"],
+      },
+    });
+    expect(rows).toEqual([{ _id: "one" }]);
+  });
+
+  it.each([
     "mongodb",
     "dynamodb",
     "pg",

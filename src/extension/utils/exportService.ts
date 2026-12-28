@@ -102,6 +102,7 @@ export interface ChunkedExportData {
   >;
   rows: ReadonlyArray<Record<string, unknown>>;
   missingCells?: readonly QueryMissingCell[];
+  sourceFieldNames?: readonly string[];
 }
 
 interface ExportRequest {

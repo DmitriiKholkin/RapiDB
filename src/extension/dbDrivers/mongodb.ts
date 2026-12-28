@@ -5297,6 +5297,7 @@ export class MongoDBDriver implements IDBDriver {
     selectedColumns?: readonly string[],
     format: DriverTableExportFormat = "json",
   ): DriverTableExportChunk {
+    const sourceFields = new Set<string>();
     const documents = chunk.rows.map((row) => {
       const document = this.tableRowRawDocuments.get(row);
       if (!document) {
@@ -5304,6 +5305,8 @@ export class MongoDBDriver implements IDBDriver {
           "MongoDB export could not access the original BSON values. Refresh the table and retry.",
         );
       }
+      if (selectedColumns)
+        for (const name of Object.keys(document)) sourceFields.add(name);
 
       return selectedColumns
         ? Object.fromEntries(
@@ -5313,11 +5316,15 @@ export class MongoDBDriver implements IDBDriver {
           )
         : document;
     });
+    const source = selectedColumns
+      ? { sourceFieldNames: [...sourceFields] }
+      : {};
     if (format === "csv") {
       // CSV keeps the grid's display values (as query CSV does); only JSON
       // export writes canonical Extended JSON.
       return {
         ...chunk,
+        ...source,
         columns: this.withDocumentColumns(
           chunk.columns,
           documents,
@@ -5328,6 +5335,7 @@ export class MongoDBDriver implements IDBDriver {
     }
     return {
       ...chunk,
+      ...source,
       columns: this.withDocumentColumns(
         chunk.columns,
         documents,
