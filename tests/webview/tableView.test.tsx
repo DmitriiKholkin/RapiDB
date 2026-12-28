@@ -1230,6 +1230,37 @@ describe("TableView", () => {
     expect(screen.queryByRole("button", { name: "Add Row" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
   });
+  it("follows a table recreated as temporary and back", async () => {
+    await initializeCommittedTableData();
+    const banner = () => screen.queryByText(/one script in the query editor/);
+    for (const temporary of [true, false]) {
+      await act(async () =>
+        dispatchIncomingMessage("tableInit", {
+          intent: "metadataRefresh",
+          columns: temporary
+            ? columns.map((column) => ({
+                ...column,
+                sessionTemporaryTable: true as const,
+              }))
+            : columns,
+          primaryKeyColumns: ["id"],
+          isView: false,
+          connectionReadOnly: false,
+        }),
+      );
+      await act(async () =>
+        dispatchIncomingMessage("tableData", {
+          fetchId: lastFetchPayload().fetchId,
+          rows,
+          totalCount: rows.length,
+        }),
+      );
+      expect(banner() !== null).toBe(temporary);
+      expect(screen.queryByRole("button", { name: "Add Row" }) === null).toBe(
+        temporary,
+      );
+    }
+  });
   it("opens an insert-only Mongo _id read-only on existing rows but not in Add Row", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData({

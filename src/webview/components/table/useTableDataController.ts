@@ -289,6 +289,7 @@ function buildTableInitSignature(
       isPersisted: column.isPersisted,
       bsonSubtype: column.bsonSubtype,
       primaryKeyOrdinal: column.primaryKeyOrdinal,
+      sessionTemporaryTable: column.sessionTemporaryTable,
     })),
     primaryKeyColumns,
   });
@@ -611,6 +612,7 @@ export function useTableDataController({
             value.computedExpression,
             value.generatedKind,
             value.bsonSubtype,
+            value.sessionTemporaryTable,
           ]);
         return writeShape(column) !== writeShape(next);
       });
