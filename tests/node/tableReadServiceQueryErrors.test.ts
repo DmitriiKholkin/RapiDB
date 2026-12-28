@@ -122,6 +122,82 @@ describe("TableReadService query errors", () => {
     await chunks.next();
     expect(describe).toHaveBeenCalledTimes(3);
   });
+  it.each([
+    ["the count", { skipCount: false }, 1],
+    ["a request of its own, without a count", { skipCount: true }, 2],
+  ])("builds a MySQL filter again when an empty page has other columns, told by %s", async (_label, options, reads) => {
+    const driver = new MySQLDriver({
+      id: "mysql",
+      type: "mysql",
+      name: "db",
+      host: "localhost",
+    });
+    const table = (type: string, fingerprint: string) => [
+      {
+        [MYSQL_TABLE_FINGERPRINT]: fingerprint,
+        name: "v",
+        type,
+        nullable: true,
+        isForeignKey: false,
+        isPrimaryKey: true,
+      },
+    ];
+    const describe = vi
+      .spyOn(driver, "describeTable")
+      .mockResolvedValueOnce(table("int", "11"))
+      .mockResolvedValue(table("varchar(10)", "22"));
+    let pageReads = 0;
+    let current = "11";
+    const query = vi.spyOn(driver, "query").mockImplementation(async (sql) => {
+      const isPage = sql.includes("LIMIT");
+      const isCount = sql.includes("COUNT(*)");
+      if (isPage) pageReads++;
+      const matches = describe.mock.calls.length > 1;
+      const values = isPage
+        ? ["1", current]
+        : isCount
+          ? [matches ? 1 : 0, current]
+          : [current];
+      const rows =
+        isPage && !matches
+          ? []
+          : [Object.fromEntries(values.map((v, i) => [`__col_${i}`, v]))];
+      return {
+        rows,
+        columns: values.map((_, i) => `c${i}`),
+        rowCount: rows.length,
+        executionTimeMs: 1,
+      };
+    });
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "mysql", type: "mysql" }),
+        getDriver: () => driver,
+      }),
+    );
+    const scope = ["mysql", "db", "db", "items"] as const;
+    const page = () =>
+      service.getPage(
+        ...scope,
+        1,
+        5,
+        [{ column: "v", operator: "eq", value: "1" }],
+        null,
+        options,
+      );
+    await service.getColumns(...scope);
+    await expect(page()).resolves.toMatchObject({ rows: [] });
+    expect(describe).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
+
+    current = "22";
+    pageReads = 0;
+    await expect(page()).resolves.toMatchObject({
+      rows: [{ v: "1" }],
+      totalCount: options.skipCount ? 0 : 1,
+    });
+    expect(pageReads).toBe(reads);
+  });
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
     const password = "synthetic-fallback-password-11";
     const query = vi

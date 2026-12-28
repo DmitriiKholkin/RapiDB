@@ -27,6 +27,18 @@ export function sumMysqlColumnHashes(
   return hashes.length > 0 ? String(sum) : undefined;
 }
 
+/** Also tells apart what no column shows, such as another collation. */
+export function sameTableColumns(
+  left: readonly ColumnMeta[],
+  right: readonly ColumnMeta[],
+): boolean {
+  return (
+    left === right ||
+    (mysqlTableFingerprint(left) === mysqlTableFingerprint(right) &&
+      JSON.stringify(left) === JSON.stringify(right))
+  );
+}
+
 export function mysqlTableFingerprint(
   columns: readonly ColumnMeta[] | undefined,
 ): string | undefined {

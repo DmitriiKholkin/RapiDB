@@ -1599,6 +1599,35 @@ describe("TablePanel", () => {
     );
   });
 
+  it("counts again when a later page was read with other columns than the total", async () => {
+    const { panel, refresh } = await openSchemaRefreshPath("mysql");
+    const rows = Array.from({ length: 2 }, () => ({}));
+    const column = (nativeType: string) => [{ name: "v", nativeType }] as never;
+    const before = column("int");
+    await refresh(before);
+    getPageMock.mockResolvedValue({ rows, columns: before, totalCount: 0 });
+    getPageMock.mockResolvedValueOnce({ rows, columns: before, totalCount: 8 });
+    const fetch = (page: number) =>
+      panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId: page, page, pageSize: 2, filters: [], sort: null },
+      });
+    const calls = getPageMock.mock.calls.length;
+    await fetch(1);
+    await fetch(2);
+    expect(getPageMock).toHaveBeenCalledTimes(calls + 2);
+    // Read again by the driver: the filter now compares another type.
+    const after = column("varchar(9)");
+    getPageMock.mockResolvedValueOnce({ rows, columns: after, totalCount: 0 });
+    getPageMock.mockResolvedValueOnce({ rows, columns: after, totalCount: 40 });
+    await fetch(3);
+    expect(getPageMock).toHaveBeenCalledTimes(calls + 4);
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "tableData",
+      payload: expect.objectContaining({ fetchId: 3, totalCount: 40 }),
+    });
+  });
+
   it("reuses only exact totals for page navigation and recounts after sort, refresh or filter changes", async () => {
     const { panel } = await openSchemaRefreshPath();
     const fetch = async (fetchId: number, page: number, options = {}) => {

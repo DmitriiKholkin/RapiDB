@@ -19,6 +19,7 @@ import {
   buildDeleteResult,
   unattemptedDeleteResult,
 } from "../dbDrivers/deleteOutcomes";
+import { sameTableColumns } from "../dbDrivers/mysqlColumnFingerprint";
 import {
   redisKeyspaceDisplayName,
   redisKeyspaceFileName,
@@ -282,7 +283,7 @@ interface BrowsingSnapshot {
   reads: number;
   served?: boolean;
   failed?: boolean;
-  count?: { requestKey: string; total: number };
+  count?: { requestKey: string; total: number; columns: ColumnTypeMeta[] };
 }
 
 export class TablePanel {
@@ -1793,6 +1794,7 @@ export class TablePanel {
         !freshRead && scope?.count?.requestKey !== requestKey
           ? scope?.count?.total
           : undefined;
+      const countedColumns = scope?.count?.columns;
       let inFlightRequest = freshRead
         ? undefined
         : this.inFlightPageRequests.get(requestKey);
@@ -1829,8 +1831,15 @@ export class TablePanel {
               0,
               Math.min(pageSize, cached - (page - 1) * pageSize),
             );
-            // Another client may have changed the last page since our count.
-            if (result.rows.length !== expected) return read(false);
+            // Another client may have changed the last page since our count,
+            // or a column: a filter then compares by its new type.
+            if (
+              result.rows.length !== expected ||
+              (this.requiresSqlDeleteObservation() &&
+                countedColumns &&
+                !sameTableColumns(result.columns, countedColumns))
+            )
+              return read(false);
             return { ...result, totalCount: cached };
           })
           .finally(() => {
@@ -1852,7 +1861,11 @@ export class TablePanel {
         scope.count =
           isSnapshotRead || result.totalCountIsLowerBound
             ? undefined
-            : { requestKey, total: result.totalCount };
+            : {
+                requestKey,
+                total: result.totalCount,
+                columns: result.columns,
+              };
       }
       if (
         this.requiresSqlDeleteObservation() &&

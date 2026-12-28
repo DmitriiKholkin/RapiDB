@@ -242,11 +242,12 @@ interface MysqlCapturedResultSet {
   completed: boolean;
 }
 
-interface MysqlTablePageRead {
-  page: DriverTablePageResult;
-  /** Fingerprints that differ: the page was not read from these columns. */
-  changed?: { expected: string; actual: string };
-}
+/** Fingerprints that differ: the table no longer has the columns used. */
+type MysqlTableChange = { expected: string; actual: string };
+
+type MysqlTablePageRead =
+  | { page: DriverTablePageResult; changed?: MysqlTableChange }
+  | { page?: undefined; changed: MysqlTableChange };
 
 function isQueryResult(value: unknown): value is QueryResult {
   if (typeof value !== "object" || value === null) return false;
@@ -5153,7 +5154,7 @@ export class MySQLDriver extends BaseDBDriver {
     let failure: unknown;
     try {
       first = await this.readTablePageOnce(request, signal);
-      if (!first.changed) return first.page;
+      if (first.page && !first.changed) return first.page;
     } catch (error) {
       // Perhaps a column is gone; anything else fails again as it did.
       if (!request.filterColumns || !isMysqlServerQueryError(error))
@@ -5179,12 +5180,14 @@ export class MySQLDriver extends BaseDBDriver {
     const second = await this.readTablePageOnce(
       { ...request, filterColumns: columns },
       signal,
+      true,
     );
     // A server that computes the two differently gives the same pair twice.
     if (
-      second.changed &&
-      (second.changed.expected !== first?.changed?.expected ||
-        second.changed.actual !== first.changed.actual)
+      !second.page ||
+      (second.changed &&
+        (second.changed.expected !== first?.changed?.expected ||
+          second.changed.actual !== first.changed.actual))
     )
       throw new Error(
         "The columns of this table changed while the page was read. Refresh the table and retry.",
@@ -5192,9 +5195,27 @@ export class MySQLDriver extends BaseDBDriver {
     return second.page;
   }
 
+  private async readTableFingerprint(
+    request: DriverTablePageRequest,
+    columns: readonly ColumnTypeMeta[],
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const result = await this.query(
+      `SELECT ${MYSQL_TABLE_FINGERPRINT_SQL} AS fingerprint`,
+      [request.database, request.table],
+      {
+        ...generatedTableReadOptions(columns),
+        signal,
+        ...(request.readOnly ? { readOnly: true } : {}),
+      },
+    );
+    return result.rows[0]?.__col_0;
+  }
+
   private async readTablePageOnce(
     request: DriverTablePageRequest,
     signal: AbortSignal,
+    repeated = false,
   ): Promise<MysqlTablePageRead> {
     const startTime = performance.now();
     signal.throwIfAborted();
@@ -5314,14 +5335,26 @@ export class MySQLDriver extends BaseDBDriver {
           ? `ORDER BY ${rowTieBreakers.join(", ")}`
           : "");
 
+    const expected = mysqlTableFingerprint(columns);
+    const fingerprintColumns =
+      expected === undefined ? [] : [MYSQL_TABLE_FINGERPRINT_SQL];
+    const fingerprintParams =
+      expected === undefined ? [] : [request.database, request.table];
+    const differs = (value: unknown) =>
+      expected !== undefined && typeof value === "string" && value !== expected
+        ? { expected, actual: value }
+        : undefined;
+
     let totalCount = 0;
     let countFailed = false;
     let countError: string | undefined;
+    let countChecked = false;
+    let countChange: MysqlTableChange | undefined;
     if (!request.skipCount) {
       try {
         const countResult = await this.query(
-          `SELECT COUNT(*) AS cnt FROM ${qualifiedTableName} ${whereClause}`,
-          whereParams,
+          `SELECT ${["COUNT(*) AS cnt", ...fingerprintColumns].join(", ")} FROM ${qualifiedTableName} ${whereClause}`,
+          [...fingerprintParams, ...whereParams],
           {
             ...generatedTableReadOptions(columns),
             signal,
@@ -5339,10 +5372,14 @@ export class MySQLDriver extends BaseDBDriver {
             countRow?.count ??
             0,
         );
+        countChecked = typeof countRow?.__col_1 === "string";
+        countChange = differs(countRow?.__col_1);
       } catch {
         countFailed = true;
       }
       if (countError !== undefined) throw new Error(countError);
+      // The page would be read again anyway.
+      if (countChange && !repeated) return { changed: countChange };
     }
 
     signal.throwIfAborted();
@@ -5352,9 +5389,6 @@ export class MySQLDriver extends BaseDBDriver {
       fetchPageSize,
       whereParams.length + 1,
     );
-    const expected = mysqlTableFingerprint(columns);
-    const fingerprintColumns =
-      expected === undefined ? [] : [MYSQL_TABLE_FINGERPRINT_SQL];
     const read = (extra: readonly string[] = []) =>
       this.query(
         `SELECT ${[...selectExpressions, ...extra, ...fingerprintColumns]
@@ -5365,11 +5399,7 @@ export class MySQLDriver extends BaseDBDriver {
           .join(
             ", ",
           )} FROM ${qualifiedTableName} ${whereClause} ${orderByClause} ${pagination.sql}`,
-        [
-          ...(expected === undefined ? [] : [request.database, request.table]),
-          ...whereParams,
-          ...pagination.params,
-        ],
+        [...fingerprintParams, ...whereParams, ...pagination.params],
         {
           signal,
           ...(request.readOnly ? { readOnly: true } : {}),
@@ -5392,16 +5422,14 @@ export class MySQLDriver extends BaseDBDriver {
       );
     }
 
-    const actual =
-      expected === undefined
-        ? undefined
-        : dataResult.rows[0]?.[`__col_${dataResult.columns.length - 1}`];
+    // A filter built for a column's old type can match nothing: an empty page
+    // has no row to tell, so ask for the fingerprint alone.
     const changed =
-      expected !== undefined &&
-      typeof actual === "string" &&
-      actual !== expected
-        ? { expected, actual }
-        : undefined;
+      dataResult.rows.length > 0
+        ? differs(dataResult.rows[0][`__col_${dataResult.columns.length - 1}`])
+        : expected === undefined || countChecked
+          ? countChange
+          : differs(await this.readTableFingerprint(request, columns, signal));
 
     const fetchedRows = dataResult.rows.map((row) =>
       Object.fromEntries(
