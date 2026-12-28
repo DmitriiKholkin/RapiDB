@@ -44,6 +44,11 @@ import type {
 } from "./tableDataContracts";
 import { tableDataReference } from "./tableDataReference";
 
+const TABLE_COLUMNS_CHANGED =
+  "The columns of this table changed while the page was read. Refresh the table and retry.";
+const EXPORT_COLUMNS_CHANGED =
+  "Export stopped: the columns of this table changed while it was exported. Refresh the table and retry.";
+
 type ExportOrderColumn = {
   column: ColumnTypeMeta;
   direction: "asc" | "desc";
@@ -66,6 +71,13 @@ function validateSqlPageBindCount(
   } else if (type === "sqlite") {
     assertSqlFilterBindLimit("SQLite", 32766, bindCount);
   }
+}
+
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((name, index) => name === right[index])
+  );
 }
 
 function hasEnforcedPrimaryKey(columns: readonly ColumnTypeMeta[]): boolean {
@@ -124,6 +136,20 @@ export class TableReadService {
         this.rowIdentityOrderCache.delete(key);
       }
     }
+  }
+
+  /** Reads the columns again after the server showed that they changed. */
+  private async rereadColumns(
+    connectionId: string,
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<ColumnTypeMeta[]> {
+    const key = this.columnCacheKey(connectionId, database, schema, table);
+    this.columnCache.delete(key);
+    this.columnCache.delete(`${key}|unsampled`);
+    this.rowIdentityOrderCache.delete(key);
+    return this.getColumns(connectionId, database, schema, table);
   }
 
   async getColumns(
@@ -486,7 +512,13 @@ export class TableReadService {
     {
       observeSqlDelete = false,
       completeExport = false,
-    }: { observeSqlDelete?: boolean; completeExport?: boolean } = {},
+      changedColumns,
+    }: {
+      observeSqlDelete?: boolean;
+      completeExport?: boolean;
+      /** Set on the one repeated read: what the first read expected and got. */
+      changedColumns?: { expected: string[]; actual: string[] };
+    } = {},
   ): Promise<TablePage> {
     assertExportSession?.();
     signal?.throwIfAborted();
@@ -667,9 +699,63 @@ export class TableReadService {
         : 0;
     const displayColumnCount =
       dataResult.columns.length - identityColumns.length - deleteColumnCount;
+    const displayColumns = dataResult.columns.slice(0, displayColumnCount);
+    const expectedColumns = columns.map(({ name }) => name);
+    if (
+      projection === "*" &&
+      dataResult.rows.length > 0 &&
+      !sameNames(displayColumns, expectedColumns)
+    ) {
+      // Another program changed the table since its columns were read.
+      if (!changedColumns) {
+        const current = await this.rereadColumns(
+          connectionId,
+          database,
+          schema,
+          table,
+        );
+        if (
+          completeExport &&
+          !sameNames(
+            current.map(({ name }) => name),
+            expectedColumns,
+          )
+        )
+          throw new Error(EXPORT_COLUMNS_CHANGED);
+        return this.readFallbackPage(
+          connectionId,
+          database,
+          schema,
+          table,
+          page,
+          pageSize,
+          filters,
+          sort,
+          skipCount,
+          current,
+          assertExportSession,
+          signal,
+          {
+            observeSqlDelete,
+            completeExport,
+            changedColumns: {
+              expected: expectedColumns,
+              actual: displayColumns,
+            },
+          },
+        );
+      }
+      // A relation whose own columns simply differ from its catalog entry
+      // gives the same answer twice; anything else is still changing.
+      if (
+        !sameNames(changedColumns.expected, expectedColumns) ||
+        !sameNames(changedColumns.actual, displayColumns)
+      )
+        throw new Error(TABLE_COLUMNS_CHANGED);
+    }
     const fetchedRows = this.formatQueryRows(driver, columns, {
       ...dataResult,
-      columns: dataResult.columns.slice(0, displayColumnCount),
+      columns: displayColumns,
     });
     const hasMoreRows = count.countFailed && fetchedRows.length > pageSize;
     const rows = hasMoreRows ? fetchedRows.slice(0, pageSize) : fetchedRows;
@@ -1282,6 +1368,27 @@ export class TableReadService {
       );
       const displayCount = dataResult.columns.length - cursorExpressions.length;
       const displayColumns = dataResult.columns.slice(0, displayCount);
+      const expectedColumns = columns.map(({ name }) => name);
+      if (
+        projection === "*" &&
+        dataResult.rows.length > 0 &&
+        !sameNames(displayColumns, expectedColumns)
+      ) {
+        const current = await this.rereadColumns(
+          connectionId,
+          database,
+          schema,
+          table,
+        );
+        assertSession?.();
+        if (
+          !sameNames(
+            current.map(({ name }) => name),
+            expectedColumns,
+          )
+        )
+          throw new Error(EXPORT_COLUMNS_CHANGED);
+      }
       const rows = this.formatQueryRows(driver, columns, {
         ...dataResult,
         columns: displayColumns,

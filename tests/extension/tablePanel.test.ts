@@ -528,6 +528,41 @@ describe("TablePanel", () => {
     TablePanel.disposeAll();
   });
 
+  it("sends the current columns before a page that was read with other ones", async () => {
+    const { panel } = await openSchemaRefreshPath("mysql");
+    const columns = [
+      { name: "id", isPrimaryKey: true },
+      { name: "name", isPrimaryKey: false },
+      { name: "extra", isPrimaryKey: false },
+    ];
+    getColumnsMock.mockResolvedValue(columns);
+    getPageMock.mockResolvedValue({
+      columns: columns as never,
+      rows: [{ id: 1, name: "one", extra: "new" }],
+      totalCount: 1,
+    } as never);
+    const sent = () =>
+      panel.webview.postMessage.mock.calls.map(
+        ([message]: unknown[]) => (message as { type: string }).type,
+      );
+    const fetchPage = (fetchId: number) =>
+      panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId, page: 2, pageSize: 25 },
+      });
+    panel.webview.postMessage.mockClear();
+
+    await fetchPage(1);
+    expect(sent()).toEqual(["tableInit", "tableData"]);
+    expect(panel.webview.postMessage).toHaveBeenCalledWith({
+      type: "tableInit",
+      payload: expect.objectContaining({ intent: "metadataRefresh", columns }),
+    });
+
+    await fetchPage(2);
+    expect(sent()).toEqual(["tableInit", "tableData", "tableData"]);
+  });
+
   it.each([
     "aux",
     "main",

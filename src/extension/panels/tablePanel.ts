@@ -1854,6 +1854,18 @@ export class TablePanel {
             ? undefined
             : { requestKey, total: result.totalCount };
       }
+      if (
+        this.requiresSqlDeleteObservation() &&
+        result.columns.length > 0 &&
+        JSON.stringify(result.columns) !==
+          JSON.stringify(this.schemaSnapshot.columns)
+      ) {
+        // Another program changed the table. The grid must show the columns
+        // the page has: with the new ones the webview asks for it again.
+        this.refreshMetadata();
+        await this.settleSchemaRefresh();
+        if (!isCurrentSession()) return;
+      }
       const snapshotColumnNames = new Set(
         this.schemaSnapshot.columns.map((column) => column.name),
       );

@@ -8,6 +8,7 @@ import {
   resolveBetterSqlite3LoadTargets,
   sqliteDevelopmentRuntimeAllowed,
 } from "../../src/extension/dbDrivers/sqliteRuntime";
+import { TableReadService } from "../../src/extension/table/tableReadService";
 import {
   configureSQLiteInstaller,
   ensureSQLiteRuntimeInstalled,
@@ -17,6 +18,7 @@ import {
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 import { createProjectTempDir } from "../runtime/tempDirectories.ts";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 const openDrivers = new Set<SQLiteDriver>();
 
@@ -573,6 +575,61 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     ).rejects.toThrow(/overflow/i);
   });
 
+  it.each([
+    [
+      "added a column",
+      ["ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'i:1'"],
+      { id: 2, rank: 1, label: "two", extra: "i:1" },
+    ],
+    [
+      "rebuilt the table in another column order",
+      [
+        "CREATE TABLE rebuilt (rank INTEGER, id INTEGER PRIMARY KEY, label TEXT)",
+        "INSERT INTO rebuilt SELECT rank, id, label FROM items",
+        "DROP TABLE items",
+        "ALTER TABLE rebuilt RENAME TO items",
+      ],
+      { rank: 1, id: 2, label: "two" },
+    ],
+  ])("reads the next page with its own columns after another program %s", async (_label, ddl, expected) => {
+    const { driver, filePath } = await createDriver();
+    await driver.connect();
+    await driver.query(
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, rank INTEGER, label TEXT)",
+    );
+    await driver.query("INSERT INTO items VALUES (1, 2, 'one'), (2, 1, 'two')");
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "sqlite", type: "sqlite" }),
+        getDriver: () => driver,
+      }),
+    );
+    const page = (number: number) =>
+      service.getPage("sqlite", "main", "main", "items", number, 1, [], null, {
+        observeSqlDelete: true,
+        skipCount: true,
+      });
+    await page(1);
+    const other = (await createDriver({ filePath })).driver;
+    await other.connect();
+    for (const statement of ddl) await other.query(statement);
+
+    const result = await page(2);
+
+    expect(result.columns.map(({ name }) => name)).toEqual(
+      Object.keys(expected),
+    );
+    expect(result.rows).toEqual([expected]);
+    expect(result.sqliteRowIdentities).toEqual([
+      { id: { $rapidbSqliteKey: "i:2" } },
+    ]);
+    expect(result.sqlDeleteObservations?.[0]).not.toBeNull();
+
+    await other.query("ALTER TABLE items RENAME COLUMN label TO title");
+    expect((await driver.query("SELECT * FROM items")).columns).toContain(
+      "title",
+    );
+  });
   it("applies one row hard cap across all retained script rowsets", async () => {
     const { driver } = await createDriver();
     await driver.connect();

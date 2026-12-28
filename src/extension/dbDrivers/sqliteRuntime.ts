@@ -570,11 +570,13 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
       throw new TypeError(
         "This statement does not return data. Use run() instead.",
       );
-    const columns = statement.columns().map((column) => column.name);
     const exactStatement = statement.raw().safeIntegers(true);
     const rawRows = params.length
       ? (exactStatement.all(params) as unknown[][])
       : (exactStatement.all() as unknown[][]);
+    // Only now: the first step recompiles a statement whose table another
+    // connection altered, and `*` then has other columns.
+    const columns = statement.columns().map((column) => column.name);
     return formatSqliteQueryRows(columns, rawRows);
   }
 
