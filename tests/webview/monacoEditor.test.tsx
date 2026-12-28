@@ -532,6 +532,54 @@ describe("MonacoEditor", () => {
     close();
   });
 
+  it("does not pull the focus out of another part of VS Code", async () => {
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const focused = vi.fn();
+    const actions = new Map<string, () => void>();
+    const instance = spyOnEditorInstance((created) => {
+      vi.spyOn(created, "focus").mockImplementation(focused);
+      vi.spyOn(created, "addAction").mockImplementation(({ id, run }) => {
+        actions.set(id, run);
+        return { dispose: () => {} };
+      });
+    });
+    const ref = createRef<MonacoEditorHandle>();
+    const { unmount } = render(<MonacoEditor ref={ref} initialValue="" />);
+    // A late paste is applied where it belongs, but moves no focus.
+    act(() => actions.get("rapidb.paste")?.());
+    act(() =>
+      dispatchIncomingMessage("clipboardText", {
+        ...(clipboardMessages().at(-1)?.payload as object),
+        text: "pasted",
+      }),
+    );
+    expect(instance().getValue()).toBe("pasted");
+    // The cursor placed after formatting on open waits for the user.
+    ref.current?.placeCursor();
+    expect(focused).not.toHaveBeenCalled();
+    fireEvent.focus(window);
+    expect(focused).toHaveBeenCalledOnce();
+    unmount();
+
+    // So does a dialog that the host's answer opens, and one that it closes.
+    const grid = document.createElement("button");
+    document.body.append(grid);
+    grid.focus();
+    try {
+      const preview = render(<CellDialog />);
+      expect(document.activeElement).toBe(grid);
+      fireEvent.focus(window);
+      expect(document.activeElement).toBe(screen.getByRole("dialog"));
+      preview.unmount();
+      expect(document.activeElement).toBe(document.body);
+      hasFocus.mockReturnValue(true);
+      fireEvent.focus(window);
+      expect(document.activeElement).toBe(grid);
+    } finally {
+      grid.remove();
+    }
+  });
+
   it("closes a read-only dialog with the same Close button before and after the editor loads", async () => {
     const chunk = await deferEditorChunk();
     const create = vi.spyOn(mockEditor, "create");

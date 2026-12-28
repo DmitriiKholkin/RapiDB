@@ -6,6 +6,7 @@ import {
 } from "react";
 import { isImeComposing } from "../utils/ime";
 import "../utils/clickSeries";
+import { focusWhenPresent, nothingHasFocus } from "../utils/lateFocus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
@@ -24,8 +25,17 @@ export function useDialogFocusTrap({
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
-    initialFocusRef?.current?.focus();
-    return () => previousActiveElement?.focus();
+    // A preview opens when the host answers, and a dialog can close by itself:
+    // the user may be in another part of VS Code by then.
+    const cancel = focusWhenPresent(() => initialFocusRef?.current?.focus());
+    return () => {
+      cancel();
+      if (document.hasFocus()) previousActiveElement?.focus();
+      else
+        focusWhenPresent(() => {
+          if (nothingHasFocus()) previousActiveElement?.focus();
+        });
+    };
   }, [initialFocusRef]);
 
   return useCallback(

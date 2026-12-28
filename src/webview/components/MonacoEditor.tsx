@@ -16,6 +16,7 @@ import type { ClipboardWrittenPayload } from "../../shared/webviewContracts/tabl
 import type { SchemaObject } from "../store";
 import { cssVar } from "../utils/cssVar";
 import { formatJsonPreservingTokens } from "../utils/jsonFormatting";
+import { focusWhenPresent, nothingHasFocus } from "../utils/lateFocus";
 import { onMessage, postMessage } from "../utils/messaging";
 import { hasPostgresStringContinuation } from "../utils/postgresStringContinuation";
 import {
@@ -498,6 +499,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       "copy" | "cut" | "paste" | null
     >(null);
     const menuRef = useRef<HTMLDivElement>(null);
+    const cancelFocusRef = useRef<() => void>(undefined);
 
     const closeContextMenu = useCallback(() => {
       setHoveredItem(null);
@@ -672,7 +674,13 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
         const scrollLeft = preserveViewport ? editor.getScrollLeft() : null;
 
         editor.setPosition(position);
-        editor.focus();
+        // Can run long after the tab opened, as after formatting on open.
+        cancelFocusRef.current?.();
+        if (document.hasFocus()) editor.focus();
+        else
+          cancelFocusRef.current = focusWhenPresent(() => {
+            if (nothingHasFocus()) editor.focus();
+          });
 
         if (options?.reveal ?? true) {
           editor.revealPosition(position);
@@ -999,10 +1007,10 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             payload.text === ""
               ? "The clipboard is empty or could not be read"
               : null,
-            (ranges, cursorMoved) => {
-              insertText(payload.text, ranges, cursorMoved);
-              editor.focus();
-            },
+            // The editor had the focus when the paste was asked for. If it is
+            // elsewhere now, the user moved it there.
+            (ranges, cursorMoved) =>
+              insertText(payload.text, ranges, cursorMoved),
           );
         },
       );
@@ -1268,6 +1276,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
 
       return () => {
         observer.disconnect();
+        cancelFocusRef.current?.();
         changeDisposable.dispose();
         selectionDisposable.dispose();
         unsubClipboard();

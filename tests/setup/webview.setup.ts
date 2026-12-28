@@ -16,6 +16,10 @@ if (typeof globalThis.ClipboardEvent === "undefined") {
   globalThis.ClipboardEvent = Event as unknown as typeof ClipboardEvent;
 }
 
+// jsdom answers false until an element has had the focus. A browser asks about
+// the window, and tests run as in the panel the user works in.
+document.hasFocus = () => true;
+
 function createStubCanvasContext(): CanvasRenderingContext2D {
   return {
     canvas: document.createElement("canvas"),

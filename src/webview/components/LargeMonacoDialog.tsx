@@ -10,6 +10,7 @@ import {
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { buildButtonStyle } from "../utils/buttonStyles";
+import { focusWhenPresent } from "../utils/lateFocus";
 import { useChunk } from "../utils/lazyChunk";
 import { trackLineBreaks } from "../utils/lineBreaks";
 import { Icon } from "./Icon";
@@ -186,15 +187,13 @@ function LargeMonacoDialogContent({
       if (active !== dialog && dialog?.contains(active)) return;
       editorRef.current?.selectAllKeepCursorEndScrollTop();
     };
+    let cancelFocus: (() => void) | undefined;
     const frameId = requestAnimationFrame(() => {
-      // Focusing the editor would pull the user back from another part of
-      // VS Code: wait until they return to this panel.
-      if (document.hasFocus()) focusEditor();
-      else window.addEventListener("focus", focusEditor, { once: true });
+      cancelFocus = focusWhenPresent(focusEditor);
     });
     return () => {
       cancelAnimationFrame(frameId);
-      window.removeEventListener("focus", focusEditor);
+      cancelFocus?.();
     };
   }, [shouldFocusEditor, MonacoEditor]);
 
