@@ -110,6 +110,7 @@ export interface SQLiteRuntimeOpenConfig {
   filePath: string;
   readOnly?: boolean;
   expectedFileIdentity?: string;
+  /** Refuse to create the file. ATTACH can still create other ones. */
   fileMustExist?: boolean;
 }
 
@@ -689,14 +690,18 @@ export async function openSQLiteDatabase(
       throw new Error("[RapiDB] The SQLite file changed before it was opened.");
     }
   };
+  // Not through SQLite's own option: ATTACH inherits that from the connection
+  // and could then not create a new database.
+  if (config.fileMustExist && sqliteFileSnapshot(config.filePath) === null) {
+    throw new Error(
+      "[RapiDB] The SQLite file was deleted or moved while it was being opened. Nothing was changed.",
+    );
+  }
   checkFile();
   try {
     database = new Database(config.filePath, {
       readonly: readOnly,
-      fileMustExist:
-        readOnly ||
-        config.fileMustExist === true ||
-        config.expectedFileIdentity !== undefined,
+      fileMustExist: readOnly || config.expectedFileIdentity !== undefined,
       ...(nativeBinding ? { nativeBinding } : {}),
     });
   } catch (error) {
@@ -749,4 +754,4 @@ export async function openSQLiteDatabase(
   }
 }
 
-import { sqliteFileIdentity } from "./sqliteFileIdentity";
+import { sqliteFileIdentity, sqliteFileSnapshot } from "./sqliteFileIdentity";
