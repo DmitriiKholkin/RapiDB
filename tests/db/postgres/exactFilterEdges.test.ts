@@ -458,6 +458,21 @@ describe("PostgreSQL exact filters and enum domains (live)", () => {
         tq: "'a' & 'b'",
       },
     ]);
+    await driver.query(
+      `CREATE FUNCTION ${q("keep_ip")}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.ip := OLD.ip; RETURN NEW; END $$;
+       CREATE TRIGGER keep_ip BEFORE UPDATE ON ${q(table)} FOR EACH ROW EXECUTE FUNCTION ${q("keep_ip")}()`,
+    );
+    expect(
+      await applyChangesTransactional(
+        manager as never,
+        ...scope,
+        [{ primaryKeys: { id: 1 }, changes: { ip: "10.0.0.2" } }],
+        columns,
+      ),
+    ).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/ip stored .* was rolled back/),
+    });
   });
 
   it("claims no rollback when the session ends with a fatal error", async () => {

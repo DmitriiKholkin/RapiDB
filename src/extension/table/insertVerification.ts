@@ -11,7 +11,7 @@ import {
 } from "./insertIdentitySql";
 import { buildInsertRowOperation } from "./insertSql";
 import { tableDataReference } from "./tableDataReference";
-import { writableEntries } from "./updateSql";
+import { verificationProjection, writableEntries } from "./updateSql";
 
 export function prepareInsertVerification(
   driver: SqlDriver,
@@ -188,7 +188,8 @@ export function prepareInsertVerification(
     };
     operation.expectedAffectedRows = 1;
   }
-  const select = `SELECT ${values.map(({ column }, index) => `${driver.buildVerificationValueExpr?.(column) ?? driver.quoteIdentifier(column.name)} AS ${driver.quoteIdentifier(`__col_${index}`)}`).join(", ")} FROM ${qualified}`;
+  const params = captureKeys ? keys.map(() => null) : [...keyBindParams];
+  const select = `SELECT ${verificationProjection(driver, values, params)} FROM ${qualified}`;
   if (backend === "sqlite" && driver.buildTablePrimaryKeyExpr) {
     return {
       rowIndex: 0,
@@ -234,7 +235,7 @@ export function prepareInsertVerification(
         return `${expression} ${backend === "sqlite" ? "IS" : "="} ${bind}`;
       })
       .join(" AND ")}`,
-    params: captureKeys ? keys.map(() => null) : keyBindParams,
+    params,
     values,
     ...(captureKeys
       ? {

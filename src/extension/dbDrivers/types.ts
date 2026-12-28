@@ -695,6 +695,15 @@ export interface IDBDriver {
   buildTableDataProjection?(columns: readonly ColumnTypeMeta[]): string;
   buildTablePrimaryKeyExpr?(column: ColumnTypeMeta): string | null;
   buildVerificationValueExpr?(column: ColumnTypeMeta): string;
+  /**
+   * For types whose text the server rewrites: selects the written value itself
+   * when the server finds the stored one equal, otherwise the stored text.
+   */
+  buildVerificationComparison?(
+    column: ColumnTypeMeta,
+    value: unknown,
+    paramIndex: number,
+  ): MutationSqlExpression | null;
   formatTableDataValue?(
     value: unknown,
     column: ColumnTypeMeta,

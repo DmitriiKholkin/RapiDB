@@ -838,14 +838,41 @@ const PG_GEOMETRIC_TYPES = new Set([
   "circle",
 ]);
 const POSTGRES_NAME_MAX_BYTES = 63;
-const POSTGRES_SERVER_NORMALIZED_TEXT_TYPES = new Set([
+/**
+ * PostgreSQL rewrites valid input of these types into its own spelling
+ * (10.0.0.1/32 -> 10.0.0.1, y:2 x:1 -> 'x':1 'y':2), so only the server can
+ * tell whether the stored value is the written one.
+ */
+const POSTGRES_SERVER_NORMALIZED_TYPES = new Set([
   "inet",
   "cidr",
   "macaddr",
   "macaddr8",
   "tsvector",
   "tsquery",
+  "money",
+  "interval",
 ]);
+/** The server lowers a higher position and drops further ones, both silently. */
+const POSTGRES_TSVECTOR_MAX_POSITION = 16383;
+const POSTGRES_TSVECTOR_MAX_POSITIONS = 255;
+
+function cutsPostgresTsvector(text: string): boolean {
+  const word =
+    /\s*('(?:[^'\\]|''|\\.)*'|(?:[^\s:\\]|\\.)+)(?::([\d,ABCD*]*))?(?=\s|$)/giy;
+  const positions = new Map<string, Set<number>>();
+  for (let match = word.exec(text); match; match = word.exec(text)) {
+    const seen = positions.get(match[1]) ?? new Set<number>();
+    positions.set(match[1], seen);
+    for (const digits of match[2]?.match(/\d+/g) ?? []) {
+      const position = Number(digits);
+      if (position > POSTGRES_TSVECTOR_MAX_POSITION) return true;
+      seen.add(position);
+    }
+    if (seen.size > POSTGRES_TSVECTOR_MAX_POSITIONS) return true;
+  }
+  return false;
+}
 
 function pgIdentityGenerationKind(
   identityKind: string | null | undefined,
@@ -1115,6 +1142,33 @@ function postgresStorageType(
   column: Pick<ColumnTypeMeta, "nativeType" | "postgresDomainBase">,
 ): string {
   return column.postgresDomainBase ?? column.nativeType;
+}
+
+function isPostgresScalarInput(
+  value: unknown,
+): value is string | number | bigint {
+  return (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "bigint"
+  );
+}
+
+/** The bare type, without precision, that the server has to compare. */
+function postgresServerNormalizedType(
+  column: Pick<
+    ColumnTypeMeta,
+    "category" | "nativeType" | "postgresDomainBase"
+  >,
+): string | undefined {
+  if (column.category === "array" || column.category === "enum") return;
+  const type = postgresStorageType(column).toLowerCase();
+  const name = /^interval(?![a-z0-9_])/.test(type)
+    ? "interval"
+    : baseTypeName(type);
+  return !type.endsWith("[]") && POSTGRES_SERVER_NORMALIZED_TYPES.has(name)
+    ? name
+    : undefined;
 }
 
 function postgresArrayDelimiter(
@@ -4420,6 +4474,21 @@ export class PostgresDriver extends BaseDBDriver {
       ? { sql: `$${paramIndex}`, params: [value] }
       : null;
   }
+  /** Without the column's precision, or a rounded value would seem equal. */
+  buildVerificationComparison(
+    column: ColumnTypeMeta,
+    value: unknown,
+    paramIndex: number,
+  ): MutationSqlExpression | null {
+    const type = postgresServerNormalizedType(column);
+    if (!type || !isPostgresScalarInput(value)) return null;
+    const stored = `${this.quoteIdentifier(column.name)}::pg_catalog.text`;
+    const written = `$${paramIndex}::pg_catalog.text`;
+    return {
+      sql: `CASE WHEN ${stored} IS NOT DISTINCT FROM ${written}::pg_catalog.${type}::pg_catalog.text THEN ${written} ELSE ${stored} END`,
+      params: [String(value)],
+    };
+  }
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string | null {
     if (column.postgresIntervalPrimaryKey) {
       return this.postgresIntervalKeyBytes(column);
@@ -4724,6 +4793,24 @@ export class PostgresDriver extends BaseDBDriver {
     expectedValue: unknown,
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
+    const normalizedType = postgresServerNormalizedType(column);
+    if (normalizedType) {
+      if (
+        normalizedType === "tsvector" &&
+        typeof expectedValue === "string" &&
+        cutsPostgresTsvector(expectedValue)
+      ) {
+        return {
+          ok: false,
+          shouldVerify: false,
+          message: `Column "${column.name}" holds word positions up to ${POSTGRES_TSVECTOR_MAX_POSITION}, at most ${POSTGRES_TSVECTOR_MAX_POSITIONS} per word.`,
+        };
+      }
+      const written = this.coerceInputValue(expectedValue, column);
+      if (written !== null && !isPostgresScalarInput(written)) return null;
+      const check = this.checkTextPersistedEdit(column, written, options);
+      return check?.shouldVerify ? { ...check, keyOptional: true } : check;
+    }
     if (column.category === "other" && column.postgresDomainBase) {
       if (
         baseTypeName(column.postgresDomainBase) === "name" &&
@@ -4771,9 +4858,6 @@ export class PostgresDriver extends BaseDBDriver {
       );
     }
     if (column.category === "decimal") {
-      if (baseType === "money") {
-        return null;
-      }
       if (!["numeric", "decimal"].includes(baseType)) {
         return null;
       }
@@ -4931,13 +5015,6 @@ export class PostgresDriver extends BaseDBDriver {
       return { ok: true, shouldVerify: false };
     }
     if (column.category === "text") {
-      // PostgreSQL rewrites valid input of these types into its own spelling
-      // (10.0.0.1/32 -> 10.0.0.1, y:2 x:1 -> 'x':1 'y':2), so a text comparison
-      // would reject saved values. Like money and interval, they are not
-      // compared client-side.
-      if (POSTGRES_SERVER_NORMALIZED_TEXT_TYPES.has(baseType)) {
-        return null;
-      }
       if (["char", "bpchar", "character"].includes(baseType)) {
         return this.checkFixedWidthCharPersistedEdit(
           column,

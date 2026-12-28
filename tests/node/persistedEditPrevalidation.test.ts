@@ -482,6 +482,65 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     ).toBeNull();
   });
 
+  it("lets the server compare types whose text it rewrites, behind the key binds", async () => {
+    const s = setup();
+    const cols = [
+      columns[0],
+      column("inet", { name: "ip", category: "text" }),
+      column("public.span", { name: "d", postgresDomainBase: "interval(0)" }),
+    ];
+    const prepared = prepareApplyChangesPlan(
+      s.manager as never,
+      "prevalidation",
+      "db",
+      "public",
+      "items",
+      [
+        {
+          primaryKeys: { id: 2 },
+          changes: { ip: "10.0.0.1/32", d: "P1D" },
+        },
+      ],
+      cols,
+    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    await executePreparedApplyPlan(s.manager as never, prepared.plan);
+    const update = s.transaction.mock.calls[0][2]?.verifications?.[0];
+    expect(update?.params).toEqual([2, "10.0.0.1/32", "P1D"]);
+    expect(update?.sql).toMatch(
+      /\$2::pg_catalog\.text::pg_catalog\.inet.*\$3::pg_catalog\.text::pg_catalog\.interval::.* WHERE "id" = \$1$/,
+    );
+    const insert = prepareInsertVerification(
+      s.driver,
+      "pg",
+      "db",
+      "public",
+      "items",
+      { id: 3, ip: "10.0.0.1/32" },
+      cols,
+      { sql: "" },
+    );
+    expect(insert?.params).toEqual([null, "10.0.0.1/32"]);
+    expect(insert?.identity?.parameterIndexes).toEqual([0]);
+    const stored = (persistedValue: unknown) =>
+      s.driver.checkPersistedEdit(cols[1], "10.0.0.1/32", { persistedValue });
+    // The server answers with the written text when both are equal.
+    expect(stored("10.0.0.1/32")).toMatchObject({ ok: true });
+    expect(stored("10.0.0.9/32")).toMatchObject({ ok: false });
+  });
+
+  it("refuses a tsvector that the server would cut", () => {
+    const { driver } = setup();
+    const target = column("tsvector", { category: "text" });
+    const check = (value: string) => driver.checkPersistedEdit(target, value);
+    const positions = (count: number) =>
+      `a:${Array.from({ length: count }, (_, index) => index + 1).join(",")}`;
+    for (const value of ["b:1 'it''s':21001", "a:1,16384A", positions(256)])
+      expect(check(value)).toMatchObject({ ok: false });
+    for (const value of ["'a:21001':3", "a\\:99999 b:16383", positions(255)])
+      expect(check(value)).toMatchObject({ ok: true, keyOptional: true });
+  });
+
   it("refuses a domain over name that is certainly cut, also without a primary key", () => {
     const { driver } = setup();
     const domain = column("public.d", { postgresDomainBase: "name" });

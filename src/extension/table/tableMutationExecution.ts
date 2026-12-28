@@ -52,6 +52,7 @@ import {
   filterWritableRecord,
   VERIFICATION_BATCH_BYTES,
   verificationBindBytes,
+  verificationProjection,
 } from "./updateSql";
 
 const ATOMIC_APPLY_REFUSAL =
@@ -1072,12 +1073,12 @@ function buildTransactionOptions(
         );
       });
     }
-    const projection = target.values
-      .map(
-        ({ column }, index) =>
-          `${driver.buildVerificationValueExpr?.(column) ?? driver.quoteIdentifier(column.name)} AS ${driver.quoteIdentifier(`__col_${index}`)}`,
-      )
-      .join(", ");
+    const keyBinds = parameters.length;
+    const projection = verificationProjection(
+      driver,
+      target.values,
+      parameters,
+    );
     const from = tableDataReference(driver, database, schema, table, columns);
     const sql = `SELECT ${projection || "1"} FROM ${from}${captured?.sqlite ? "" : ` WHERE ${whereParts.join(" AND ")}`}`;
     const parameterIndexes = sqliteNullKeyColumns
@@ -1129,6 +1130,7 @@ function buildTransactionOptions(
     if (
       captured ||
       target.writtenKeyComparisons ||
+      parameters.length > keyBinds ||
       size > VERIFICATION_BATCH_BYTES ||
       target.values.length > 128 ||
       !target.values.every(

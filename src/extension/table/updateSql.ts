@@ -126,6 +126,29 @@ export function verificationBindBytes(params: readonly unknown[]): number {
   return bytes;
 }
 
+/** The SELECT list of a verification read; its own binds go to the end of `params`. */
+export function verificationProjection(
+  driver: SqlDriver,
+  values: readonly { column: ColumnTypeMeta; expectedValue: unknown }[],
+  params: unknown[],
+): string {
+  return values
+    .map(({ column, expectedValue }, index) => {
+      const compared = driver.buildVerificationComparison?.(
+        column,
+        driver.coerceInputValue(expectedValue, column),
+        params.length + 1,
+      );
+      if (compared) params.push(...compared.params);
+      const expression =
+        compared?.sql ??
+        driver.buildVerificationValueExpr?.(column) ??
+        driver.quoteIdentifier(column.name);
+      return `${expression} AS ${driver.quoteIdentifier(`__col_${index}`)}`;
+    })
+    .join(", ");
+}
+
 export function appendPrimaryKeyComparison(
   driver: SqlDriver,
   column: ColumnTypeMeta | string,
