@@ -7,7 +7,11 @@ import { isMutationNotExecutedError } from "../../../src/extension/dbDrivers/mut
 import { isQueryNotSent } from "../../../src/extension/dbDrivers/queryOutcomeMarks";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
 import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
-import { sqliteFileIdentity } from "../../../src/extension/dbDrivers/sqliteFileIdentity";
+import {
+  openFiles,
+  sqliteFileAtPath,
+  sqliteFileIdentity,
+} from "../../../src/extension/dbDrivers/sqliteFileIdentity";
 import {
   createDriverTimeoutSettingsSnapshot,
   createTimeoutAwareDriver,
@@ -621,6 +625,87 @@ describe.skipIf(process.platform === "win32")(
         }
       } finally {
         exec.mockRestore();
+        await driver.disconnect();
+      }
+    });
+
+    it("edits an attached database only if its file is the one SQLite opened", async () => {
+      const directory = await createProjectTempDir("sqlite-attach-replaced");
+      const path = join(directory, "a.sqlite");
+      const next = join(directory, "next.sqlite");
+      const driver = new SQLiteCoreDriver({ filePath: ":memory:" } as never);
+      await driver.connect();
+      const edit = async () =>
+        driver.runTransaction(
+          [{ sql: "UPDATE extra.t SET v = 'edit'", expectedAffectedRows: 1 }],
+          undefined,
+          {
+            sqliteAttachmentTarget:
+              await driver.getSQLiteAttachmentTarget("extra"),
+          },
+        );
+      const value = async () =>
+        (await driver.query("SELECT v FROM extra.t")).rows[0]?.__col_0;
+      const prepare = Database.prototype.prepare;
+      // ATTACH has opened the old file by the time the list is read.
+      const list = vi
+        .spyOn(Database.prototype, "prepare")
+        .mockImplementation(function (this: SqliteHandle, sql) {
+          const old = sqliteFileAtPath(path) ?? "";
+          if (sql === "PRAGMA database_list" && openFiles().has(old))
+            if (fs.existsSync(next)) renameSync(next, path);
+          return prepare.call(this, sql);
+        });
+      try {
+        for (const attach of [
+          `ATTACH '${path}' AS extra`,
+          `CREATE TEMP TABLE x(a); ATTACH '' AS other; ATTACH '${directory}' || '/a.sqlite' AS extra; SELECT 1`,
+        ]) {
+          createFile(path, "old");
+          createFile(next, "new");
+          await driver.query(attach);
+          expect(fs.existsSync(next)).toBe(false);
+          expect(await value()).toBe("old");
+          const error = await edit().catch((e: unknown) => e);
+          expect(isMutationNotExecutedError(error)).toBe(true);
+          expect(String(error)).toMatch(/DETACH .* ATTACH it again/);
+
+          await driver.query(`DETACH extra; ATTACH '${path}' AS extra`);
+          expect(await value()).toBe("new");
+          await edit();
+          expect(await value()).toBe("edit");
+          await driver.query("DETACH extra");
+          await rm(path);
+        }
+      } finally {
+        list.mockRestore();
+        await driver.disconnect();
+      }
+    });
+
+    it("edits new files and files attached again under any name", async () => {
+      const directory = await createProjectTempDir("sqlite-attach-again");
+      const path = createFile(join(directory, "a.sqlite"), "old");
+      const link = join(directory, "link.sqlite");
+      await symlink(path, link);
+      const driver = new SQLiteCoreDriver({ filePath: path } as never);
+      await driver.connect();
+      try {
+        // A connection in WAL mode keeps the handle of a detached copy.
+        await driver.query("PRAGMA journal_mode = WAL");
+        for (const file of [path, path, link, join(directory, "new.sqlite")]) {
+          await driver.query(`ATTACH '${file}' AS extra`);
+          await driver.query("CREATE TABLE IF NOT EXISTS extra.t (v TEXT)");
+          const sqliteAttachmentTarget =
+            await driver.getSQLiteAttachmentTarget("extra");
+          await driver.runTransaction(
+            [{ sql: "INSERT INTO extra.t VALUES ('added')" }],
+            undefined,
+            { sqliteAttachmentTarget },
+          );
+          await driver.query("DETACH extra");
+        }
+      } finally {
         await driver.disconnect();
       }
     });

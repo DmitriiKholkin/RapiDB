@@ -33,13 +33,14 @@ import {
   SQLITE_ATTACHMENT_FILE_LEFT,
   SQLITE_ATTACHMENT_FILE_LEFT_AFTER_COMMIT,
   SQLITE_ATTACHMENT_FILE_LEFT_BEFORE_COMMIT,
+  SQLITE_ATTACHMENT_FILE_UNVERIFIED,
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
 import {
+  type OpenFiles,
   openFiles,
   SQLiteFileLeftError,
-  sqliteFileAtPath,
   sqliteFileChange,
   sqliteFileSnapshot,
   sqliteOpenedFile,
@@ -1185,7 +1186,12 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   private db: SQLiteDatabase | null = null;
   private readonly attachmentGenerations = new Map<
     string,
-    { generation: string; file: string | null; openedFile?: string }
+    {
+      generation: string;
+      file: string | null;
+      /** `false`: SQLite has another file open than the one at the path. */
+      openedFile?: string | false;
+    }
   >();
   private openedFile?: { path: string; file: string };
   private readonly config: SQLiteWorkerConfig;
@@ -1306,13 +1312,18 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       keyword !== "EXPLAIN"
     )
       return execute();
+    const filesBefore = keyword === "ATTACH" ? openFiles() : undefined;
     try {
       return execute();
     } finally {
-      this.syncAttachmentGenerations();
+      this.syncAttachmentGenerations(filesBefore);
     }
   }
-  private syncAttachmentGenerations(): void {
+  /**
+   * ATTACH can wait for a lock, and the file can be replaced meanwhile. Only
+   * the files open before it show which one SQLite opened.
+   */
+  private syncAttachmentGenerations(filesBefore?: OpenFiles): void {
     const current = new Set<string>();
     for (const { name, file } of this.listAttachedDatabases()) {
       const key = sqliteAsciiLower(name);
@@ -1323,7 +1334,9 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         this.attachmentGenerations.set(key, {
           file,
           generation: randomUUID(),
-          openedFile: sqliteFileAtPath(file) ?? undefined,
+          openedFile: file
+            ? sqliteOpenedFile(file, filesBefore ?? openFiles())
+            : undefined,
         });
       }
     }
@@ -1341,13 +1354,18 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_CHANGED);
     return { schema: key, generation: attachment.generation };
   }
-  private assertSQLiteAttachmentTarget(target?: SQLiteAttachmentTarget): void {
+  private assertSQLiteAttachmentTarget(
+    target: SQLiteAttachmentTarget | undefined,
+    use: "read" | "write",
+  ): void {
     if (!target) return;
     this.syncAttachmentGenerations();
     const attachment = this.attachmentGenerations.get(target.schema);
     if (attachment?.generation !== target.generation) {
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_CHANGED);
     }
+    if (use === "write" && attachment.openedFile === false)
+      throw new MutationNotExecutedError(SQLITE_ATTACHMENT_FILE_UNVERIFIED);
     if (this.attachmentFileLeft(target))
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_FILE_LEFT);
   }
@@ -1633,7 +1651,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     target: SQLiteAttachmentTarget,
     table: string,
   ): Promise<ColumnTypeMeta[]> {
-    this.assertSQLiteAttachmentTarget(target);
+    this.assertSQLiteAttachmentTarget(target, "read");
     return this.describeColumns(target.schema, target.schema, table);
   }
   readonly rowIdentityOrderIsUnique = true;
@@ -1684,8 +1702,12 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         "SQLite query deadline exceeded before execution. The query was NOT_EXECUTED (not executed).",
       );
     }
-    this.assertSQLiteAttachmentTarget(operationContext?.sqliteAttachmentTarget);
     const statements = splitSQLiteScript(sql);
+    const writes = statements.some(isSQLiteDmlStatement);
+    this.assertSQLiteAttachmentTarget(
+      operationContext?.sqliteAttachmentTarget,
+      writes ? "write" : "read",
+    );
     const transactional =
       statements.length > 0 &&
       statements.every((statement) =>
@@ -1732,9 +1754,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         }
         try {
           this.commitAttachmentWrite(
-            statements.some(isSQLiteDmlStatement)
-              ? operationContext?.sqliteAttachmentTarget
-              : undefined,
+            writes ? operationContext?.sqliteAttachmentTarget : undefined,
             () => db.exec("RELEASE SAVEPOINT rapidb_query_deadline"),
           );
         } catch (error) {
@@ -2576,7 +2596,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     try {
       throwIfTransactionCancelled(context);
       db = this.requireDb();
-      this.assertSQLiteAttachmentTarget(scope?.sqliteAttachmentTarget);
+      this.assertSQLiteAttachmentTarget(scope?.sqliteAttachmentTarget, "write");
       db.exec("BEGIN TRANSACTION");
     } catch (error) {
       throw new MutationNotExecutedError(
