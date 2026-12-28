@@ -330,7 +330,7 @@ export function TableView({
   const canLoadDifferentRows =
     unsavedRowCount === 0 &&
     !mutationBusy &&
-    !mutation.reconciliationRequired &&
+    !mutation.applyConflictRefreshRequired &&
     !mutation.editCell &&
     !mutation.structuredCellDialog;
   const guardRowNavigation = (action: () => void) => {

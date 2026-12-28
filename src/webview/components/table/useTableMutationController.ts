@@ -2240,8 +2240,9 @@ export function useTableMutationController({
       pendingEditsRef.current.size > 0 ||
       unresolvedPendingEditsRef.current.length > 0 ||
       newRowsRef.current.length > 0 ||
-      (reconciliationRef.current !== null &&
-        !reconciliationRef.current.verified),
+      // A write that is only unverified does not hold the view: its check may
+      // never succeed with this filter or page.
+      reconciliationRef.current?.applyConflict === true,
     getMetadataRefreshState: () => ({
       reconciliationPending:
         reconciliationRef.current !== null &&
@@ -2311,7 +2312,12 @@ export function useTableMutationController({
       if (!recovery || (recovery.verified && !recovery.unknown)) return false;
       if (loadingRef.current || activeOperationRef.current !== null)
         return true;
-      if (recovery.requiresExplicitRead && metadataBlockedRef?.current)
+      if (
+        recovery.requiresExplicitRead &&
+        metadataBlockedRef?.current &&
+        // The read after the reconnect is the one the user asks for.
+        !(recovery.kind === "apply" && connectionInvalidated)
+      )
         return !connectionInvalidated;
       if (recovery.verified) {
         pendingRestoreRef.current = buildCurrentRestoreState();
@@ -2341,21 +2347,25 @@ export function useTableMutationController({
         if (didHydrateDraftRef.current) pendingRestoreRef.current = null;
         return;
       }
+      // Only the user's Refresh checks the write now; this was another read.
+      if (recovery.requiresExplicitRead) return;
       if (recovery.unknown) {
         setReconciliation({
           ...recovery,
           explicitReadRequested: false,
-          ...(recovery.kind === "delete" && { requiresExplicitRead: true }),
+          requiresExplicitRead: true,
         });
       }
-      const failedReadMessage =
+      const failure = `${
         recovery.kind === "delete"
           ? "The delete refresh failed."
-          : "The verification refresh failed.";
-      setMutationError((current) => ({
-        message:
-          `${current?.message ?? ""} ${failedReadMessage} Refresh and verify the data before making further changes.`.trim(),
-      }));
+          : "The verification refresh failed."
+      } Refresh and verify the data before making further changes.`;
+      setMutationError((current) =>
+        current?.message.endsWith(failure)
+          ? current
+          : { message: `${current?.message ?? ""} ${failure}`.trim() },
+      );
     },
     canAcknowledgeDeleteRecovery:
       reconciliation?.kind === "delete" &&

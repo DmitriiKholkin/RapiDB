@@ -329,8 +329,6 @@ function fetchTriggerOf(
 
 const FAILED_FILTER_UNDONE =
   "The last filter change could not be loaded and was undone, so the rows you are changing stay on screen.";
-const REFUSED_FILTER_UNDONE =
-  "The last filter was refused, so it was removed: the table must be read again to check the last change.";
 
 function reserveTableReadEpoch(previousEpoch: number): number {
   const vscode = window.__vscode;
@@ -495,7 +493,6 @@ export function useTableDataController({
   const requestedViewMissedRef = useRef(false);
   // The trigger of a view that went back to the rows on screen: no read needed.
   const settledTriggerRef = useRef<string | null>(null);
-  const undoRefusedFilterRef = useRef<() => void>(() => undefined);
 
   const replaceFilterDrafts = useCallback(
     (nextDrafts: FilterDraftMap, debounce: boolean) => {
@@ -802,9 +799,6 @@ export function useTableDataController({
       }
 
       const mutationState = metadataStateRef.current();
-      // With a refused filter the check of a write could never succeed, and
-      // until it does the filter cannot be changed.
-      if (mutationState.reconciliationPending) undoRefusedFilterRef.current();
       // Row edits belong to the page on screen, not to a requested one that failed.
       const snapshot =
         options?.conflictRefresh ||
@@ -1590,23 +1584,7 @@ export function useTableDataController({
   const settleOnShownView = () => {
     const shown = committedSnapshotRef.current;
     // A refused filter leaves an empty page 1 that is no committed read.
-    if (shown && sameValue(shown.filters, committedFilters))
-      returnToView(shown, FAILED_FILTER_UNDONE);
-  };
-
-  undoRefusedFilterRef.current = () => {
-    const shown = committedSnapshotRef.current;
-    if (
-      !shown ||
-      sameValue(shown.filters, committedFilters) ||
-      !sameValue(getRequestedSnapshot().filters, committedFilters)
-    )
-      return;
-    setFilterError(null);
-    returnToView(shown, REFUSED_FILTER_UNDONE);
-  };
-
-  const returnToView = (shown: FetchSnapshot, filterUndone: string) => {
+    if (!shown || !sameValue(shown.filters, committedFilters)) return;
     const requested = getRequestedSnapshot();
     if (sameValue(shown, requested)) return;
     let nextFilters = debouncedFilterDraftsRef.current;
@@ -1619,7 +1597,7 @@ export function useTableDataController({
         const nextDrafts = { ...filterDraftsRef.current };
         for (const { column } of requested.filters) delete nextDrafts[column];
         replaceFilterDrafts({ ...nextDrafts, ...nextFilters }, false);
-        setFilterNotice(filterUndone);
+        setFilterNotice(FAILED_FILTER_UNDONE);
       }
     }
     requestedPageRef.current = shown.page;

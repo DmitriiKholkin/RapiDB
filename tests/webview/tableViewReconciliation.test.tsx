@@ -556,33 +556,85 @@ describe("TableView", () => {
       expect(settled()).toBe(true);
     });
 
-    it("can succeed after the filter of the view was refused", async () => {
+    const filter = (value: string) => {
+      const input = screen.getByLabelText<HTMLInputElement>("id filter value");
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    };
+    const canAddRow = () =>
+      !screen.getByRole("button", { name: "Add Row" }).hasAttribute("disabled");
+
+    it.each([
+      "Apply",
+      "Delete",
+    ] as const)("can use another view after the check of an %s failed", async (kind) => {
+      const { start, settled } = writes[kind];
       await initializeCommittedTableData();
-      const filter = () =>
-        screen.getByLabelText<HTMLInputElement>("id filter value");
-      fireEvent.change(filter(), { target: { value: "bad" } });
-      fireEvent.keyDown(filter(), { key: "Enter" });
-      await answer("tableError", {
-        error: "Not a number",
-        isFilterError: true,
-        refused: true,
-      });
+      await start();
+      clearPostedMessages();
+      filter("1");
+      expect(lastFetchPayload().filters).toHaveLength(1);
+      // This read shows rows, but it is not the Refresh that settles the write.
+      await load();
+      expect(settled()).toBe(false);
+      expect(canAddRow()).toBe(false);
+      fireEvent.click(getHeaderCell("id"));
+      await fail();
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(2);
+      // That read was no check, so it adds nothing to the warning.
+      expect(screen.queryAllByText(/refresh failed.*refresh failed/)).toEqual(
+        [],
+      );
+
+      click("Refresh");
+      await load();
+      expect(settled()).toBe(true);
+      expect(canAddRow()).toBe(true);
+    });
+
+    it("keeps drafts under a refused filter until they are reverted", async () => {
+      await initializeCommittedTableData();
+      const refuse = () =>
+        answer("tableError", {
+          error: "Not a number",
+          isFilterError: true,
+          refused: true,
+        });
+      filter("bad");
+      await refuse();
       click("Add Row");
       click("Apply Changes");
+      await answer("applyResult", { ...unknown, rowOutcomes: undefined });
+      await refuse();
       clearPostedMessages();
-      await act(async () =>
-        dispatchIncomingMessage("applyResult", {
-          ...unknown,
-          rowOutcomes: undefined,
-        }),
-      );
-      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      filter("");
+      expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+
+      click("Revert All");
+      filter("");
       expect(lastFetchPayload().filters).toEqual([]);
-      expect(filter().value).toBe("");
-      expect(screen.getByText(/filter was refused/)).toBeTruthy();
       await load();
-      expect(screen.getByText("Alice")).toBeTruthy();
-      expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+      expect(writes.Apply.settled()).toBe(false);
+      click("Refresh");
+      await load();
+      expect(writes.Apply.settled()).toBe(true);
+    });
+
+    it("counts one Refresh that also reconnects after a failed check", async () => {
+      const { start, settled } = writes.Apply;
+      await initializeCommittedTableData();
+      await start();
+      await act(async () =>
+        dispatchIncomingMessage("tableConnectionInvalidated"),
+      );
+      click("Refresh");
+      await answer("tableInit", {
+        intent: "connectionRefresh",
+        columns,
+        primaryKeyColumns: ["id"],
+      });
+      await load();
+      expect(settled()).toBe(true);
     });
   });
   it("does not permit editing new persisted columns against an unread old-row snapshot", async () => {
