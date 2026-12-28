@@ -43,6 +43,7 @@ export function registerSqlDeleteObservationIntegration(
       ) => ReturnType<TableMutationService["prepareDeleteRowsPlan"]>;
       execute: TableMutationService["executePreparedDeletePlan"];
       sql: (text: string) => ReturnType<IDBDriver["query"]>;
+      driver: IDBDriver;
       config: ConnectionConfig;
       qualified: string;
     }) => Promise<void>,
@@ -105,6 +106,7 @@ export function registerSqlDeleteObservationIntegration(
           ),
         execute: (plan) => mutations.executePreparedDeletePlan(plan),
         sql,
+        driver,
         config,
         qualified,
       });
@@ -170,6 +172,56 @@ export function registerSqlDeleteObservationIntegration(
       ]);
     });
   });
+
+  if (engine === "postgres") {
+    it.each([
+      ["COMMIT", "repeatable read"],
+      ["COMMIT", "serializable"],
+      ["ROLLBACK", "repeatable read"],
+    ])("checks the columns after waiting for an added column (%s, %s)", async (end, isolation) => {
+      await withTable(
+        contents,
+        async ({ read, prepare, execute, sql, driver }) => {
+          await sql("INSERT INTO <table> (tenant,id,note) VALUES (1,1,'same')");
+          // A dropped column keeps its number in the catalog.
+          await sql("ALTER TABLE <table> ADD gone int");
+          await sql("ALTER TABLE <table> DROP gone");
+          const plan = await prepare(await read(), [0]);
+          if (!plan) throw new Error("Missing guarded delete preview");
+          // As when the role or the database has this default.
+          const acquire = Reflect.get(driver, "acquirePoolClient");
+          Reflect.set(
+            driver,
+            "acquirePoolClient",
+            async (...args: unknown[]) => {
+              const client = await acquire.apply(driver, args);
+              await client.query(
+                `SET default_transaction_isolation TO '${isolation}'`,
+              );
+              return client;
+            },
+          );
+          const altered = sql(
+            `BEGIN; ALTER TABLE <table> ADD extra int DEFAULT 42; SELECT pg_sleep(0.3); ${end}`,
+          );
+          await pause(100);
+          const outcome = await execute(plan).then(
+            () => "deleted",
+            (error) => error.deleteResult?.error,
+          );
+          await altered;
+          const { rows } = await sql("SELECT id FROM <table>");
+          if (end === "ROLLBACK") {
+            expect(outcome).toBe("deleted");
+            expect(rows).toEqual([]);
+          } else {
+            expect(outcome).toContain("a column was added to the table");
+            expect(rows).toHaveLength(1);
+          }
+        },
+      );
+    });
+  }
 
   if (engine === "postgres" || engine === "mssql") {
     it("uses the stored row version to distinguish an identical reinsertion", async () => {

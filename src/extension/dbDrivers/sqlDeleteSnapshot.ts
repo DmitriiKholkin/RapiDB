@@ -284,9 +284,17 @@ export function sqlDeleteColumnGuard(
     bind(driver.qualifiedTableName(database, schema, table));
   let from: string;
   switch (backend) {
-    case "pg":
-      from = `pg_catalog.pg_attribute WHERE attrelid = ${qualified()}::pg_catalog.regclass AND attnum > 0 AND NOT attisdropped`;
-      break;
+    case "pg": {
+      // Under REPEATABLE READ and SERIALIZABLE the catalog is read as it was
+      // before the DELETE waited for the table's lock. The privilege functions
+      // see it as it is now: NULL for a column that does not exist, and an
+      // added one takes the number after the last. An older server may answer for
+      // any number, so compare with one that cannot exist.
+      const relation = `${qualified()}::pg_catalog.regclass`;
+      const missing = (attnum: string) =>
+        `pg_catalog.has_column_privilege(${relation}, (${attnum})::pg_catalog.int2, 'SELECT') IS NULL`;
+      return `(SELECT COUNT(*) FILTER (WHERE NOT attisdropped) = ${columnCount} AND (${missing("MAX(attnum) + 1")}) = (${missing("32767")}) FROM pg_catalog.pg_attribute WHERE attrelid = ${relation} AND attnum > 0)`;
+    }
     case "mysql":
       from = `information_schema.COLUMNS WHERE TABLE_SCHEMA = ${bind(database)} AND TABLE_NAME = ${bind(table)}`;
       break;
