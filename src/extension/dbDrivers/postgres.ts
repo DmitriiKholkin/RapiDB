@@ -837,6 +837,7 @@ const PG_GEOMETRIC_TYPES = new Set([
   "polygon",
   "circle",
 ]);
+const POSTGRES_NAME_MAX_BYTES = 63;
 const POSTGRES_SERVER_NORMALIZED_TEXT_TYPES = new Set([
   "inet",
   "cidr",
@@ -4724,7 +4725,18 @@ export class PostgresDriver extends BaseDBDriver {
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
     if (column.category === "other" && column.postgresDomainBase) {
-      // Only refused up front, not read back: that would need a primary key.
+      if (
+        baseTypeName(column.postgresDomainBase) === "name" &&
+        typeof expectedValue === "string" &&
+        [...expectedValue].length > POSTGRES_NAME_MAX_BYTES
+      ) {
+        // Cut in any encoding: a character takes at least one byte.
+        return {
+          ok: false,
+          shouldVerify: false,
+          message: `Column "${column.name}" holds at most ${POSTGRES_NAME_MAX_BYTES} bytes.`,
+        };
+      }
       const check = this.checkPersistedEdit(
         {
           ...column,
@@ -4733,8 +4745,9 @@ export class PostgresDriver extends BaseDBDriver {
           postgresDomainBase: undefined,
         },
         expectedValue,
+        options,
       );
-      return check?.ok === false ? check : null;
+      return check?.shouldVerify ? { ...check, keyOptional: true } : check;
     }
     const baseType = baseTypeName(column.nativeType);
     if (

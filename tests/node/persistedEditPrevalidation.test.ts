@@ -455,6 +455,38 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(driver.checkPersistedEdit(domain, refused)).toMatchObject({
       ok: false,
     });
-    expect(driver.checkPersistedEdit(domain, accepted)).toBeNull();
+    expect(driver.checkPersistedEdit(domain, accepted)).toEqual({
+      ok: true,
+      shouldVerify: true,
+      keyOptional: true,
+    });
+  });
+
+  it.each([
+    ["numeric(6,2)", "12.34", "12.340", "12.35"],
+    ["name", "é".repeat(40), "é".repeat(40), "é".repeat(31)],
+    ["boolean", "t", true, false],
+  ])("reads a domain over %s back like the type itself", (base, value, same, changed) => {
+    const { driver } = setup();
+    const domain = column("public.d", { postgresDomainBase: base });
+    const check = (persistedValue: unknown) =>
+      driver.checkPersistedEdit(domain, value, { persistedValue });
+    expect(check(same)).toMatchObject({ ok: true });
+    expect(check(changed)).toMatchObject({ ok: false });
+    // The enum under a domain has no check of its own.
+    expect(
+      driver.checkPersistedEdit(
+        column("public.d", { postgresDomainBase: "public.mood" }),
+        "ok",
+      ),
+    ).toBeNull();
+  });
+
+  it("refuses a domain over name that is certainly cut, also without a primary key", () => {
+    const { driver } = setup();
+    const domain = column("public.d", { postgresDomainBase: "name" });
+    const verify = (v: string) => driver.checkPersistedEdit(domain, v);
+    expect(verify("a".repeat(63))).toMatchObject({ keyOptional: true });
+    expect(verify("a".repeat(64))).toMatchObject({ ok: false });
   });
 });
