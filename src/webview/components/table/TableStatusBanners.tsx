@@ -91,6 +91,7 @@ interface TableStatusBannersProps {
   rowMutationBlockReason?: string | null;
   filterError: string | null;
   readError: string | null;
+  rowsPrecedeFilter?: boolean;
   showMissingPrimaryKeyNotice: boolean;
   onDismissFilterError: () => void;
   onDismissReadError: () => void;
@@ -104,6 +105,7 @@ export function TableStatusBanners({
   rowMutationBlockReason,
   filterError,
   readError,
+  rowsPrecedeFilter = false,
   showMissingPrimaryKeyNotice,
   onDismissFilterError,
   onDismissReadError,
@@ -133,6 +135,15 @@ export function TableStatusBanners({
             ariaLabel="Dismiss filter error"
             onClick={onDismissFilterError}
           />
+        </div>
+      )}
+      {rowsPrecedeFilter && (
+        <div role="status" aria-live="polite" style={warningBannerStyle}>
+          <Icon name="warning" size={13} style={{ flexShrink: 0 }} />
+          <span>
+            The rows and the row count shown were loaded before this filter, so
+            they do not match it.
+          </span>
         </div>
       )}
       {readError && (

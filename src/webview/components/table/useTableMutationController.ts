@@ -2238,6 +2238,10 @@ export function useTableMutationController({
       hasRowEdits:
         pendingEditsRef.current.size > 0 ||
         unresolvedPendingEditsRef.current.length > 0,
+      hasDrafts:
+        pendingEditsRef.current.size > 0 ||
+        unresolvedPendingEditsRef.current.length > 0 ||
+        newRowsRef.current.length > 0,
       hasWork:
         pendingEditsRef.current.size > 0 ||
         unresolvedPendingEditsRef.current.length > 0 ||
@@ -2305,6 +2309,7 @@ export function useTableMutationController({
       fetchPageRef.current({ refreshData: true, reconnect: true });
       return true;
     },
+    handleRowsDropped: history.clear,
     handleReadFailed: () => {
       const recovery = reconciliationRef.current;
       if (recovery?.applyConflict) return;

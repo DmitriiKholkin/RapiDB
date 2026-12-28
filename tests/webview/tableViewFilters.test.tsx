@@ -400,6 +400,90 @@ describe("TableView", () => {
       expect(screen.getByText("Statement timed out")).toBeTruthy();
     });
 
+    describe("when the running read is refused", () => {
+      const refusal = /cannot compare/;
+      const refuse = () =>
+        act(() =>
+          dispatchIncomingMessage("tableError", {
+            fetchId: lastFetchPayload().fetchId,
+            error: 'Column id cannot compare "bad" with eq.',
+            isFilterError: true,
+            refused: true,
+          }),
+        );
+      const idFilter = () => screen.getByLabelText("id filter value");
+      const setId = (value: string) =>
+        fireEvent.input(idFilter(), { target: { value } });
+      async function startBadFilter() {
+        await initializeCommittedTableData();
+        // Leaves only undo history, which must not keep the old rows.
+        editName("edited");
+        fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+        vi.useFakeTimers();
+        clearPostedMessages();
+        setId("bad");
+        settleFilter();
+        expect(nameFilters()).toHaveLength(1);
+      }
+
+      it("keeps the error, and no old rows, after Enter on the same filter", async () => {
+        await startBadFilter();
+        fireEvent.keyDown(idFilter(), { key: "Enter" });
+        refuse();
+        const expectRefusal = () => {
+          expect(screen.getByText(refusal)).toBeTruthy();
+          expect(screen.queryByText("Alice")).toBeNull();
+          expect(screen.queryByRole("button", { name: "Redo" })).toBeNull();
+          expect(nameFilters()).toHaveLength(1);
+        };
+        expectRefusal();
+        // Neither Enter afterwards nor the text typed back clears it.
+        fireEvent.keyDown(idFilter(), { key: "Enter" });
+        setId("bad2");
+        setId("bad");
+        settleFilter();
+        expectRefusal();
+      });
+
+      it.each([
+        ["another value", () => setId("7"), "7"],
+        ["a cleared filter", () => setId(""), undefined],
+      ])("reads once with %s typed meanwhile", async (_, change, value) => {
+        await startBadFilter();
+        change();
+        fireEvent.keyDown(idFilter(), { key: "Enter" });
+        refuse();
+        expect(nameFilters().slice(1)).toEqual([
+          value ? [{ column: "id", operator: "eq", value }] : [],
+        ]);
+        expect(screen.queryByText(refusal)).toBeNull();
+        answer(lastFetchPayload().fetchId, "new rows");
+        expect(screen.getByText("new rows")).toBeTruthy();
+      });
+    });
+
+    it("says that rows kept after a failed filter do not match it", async () => {
+      await startFilteredLoad();
+      fireEvent.keyDown(nameFilter(), { key: "Enter" });
+      const mismatch = () => screen.queryByText(/loaded before this filter/);
+      act(() =>
+        dispatchIncomingMessage("tableError", {
+          fetchId: lastFetchPayload().fetchId,
+          error: "Statement timed out",
+        }),
+      );
+      expect(nameFilters()).toHaveLength(1);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Dismiss read error" }),
+      );
+      expect(screen.getByText("Alice")).toBeTruthy();
+      expect(mismatch()).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(mismatch()).toBeNull();
+      answer(lastFetchPayload().fetchId, "note rows");
+      expect(mismatch()).toBeNull();
+    });
+
     it("does not reconnect for a waiting filter, but applies it in the new session", async () => {
       await startFilteredLoad();
       typeText(" 22");

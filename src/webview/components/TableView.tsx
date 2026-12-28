@@ -115,11 +115,13 @@ export function TableView({
     ) => void;
     resetForTableInit: () => void;
     handleReadFailed: () => void;
+    handleRowsDropped: () => void;
     isFilterNavigationBlocked: () => boolean;
     getMetadataRefreshState: () => {
       busy: boolean;
       hasWork: boolean;
       hasRowEdits?: boolean;
+      hasDrafts?: boolean;
       reconciliationPending?: boolean;
       applyConflict?: boolean;
       applying?: boolean;
@@ -128,6 +130,7 @@ export function TableView({
     handleRowsCommitted: () => undefined,
     resetForTableInit: () => undefined,
     handleReadFailed: () => undefined,
+    handleRowsDropped: () => undefined,
     isFilterNavigationBlocked: () => false,
     getMetadataRefreshState: () => ({ busy: false, hasWork: false }),
   });
@@ -159,6 +162,7 @@ export function TableView({
     isFilterNavigationBlocked: () =>
       mutationBridgeRef.current.isFilterNavigationBlocked(),
     onReadFailed: () => mutationBridgeRef.current.handleReadFailed(),
+    onRowsDropped: () => mutationBridgeRef.current.handleRowsDropped(),
     onRowsCommitted: (
       rows,
       primaryKeyColumns,
@@ -216,6 +220,7 @@ export function TableView({
   mutationBridgeRef.current.resetForTableInit = mutation.resetForTableInit;
   mutationBridgeRef.current.handleRowsCommitted = mutation.handleRowsCommitted;
   mutationBridgeRef.current.handleReadFailed = mutation.handleReadFailed;
+  mutationBridgeRef.current.handleRowsDropped = mutation.handleRowsDropped;
   mutationBridgeRef.current.isFilterNavigationBlocked =
     mutation.isFilterNavigationBlocked;
   mutationBridgeRef.current.getMetadataRefreshState =
@@ -369,6 +374,7 @@ export function TableView({
       }
       filterError={data.filterError}
       readError={data.readError}
+      rowsPrecedeFilter={data.rowsPrecedeFilter}
       showMissingPrimaryKeyNotice={showMissingPrimaryKeyNotice}
       onDismissFilterError={data.clearFilterError}
       onDismissReadError={() => data.setReadError(null)}

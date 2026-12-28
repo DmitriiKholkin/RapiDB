@@ -94,12 +94,15 @@ interface UseTableDataControllerParams {
     busy: boolean;
     hasWork: boolean;
     hasRowEdits?: boolean;
+    hasDrafts?: boolean;
     reconciliationPending?: boolean;
     applyConflict?: boolean;
     applying?: boolean;
   };
   isFilterNavigationBlocked: () => boolean;
   onReadFailed: () => void;
+  /** The rows are gone: a step that belongs to them cannot be redone. */
+  onRowsDropped: () => void;
   onRowsCommitted: (
     rows: readonly Row[],
     primaryKeyColumns: readonly string[],
@@ -363,6 +366,7 @@ export function useTableDataController({
   getMetadataRefreshState,
   isFilterNavigationBlocked,
   onReadFailed,
+  onRowsDropped,
   onRowsCommitted,
 }: UseTableDataControllerParams) {
   const [columns, setColumns] = useState<ColumnMeta[]>([]);
@@ -456,6 +460,7 @@ export function useTableDataController({
   );
   const onTableInitRef = useRef(onTableInit);
   const onReadFailedRef = useRef(onReadFailed);
+  const onRowsDroppedRef = useRef(onRowsDropped);
   const onRowsCommittedRef = useRef(onRowsCommitted);
   const tableInitSignatureRef = useRef<string | null>(null);
   const metadataStateRef = useRef(getMetadataRefreshState);
@@ -710,15 +715,27 @@ export function useTableDataController({
   const syncRequestedFilterState = useCallback(
     (nextDrafts: FilterDraftMap) => {
       readyFilterDraftsRef.current = null;
-      setFilterError(null);
       setFilterDraftError(getVisibleFilterDraftError(nextDrafts));
       setFilterDraftPending(false);
+      const nextFilters = buildActiveFilterDrafts(
+        columnsRef.current,
+        nextDrafts,
+      );
+      // The same filter again, as Enter during its own read: no read follows,
+      // so a refusal of that read still explains what is on screen.
+      if (
+        requestedPageRef.current === 1 &&
+        sameValue(nextFilters, debouncedFilterDraftsRef.current)
+      )
+        return;
+      setFilterError(null);
       // A refused read may be restoring its page in this same render.
       skipNextFetchRef.current = false;
+      // A second change before the next render compares with this one.
+      requestedPageRef.current = 1;
+      debouncedFilterDraftsRef.current = nextFilters;
       setRequestedPage(1);
-      setDebouncedFilterDrafts(
-        buildActiveFilterDrafts(columnsRef.current, nextDrafts),
-      );
+      setDebouncedFilterDrafts(nextFilters);
     },
     [columnsRef, getVisibleFilterDraftError],
   );
@@ -746,6 +763,7 @@ export function useTableDataController({
   readOnlyTableRef.current = readOnlyTable;
   onTableInitRef.current = onTableInit;
   onReadFailedRef.current = onReadFailed;
+  onRowsDroppedRef.current = onRowsDropped;
   onRowsCommittedRef.current = onRowsCommitted;
   rowsRef.current = rows;
   pkColsRef.current = pkCols;
@@ -1328,8 +1346,11 @@ export function useTableDataController({
           setReadOnlyTable(true);
           setHasCommittedData(true);
         }
-        const { busy, hasWork } = metadataStateRef.current();
-        if (!hasCommittedDataRef.current || (!busy && !hasWork)) {
+        // Undo steps alone do not keep the rows: a filter that loads ends
+        // them too, and old rows must not stay under a refused filter.
+        const { busy, hasDrafts } = metadataStateRef.current();
+        if (!hasCommittedDataRef.current || (!busy && !hasDrafts)) {
+          onRowsDroppedRef.current();
           setCommittedFilters(
             (
               fetchSnapshotsRef.current.get(fetchEpochRef.current) ??
@@ -1577,6 +1598,16 @@ export function useTableDataController({
     settledTriggerRef.current = fetchTriggerOf(initTick, shown, nextFilters);
   };
 
+  // Only after a failure: a new filter renders once before its read starts.
+  const rowsPrecedeFilter =
+    requestedViewMissedRef.current &&
+    hasCommittedData &&
+    !loading &&
+    !sameValue(
+      serializeFilterDrafts(columns, debouncedFilterDrafts),
+      committedFilters,
+    );
+
   const canRetryInitialRead =
     isInitialized &&
     !hasCommittedData &&
@@ -1681,6 +1712,7 @@ export function useTableDataController({
     requestedPageSize,
     requestedSort,
     rows,
+    rowsPrecedeFilter,
     sort,
     totalCount,
     totalCountIsLowerBound,
