@@ -2521,8 +2521,18 @@ export class TablePanel {
         ? "The Table Viewer knows only the fields in its sample and in the pages it loaded, so Refresh may not add it. Use a query or a database-native export to include it."
         : "If the column was added after the table was opened, Refresh the table and retry; otherwise use a query or a database-native export to include it.";
 
+    const assertShown = (name: string) => {
+      if (shownColumnNames.has(name)) return;
+      throw new Error(
+        `Export stopped: column "${name}" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. ${unshownColumnAdvice}`,
+      );
+    };
+    const isSqlTable = isSqlDeleteBackend(connectionType);
+
     for await (const chunk of chunks) {
       for (const column of chunk.columns) {
+        // A sampled NoSQL column may be in no exported document.
+        if (isSqlTable) assertShown(column.name);
         knownColumns.set(column.name, column);
       }
       const sourceColumnIndexByName = new Map(
@@ -2540,16 +2550,19 @@ export class TablePanel {
             `Unknown export column "${name}". Refresh table metadata and retry.`,
           );
         }
+        if (
+          isSqlTable &&
+          chunk.columns.length > 0 &&
+          !sourceColumnIndexByName.has(name)
+        ) {
+          throw new Error(
+            `Export stopped: the table no longer has the column "${name}". Refresh the table and retry.`,
+          );
+        }
         return column;
       });
       for (const row of chunk.rows) {
-        for (const name of Object.keys(row)) {
-          if (!shownColumnNames.has(name)) {
-            throw new Error(
-              `Export stopped: column "${name}" is in the table data but not among the Table Viewer's columns, so it would be left out of the file. ${unshownColumnAdvice}`,
-            );
-          }
-        }
+        for (const name of Object.keys(row)) assertShown(name);
       }
 
       const missingCells: Array<

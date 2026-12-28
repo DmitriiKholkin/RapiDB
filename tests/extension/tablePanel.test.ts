@@ -1928,6 +1928,41 @@ describe("TablePanel", () => {
   });
 
   it.each([
+    [
+      "added",
+      ["id", "name", "extra"],
+      /column "extra" is in the table data but not among the Table Viewer's columns/,
+    ],
+    ["renamed", ["id", "title"], /column "title" is in the table data/],
+    ["dropped", ["id"], /the table no longer has the column "name"/],
+  ])("stops a SQL export of an empty table that had a column %s", async (_label, names, message) => {
+    const { panel } = await openSchemaRefreshPath("mssql");
+    exportAllMock.mockImplementationOnce(async function* () {
+      yield {
+        columns: names.map((name) => ({
+          name,
+          category: "text",
+          nativeType: "varchar(30)",
+        })),
+        rows: [],
+      };
+    });
+    let failure: unknown;
+    exportTableDataMock.mockImplementationOnce(async ({ loadChunks }) => {
+      try {
+        for await (const _chunk of loadChunks(new AbortController().signal));
+      } catch (error) {
+        failure = error;
+      }
+    });
+    await panel.webview.dispatchMessage({
+      type: "exportCSV",
+      payload: { columnOrder: ["id", "name"] },
+    });
+    expect((failure as Error | undefined)?.message).toMatch(message);
+  });
+
+  it.each([
     "exportCSV",
   ])("forwards cancellation into the page-only %s read and rejects a late page", async (type) => {
     const { panel } = await openSchemaRefreshPath();
@@ -2060,7 +2095,8 @@ describe("TablePanel", () => {
   it.each([
     "exportCSV",
   ])("keeps visible-column positions and metadata across sparse chunks for full %s", async (type) => {
-    const { panel, refresh } = await openSchemaRefreshPath();
+    // Only a NoSQL chunk may lack a column; for SQL it means a dropped one.
+    const { panel, refresh } = await openSchemaRefreshPath("redis");
     // "hidden" is a known column the user hid, so leaving it out is intended.
     await refresh([
       { name: "id", isPrimaryKey: true },
