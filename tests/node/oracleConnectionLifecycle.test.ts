@@ -118,6 +118,38 @@ it.each([
   }
 });
 
+it.each([
+  ["Y", 0],
+  ["N", 1],
+  [null, 1],
+])("learns with the session setup that the table to write is temporary: %s", async (temporary, written) => {
+  const { connection } = createPool();
+  const driver = createDriver();
+  const insert = "INSERT INTO APP.T VALUES (1)";
+  const sent: string[] = [];
+  connection.execute.mockImplementation(async (sql: string) => {
+    sent.push(sql);
+    return sql.includes(":temporary") ? { outBinds: { temporary } } : {};
+  });
+  await driver.connect();
+  sent.length = 0;
+  try {
+    const error = await driver
+      .runTransaction([{ sql: insert }], undefined, {
+        mutationTargets: [
+          { database: "", schema: "APP", table: "T", event: "INSERT" },
+        ],
+      })
+      .catch((reason: unknown) => reason);
+    expect(sent.filter((sql) => sql === insert)).toHaveLength(written);
+    expect(sent).toHaveLength(1 + written);
+    expect(isMutationNotExecutedError(error)).toBe(!written);
+    if (!written) expect(String(error)).toContain("temporary table");
+  } finally {
+    await driver.disconnect();
+  }
+});
+
 it("keeps a delete conflict found before any DML as not executed on a table with a trigger", async () => {
   const { connection } = createPool();
   const driver = createDriver();

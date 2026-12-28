@@ -86,7 +86,7 @@ function harness(
       if (engine === "pg" && released)
         throw new Error("SQL on a released PostgreSQL client");
       const sql = typeof input === "string" ? input : input.sql;
-      if (sql.startsWith("ALTER SESSION")) return {};
+      if (/^\s*(ALTER SESSION|DECLARE)/.test(sql)) return {};
       // PostgreSQL clears the session after every transaction.
       if (/^(DISCARD ALL|SET extra_float_digits)/.test(sql)) return {};
       // Oracle reads the table's triggers after a failed verification.

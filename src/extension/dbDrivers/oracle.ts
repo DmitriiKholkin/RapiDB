@@ -5,6 +5,7 @@ import {
   isOracleTemporalPrimaryKeyValue,
 } from "../../shared/oracleTemporalRowIdentity";
 import type { OperationCancellationContext } from "../../shared/safetyContracts";
+import { TEMPORARY_TABLE_WRITE_REASON } from "../../shared/tableTypes";
 import type { QueryResultSet } from "../../shared/webviewContracts";
 import type { ConnectionConfig } from "../connectionManager";
 import { getSshTcpForwardTransport } from "../driverRuntimeConfig";
@@ -250,6 +251,13 @@ BEGIN
   EXECUTE IMMEDIATE '${ORACLE_SESSION_SETUP.replace(/'/g, "''")}';
   IF :lastName IS NOT NULL THEN :last := plain_table(:lastOwner, :lastName); END IF;
   IF :name IS NOT NULL THEN :plain := plain_table(:owner, :name); END IF;
+  IF :writeName IS NOT NULL THEN
+    BEGIN
+      SELECT MAX(temporary) INTO :temporary FROM SYS.ALL_TABLES
+       WHERE owner = :writeOwner AND table_name = :writeName;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+  END IF;
 END;`;
 // As the pool's poolTimeout: a session opened ahead closes unused after it.
 const ORACLE_IDLE_SESSION_SECONDS = 120;
@@ -1733,6 +1741,9 @@ interface OracleQueryOperation {
   table?: TableSource;
   /** Which plain table that was; undefined when it is not proven plain. */
   plainTable?: string;
+  /** The table a transaction is about to write, looked up at the same time. */
+  writes?: TableSource;
+  writesTemporaryTable?: boolean;
   projection?: QueryExecutionOptions[typeof TABLE_PROJECTION];
   requestToken?: number;
   signal?: AbortSignal;
@@ -2589,7 +2600,8 @@ export class OracleDriver extends BaseDBDriver {
     const table = operation?.table;
     const session = oracleSession(connection);
     const last = session && this.unprovenReads.get(session);
-    if (!table && !last) {
+    const writes = operation?.writes;
+    if (!table && !last && !writes) {
       await connection.execute(ORACLE_SESSION_SETUP);
       return true;
     }
@@ -2597,7 +2609,9 @@ export class OracleDriver extends BaseDBDriver {
     const sameTable =
       last && last.schema === table?.schema && last.table === table.table;
     const id = { dir: oracledb.BIND_OUT, type: oracledb.STRING };
-    let answer: { last?: string | null; plain?: string | null } | undefined;
+    let answer:
+      | { last?: string | null; plain?: string | null; temporary?: string }
+      | undefined;
     try {
       const { outBinds } = await connection.execute<NonNullable<typeof answer>>(
         ORACLE_CHECKED_SESSION_SETUP,
@@ -2606,8 +2620,11 @@ export class OracleDriver extends BaseDBDriver {
           lastName: sameTable ? null : (last?.table ?? null),
           owner: table?.schema ?? null,
           name: table?.table ?? null,
+          writeOwner: writes?.schema ?? null,
+          writeName: writes?.table ?? null,
           last: id,
           plain: id,
+          temporary: id,
         },
       );
       answer = outBinds;
@@ -2616,7 +2633,10 @@ export class OracleDriver extends BaseDBDriver {
       await connection.execute(ORACLE_SESSION_SETUP);
       return true;
     }
-    if (operation) operation.plainTable = answer?.plain ?? undefined;
+    if (operation) {
+      operation.plainTable = answer?.plain ?? undefined;
+      operation.writesTemporaryTable = answer?.temporary === "Y";
+    }
     if (!session || !last) return true;
     if ((sameTable ? answer?.plain : answer?.last) !== last.plainTable)
       return false;
@@ -5302,7 +5322,16 @@ END;`,
     let conn: oracledb.Connection;
     try {
       throwIfTransactionCancelled(context);
-      conn = await this.getConnection();
+      const operation: OracleQueryOperation = {
+        cancelled: false,
+        writes: scope?.mutationTargets?.[0],
+      };
+      conn = await this.getConnection(operation);
+      // The table can have been replaced since its columns were described.
+      if (operation.writesTemporaryTable) {
+        await conn.close().catch(() => undefined);
+        throw new Error(TEMPORARY_TABLE_WRITE_REASON);
+      }
     } catch (error) {
       throw mutationNotSent(error);
     }

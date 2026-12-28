@@ -340,13 +340,15 @@ export function isServerGeneratedColumn(
   return Boolean(column && (column.isComputed || column.generatedKind));
 }
 
+export const TEMPORARY_TABLE_WRITE_REASON =
+  "This is a temporary table: its rows are visible only to the database session that wrote them. RapiDB reads and writes tables in separate sessions, so the table looks empty here and a saved row would be lost. Fill and read it in one script in the query editor.";
+
 /** Why rows of this table cannot be written in the Table Viewer at all. */
 export function tableWriteBlockReason(
   columns: Iterable<Pick<ColumnMeta, "sessionTemporaryTable">>,
 ): string | null {
   for (const { sessionTemporaryTable } of columns) {
-    if (sessionTemporaryTable)
-      return "This is a temporary table: its rows are visible only to the database session that wrote them. RapiDB reads and writes tables in separate sessions, so the table looks empty here and a saved row would be lost. Fill and read it in one script in the query editor.";
+    if (sessionTemporaryTable) return TEMPORARY_TABLE_WRITE_REASON;
   }
   return null;
 }
