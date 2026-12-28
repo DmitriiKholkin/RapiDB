@@ -26,6 +26,7 @@ export function prepareInsertVerification(
   const columnMap = new Map(columns.map((column) => [column.name, column]));
   const keys = columns.filter((column) => column.isPrimaryKey);
   const writable = writableEntries(requested, columnMap);
+  let keyRequired = false;
   const values = writable.flatMap(([name, expectedValue]) => {
     const column = columnMap.get(name);
     if (
@@ -43,12 +44,13 @@ export function prepareInsertVerification(
         (backend === "mysql" && column.identityGeneration === "auto_increment"))
     )
       return [];
-    return column &&
-      driver.checkPersistedEdit(column, expectedValue)?.shouldVerify
-      ? [{ column, expectedValue }]
-      : [];
+    if (!column) return [];
+    const check = driver.checkPersistedEdit(column, expectedValue);
+    if (!check?.shouldVerify) return [];
+    keyRequired ||= !check.keyOptional;
+    return [{ column, expectedValue }];
   });
-  if (!values.length) return undefined;
+  if (!values.length || (!keys.length && !keyRequired)) return undefined;
   if (!keys.length) {
     throw new Error(
       "INSERT verification requires a reliable primary key; no data was written.",

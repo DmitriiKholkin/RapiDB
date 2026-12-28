@@ -441,6 +441,8 @@ export interface PersistedEditCheckOptions {
 export interface PersistedEditCheckResult {
   ok: boolean;
   shouldVerify: boolean;
+  /** A new row in a table without a primary key is accepted unverified. */
+  keyOptional?: true;
   message?: string;
 }
 export interface MutationPreviewData {

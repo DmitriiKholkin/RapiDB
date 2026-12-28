@@ -347,11 +347,24 @@ function formatDiagnosticValue(value: unknown): string {
     return String(value);
   }
 }
+function isMultipleOfPowerOfTen(canonical: string, power: number): boolean {
+  return (
+    canonical === "0" ||
+    (!canonical.includes(".") && canonical.endsWith("0".repeat(power)))
+  );
+}
 function buildValidationMessage(
   columnName: string,
   constraint: ExactNumericConstraint,
   canonical: ExactNumericPrecisionValue,
 ): string | null {
+  if (
+    constraint.scale !== null &&
+    constraint.scale < 0 &&
+    !isMultipleOfPowerOfTen(canonical.canonical, -constraint.scale)
+  ) {
+    return `Column "${columnName}" has scale ${constraint.scale}: it stores only multiples of 1${"0".repeat(-constraint.scale)} and would round this value.`;
+  }
   if (canonical.scaleOverflow && constraint.scale !== null) {
     return `Column "${columnName}" accepts at most ${constraint.scale} fractional digit${constraint.scale === 1 ? "" : "s"}.`;
   }
@@ -1237,10 +1250,13 @@ export abstract class BaseDBDriver implements IDBDriver, SqlDialect {
         shouldVerify: true,
       };
     }
-    const expected = canonicalizeExactNumericForPrecision(
-      expectedValue,
-      constraint.scale,
-    );
+    // A negative scale rounds left of the decimal point (PostgreSQL 15+,
+    // Oracle): compare the whole number.
+    const scale =
+      constraint.scale !== null && constraint.scale < 0
+        ? null
+        : constraint.scale;
+    const expected = canonicalizeExactNumericForPrecision(expectedValue, scale);
     if (!expected) {
       return null;
     }
@@ -1256,11 +1272,12 @@ export abstract class BaseDBDriver implements IDBDriver, SqlDialect {
       return {
         ok: true,
         shouldVerify: true,
+        ...(scale === constraint.scale ? {} : { keyOptional: true }),
       };
     }
     const actual = canonicalizeExactNumericForPrecision(
       options.persistedValue,
-      constraint.scale,
+      scale,
     );
     if (!actual || actual.canonical !== expected.canonical) {
       return {

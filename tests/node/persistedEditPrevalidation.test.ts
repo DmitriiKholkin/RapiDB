@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
+import { prepareInsertVerification } from "../../src/extension/table/insertVerification";
 import {
   executePreparedApplyPlan,
   prepareApplyChangesPlan,
@@ -394,6 +395,55 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(check("bc")).toMatchObject({ ok: false });
     expect(check("b")).toBeNull();
     expect(check("\\351")).toBeNull();
+  });
+
+  it.each([
+    [
+      "numeric(5,-2)",
+      ["126", "0.5", "10000000"],
+      ["100", "1.2e3", "0", "-300"],
+    ],
+    ["numeric(3,5)", ["0.012", "0.001234"], ["0.00999", "0"]],
+  ])("refuses only what %s would round or overflow", async (nativeType, refused, accepted) => {
+    const { driver } = setup();
+    const target = column(nativeType, { category: "decimal" });
+    for (const value of refused)
+      expect(driver.checkPersistedEdit(target, value)).toMatchObject({
+        ok: false,
+      });
+    for (const value of accepted)
+      expect(driver.checkPersistedEdit(target, value)).toMatchObject({
+        ok: true,
+        shouldVerify: true,
+      });
+    const stored = (value: string, persistedValue: string) =>
+      driver.checkPersistedEdit(target, value, { persistedValue })?.ok;
+    expect(stored(accepted[0], accepted[0])).toBe(true);
+    expect(stored(accepted[0], "0")).toBe(false);
+    expect(driver.checkPersistedEdit(target, "NaN")).toBeNull();
+  });
+
+  it("adds a row with a negative-scale number to a table without a primary key", () => {
+    const { driver } = setup();
+    const cols = [column("numeric(5,-2)", { category: "decimal" })];
+    const verify = (values: Record<string, unknown>, all = cols) =>
+      prepareInsertVerification(
+        driver,
+        "pg",
+        "db",
+        "public",
+        "items",
+        values,
+        all,
+        { sql: "" },
+      );
+    expect(verify({ v: "100" })).toBeUndefined();
+    expect(() =>
+      verify({ v: "100", t: "x" }, [
+        ...cols,
+        column("text", { name: "t", category: "text" }),
+      ]),
+    ).toThrow("requires a reliable primary key");
   });
 
   it.each([
