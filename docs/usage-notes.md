@@ -115,7 +115,7 @@ CSV and JSON exports from the Query Editor export the selected, displayed result
 
 ## Deleting rows in the SQL Table Viewer
 
-Delete checks the stored row version or original values from the loaded page in the DELETE itself, even when mutation preview is disabled. If a selected row no longer matches, the delete batch is rolled back; refresh and review the rows before retrying.
+Delete checks the stored row version or original values from the loaded page in the DELETE itself, even when mutation preview is disabled. If a selected row no longer matches, the delete batch is rolled back; refresh and review the rows before retrying. The DELETE also checks that the table still has the same number of columns, so a column added after the page was loaded stops it.
 
 - PostgreSQL uses the table and physical row version; a table rewrite can also invalidate a preview. SQL Server uses a non-nullable `rowversion` where available and also checks legacy LOB columns that can change without advancing it.
 - SQLite, MySQL, Oracle, and SQL Server tables without a usable `rowversion` compare digests of stored values. This detects changed values, including changes that display formatting can hide. For Oracle LOBs, the Viewer also locks the key before running the guarded DELETE so it compares current contents after a concurrent LOB writer finishes. Value comparisons cannot distinguish an identical reinsertion or a change that was reverted before the DELETE. These digests are not unique row identifiers.

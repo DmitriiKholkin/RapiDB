@@ -45,6 +45,8 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Query editor: on SQLite, SQL Server, MongoDB, Redis, Elasticsearch and DynamoDB, a query that RapiDB can prove only read data no longer blocks **Run** with "outcome is unknown" after a disconnect, a lost connection or a timeout. On SQL Server this covers a single plain `SELECT`; scripts and some functions and table hints still count as unknown.
 - Table Viewer: after a page fails to load, **Next** and **Previous** continue from the page shown instead of skipping one, and choosing the same page size or sort again retries it.
 - Table Viewer: after a page failed to load, edits stay attached to their rows when you reconnect, and applying or deleting rows keeps you on the page of those rows.
+- Table Viewer: on MySQL, SQLite and PostgreSQL, the next page notices columns that another program added, renamed or dropped while the table is open, and the grid shows them.
+- Table Viewer: a delete on a SQL database is refused, with nothing changed, if another program added a column after the rows were loaded. The row was deleted before, although it could hold data you had not seen.
 - Table Viewer: **Refresh** also reconnects a disconnected tab while a write still needs to be verified or a conflict reviewed.
 - Elasticsearch: unsaved edits stay attached to documents that have not changed after you disconnect and reconnect, also over SSH.
 - SQLite: **Reconnect** and **Refresh** in the Table Viewer work after a stopped query, or after a disconnect during one. The banner says what was lost with the session.
@@ -128,7 +130,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Redis: keyspace tab titles and the Apply confirmation name the database, such as `db5.orders:*`.
 - Redis: a single `EVAL` or `FCALL` that wrote and then failed says it may have written.
 - Redis: deleting a stream in the Table Viewer explains why it is refused instead of suggesting Refresh and retry.
-- Table Viewer: an export stops with a message naming a column the grid does not know, instead of leaving it out of the file without a word. This happens with a MongoDB or DynamoDB field found only in rows the grid has not loaded, or a column added after the table was opened. A column you hid is still left out as before.
+- Table Viewer: an export stops with a message naming a column the grid does not know, instead of leaving it out of the file without a word. This happens with a MongoDB or DynamoDB field found only in rows the grid has not loaded, or a column added after the table was opened. A column you hid is still left out as before. On SQL databases it also stops when a column of the grid was renamed or dropped.
 - Table Viewer: after a sort, page or page size that is refused (Elasticsearch's 10,000-row limit, Redis key limits), the next read uses the last settings that worked, and a refused filter clears the old rows. After other errors, such as a timeout, Retry asks for the requested page again.
 - Table Viewer: a delete the server refuses, for example because of a foreign key, says that no changes were made, as a refused update already did. A refused NoSQL update says once that no changes were written.
 - Table Viewer: a reversed **Between** says which value goes in which box.
