@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
+import {
+  TransactionIdentityStore,
+  verifyTransaction,
+} from "../../src/extension/dbDrivers/transactionVerification";
 import { buildInsertRowOperation } from "../../src/extension/table/insertSql";
 import { prepareInsertVerification } from "../../src/extension/table/insertVerification";
 import {
@@ -565,6 +569,55 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
       /WHERE "id" = \$1 AND NOT EXISTS \(SELECT 1 FROM .* WHERE "id" = \$2 AND NOT \("id" = \$3\)\)$/,
     );
     expect(refused.check?.params).toEqual([2, 1, 2]);
+  });
+
+  it("verifies a new row without a primary key by what the INSERT returns", async () => {
+    const s = setup();
+    const returning = { postgresReturning: true as const };
+    const cols = [
+      { ...columns[0], isPrimaryKey: false, ...returning },
+      column("inet", { name: "ip", category: "text", ...returning }),
+    ];
+    s.service = new TableMutationService(s.manager as never, {
+      getColumns: async () => cols,
+    });
+    const values = { id: 7, ip: "10.0.0.1/32" };
+    const plan = await s.service.prepareInsertRow(
+      "prevalidation",
+      "db",
+      "public",
+      "items",
+      values,
+    );
+    expect(plan.operation.sql).toMatch(
+      /VALUES \(\$1, \$2\) RETURNING "id" AS "__col_0", CASE WHEN .*\$3::pg_catalog\.text::pg_catalog\.inet.* AS "__col_1"$/,
+    );
+    expect(plan.operation.params).toEqual([7, "10.0.0.1/32", "10.0.0.1/32"]);
+    expect(plan.previewStatements.join()).not.toContain("RETURNING");
+    await s.service.executePreparedInsertPlan(plan);
+    const [operations, , options] = s.transaction.mock.calls[0];
+    const outcome = async (row: Record<string, unknown>) => {
+      const identities = new TransactionIdentityStore();
+      const read = vi.fn();
+      await identities.capture(0, operations[0], [row], read);
+      await verifyTransaction(
+        s.driver,
+        identities.resolve(options?.verifications),
+        read,
+      );
+      expect(read).not.toHaveBeenCalled();
+    };
+    await outcome({ __col_0: 7, __col_1: "10.0.0.1/32" });
+    await expect(outcome({ __col_0: 7, __col_1: "::1" })).rejects.toThrow(
+      'ip stored "::1"',
+    );
+    // A view, a rule or a policy can refuse RETURNING: insert as before.
+    cols[1] = { ...cols[1], postgresReturning: undefined };
+    await expect(
+      s.service.prepareInsertRow("prevalidation", "db", "public", "items", {
+        ip: values.ip,
+      }),
+    ).resolves.toMatchObject({ verification: undefined });
   });
 
   it("does not take a key that another edited row took over for a leftover", () => {

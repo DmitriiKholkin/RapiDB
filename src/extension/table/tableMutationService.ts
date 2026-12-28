@@ -318,6 +318,7 @@ export class TableMutationService {
         columns: readonly ColumnTypeMeta[],
       ) => string;
     };
+    const written = { sql: operation.sql, params: operation.params };
     const verification = prepareInsertVerification(
       driver,
       this.connectionManager.getConnection(connectionId)?.type,
@@ -328,14 +329,16 @@ export class TableMutationService {
       columns,
       operation,
     );
+    // The values an INSERT returns for the check say nothing about the edit.
+    const shown = verification?.identity?.returned ? written : operation;
     const previewSql =
       typeof oracleLikeDriver.materializePreviewInsertSql === "function"
         ? oracleLikeDriver.materializePreviewInsertSql(
-            operation.sql,
-            operation.params,
+            shown.sql,
+            shown.params,
             insertPreviewColumns,
           )
-        : driver.materializePreviewSql(operation.sql, operation.params);
+        : driver.materializePreviewSql(shown.sql, shown.params);
     return {
       connectionId,
       database,

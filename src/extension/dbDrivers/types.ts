@@ -843,7 +843,10 @@ export interface TransactionVerification {
     operationIndex: number;
     parameterIndexes: number[];
     allowNull?: boolean;
+    /** The operation returned the stored values themselves: nothing to read. */
+    returned?: true;
   };
+  returnedRows?: Record<string, unknown>[];
 }
 
 export interface TransactionOptions extends DatabaseExecutionScope {

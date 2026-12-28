@@ -50,8 +50,27 @@ export function prepareInsertVerification(
     keyRequired ||= !check.keyOptional;
     return [{ column, expectedValue }];
   });
-  if (!values.length || (!keys.length && !keyRequired)) return undefined;
+  if (!values.length) return undefined;
   if (!keys.length) {
+    if (
+      backend === "pg" &&
+      values.every(({ column }) => column.postgresReturning)
+    ) {
+      const params = [...(operation.params ?? [])];
+      operation.sql += ` RETURNING ${verificationProjection(driver, values, params)}`;
+      operation.params = params;
+      operation.captureIdentity = {};
+      operation.expectedAffectedRows = 1;
+      return {
+        rowIndex: 0,
+        mutation: "insert",
+        sql: operation.sql,
+        params: [],
+        values,
+        identity: { operationIndex: 0, parameterIndexes: [], returned: true },
+      };
+    }
+    if (!keyRequired) return undefined;
     throw new Error(
       "INSERT verification requires a reliable primary key; no data was written.",
     );
