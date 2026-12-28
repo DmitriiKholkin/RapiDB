@@ -239,13 +239,7 @@ describe("PostgreSQL temporal, json, interval and point arrays keep raw element 
 
   it.each([
     ["numeric(10,2)[]", "[1.5]", 1231, "{1.50}", "[1.6]"],
-    [
-      "bigint[]",
-      '["9223372036854775807"]',
-      1016,
-      "{9223372036854775807}",
-      "[9223372036854775806]",
-    ],
+    ["double precision[]", "[1.50]", 1022, "{1.5}", "[1.6]"],
     [
       "uuid[]",
       '["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"]',

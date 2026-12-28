@@ -852,6 +852,15 @@ const POSTGRES_SERVER_NORMALIZED_TYPES = new Set([
   "tsquery",
   "money",
   "interval",
+  "xml",
+]);
+/** The same for array elements, beside the types above. */
+const POSTGRES_SERVER_NORMALIZED_ELEMENTS =
+  /^(?:bytea|(?:int[48]|num|ts|tstz|date)(?:multi)?range)$/;
+const POSTGRES_INTEGER_CATALOG_NAMES = new Map([
+  ["smallint", "int2"],
+  ["integer", "int4"],
+  ["bigint", "int8"],
 ]);
 /** The server lowers a higher position and drops further ones, both silently. */
 const POSTGRES_TSVECTOR_MAX_POSITION = 16383;
@@ -1158,17 +1167,54 @@ function isPostgresScalarInput(
 function postgresServerNormalizedType(
   column: Pick<
     ColumnTypeMeta,
-    "category" | "nativeType" | "postgresDomainBase"
+    "category" | "nativeType" | "baseType" | "postgresDomainBase"
   >,
 ): string | undefined {
-  if (column.category === "array" || column.category === "enum") return;
+  if (column.category === "enum") return;
   const type = postgresStorageType(column).toLowerCase();
+  if (column.category === "array" || type.endsWith("[]")) {
+    const element = postgresArrayElementType(
+      postgresArrayComparisonType(column) ?? "",
+    );
+    if (!element || element === "interval") return;
+    const integer = POSTGRES_INTEGER_CATALOG_NAMES.get(element);
+    return integer ||
+      POSTGRES_SERVER_NORMALIZED_TYPES.has(element) ||
+      POSTGRES_SERVER_NORMALIZED_ELEMENTS.test(element)
+      ? `${integer ?? element}[]`
+      : undefined;
+  }
   const name = /^interval(?![a-z0-9_])/.test(type)
     ? "interval"
     : baseTypeName(type);
-  return !type.endsWith("[]") && POSTGRES_SERVER_NORMALIZED_TYPES.has(name)
+  return POSTGRES_SERVER_NORMALIZED_TYPES.has(name) ||
+    (name === "bytea" && column.postgresDomainBase !== undefined)
     ? name
     : undefined;
+}
+
+/**
+ * The value of an interval domain in a spelling that means the same without
+ * its fields: `2` in `interval day` is two days, `1:30` in `interval minute to
+ * second` a minute and a half. A cast to the fields would also cut the value.
+ */
+function spellPostgresIntervalFields(
+  text: string,
+  column: Pick<ColumnTypeMeta, "postgresDomainBase">,
+): string {
+  const fields =
+    /^interval\s+(?:(\w+)\s+to\s+)?(year|month|day|hour|minute|second)/i.exec(
+      column.postgresDomainBase ?? "",
+    );
+  const unit = fields?.[2].toLowerCase();
+  if (!unit) return text;
+  if (unit !== "second")
+    return /(?:^|[\s@])[+-]?(?:\d+\.?\d*|\.\d+)\s*$/.test(text)
+      ? `${text.trimEnd()} ${unit}`
+      : text;
+  return fields?.[1]?.toLowerCase() === "minute"
+    ? text.replace(/(^|[\s@+-])(\d+:\d+)(?=\s|$)/g, "$10:$2")
+    : text;
 }
 
 function postgresArrayDelimiter(
@@ -4489,9 +4535,16 @@ export class PostgresDriver extends BaseDBDriver {
     if (!type || !isPostgresScalarInput(value)) return null;
     const stored = `${this.quoteIdentifier(column.name)}::pg_catalog.text`;
     const written = `$${paramIndex}::pg_catalog.text`;
+    const text = String(value);
+    const params = [text];
+    if (type === "interval") {
+      const spelled = spellPostgresIntervalFields(text, column);
+      if (spelled !== text) params.push(spelled);
+    }
+    const read = `$${paramIndex + params.length - 1}::pg_catalog.text`;
     return {
-      sql: `CASE WHEN ${stored} IS NOT DISTINCT FROM ${written}::pg_catalog.${type}::pg_catalog.text THEN ${written} ELSE ${stored} END`,
-      params: [String(value)],
+      sql: `CASE WHEN ${stored} IS NOT DISTINCT FROM ${read}::pg_catalog.${type}::pg_catalog.text THEN ${written} ELSE ${stored} END`,
+      params,
     };
   }
   buildTablePrimaryKeyExpr(column: ColumnTypeMeta): string | null {
@@ -4822,9 +4875,14 @@ export class PostgresDriver extends BaseDBDriver {
         };
       }
       const written = this.coerceInputValue(expectedValue, column);
-      if (written !== null && !isPostgresScalarInput(written)) return null;
-      const check = this.checkTextPersistedEdit(column, written, options);
-      return check?.shouldVerify ? { ...check, keyOptional: true } : check;
+      if (written === null || isPostgresScalarInput(written)) {
+        const check = this.checkTextPersistedEdit(column, written, options);
+        return check?.shouldVerify && !normalizedType.endsWith("[]")
+          ? { ...check, keyOptional: true }
+          : check;
+      }
+      // An array or bytes that were parsed already are compared here.
+      if (!/^bytea$|\[\]$/.test(normalizedType)) return null;
     }
     if (column.category === "other" && column.postgresDomainBase) {
       if (

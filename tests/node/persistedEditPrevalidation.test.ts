@@ -673,6 +673,48 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     });
   });
 
+  it.each([
+    ["interval day", "2", "2 day"],
+    ["interval hour to minute", "1 day 2", "1 day 2 minute"],
+    ["interval minute to second", "-1:30", "-0:1:30"],
+    ["interval minute to second", "1:30:05", "1:30:05"],
+  ])("reads the bare numbers of a domain over %s as its fields: %s", (base, value, read) => {
+    const { driver } = setup();
+    const compared = (extra: Partial<ColumnTypeMeta>) =>
+      driver.buildVerificationComparison(
+        column("public.d", { category: "interval", ...extra }),
+        value,
+        1,
+      )?.params;
+    expect(compared({ postgresDomainBase: base })).toEqual([
+      ...new Set([value, read]),
+    ]);
+    // An assignment to the column itself reads the value before its fields.
+    expect(compared({ nativeType: base })).toEqual([value]);
+  });
+
+  it.each([
+    ["inet[]", "array", "inet[]", ["10.0.0.1/32"]],
+    ["bigint[]", "array", "int8[]", ["007"]],
+    ["xml", "text", "xml", '<?xml version="1.0"?><a/>'],
+    ["bytea", "binary", "bytea", "\\001"],
+  ] as const)("lets the server compare a domain over %s", (base, category, type, input) => {
+    const { driver } = setup();
+    const value = typeof input === "string" ? input : JSON.stringify(input);
+    const domain = column("public.d", { category, postgresDomainBase: base });
+    const written = driver.coerceInputValue(value, domain);
+    expect(
+      driver.buildVerificationComparison(domain, written, 1),
+    ).toMatchObject({
+      sql: expect.stringContaining(`::pg_catalog.${type}::pg_catalog.text`),
+      params: [written],
+    });
+    const check = (persistedValue: unknown) =>
+      driver.checkPersistedEdit(domain, value, { persistedValue });
+    expect(check(written)).toMatchObject({ ok: true });
+    expect(check("other")).toMatchObject({ ok: false });
+  });
+
   it("refuses a tsvector that the server would cut", () => {
     const { driver } = setup();
     const target = column("tsvector", { category: "text" });
