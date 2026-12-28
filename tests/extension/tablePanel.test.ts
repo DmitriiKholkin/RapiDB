@@ -1982,6 +1982,7 @@ describe("TablePanel", () => {
     ],
     ["renamed", ["id", "title"], /column "title" is in the table data/],
     ["dropped", ["id"], /the table no longer has the column "name"/],
+    ["dropped as its last one", [], /the table no longer has the column "id"/],
   ])("stops a SQL export of an empty table that had a column %s", async (_label, names, message) => {
     const { panel } = await openSchemaRefreshPath("mssql");
     exportAllMock.mockImplementationOnce(async function* () {

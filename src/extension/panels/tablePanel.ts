@@ -2545,11 +2545,7 @@ export class TablePanel {
             `Unknown export column "${name}". Refresh table metadata and retry.`,
           );
         }
-        if (
-          isSqlTable &&
-          chunk.columns.length > 0 &&
-          !sourceColumnIndexByName.has(name)
-        ) {
+        if (isSqlTable && !sourceColumnIndexByName.has(name)) {
           throw new Error(
             `Export stopped: the table no longer has the column "${name}". Refresh the table and retry.`,
           );
