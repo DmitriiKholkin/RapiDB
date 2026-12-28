@@ -4957,7 +4957,6 @@ export class MSSQLDriver extends BaseDBDriver {
           req.output(affectedRowsParameter, mssql.Int);
         }
         activeRequest = req;
-        dmlSent = true;
         const res = await this.executeTrackedRequest(
           req,
           async (trackedReq) => {
@@ -4971,6 +4970,7 @@ export class MSSQLDriver extends BaseDBDriver {
               : finalSql;
             if (op.captureIdentity?.mssqlSelect)
               sql += `\n${op.captureIdentity.mssqlSelect}`;
+            dmlSent = true;
             return await trackedReq.query(sql);
           },
         );

@@ -639,6 +639,16 @@ describe("a write whose session is lost", () => {
     expect(isMutationNotExecutedError(await failure(atWrite.send))).toBe(false);
   });
 
+  it("is not executed on mssql when a value cannot be bound, even if the rollback fails", async () => {
+    const { sent, send } = session(/^ROLLBACK/);
+    const driver = drivers.mssql(send);
+    const unbound = [{ sql: "UPDATE t SET a = ?", params: [1, 2] }];
+    await expect(driver.runTransaction(unbound)).rejects.toSatisfy(
+      isMutationNotExecutedError,
+    );
+    expect(sent).toEqual(["BEGIN", "ROLLBACK"]);
+  });
+
   it("reports an insert that was never sent as not executed", async () => {
     const error = markQueryNotSent(new Error("connect ECONNREFUSED"));
     const driver = { query: vi.fn().mockRejectedValue(error) };
