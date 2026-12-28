@@ -54,8 +54,6 @@ export class TransactionIdentityStore {
       const { operationIndex, parameterIndexes, allowNull } =
         verification.identity;
       const rows = this.rows.get(operationIndex);
-      if (verification.identity.returned)
-        return { ...verification, returnedRows: rows ?? [] };
       const params = [...verification.params];
       parameterIndexes.forEach((parameterIndex, index) => {
         const value = rows?.[0]?.[`__col_${index}`];
@@ -72,14 +70,18 @@ export class TransactionIdentityStore {
             mutation: verification.mutation,
             columns: verification.values.map(({ column }) => column.name),
             message:
-              verification.mutation === "update"
-                ? "The updated row identity could not be captured reliably."
-                : "The inserted row identity could not be captured reliably.",
+              value === null && verification.identity?.onlyRequested
+                ? "The row is not stored under the requested primary key."
+                : verification.mutation === "update"
+                  ? "The updated row identity could not be captured reliably."
+                  : "The inserted row identity could not be captured reliably.",
           });
         }
         params[parameterIndex] = value;
       });
-      return { ...verification, params };
+      return verification.identity.returned
+        ? { ...verification, returnedRows: rows ?? [] }
+        : { ...verification, params };
     });
   }
 }

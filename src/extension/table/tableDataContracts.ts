@@ -105,6 +105,8 @@ export interface VerificationTarget {
     oracle?: boolean;
     /** Also compared with the written value: the captured text uses no index. */
     writtenColumns?: string[];
+    /** NULL is returned for a key that is not the requested one. */
+    onlyRequested?: true;
   };
   /** The key before the edit. A row that still has it was not the one renamed. */
   replacedKey?: Record<string, unknown>;

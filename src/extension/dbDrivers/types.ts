@@ -845,6 +845,8 @@ export interface TransactionVerification {
     allowNull?: boolean;
     /** The operation returned the stored values themselves: nothing to read. */
     returned?: true;
+    /** NULL was returned for a key that is not the requested one. */
+    onlyRequested?: true;
   };
   returnedRows?: Record<string, unknown>[];
 }

@@ -620,6 +620,48 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     ).resolves.toMatchObject({ verification: undefined });
   });
 
+  it("asks for the requested key itself when its type is not compared after an edit", async () => {
+    const s = setup();
+    const key = column("date", {
+      category: "date",
+      isPrimaryKey: true,
+      postgresReturning: true,
+    });
+    const prepared = prepareApplyChangesPlan(
+      s.manager as never,
+      "prevalidation",
+      "db",
+      "public",
+      "items",
+      [{ primaryKeys: { v: "2020-01-01" }, changes: { v: "2020-01-02" } }],
+      [key],
+    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    expect(prepared.plan.previewStatements.join()).not.toContain("RETURNING");
+    await executePreparedApplyPlan(s.manager as never, prepared.plan);
+    const [operations, , options] = s.transaction.mock.calls[0];
+    expect(operations[0]).toMatchObject({
+      sql: expect.stringMatching(
+        / RETURNING CASE WHEN "v" = \$3 THEN "v" END AS "__col_0"$/,
+      ),
+      params: ["2020-01-02", "2020-01-01", "2020-01-02"],
+    });
+    const outcome = async (returned: unknown) => {
+      const identities = new TransactionIdentityStore();
+      const read = vi.fn();
+      const row = { __col_0: returned };
+      await identities.capture(0, operations[0], [row], read);
+      await verifyTransaction(
+        s.driver,
+        identities.resolve(options?.verifications),
+        read,
+      );
+      expect(read).not.toHaveBeenCalled();
+    };
+    await outcome("2020-01-02");
+    await expect(outcome(null)).rejects.toThrow("requested primary key");
+  });
+
   it("does not take a key that another edited row took over for a leftover", () => {
     const { manager } = setup();
     const prepared = prepareApplyChangesPlan(

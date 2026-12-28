@@ -431,6 +431,7 @@ export function prepareApplyChangesPlan(
   ] of updates.entries()) {
     const verificationValues: VerificationTarget["values"] = [];
     const verificationPrimaryKeys = { ...primaryKeys };
+    const uncheckedKeys = new Set<ColumnTypeMeta>();
     const sqliteNullKeyColumns: string[] = [];
     for (const [columnName, nextValue] of Object.entries(
       filterWritableRecord(changes, columnMap),
@@ -454,7 +455,7 @@ export function prepareApplyChangesPlan(
             ? { originalValue: originalValues[columnName] }
             : {}),
         });
-      }
+      } else if (column.isPrimaryKey) uncheckedKeys.add(column);
     }
     let previewColumns: Array<ColumnTypeMeta | undefined> = [];
     const operation = buildUpdateRowSql(
@@ -482,19 +483,25 @@ export function prepareApplyChangesPlan(
     // row's: read back the row under the key it really has.
     const captureColumns =
       !captureSQLiteRowid &&
-      verificationValues.length > 0 &&
+      (verificationValues.length > 0 ||
+        (capturesPostgresKey && uncheckedKeys.size > 0)) &&
       (hasPostgresExactKey ||
         (keyEdited && (hasSQLiteKey || capturesPostgresKey || oracleIdentity)))
         ? keyColumns
         : undefined;
     const operationIndex = operations.length;
     const oracleReturning = captureColumns ? oracleIdentity : undefined;
+    const params = [...operation.params];
     const sql = oracleReturning
       ? `${operation.sql} RETURNING ${oracleReturning.map(({ expression }) => expression).join(", ")} INTO ${oracleReturning.map((_, index) => `:${operation.params.length + index + 1}`).join(", ")}`
       : captureColumns
         ? `${operation.sql} RETURNING ${captureColumns
             .map((column, index) => {
-              const expr = capturedKeyExpression(driver, backend, column);
+              const key = capturedKeyExpression(driver, backend, column);
+              const expr =
+                capturesPostgresKey && uncheckedKeys.has(column)
+                  ? `CASE WHEN ${appendPrimaryKeyComparison(driver, column, driver.coerceInputValue(changes[column.name], column), params)} THEN ${key} END`
+                  : key;
               return hasSQLiteKey
                 ? expr
                 : `${expr} AS ${driver.quoteIdentifier(`__col_${index}`)}`;
@@ -527,7 +534,7 @@ export function prepareApplyChangesPlan(
         : undefined;
     operations.push({
       sql,
-      params: operation.params,
+      params,
       checkAffectedRows: true,
       expectedAffectedRows: 1,
       ...(captureColumns || captureSQLiteRowid || mysqlKeyGuard
@@ -542,7 +549,8 @@ export function prepareApplyChangesPlan(
           }
         : {}),
     });
-    const previewSql = oracleReturning ? operation.sql : sql;
+    const previewSql =
+      oracleReturning || capturesPostgresKey ? operation.sql : sql;
     previewStatements.push(
       typeof previewDriver.materializePreviewColumnSql === "function"
         ? previewDriver.materializePreviewColumnSql(
@@ -562,6 +570,9 @@ export function prepareApplyChangesPlan(
               operationIndex,
               sqlite: hasSQLiteKey,
               ...(captureSQLiteRowid ? { sqliteNullKeyColumns } : {}),
+              ...(capturesPostgresKey && uncheckedKeys.size > 0
+                ? { onlyRequested: true as const }
+                : {}),
               ...(oracleReturning
                 ? {
                     oracle: true,
@@ -1099,7 +1110,11 @@ function buildTransactionOptions(
   for (const target of targets) {
     const captured = target.capturedIdentity;
     const sqliteNullKeyColumns = captured?.sqliteNullKeyColumns;
-    if (target.values.length === 0 && !sqliteNullKeyColumns) {
+    if (
+      target.values.length === 0 &&
+      !sqliteNullKeyColumns &&
+      !captured?.onlyRequested
+    ) {
       continue;
     }
     const parameters: unknown[] = [];
@@ -1187,6 +1202,11 @@ function buildTransactionOptions(
             identity: {
               operationIndex: captured.operationIndex,
               parameterIndexes,
+              // Without other values to read back the returned key is enough.
+              ...(captured.onlyRequested ? { onlyRequested: true } : {}),
+              ...(target.values.length === 0 && captured.onlyRequested
+                ? { returned: true }
+                : {}),
             },
           }
         : {}),
