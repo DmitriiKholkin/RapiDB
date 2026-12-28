@@ -110,6 +110,7 @@ export interface SQLiteRuntimeOpenConfig {
   filePath: string;
   readOnly?: boolean;
   expectedFileIdentity?: string;
+  fileMustExist?: boolean;
 }
 
 function sqliteRuntimeTarget(
@@ -690,7 +691,10 @@ export async function openSQLiteDatabase(
   try {
     database = new Database(config.filePath, {
       readonly: readOnly,
-      fileMustExist: readOnly || config.expectedFileIdentity !== undefined,
+      fileMustExist:
+        readOnly ||
+        config.fileMustExist === true ||
+        config.expectedFileIdentity !== undefined,
       ...(nativeBinding ? { nativeBinding } : {}),
     });
   } catch (error) {

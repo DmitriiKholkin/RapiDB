@@ -34,7 +34,11 @@ import {
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
-import { sqliteFileAtPath, sqliteFileChange } from "./sqliteFileIdentity";
+import {
+  sqliteFileAtPath,
+  sqliteFileChange,
+  sqliteFileSnapshot,
+} from "./sqliteFileIdentity";
 import { isSqliteInterrupt } from "./sqliteQueryError";
 import { openSQLiteDatabase, type SQLiteDatabase } from "./sqliteRuntime";
 import type { SQLiteWorkerConfig } from "./sqliteWorkerProtocol";
@@ -1139,6 +1143,8 @@ function quoteSqliteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
+const SQLITE_OPEN_ATTEMPTS = 3;
+
 class SQLiteRollbackFailure extends AggregateError {
   constructor(operationError: unknown, rollbackError: unknown) {
     super(
@@ -1192,23 +1198,50 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       this.db = null;
     }
     this.attachmentGenerations.clear();
-    const { filePath } = this.config;
-    const fileBefore = sqliteFileAtPath(filePath);
     this.openedFile = undefined;
-    this.db = await openSQLiteDatabase(
-      {
-        filePath: this.config.filePath,
-        readOnly: this.config.readOnly,
-        expectedFileIdentity: this.config.expectedFileIdentity,
-      },
-      this.runtimeTargets,
-      this.managedRuntimePackage,
-      beforeOpen,
-    );
-    const file = sqliteFileAtPath(filePath);
-    // Two answers for one file: this file system has no lasting identities.
-    if (filePath && file && (fileBefore === null || fileBefore === file))
-      this.openedFile = { path: filePath, file };
+    this.db = await this.openCurrentFile(this.config.filePath, beforeOpen);
+  }
+  /**
+   * Opening can wait for a lock, and the file can be replaced meanwhile. The
+   * handle is then on the old file but shares the -wal and -shm names with the
+   * new one, so it must not be used: the current file is opened instead.
+   */
+  private async openCurrentFile(
+    filePath: string,
+    beforeOpen?: () => void,
+  ): Promise<SQLiteDatabase> {
+    for (let attempt = 1; ; attempt++) {
+      const before = sqliteFileSnapshot(filePath);
+      const db = await openSQLiteDatabase(
+        {
+          filePath,
+          readOnly: this.config.readOnly,
+          expectedFileIdentity: this.config.expectedFileIdentity,
+          // Never puts an empty database in the place of one that just left.
+          fileMustExist: attempt > 1 || Boolean(before),
+        },
+        this.runtimeTargets,
+        this.managedRuntimePackage,
+        beforeOpen,
+      );
+      const after = sqliteFileSnapshot(filePath);
+      if (before && before.file === after?.file) {
+        this.openedFile = { path: filePath, file: after.file };
+        return db;
+      }
+      // Nothing to compare: in memory, Windows, no inodes.
+      if (after === undefined || (after === null && !before)) return db;
+      // The same file under a new number each time: this file system has no
+      // lasting identities.
+      if (attempt > 1 && before && before.state === after?.state) return db;
+      db.close();
+      // A file that was not there before is most likely the one just created,
+      // but only a second opening can prove it.
+      if (after === null || attempt === SQLITE_OPEN_ATTEMPTS)
+        throw new Error(
+          "[RapiDB] The SQLite file was replaced, deleted or moved while it was being opened. Nothing was changed. Connect again to open the current file.",
+        );
+    }
   }
   fileChange(): ReturnType<typeof sqliteFileChange> {
     return (

@@ -15,18 +15,27 @@ export function sqliteFileIdentity(path: string): string | undefined {
  * cannot be told (in memory, another error, no inodes). Windows refuses to
  * replace or delete an open database, so nothing is compared there.
  */
-export function sqliteFileAtPath(
+export function sqliteFileSnapshot(
   path: string | null | undefined,
-): string | null | undefined {
+): { file: string; state: string } | null | undefined {
   if (!path || path === ":memory:" || process.platform === "win32")
     return undefined;
   try {
-    const { dev, ino } = statSync(path, { bigint: true });
-    return ino === 0n ? undefined : `${dev}:${ino}`;
+    const { dev, ino, size, mtimeNs } = statSync(path, { bigint: true });
+    return ino === 0n
+      ? undefined
+      : { file: `${dev}:${ino}`, state: `${dev}:${size}:${mtimeNs}` };
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
   }
+}
+
+export function sqliteFileAtPath(
+  path: string | null | undefined,
+): string | null | undefined {
+  const snapshot = sqliteFileSnapshot(path);
+  return snapshot === null ? null : snapshot?.file;
 }
 
 /**

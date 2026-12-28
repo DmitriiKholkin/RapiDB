@@ -1,9 +1,13 @@
-import { access, rename, rm, symlink } from "node:fs/promises";
+import fs, { renameSync } from "node:fs";
+import { access, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isMutationNotExecutedError } from "../../../src/extension/dbDrivers/mutationExecutionState";
 import { isQueryNotSent } from "../../../src/extension/dbDrivers/queryOutcomeMarks";
 import { SQLiteDriver } from "../../../src/extension/dbDrivers/sqlite";
+import { SQLiteCoreDriver } from "../../../src/extension/dbDrivers/sqliteCore";
+import { sqliteFileIdentity } from "../../../src/extension/dbDrivers/sqliteFileIdentity";
 import {
   createDriverTimeoutSettingsSnapshot,
   createTimeoutAwareDriver,
@@ -11,6 +15,17 @@ import {
 import { resetSQLiteInstallerForTests } from "../../../src/extension/utils/sqliteInstaller";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { createProjectTempDir } from "../../runtime/tempDirectories";
+
+interface SqliteHandle {
+  exec(sql: string): unknown;
+  pragma(source: string, options?: object): unknown;
+  prepare(sql: string): { get(): unknown };
+  close(): void;
+}
+const Database = createRequire(import.meta.url)("better-sqlite3") as {
+  new (path: string, options?: { readonly?: boolean }): SqliteHandle;
+  prototype: SqliteHandle;
+};
 
 const CPU_SUM =
   "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000000) SELECT sum(x) FROM n";
@@ -384,6 +399,116 @@ describe.skipIf(process.platform === "win32")(
       expect(String(error)).toContain("ATTACH the current file");
       expect(await value(driver, "SELECT v FROM t")).toBe("current");
       await driver.query("DETACH extra");
+    });
+
+    /** Runs a step in the middle of opening, where SQLite can wait for a lock. */
+    function whileOpening(...steps: (() => void)[]) {
+      const pragma = Database.prototype.pragma;
+      return vi
+        .spyOn(Database.prototype, "pragma")
+        .mockImplementation(function (this: SqliteHandle, ...args) {
+          if (args[0] === "schema_version") steps.shift()?.();
+          return pragma.apply(this, args);
+        });
+    }
+    function createFile(path: string, value: string) {
+      const db = new Database(path);
+      db.exec(`CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('${value}')`);
+      db.close();
+      return path;
+    }
+
+    it("opens the current file when it was replaced while opening", async () => {
+      const directory = await createProjectTempDir("sqlite-replaced-opening");
+      const path = createFile(join(directory, "db.sqlite"), "old");
+      const next = createFile(join(directory, "next.sqlite"), "reviewed");
+      const replace = () => renameSync(next, path);
+      const reviewed = new SQLiteCoreDriver({
+        filePath: path,
+        expectedFileIdentity: sqliteFileIdentity(path),
+      } as never);
+      const driver = new SQLiteCoreDriver({ filePath: path } as never);
+      const opening = whileOpening(replace, replace);
+      try {
+        // An MCP write goes only to the file its user confirmed.
+        await expect(reviewed.connect()).rejects.toThrow(/file changed before/);
+        createFile(next, "new");
+        await driver.connect();
+        expect((await driver.query("SELECT v FROM t")).rows).toEqual([
+          { __col_0: "new" },
+        ]);
+        expect(driver.fileChange()).toBeUndefined();
+      } finally {
+        opening.mockRestore();
+        await driver.disconnect();
+      }
+    });
+
+    it.each([
+      ["deleted", (path: string) => renameSync(path, `${path}.moved`)],
+      [
+        "replaced again and again",
+        (path: string) => {
+          const { size } = fs.statSync(path);
+          renameSync(path, `${path}.${size}`);
+          createFile(path, "x".repeat(size));
+        },
+      ],
+    ])("does not connect to a file that is %s while opening", async (_label, change) => {
+      const directory = await createProjectTempDir("sqlite-changed-opening");
+      const path = createFile(join(directory, "db.sqlite"), "old");
+      const driver = new SQLiteCoreDriver({ filePath: path } as never);
+      const step = () => change(path);
+      const opening = whileOpening(step, step, step);
+      try {
+        await expect(driver.connect()).rejects.toThrow(
+          /replaced, deleted or moved while it was being opened/,
+        );
+        expect(driver.isConnected()).toBe(false);
+      } finally {
+        opening.mockRestore();
+      }
+    });
+
+    it("opens a file whose number the file system changes all the time", async () => {
+      const directory = await createProjectTempDir("sqlite-no-identity");
+      const path = createFile(join(directory, "db.sqlite"), "old");
+      const { statSync } = fs;
+      let ino = 1n;
+      const stat = vi
+        .spyOn(fs, "statSync")
+        .mockImplementation((...args: unknown[]) =>
+          Object.assign(Reflect.apply(statSync, fs, args), { ino: ino++ }),
+        );
+      syncBuiltinESMExports();
+      try {
+        for (const filePath of [path, join(directory, "new.sqlite")]) {
+          const driver = new SQLiteCoreDriver({ filePath } as never);
+          await driver.connect();
+          driver.assertFileInPlace("write");
+          await driver.disconnect();
+        }
+        expect(ino).toBeGreaterThan(4n);
+      } finally {
+        stat.mockRestore();
+        syncBuiltinESMExports();
+      }
+    });
+
+    it("opens and follows a new, an empty and a linked file", async () => {
+      const directory = await createProjectTempDir("sqlite-first-open");
+      const empty = join(directory, "empty.sqlite");
+      await writeFile(empty, "");
+      const link = join(directory, "link.sqlite");
+      await symlink(createFile(join(directory, "db.sqlite"), "old"), link);
+      for (const filePath of [join(directory, "new.sqlite"), empty, link]) {
+        const driver = new SQLiteCoreDriver({ filePath } as never);
+        await driver.connect();
+        expect(driver.fileChange()).toBeUndefined();
+        await rename(filePath, `${filePath}.moved`);
+        expect(driver.fileChange()).toBe("missing");
+        await driver.disconnect();
+      }
     });
 
     it("keeps working through a symlink, a checkpoint and VACUUM", async () => {
