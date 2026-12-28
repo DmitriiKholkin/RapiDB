@@ -24,15 +24,16 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Table Viewer: on SQL databases and MongoDB, changing pages keeps the total from the last count. If another client adds or removes rows meanwhile, the total can be out of date until you use **Refresh**. RapiDB counts again after a new sort, filter or page size, and after your own changes.
 - When a plain read, such as `SELECT * FROM table`, stops at the row limit, the total number of rows is not known. PostgreSQL results showed it before; use `SELECT COUNT(*)` when you need it. On Oracle and SQL Server the query editor still reads ordinary tables to their end, unless the connection is read-only. MCP `run_query` can stop early on every SQL database. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#results-and-exports).
 - Oracle: RapiDB opens a new session after your own SQL, a table edit or a read of a view. Settings from `ALTER SESSION`, roles, package variables and rows in session temporary tables no longer carry over to the next run, so put statements that need them in one script. The database sees more logons than before.
-- Oracle: temporary tables are read-only in the Table Viewer, with a message that explains why. Their rows exist only in the session that wrote them, so a row added there would be lost. Use one script in the query editor.
+- Oracle: temporary tables are read-only in the Table Viewer, with a message that explains why. Their rows exist only in the session that wrote them, so a row added there would be lost. Use one script in the query editor. **Refresh** notices when a table was recreated as temporary or permanent.
 - Table Viewer: the text editor in a cell or confirmation dialog loads when you first need it. The dialog opens at once, and offers **Retry** if the editor cannot be loaded.
 
 ### Fixes
 
 - Table Viewer: text typed in a column filter while rows are loading is no longer lost. The input keeps the focus, and the newest filter is applied as soon as the running read ends, even if that read fails. A load that starts or ends while you type elsewhere in VS Code no longer takes the focus.
-- Table Viewer: text typed in a cell is no longer lost when a paste started before it arrives late.
+- Table Viewer: a paste that arrives late no longer discards text you are typing in a cell and no longer overwrites a cell you edited meanwhile. A message says how many cells it skipped.
 - Table Viewer: if a filter could not be loaded, for example after a timeout, a notice says that the rows shown do not match it.
-- Table Viewer: when a write with an unknown outcome is checked while a refused filter is set, RapiDB removes that filter and says so, because the check could not succeed with it.
+- Table Viewer: when the check of a write with an unknown outcome fails, for example because of the filter, you can change the filter, page or sort and then use **Refresh**. The table stayed locked until you reopened it before.
+- Table Viewer: when another program changes the columns, a tab that only has undo steps left loads the new structure. It stayed blocked before.
 - Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
 - Table Viewer: a double click on a button of a dialog or menu no longer also opens the cell under it, and can no longer confirm a dialog that has just opened.
 - Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection or start another paste or cut meanwhile, RapiDB says so and does not apply or run anything. **Run** also stops if the paste or cut changed the text you had selected, so it never runs the rest of the editor instead.
