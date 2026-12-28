@@ -115,6 +115,12 @@ describe("TableReadService query errors", () => {
     await page(3);
     expect(describe).toHaveBeenCalledTimes(2);
     expect(query).toHaveBeenCalledTimes(4);
+
+    // An export writes values by type, so it never starts from cached columns.
+    const chunks = service.exportAll("mysql", "db", "db", "items", 1);
+    await chunks.next();
+    await chunks.next();
+    expect(describe).toHaveBeenCalledTimes(3);
   });
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
     const password = "synthetic-fallback-password-11";

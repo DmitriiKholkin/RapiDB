@@ -631,6 +631,31 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
       "title",
     );
   });
+  it("exports the columns the table has now and stops when they change under it", async () => {
+    const { driver } = await createDriver();
+    await driver.connect();
+    await driver.query("CREATE TABLE items (id INTEGER PRIMARY KEY, v INT)");
+    await driver.query("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)");
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "sqlite", type: "sqlite" }),
+        getDriver: () => driver,
+      }),
+    );
+    const scope = ["sqlite", "main", "main", "items"] as const;
+    await service.getColumns(...scope);
+    await driver.query("ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'x'");
+
+    const chunks = service.exportAll(...scope, 1);
+    expect((await chunks.next()).value).toMatchObject({
+      columns: [{ name: "id" }, { name: "v" }, { name: "extra" }],
+      rows: [{ id: 1, v: 10, extra: "x" }],
+    });
+    await driver.query("ALTER TABLE items ADD COLUMN later TEXT");
+    await expect(chunks.next()).rejects.toThrow(
+      "the columns of this table changed while it was exported",
+    );
+  });
   it.each([
     "main",
     "other db",

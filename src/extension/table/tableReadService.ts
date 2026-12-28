@@ -138,6 +138,27 @@ export class TableReadService {
     }
   }
 
+  private forgetColumns(
+    ...table: Parameters<TableReadService["columnCacheKey"]>
+  ): void {
+    const key = this.columnCacheKey(...table);
+    this.columnCache.delete(key);
+    this.columnCache.delete(`${key}|unsampled`);
+    this.rowIdentityOrderCache.delete(key);
+  }
+
+  /**
+   * An export writes each value by its column's type and must have every
+   * column, so it starts from what the table looks like now. NoSQL drivers
+   * describe a sample and take the fields from the documents themselves.
+   */
+  private startSqlExport(
+    ...table: Parameters<TableReadService["columnCacheKey"]>
+  ): void {
+    if (isSqlDriver(this.getConnectionDriver(table[0]).driver))
+      this.forgetColumns(...table);
+  }
+
   /** Reads the columns again after the server showed that they changed. */
   private async rereadColumns(
     connectionId: string,
@@ -145,10 +166,7 @@ export class TableReadService {
     schema: string,
     table: string,
   ): Promise<ColumnTypeMeta[]> {
-    const key = this.columnCacheKey(connectionId, database, schema, table);
-    this.columnCache.delete(key);
-    this.columnCache.delete(`${key}|unsampled`);
-    this.rowIdentityOrderCache.delete(key);
+    this.forgetColumns(connectionId, database, schema, table);
     return this.getColumns(connectionId, database, schema, table);
   }
 
@@ -418,6 +436,7 @@ export class TableReadService {
   ): AsyncGenerator<DriverTableExportChunk> {
     const driver = this.connectionManager.getDriver(connectionId);
     try {
+      this.startSqlExport(connectionId, database, schema, table);
       yield* this.readPageChunks(
         connectionId,
         database,
@@ -896,6 +915,7 @@ export class TableReadService {
     };
     try {
       assertSession();
+      this.startSqlExport(connectionId, database, schema, table);
       for await (const chunk of this.exportAllChunks(
         connectionId,
         database,
@@ -989,6 +1009,7 @@ export class TableReadService {
     }
 
     let page = 1;
+    let exportedColumns: string | undefined;
 
     while (true) {
       assertSession?.();
@@ -1014,7 +1035,7 @@ export class TableReadService {
                 { completeExport: true },
               ),
             ]
-          : this.getPageChunks(
+          : this.readPageChunks(
               connectionId,
               database,
               schema,
@@ -1032,6 +1053,12 @@ export class TableReadService {
           continue;
         }
         rowCount += chunk.rows.length;
+        if (isSqlDriver(driver)) {
+          const columns = JSON.stringify(chunk.columns);
+          exportedColumns ??= columns;
+          if (columns !== exportedColumns)
+            throw new Error(EXPORT_COLUMNS_CHANGED);
+        }
         yield driver.formatTableExportChunk?.(chunk, selectedColumns, format) ??
           chunk;
       }
