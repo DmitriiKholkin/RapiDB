@@ -877,6 +877,9 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       const clipboardRecipient = `monaco:${crypto.randomUUID()}`;
       // In the order the user asked for them.
       const pendingEdits: PendingClipboardEdit[] = [];
+      // Done since the queue was last empty: a problem with another one must
+      // not say that nothing was pasted.
+      let doneEdits = 0;
       let applyingEdit: PendingClipboardEdit | null = null;
       let wait: {
         end: (problem: string | null) => void;
@@ -901,6 +904,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
       ) => {
         // Asked for after Apply or Run, so not part of what they act on.
         endWaitForChange();
+        if (pendingEdits.length === 0) doneEdits = 0;
         const model = editor.getModel();
         const requestId = crypto.randomUUID();
         const offsetAt = (lineNumber: number, column: number) =>
@@ -957,14 +961,21 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             applyingEdit = null;
           }
         }
+        const missed =
+          doneEdits === 0 && pendingEdits.length === 1
+            ? action === "paste"
+              ? "nothing was pasted"
+              : "nothing was cut"
+            : `one ${action} was not done`;
         pendingEdits.splice(pendingEdits.indexOf(pending), 1);
-        const problem =
-          failure ??
-          (ranges
+        if (ranges && !failure) doneEdits++;
+        const problem = failure
+          ? `${failure}, so ${missed}.`
+          : ranges
             ? null
             : action === "paste"
-              ? "The text changed before the paste arrived, so nothing was pasted."
-              : "The text changed before it was cut, so it was copied but not removed.");
+              ? `The text changed before the paste arrived, so ${missed}.`
+              : "The text changed before it was cut, so it was copied but not removed.";
         if (!problem) {
           if (pendingEdits.length === 0) endWait(null);
         } else if (wait) {
@@ -986,7 +997,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             "paste",
             payload,
             payload.text === ""
-              ? "The clipboard is empty or could not be read, so nothing was pasted."
+              ? "The clipboard is empty or could not be read"
               : null,
             (ranges, cursorMoved) => {
               insertText(payload.text, ranges, cursorMoved);
@@ -1001,9 +1012,7 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
           settleClipboard(
             "cut",
             payload,
-            payload.success
-              ? null
-              : "The clipboard could not be written, so nothing was cut.",
+            payload.success ? null : "The clipboard could not be written",
             (ranges) => {
               editor.pushUndoStop();
               editor.executeEdits(
@@ -1027,10 +1036,15 @@ export const MonacoEditor = forwardRef<MonacoEditorHandle, Props>(
             timers: [
               setTimeout(onSlow, CLIPBOARD_SLOW_MS),
               setTimeout(() => {
+                const total = doneEdits + pendingEdits.length;
                 // A later answer must not change the text behind the user's back.
                 pendingEdits.length = 0;
                 endWait(
-                  `VS Code did not answer within ${CLIPBOARD_TIMEOUT_MS / 1000} seconds, so nothing was pasted or cut.`,
+                  `VS Code did not answer within ${CLIPBOARD_TIMEOUT_MS / 1000} seconds, so ${
+                    doneEdits === 0
+                      ? "nothing was pasted or cut"
+                      : `only ${doneEdits} of ${total} pastes and cuts ${doneEdits === 1 ? "was" : "were"} done`
+                  }.`,
                 );
               }, CLIPBOARD_TIMEOUT_MS),
             ],

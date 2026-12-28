@@ -430,6 +430,28 @@ describe("MonacoEditor multi-cursor clipboard", () => {
     expect(mockShowMessage).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["the host never answers", null, /only 1 of 2 pastes and cuts was done/],
+    ["the clipboard is empty", "", /empty.*so one paste was not done/],
+  ])("does not say that nothing was pasted when only the second paste fails: %s", async (_, answer, message) => {
+    vi.useFakeTimers();
+    try {
+      const ref = createRef<MonacoEditorHandle>();
+      render(<MonacoEditor ref={ref} initialValue="" />);
+      runAction("rapidb.paste");
+      const first = lastPayload<object>("readClipboard");
+      runAction("rapidb.paste");
+      const finished = ref.current?.finishClipboard(() => {});
+      answerPaste("one", first);
+      if (answer === null) vi.advanceTimersByTime(5000);
+      else answerPaste(answer);
+      expect(await finished).toMatch(message);
+      expect(editor().getValue()).toBe("one");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("takes the text of a paste event without asking the host", () => {
     const { getByTestId } = render(<MonacoEditor initialValue="one" />);
     editor().setSelections([range(1, 4)]);
