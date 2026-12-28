@@ -24,6 +24,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Table Viewer: on SQL databases and MongoDB, changing pages keeps the total from the last count. If another client adds or removes rows meanwhile, the total can be out of date until you use **Refresh**. RapiDB counts again after a new sort, filter or page size, and after your own changes.
 - When a plain read, such as `SELECT * FROM table`, stops at the row limit, the total number of rows is not known. PostgreSQL results showed it before; use `SELECT COUNT(*)` when you need it. On Oracle and SQL Server the query editor still reads ordinary tables to their end, unless the connection is read-only. MCP `run_query` can stop early on every SQL database. See the [usage notes](https://github.com/DmitriiKholkin/RapiDB/blob/main/docs/usage-notes.md#results-and-exports).
 - Oracle: RapiDB opens a new session after your own SQL, a table edit or a read of a view. Settings from `ALTER SESSION`, roles, package variables and rows in session temporary tables no longer carry over to the next run, so put statements that need them in one script. The database sees more logons than before.
+- Oracle: temporary tables are read-only in the Table Viewer, with a message that explains why. Their rows exist only in the session that wrote them, so a row added there would be lost. Use one script in the query editor.
 - Table Viewer: the text editor in a cell or confirmation dialog loads when you first need it. The dialog opens at once, and offers **Retry** if the editor cannot be loaded.
 
 ### Fixes
@@ -47,6 +48,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Elasticsearch: a connection closed by the server or a proxy during a request is reported as such. The raw library text was shown before.
 - PostgreSQL: a bit string of the wrong length is refused. `101` typed into a `bit(8)` column was saved as `10100000` before, and a longer one was cut, without a message.
 - PostgreSQL: columns with a domain type are edited and checked like the type under the domain. A domain over `bytea` stored the wrong bytes before, one over an array could not be edited, and one over `numeric` rounded without a message.
+- PostgreSQL and Oracle: a number that a negative scale would round, such as `126` in a `numeric(5,-2)` column, is refused. It was saved as `100` without a message before.
 - Elasticsearch: numbers in the documents you save keep the spelling you typed. `10.0` was sent as `10` before, so a new index could map the field as whole numbers and calculate wrong sums.
 - Elasticsearch: a request or `_source` with the same key twice in one object is refused instead of silently keeping the last one.
 - Elasticsearch: when an ingest pipeline drops a document, RapiDB says that it was not saved. Add Row reported success before, and an edit reported a conflict.
@@ -69,7 +71,7 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Read-only mode and MCP refuse more PostgreSQL and MySQL functions that change the server, and MCP refuses more PostgreSQL functions that read server files.
 - Table Viewer and export: a read that fails on a silent network, or reaches the time limit on SQLite, no longer says that data may have changed.
 - PostgreSQL: **Stop** could leave the statement running on the server when the request to cancel it got lost or arrived too early. RapiDB now repeats the request until the server confirms, for up to about 10 seconds.
-- PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before.
+- PostgreSQL: on a TLS connection, the request to cancel a statement is sent encrypted. It was sent unencrypted before. This also holds when encryption comes from the `PGSSLMODE` environment variable.
 - Oracle: a table edit that was waiting for a locked row could still be saved after you disconnected. It is now rolled back. RapiDB shows its outcome as unknown, so check the data after you reconnect.
 - Oracle, PostgreSQL and Elasticsearch: disconnecting ends operations that are still running within about a second. Some, such as an Oracle query or loading PostgreSQL metadata, kept waiting until the operation time limit.
 - Oracle: settings changed by your SQL, or by a procedure, function or trigger it ran, no longer affect later queries and tables. Before, a changed date format could show up in the next result.
@@ -101,6 +103,8 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: a `CREATE` that Oracle saves with a compile error is shown in the query editor as a finished run with its error, without the "Previous query outcome is unknown" banner. In a script, the summary says that the `CREATE` ran, so Oracle committed any earlier changes. MCP still reports it as unknown.
 - Oracle: `BINARY_DOUBLE` and `BINARY_FLOAT` cells accept `NaN`, `Infinity` and `-Infinity`, and `BINARY_DOUBLE` accepts any value that is exactly a double, such as `0.30000000000000004`.
 - PostgreSQL: valid `inet`, `cidr`, `macaddr`, `tsvector` and `tsquery` edits that the server rewrites into its own spelling, such as `10.0.0.1/32`, are saved. They were rolled back as failed verification before.
+- PostgreSQL: edits of `money` and `interval` values and of columns with a domain type are checked after saving, like other types. A value that a trigger or the type itself changed is rolled back and reported.
+- PostgreSQL: a `tsvector` value with word positions that the server would cut is refused.
 - SQL Server: **Show DDL** keeps the names of user-named `DEFAULT` constraints.
 - SQL Server: **Show DDL** writes the schema of user-defined types, and keeps `SPARSE`, column sets, `ROWGUIDCOL`, the nullability of such columns and of persisted computed columns, and `DESC` in primary keys. The script of a table type with text columns now runs.
 - PostgreSQL and Oracle: refreshing a table that was dropped elsewhere says that it does not exist.
