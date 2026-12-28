@@ -732,6 +732,31 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(compared("inet")).not.toContain("NOT EXISTS");
   });
 
+  it.each([
+    ['{"milliseconds":250}', "PT0.25S"],
+    ['{"days":3,"seconds":1,"microseconds":7}', "P3DT1.000007S"],
+    ['{"hours":"2","days":null}', "PT2H"],
+    ['{"seconds":59,"microseconds":123457}', "PT59.123457S"],
+  ])("writes the interval %s with all its parts", (value, written) => {
+    const { driver } = setup();
+    for (const target of [
+      column("interval", { category: "interval" }),
+      column("public.d", { postgresDomainBase: "interval" }),
+    ])
+      expect(driver.coerceInputValue(value, target)).toBe(written);
+  });
+
+  it("refuses interval parts that the server would misread or round away", () => {
+    const { driver } = setup();
+    const target = column("interval", { category: "interval" });
+    // PostgreSQL ignores the punctuation: this is two seconds.
+    for (const value of ['{"weeks":2}', '{"microseconds":0.5}'])
+      expect(driver.checkPersistedEdit(target, value)).toMatchObject({
+        ok: false,
+      });
+    expect(driver.checkPersistedEdit(target, "{}")?.ok).toBe(true);
+  });
+
   it("refuses a tsvector that the server would cut", () => {
     const { driver } = setup();
     const target = column("tsvector", { category: "text" });

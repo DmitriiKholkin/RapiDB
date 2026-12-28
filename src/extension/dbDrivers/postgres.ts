@@ -1005,6 +1005,29 @@ function formatPostgresIntervalLikeValue(value: object): string | null {
 
   return iso === "P" ? "P0D" : iso;
 }
+/** Null when a part is unknown, no number, or smaller than a microsecond. */
+function postgresIntervalFromJson(text: string): string | null {
+  try {
+    const parts = Object.fromEntries(
+      Object.entries(JSON.parse(text) as Record<string, unknown>)
+        .filter(([, part]) => part !== null && part !== "")
+        .map(([name, part]) => [
+          name,
+          typeof part === "string" ? Number(part) : part,
+        ]),
+    );
+    if (Object.keys(parts).length === 0) return "P0D";
+    const { seconds = 0, milliseconds = 0, microseconds = 0, ...rest } = parts;
+    const exact =
+      Number(seconds) * 1e6 + Number(milliseconds) * 1e3 + Number(microseconds);
+    const total = Math.round(exact);
+    if (Math.abs(exact - total) > Math.max(1e-3, Math.abs(total) * 1e-15))
+      return null;
+    return formatPostgresIntervalLikeValue({ ...rest, seconds: total / 1e6 });
+  } catch {
+    return null;
+  }
+}
 function catalogText(value: string) {
   return `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(value, "utf8").toString("hex")}', 'hex'), 'UTF8')`;
 }
@@ -4815,24 +4838,11 @@ export class PostgresDriver extends BaseDBDriver {
     if (column.category === "json") {
       return value;
     }
-    if (column.category === "interval" && value.startsWith("{")) {
-      try {
-        const obj = JSON.parse(value) as Record<string, number>;
-        let iso = "P";
-        if (obj.years) iso += `${obj.years}Y`;
-        if (obj.months) iso += `${obj.months}M`;
-        if (obj.days) iso += `${obj.days}D`;
-        const hasTime = obj.hours || obj.minutes || obj.seconds;
-        if (hasTime) {
-          iso += "T";
-          if (obj.hours) iso += `${obj.hours}H`;
-          if (obj.minutes) iso += `${obj.minutes}M`;
-          if (obj.seconds) iso += `${obj.seconds}S`;
-        }
-        if (iso === "P") iso = "P0D";
-        return iso;
-      } catch {}
-      return value;
+    if (
+      value.trimStart().startsWith("{") &&
+      postgresServerNormalizedType(column) === "interval"
+    ) {
+      return postgresIntervalFromJson(value) ?? value;
     }
     if (column.category === "binary") {
       return super.coerceInputValue(value, column);
@@ -4934,6 +4944,18 @@ export class PostgresDriver extends BaseDBDriver {
           ok: false,
           shouldVerify: false,
           message: `Column "${column.name}" holds word positions up to ${POSTGRES_TSVECTOR_MAX_POSITION}, at most ${POSTGRES_TSVECTOR_MAX_POSITIONS} per word.`,
+        };
+      }
+      if (
+        normalizedType === "interval" &&
+        typeof expectedValue === "string" &&
+        expectedValue.trimStart().startsWith("{") &&
+        postgresIntervalFromJson(expectedValue) === null
+      ) {
+        return {
+          ok: false,
+          shouldVerify: false,
+          message: `Column "${column.name}" expects an interval such as 1 day 02:03:04 or {"days":1,"hours":2}, in parts from years to whole microseconds.`,
         };
       }
       const written = this.coerceInputValue(expectedValue, column);
