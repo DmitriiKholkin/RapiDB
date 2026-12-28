@@ -30,10 +30,14 @@ Times were measured on local test databases. Over a slow network, fewer requests
 ### Fixes
 
 - Table Viewer: text typed in a column filter while rows are loading is no longer lost. The input keeps the focus, and the newest filter is applied as soon as the running read ends, even if that read fails. A load that starts or ends while you type elsewhere in VS Code no longer takes the focus.
+- Table Viewer: text typed in a cell is no longer lost when a paste started before it arrives late.
+- Table Viewer: if a filter could not be loaded, for example after a timeout, a notice says that the rows shown do not match it.
+- Table Viewer: when a write with an unknown outcome is checked while a refused filter is set, RapiDB removes that filter and says so, because the check could not succeed with it.
 - Table Viewer: text typed quickly in the cell dialog is no longer reordered or lost, and **Apply** includes keys typed right before the click.
 - Table Viewer: a double click on a button of a dialog or menu no longer also opens the cell under it, and can no longer confirm a dialog that has just opened.
 - Cell dialog and query editor: **Apply** and **Run** wait for a paste or cut started just before them. If it fails, or you change the text or selection or start another paste or cut meanwhile, RapiDB says so and does not apply or run anything. **Run** also stops if the paste or cut changed the text you had selected, so it never runs the rest of the editor instead.
 - Cell dialog and query editor: text typed right after a paste no longer cancels the paste, and two quick pastes are both inserted.
+- A paste that arrives late, or a dialog that opens late, no longer takes the focus from another VS Code editor.
 - Cell dialog: editing a text value with mixed line breaks, lone CRs or a byte order mark no longer changes the parts you did not edit, also when you delete, move or sort lines.
 - Query editor and cell dialog: text dragged in from outside the editor is no longer inserted, because it arrived with a stray `$0` at its end. Use copy and paste. Dragging a selection inside the editor works as before.
 - Query editor and cell dialog: Undo after **Format**, paste or cut no longer also removes the text typed just before it.
