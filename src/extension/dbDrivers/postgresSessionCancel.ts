@@ -30,6 +30,8 @@ interface CancellableClient {
   secretKey?: unknown;
   /** Not public in pg: false from sending a query until ReadyForQuery. */
   readyForQuery?: unknown;
+  /** What the session really uses: pg also reads PGSSLMODE. */
+  ssl?: PostgresTransportOptions["ssl"];
   end?: (callback?: () => void) => unknown;
 }
 
@@ -138,13 +140,13 @@ export interface PostgresSessionCancel {
  */
 export function cancelPostgresSession(
   poolClient: PoolClient,
-  transport: PostgresTransportOptions | undefined,
+  options: PostgresTransportOptions | undefined,
   onReleased: () => void,
 ): PostgresSessionCancel {
   const client = poolClient as PoolClient & CancellableClient;
   const { processID, secretKey } = client;
   if (
-    !transport ||
+    !options ||
     typeof processID !== "number" ||
     typeof secretKey !== "number" ||
     client.readyForQuery === true
@@ -153,6 +155,7 @@ export function cancelPostgresSession(
     const closed = Promise.resolve();
     return { released: closed, closed, close: () => {} };
   }
+  const transport = { ...options, ssl: client.ssl ?? options.ssl };
   const target = { processID, secretKey };
   const { end } = client;
   if (client.readyForQuery !== false || typeof end !== "function") {

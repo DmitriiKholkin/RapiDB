@@ -401,9 +401,14 @@ describe("PostgreSQL query abort signal", () => {
   });
 
   // A client that knows, like the pg one, whether its statement still runs.
-  async function cancelBusyQuery(readyForQuery: boolean, tls = false) {
+  async function cancelBusyQuery(
+    readyForQuery: boolean,
+    tls = false,
+    sessionSsl = tls,
+  ) {
     const client = Object.assign(new EventEmitter(), createClient(7, 8), {
       readyForQuery,
+      ssl: sessionSsl,
       end: vi.fn(async () => {
         harness.events.push("end session");
       }),
@@ -476,6 +481,16 @@ describe("PostgreSQL query abort signal", () => {
     await vi.advanceTimersByTimeAsync(2_000 + 25);
     expect(harness.events.slice(-2)).toEqual(["tls", "cancel 7/8"]);
     expect(cancels()).toBe(1);
+    client.emit("drain");
+  });
+
+  it("encrypts the cancel of a session that pg encrypted because of PGSSLMODE", async () => {
+    const { client } = await cancelBusyQuery(false, false, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(harness.events.slice(0, 2)).toEqual([
+      "connect db.internal:6543",
+      "tls",
+    ]);
     client.emit("drain");
   });
 
