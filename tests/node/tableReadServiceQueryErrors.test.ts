@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
+import { MYSQL_TABLE_FINGERPRINT } from "../../src/extension/dbDrivers/mysqlColumnFingerprint";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableReadService } from "../../src/extension/table/tableReadService";
@@ -47,6 +48,73 @@ describe("TableReadService query errors", () => {
     await page();
     await page();
     expect(describe).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    ["other columns", undefined],
+    [
+      "a missing column",
+      Object.assign(new Error("Unknown column 'label' in 'field list'"), {
+        code: "ER_BAD_FIELD_ERROR",
+        errno: 1054,
+        sqlState: "42S22",
+      }),
+    ],
+  ])("reads a MySQL page again after the server reports %s", async (_label, refusal) => {
+    const driver = new MySQLDriver({
+      id: "mysql",
+      type: "mysql",
+      name: "db",
+      host: "localhost",
+    });
+    const table = (fingerprint: string, names: string[]) =>
+      names.map((name) => ({
+        [MYSQL_TABLE_FINGERPRINT]: fingerprint,
+        name,
+        type: "varchar(30)",
+        nullable: name !== "id",
+        isForeignKey: false,
+        isPrimaryKey: name === "id",
+      }));
+    const describe = vi
+      .spyOn(driver, "describeTable")
+      .mockResolvedValueOnce(table("11", ["id", "label"]))
+      .mockResolvedValue(table("22", ["id", "title", "extra"]));
+    const reply = (...values: unknown[]) => ({
+      rows: [
+        Object.fromEntries(values.map((value, i) => [`__col_${i}`, value])),
+      ],
+      columns: values.map((_, i) => `__rapidb_col_${i}`),
+      rowCount: 1,
+      executionTimeMs: 1,
+    });
+    const query = vi
+      .spyOn(driver, "query")
+      .mockResolvedValueOnce(reply("1", "one", "11"))
+      .mockResolvedValue(reply("2", "two", "new", "22"));
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "mysql", type: "mysql" }),
+        getDriver: () => driver,
+      }),
+    );
+    const page = (number: number) =>
+      service.getPage("mysql", "db", "db", "items", number, 1, [], null, {
+        skipCount: true,
+      });
+    await expect(page(1)).resolves.toMatchObject({
+      rows: [{ id: "1", label: "one" }],
+    });
+    if (refusal) query.mockRejectedValueOnce(refusal);
+    else query.mockResolvedValueOnce(reply("2", "new", "22"));
+
+    await expect(page(2)).resolves.toMatchObject({
+      rows: [{ id: "2", title: "two", extra: "new" }],
+    });
+    expect(describe).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(3);
+    await page(3);
+    expect(describe).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(4);
   });
   it("redacts row-identity and count diagnostics while retaining the fallback read", async () => {
     const password = "synthetic-fallback-password-11";

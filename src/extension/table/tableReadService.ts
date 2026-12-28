@@ -349,10 +349,11 @@ export class TableReadService {
         ...(signal ? { signal } : {}),
       });
       // On a cold, unfiltered read keep discovery inside the driver's
-      // cancellable page deadline, then share it with subsequent reads.
+      // cancellable page deadline, then share it with subsequent reads. The
+      // driver also reads the columns again when the table no longer has them.
       if (
         mysqlKey &&
-        !pageColumns &&
+        result.columns !== pageColumns &&
         this.columnCacheGenerations.get(connectionId) === generation
       ) {
         this.columnCache.set(mysqlKey, result.columns);

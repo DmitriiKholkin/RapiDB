@@ -61,6 +61,13 @@ import {
   createMysqlStreamingQuery,
   discardMysqlResultHistory,
 } from "./mysqlBoundedQuery";
+import {
+  MYSQL_TABLE_FINGERPRINT,
+  MYSQL_TABLE_FINGERPRINT_SQL,
+  mysqlColumnHashSql,
+  mysqlTableFingerprint,
+  sumMysqlColumnHashes,
+} from "./mysqlColumnFingerprint";
 import { formatMysqlQuery, formatMysqlStringLiteral } from "./mysqlQueryFormat";
 import {
   mariaDbGrantedRoles,
@@ -233,6 +240,12 @@ interface MysqlCapturedResultSet {
   protocolResultIndex: number;
   partial?: boolean;
   completed: boolean;
+}
+
+interface MysqlTablePageRead {
+  page: DriverTablePageResult;
+  /** Fingerprints that differ: the page was not read from these columns. */
+  changed?: { expected: string; actual: string };
 }
 
 function isQueryResult(value: unknown): value is QueryResult {
@@ -3492,6 +3505,7 @@ export class MySQLDriver extends BaseDBDriver {
         IS_PRIMARY_KEY: number | string;
         PRIMARY_KEY_ORDINAL: number | string | null;
         IS_FOREIGN_KEY: number | string;
+        COLUMN_HASH: number | string;
       }
     >(
       `SELECT c.TABLE_NAME, c.COLUMN_NAME,
@@ -3505,7 +3519,8 @@ export class MySQLDriver extends BaseDBDriver {
               c.EXTRA,
               CASE WHEN pk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS IS_PRIMARY_KEY,
               pk.ORDINAL_POSITION AS PRIMARY_KEY_ORDINAL,
-              CASE WHEN fk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS IS_FOREIGN_KEY
+              CASE WHEN fk.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS IS_FOREIGN_KEY,
+              ${mysqlColumnHashSql("c")} AS COLUMN_HASH
        FROM information_schema.COLUMNS c
        LEFT JOIN information_schema.TABLES t
          ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
@@ -3554,6 +3569,9 @@ export class MySQLDriver extends BaseDBDriver {
     const result = new Map<string, ColumnMeta[]>();
     for (const [name, group] of groups) {
       const checkClauses = checks.get(name) ?? [];
+      const fingerprint = sumMysqlColumnHashes(
+        group.map((row) => row.COLUMN_HASH),
+      );
       result.set(
         name,
         group.map((r) => {
@@ -3577,6 +3595,9 @@ export class MySQLDriver extends BaseDBDriver {
             hasJsonValidColumnCheck(checkClauses, r.COLUMN_NAME);
           return {
             [REUSABLE_TABLE_COLUMN]: r.TABLE_TYPE === "BASE TABLE",
+            ...(fingerprint === undefined
+              ? {}
+              : { [MYSQL_TABLE_FINGERPRINT]: fingerprint }),
             name: r.COLUMN_NAME as string,
             type: r.COLUMN_TYPE as string,
             ...(isJsonAlias ? { exportCategory: "json" as const } : {}),
@@ -5119,14 +5140,66 @@ export class MySQLDriver extends BaseDBDriver {
     }
   }
 
+  /**
+   * The request may bring columns described earlier. Every page also returns
+   * the fingerprint of the table it was read from, so a page that another
+   * program's DDL made wrong is noticed without another round trip.
+   */
   private async readTablePageWithSignal(
     request: DriverTablePageRequest,
     signal: AbortSignal,
   ): Promise<DriverTablePageResult> {
+    let first: MysqlTablePageRead | undefined;
+    let failure: unknown;
+    try {
+      first = await this.readTablePageOnce(request, signal);
+      if (!first.changed) return first.page;
+    } catch (error) {
+      // Perhaps a column is gone; anything else fails again as it did.
+      if (!request.filterColumns || !isMysqlServerQueryError(error))
+        throw error;
+      failure = error;
+    }
+    this.tableIndexCache.delete(
+      JSON.stringify([request.database, request.table]),
+    );
+    const columns = await runWithMetadataCancellation(
+      signal,
+      request.deadline ?? Number.POSITIVE_INFINITY,
+      () =>
+        this.describeColumns(request.database, request.schema, request.table),
+    );
+    const fingerprint = mysqlTableFingerprint(columns);
+    if (
+      failure &&
+      columns.length > 0 &&
+      fingerprint === mysqlTableFingerprint(request.filterColumns)
+    )
+      throw failure;
+    const second = await this.readTablePageOnce(
+      { ...request, filterColumns: columns },
+      signal,
+    );
+    // A server that computes the two differently gives the same pair twice.
+    if (
+      second.changed &&
+      (second.changed.expected !== first?.changed?.expected ||
+        second.changed.actual !== first.changed.actual)
+    )
+      throw new Error(
+        "The columns of this table changed while the page was read. Refresh the table and retry.",
+      );
+    return second.page;
+  }
+
+  private async readTablePageOnce(
+    request: DriverTablePageRequest,
+    signal: AbortSignal,
+  ): Promise<MysqlTablePageRead> {
     const startTime = performance.now();
     signal.throwIfAborted();
     const columns =
-      request.filterColumns?.slice() ??
+      (request.filterColumns as ColumnTypeMeta[] | undefined) ??
       (await runWithMetadataCancellation(
         signal,
         request.deadline ?? Number.POSITIVE_INFINITY,
@@ -5279,9 +5352,12 @@ export class MySQLDriver extends BaseDBDriver {
       fetchPageSize,
       whereParams.length + 1,
     );
+    const expected = mysqlTableFingerprint(columns);
+    const fingerprintColumns =
+      expected === undefined ? [] : [MYSQL_TABLE_FINGERPRINT_SQL];
     const read = (extra: readonly string[] = []) =>
       this.query(
-        `SELECT ${[...selectExpressions, ...extra]
+        `SELECT ${[...selectExpressions, ...extra, ...fingerprintColumns]
           .map(
             (expression, index) =>
               `${expression} AS ${this.quoteIdentifier(`__rapidb_col_${index}`)}`,
@@ -5289,11 +5365,16 @@ export class MySQLDriver extends BaseDBDriver {
           .join(
             ", ",
           )} FROM ${qualifiedTableName} ${whereClause} ${orderByClause} ${pagination.sql}`,
-        [...whereParams, ...pagination.params],
+        [
+          ...(expected === undefined ? [] : [request.database, request.table]),
+          ...whereParams,
+          ...pagination.params,
+        ],
         {
           signal,
           ...(request.readOnly ? { readOnly: true } : {}),
-          retainedResultColumns: selectExpressions.length + extra.length,
+          retainedResultColumns:
+            selectExpressions.length + extra.length + fingerprintColumns.length,
           ...generatedTableReadOptions(columns),
         },
       );
@@ -5310,6 +5391,17 @@ export class MySQLDriver extends BaseDBDriver {
         "[RapiDB] The MySQL table page result was dropped by the result size limit.",
       );
     }
+
+    const actual =
+      expected === undefined
+        ? undefined
+        : dataResult.rows[0]?.[`__col_${dataResult.columns.length - 1}`];
+    const changed =
+      expected !== undefined &&
+      typeof actual === "string" &&
+      actual !== expected
+        ? { expected, actual }
+        : undefined;
 
     const fetchedRows = dataResult.rows.map((row) =>
       Object.fromEntries(
@@ -5328,7 +5420,7 @@ export class MySQLDriver extends BaseDBDriver {
       totalCount = offset + rows.length + (hasMoreRows ? 1 : 0);
     }
 
-    return {
+    const page: DriverTablePageResult = {
       columns,
       rows,
       ...(deleteSnapshot
@@ -5365,6 +5457,7 @@ export class MySQLDriver extends BaseDBDriver {
       uniqueOrder,
       executionTimeMs: Math.round(performance.now() - startTime),
     };
+    return { page, ...(changed ? { changed } : {}) };
   }
   private _parseQueryResult(
     rawRows: MysqlResultPayload,
