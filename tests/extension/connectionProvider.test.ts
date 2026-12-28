@@ -874,6 +874,11 @@ describe("ConnectionProvider", () => {
       await provider.getChildren(db);
       states.database = loadingState(kept, true);
       expect(settle()).toEqual([db]);
+      // Rows built from an idle state: no load was running for them.
+      states.database = { ...loadedState(kept), status: "idle" };
+      await provider.getChildren(db);
+      states.database = loadingState(kept, true);
+      expect(settle()).toEqual([db]);
       states.connectionRoot = loadedState({
         databases: [{ name: "other", schemas: [] }],
       });

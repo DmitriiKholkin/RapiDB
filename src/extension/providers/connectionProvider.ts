@@ -748,6 +748,7 @@ export class ConnectionProvider
   ): boolean {
     if (
       before.status === "error" ||
+      before.status === "idle" ||
       (next.status !== "loading" && next.status !== "loaded")
     )
       return false;
