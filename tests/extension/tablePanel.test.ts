@@ -563,6 +563,31 @@ describe("TablePanel", () => {
     expect(sent()).toEqual(["tableInit", "tableData", "tableData"]);
   });
 
+  it("shows no page read with other columns when the new ones cannot be read", async () => {
+    const { panel } = await openSchemaRefreshPath("mysql");
+    getColumnsMock.mockRejectedValue(new Error("lost packet"));
+    getPageMock.mockResolvedValue({
+      columns: [{ name: "id" }, { name: "title" }] as never,
+      rows: [{ id: 1, title: "one" }],
+      totalCount: 1,
+    } as never);
+    panel.webview.postMessage.mockClear();
+    await panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { fetchId: 1, page: 2, pageSize: 25 },
+    });
+    expect(panel.webview.postMessage).toHaveBeenCalledWith({
+      type: "tableError",
+      payload: expect.objectContaining({
+        fetchId: 1,
+        error: expect.stringContaining("lost packet"),
+      }),
+    });
+    expect(panel.webview.postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "tableData" }),
+    );
+  });
+
   it.each([
     "aux",
     "main",

@@ -1876,7 +1876,7 @@ export class TablePanel {
         // Another program changed the table. The grid must show the columns
         // the page has: with the new ones the webview asks for it again.
         this.refreshMetadata();
-        await this.settleSchemaRefresh();
+        await this.awaitSchemaRefresh();
         if (!isCurrentSession()) return;
       }
       const snapshotColumnNames = new Set(
