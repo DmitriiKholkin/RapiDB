@@ -5,9 +5,10 @@ import {
   useRef,
   useState,
 } from "react";
-import type {
-  ColumnTypeMeta as ColumnMeta,
-  MongoValueTypeHint,
+import {
+  type ColumnTypeMeta as ColumnMeta,
+  type MongoValueTypeHint,
+  tableWriteBlockReason,
 } from "../../shared/tableTypes";
 import type { Row } from "../types";
 import { postMessage } from "../utils/messaging";
@@ -361,9 +362,10 @@ export function TableView({
         else reconnect();
       }}
       rowMutationBlockReason={
-        data.hasCommittedData && !data.readOnlyTable
+        tableWriteBlockReason(data.columns) ??
+        (data.hasCommittedData && !data.readOnlyTable
           ? data.mongoRowMutationBlockReason
-          : null
+          : null)
       }
       filterError={data.filterError}
       readError={data.readError}

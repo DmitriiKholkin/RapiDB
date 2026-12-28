@@ -2,6 +2,7 @@ import {
   isColumnReadOnly,
   isServerGeneratedColumn,
   type MongoValueTypeHint,
+  tableWriteBlockReason,
 } from "../../shared/tableTypes";
 import type {
   ApplyResultPayload,
@@ -55,6 +56,13 @@ export function validatePersistedEditRecord(
   columnMap: Map<string, ColumnTypeMeta>,
   operation: "Insert" | "Update" = "Update",
 ): PersistedEditFailure | null {
+  const blocked = tableWriteBlockReason(columnMap.values());
+  if (blocked) {
+    return {
+      columns: Object.keys(values),
+      message: `Nothing was changed. ${blocked}`,
+    };
+  }
   const unknownColumns = unknownSqlMutationColumns(driver, values, columnMap);
   if (unknownColumns.length > 0) {
     return {

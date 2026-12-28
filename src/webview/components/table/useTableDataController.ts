@@ -42,6 +42,7 @@ import {
   type FilterExpression,
   type MongoValueTypeHint,
   serializeFilterDrafts,
+  tableWriteBlockReason,
 } from "../../../shared/tableTypes";
 import {
   isRecord,
@@ -863,9 +864,10 @@ export function useTableDataController({
         intent,
       }) => {
         const nextReadOnlyTable =
-          isView !== undefined || connectionReadOnly !== undefined
+          tableWriteBlockReason(nextColumns) !== null ||
+          (isView !== undefined || connectionReadOnly !== undefined
             ? Boolean(isView) || Boolean(connectionReadOnly)
-            : readOnlyTableRef.current;
+            : readOnlyTableRef.current);
         const nextInitSignature = buildTableInitSignature(
           nextColumns,
           primaryKeyColumns,

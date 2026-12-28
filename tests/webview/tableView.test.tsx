@@ -1215,6 +1215,21 @@ describe("TableView", () => {
     expect(postedMessagesOfType("deleteRows")).toHaveLength(0);
     expect(postedMessagesOfType("applyChanges")).toHaveLength(0);
   });
+  it("offers no writes for a temporary table and says why", async () => {
+    await initializeCommittedTableData({
+      columnDefs: columns.map((column) => ({
+        ...column,
+        sessionTemporaryTable: true as const,
+      })),
+      primaryKeyColumns: ["id"],
+      dataRows: [],
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "one script in the query editor",
+    );
+    expect(screen.queryByRole("button", { name: "Add Row" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Delete/ })).toBeNull();
+  });
   it("opens an insert-only Mongo _id read-only on existing rows but not in Add Row", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData({

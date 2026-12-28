@@ -1752,6 +1752,7 @@ function checkOracleQueryOperation(operation: OracleQueryOperation): void {
 }
 
 interface OracleTableColumnRow {
+  /** 0: not a table, 1: a table, 2: a global temporary table. */
   BASE_TABLE?: number;
   COLUMN_NAME: string;
   DATA_TYPE: string;
@@ -2850,9 +2851,10 @@ export class OracleDriver extends BaseDBDriver {
       >(
         `SELECT c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_precision, c.data_scale,
                 c.data_length, c.char_length, c.char_used, c.nullable, c.data_default, c.virtual_column, c.column_id,
-                CASE WHEN EXISTS (
-                  SELECT 1 FROM SYS.ALL_TABLES t WHERE t.owner = c.owner AND t.table_name = c.table_name
-                ) THEN 1 ELSE 0 END AS base_table
+                NVL((
+                  SELECT DECODE(t.temporary, 'Y', 2, 1) FROM SYS.ALL_TABLES t
+                  WHERE t.owner = c.owner AND t.table_name = c.table_name
+                ), 0) AS base_table
          FROM all_tab_cols c
          WHERE c.owner = :1 AND c.hidden_column = 'NO' AND c.table_name ${inTables}
          ORDER BY c.table_name, c.column_id`,
@@ -3126,6 +3128,7 @@ export class OracleDriver extends BaseDBDriver {
       r.DATA_TYPE_OWNER === null
         ? { [REUSABLE_TABLE_COLUMN]: true, [TABLE_SOURCE]: source }
         : {}),
+      ...(r.BASE_TABLE === 2 ? { sessionTemporaryTable: true } : {}),
       name: r.COLUMN_NAME,
       type: displayType,
       ...(collection
@@ -3987,9 +3990,10 @@ export class OracleDriver extends BaseDBDriver {
       const res = await conn.execute<OracleTableColumnRow>(
         `SELECT column_name, data_type, data_type_owner, data_precision, data_scale,
                 data_length, char_length, char_used, nullable, data_default, virtual_column, column_id,
-                CASE WHEN EXISTS (
-                  SELECT 1 FROM SYS.ALL_TABLES t WHERE t.owner = c.owner AND t.table_name = c.table_name
-                ) THEN 1 ELSE 0 END AS base_table
+                NVL((
+                  SELECT DECODE(t.temporary, 'Y', 2, 1) FROM SYS.ALL_TABLES t
+                  WHERE t.owner = c.owner AND t.table_name = c.table_name
+                ), 0) AS base_table
          FROM all_tab_cols c
          WHERE owner = :1 AND table_name = :2 AND hidden_column = 'NO'
          ORDER BY column_id`,

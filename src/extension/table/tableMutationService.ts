@@ -6,6 +6,7 @@ import {
   MISSING_DELETE_OBSERVATION,
   type SqlDeleteObservation,
 } from "../../shared/sqlDeleteObservation";
+import { tableWriteBlockReason } from "../../shared/tableTypes";
 import type { ConnectionManager } from "../connectionManager";
 import {
   buildDeleteResult,
@@ -486,6 +487,8 @@ export class TableMutationService {
       schema,
       table,
     );
+    const blocked = tableWriteBlockReason(columns);
+    if (blocked) throw new Error(`Nothing was deleted. ${blocked}`);
     const columnMetaByName = new Map(
       columns.map((column) => [column.name, column]),
     );

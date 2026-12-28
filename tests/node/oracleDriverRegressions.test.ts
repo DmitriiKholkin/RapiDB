@@ -12,7 +12,11 @@ import {
   TABLE_PROJECTION,
   TABLE_SOURCE,
 } from "../../src/extension/dbDrivers/types";
+import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
+import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
+import { createFakeConnectionManager } from "../support/fakeConnectionManager";
+import { insertTableRow } from "../support/tableMutations";
 
 class InspectableOracleDriver extends OracleDriver {
   column(name: string, type: string) {
@@ -1001,6 +1005,56 @@ describe("Oracle session setup", () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(create).not.toHaveBeenCalled();
     });
+  });
+
+  it("refuses every write to a temporary table before anything is sent", async () => {
+    const oracle = new OracleDriver({ ...config, username: "me" });
+    const connection = mockPool(oracle, (sql) => ({
+      rows: sql.includes("FROM all_tab_cols")
+        ? [
+            {
+              COLUMN_NAME: "ID",
+              DATA_TYPE: "NUMBER",
+              DATA_TYPE_OWNER: null,
+              VIRTUAL_COLUMN: "NO",
+              BASE_TABLE: sql.includes("t.temporary, 'Y', 2, 1") ? 2 : 1,
+            },
+          ]
+        : sql.includes("constraint_type IN")
+          ? [{ COLUMN_NAME: "ID", POSITION: 1, CONSTRAINT_TYPE: "P" }]
+          : [],
+    }));
+    const columns = await oracle.describeColumns("", "ME", "STAGE");
+    const manager = createFakeConnectionManager({
+      getDriver: () => oracle,
+      getConnection: () => ({ ...config }),
+    });
+    const service = new TableMutationService(manager as never, {
+      getColumns: async () => columns,
+    });
+    connection.execute.mockClear();
+    const scope = [config.id, "", "ME", "STAGE"] as const;
+    const reason = /Nothing was .*temporary table.*one script/;
+    await expect(
+      insertTableRow(service, ...scope, { ID: "1" }),
+    ).rejects.toThrow(reason);
+    await expect(
+      service.prepareDeleteRowsPlan(...scope, [{ ID: 1 }]),
+    ).rejects.toThrow(reason);
+    expect(
+      prepareApplyChangesPlan(
+        manager as never,
+        ...scope,
+        [{ primaryKeys: { ID: 1 }, changes: { ID: "2" } }],
+        columns,
+      ),
+    ).toMatchObject({
+      executable: false,
+      result: {
+        rowOutcomes: [{ message: expect.stringMatching(reason) }],
+      },
+    });
+    expect(connection.execute).not.toHaveBeenCalled();
   });
 
   it("keeps the session after paging through a plain table of any schema", async () => {

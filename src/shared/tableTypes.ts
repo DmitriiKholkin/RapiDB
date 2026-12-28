@@ -305,6 +305,8 @@ export interface ColumnMeta {
   mysqlTimestampPrimaryKey?: boolean;
   mssqlSqlVariantPrimaryKey?: boolean;
   oracleTemporalPrimaryKey?: boolean;
+  /** Of a temporary table whose rows only the session that wrote them can see. */
+  sessionTemporaryTable?: true;
   isForeignKey: boolean;
 }
 
@@ -334,6 +336,17 @@ export function isServerGeneratedColumn(
   column: Pick<ColumnMeta, "isComputed" | "generatedKind"> | null | undefined,
 ): boolean {
   return Boolean(column && (column.isComputed || column.generatedKind));
+}
+
+/** Why rows of this table cannot be written in the Table Viewer at all. */
+export function tableWriteBlockReason(
+  columns: Iterable<Pick<ColumnMeta, "sessionTemporaryTable">>,
+): string | null {
+  for (const { sessionTemporaryTable } of columns) {
+    if (sessionTemporaryTable)
+      return "This is a temporary table: its rows are visible only to the database session that wrote them. RapiDB reads and writes tables in separate sessions, so the table looks empty here and a saved row would be lost. Fill and read it in one script in the query editor.";
+  }
+  return null;
 }
 
 export function isColumnReadOnly(
