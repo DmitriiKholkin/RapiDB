@@ -16,6 +16,7 @@ import {
   columns,
   dispatchIncomingMessage,
   getBodyCell,
+  getHeaderCell,
   getLastPostedMessage,
   initializeCommittedTableData,
   lastFetchPayload,
@@ -486,6 +487,23 @@ describe("TableView", () => {
       expect(mismatch()).toBeNull();
       answer(lastFetchPayload().fetchId, "note rows");
       expect(mismatch()).toBeNull();
+    });
+
+    it("says it as long as the connection is gone, also for a filter that waits", async () => {
+      const older = await startFilteredLoad();
+      const mismatch = () => screen.queryByText(/loaded before this filter/);
+      answer(older, "note rows");
+      fireEvent.click(getHeaderCell("id"));
+      typeText("2");
+      settleFilter();
+      expect(mismatch()).toBeNull();
+      act(() => dispatchIncomingMessage("tableConnectionInvalidated"));
+      expect(mismatch()).toBeTruthy();
+      // Asks for the new session, which has not answered yet.
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      expect(postedMessagesOfType("ready")).toHaveLength(1);
+      fireEvent.click(getBodyCell("name"));
+      expect(mismatch()).toBeTruthy();
     });
 
     it("does not reconnect for a waiting filter, but applies it in the new session", async () => {

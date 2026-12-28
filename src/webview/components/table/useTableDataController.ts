@@ -1615,13 +1615,17 @@ export function useTableDataController({
     settledTriggerRef.current = fetchTriggerOf(initTick, shown, nextFilters);
   };
 
-  // Only after a failure: a new filter renders once before its read starts.
+  // Not for every difference: a new filter renders once before its read starts.
+  // Without a connection a typed filter waits, so its text counts, too.
   const rowsPrecedeFilter =
-    requestedViewMissedRef.current &&
+    (connectionInvalidated || requestedViewMissedRef.current) &&
     hasCommittedData &&
     !loading &&
     !sameValue(
-      serializeFilterDrafts(columns, debouncedFilterDrafts),
+      serializeFilterDrafts(
+        columns,
+        connectionInvalidated ? filterDrafts : debouncedFilterDrafts,
+      ),
       committedFilters,
     );
 
