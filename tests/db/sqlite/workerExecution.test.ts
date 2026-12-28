@@ -12,6 +12,7 @@ import {
   createDriverTimeoutSettingsSnapshot,
   createTimeoutAwareDriver,
 } from "../../../src/extension/dbDrivers/timeout";
+import type { QueryExecutionOptions } from "../../../src/extension/dbDrivers/types";
 import { resetSQLiteInstallerForTests } from "../../../src/extension/utils/sqliteInstaller";
 import type { ConnectionConfig } from "../../../src/shared/connectionConfig";
 import { createProjectTempDir } from "../../runtime/tempDirectories";
@@ -507,6 +508,60 @@ describe.skipIf(process.platform === "win32")(
         expect(driver.fileChange()).toBeUndefined();
         await rename(filePath, `${filePath}.moved`);
         expect(driver.fileChange()).toBe("missing");
+        await driver.disconnect();
+      }
+    });
+
+    it.each([
+      ["before", "WAL", /^(BEGIN|SAVEPOINT)/, "not-executed", /Nothing was/],
+      ["during", "DELETE", /^(COMMIT|RELEASE)/, "unknown", /to the old file/],
+    ])("does not report an attached edit as saved when its file was replaced %s the commit", async (_label, journalMode, at, executionState, message) => {
+      const directory = await createProjectTempDir("sqlite-attached-edit");
+      const next = join(directory, "next.sqlite");
+      const run = Database.prototype.exec;
+      let attached = "";
+      const exec = vi
+        .spyOn(Database.prototype, "exec")
+        .mockImplementation(function (this: SqliteHandle, sql) {
+          const result = run.call(this, sql);
+          if (at.test(sql) && fs.existsSync(next)) renameSync(next, attached);
+          return result;
+        });
+      const sql = "UPDATE extra.t SET v = 'edited'";
+      const driver = new SQLiteCoreDriver({ filePath: ":memory:" } as never);
+      await driver.connect();
+      try {
+        for (const [index, write] of [
+          (scope: QueryExecutionOptions) =>
+            driver.runTransaction(
+              [{ sql, expectedAffectedRows: 1 }],
+              undefined,
+              scope,
+            ),
+          // Add Row without a value to verify.
+          (scope: QueryExecutionOptions) => driver.query(sql, [], scope),
+        ].entries()) {
+          attached = createFile(join(directory, `${index}.sqlite`), "old");
+          await driver.query(`ATTACH '${attached}' AS extra`);
+          await driver.query(`PRAGMA extra.journal_mode = ${journalMode}`);
+          const sqliteAttachmentTarget =
+            await driver.getSQLiteAttachmentTarget("extra");
+          createFile(next, "new");
+          const error = await write({ sqliteAttachmentTarget }).catch(
+            (e: unknown) => e,
+          );
+          expect(error).toMatchObject({ executionState });
+          expect(String(error)).toMatch(message);
+          expect(String(error)).toContain("ATTACH the current file");
+          await driver.query("DETACH extra");
+          const current = new Database(attached, { readonly: true });
+          expect(current.prepare("SELECT v FROM t").get()).toEqual({
+            v: "new",
+          });
+          current.close();
+        }
+      } finally {
+        exec.mockRestore();
         await driver.disconnect();
       }
     });

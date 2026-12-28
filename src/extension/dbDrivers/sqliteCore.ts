@@ -31,10 +31,13 @@ import { splitSqlFilterList } from "./sqlFilterPrelude";
 import {
   SQLITE_ATTACHMENT_CHANGED,
   SQLITE_ATTACHMENT_FILE_LEFT,
+  SQLITE_ATTACHMENT_FILE_LEFT_AFTER_COMMIT,
+  SQLITE_ATTACHMENT_FILE_LEFT_BEFORE_COMMIT,
   type SQLiteAttachmentTarget,
   sqliteTableSchema,
 } from "./sqliteAttachmentTarget";
 import {
+  SQLiteFileLeftError,
   sqliteFileAtPath,
   sqliteFileChange,
   sqliteFileSnapshot,
@@ -1330,13 +1333,30 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     if (attachment?.generation !== target.generation) {
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_CHANGED);
     }
-    if (
-      attachment.file &&
-      attachment.openedFile &&
-      sqliteFileChange(attachment.file, attachment.openedFile)
-    ) {
+    if (this.attachmentFileLeft(target))
       throw new MutationNotExecutedError(SQLITE_ATTACHMENT_FILE_LEFT);
-    }
+  }
+  private attachmentFileLeft(target?: SQLiteAttachmentTarget): boolean {
+    const attachment = target && this.attachmentGenerations.get(target.schema);
+    return (
+      !!attachment?.file &&
+      !!attachment.openedFile &&
+      sqliteFileChange(attachment.file, attachment.openedFile) !== undefined
+    );
+  }
+  /**
+   * Commits a write to an attached database only while its file is in place: a
+   * write can wait for a lock, and the file can be replaced meanwhile.
+   */
+  private commitAttachmentWrite(
+    target: SQLiteAttachmentTarget | undefined,
+    commit: () => void,
+  ): void {
+    if (this.attachmentFileLeft(target))
+      throw new Error(SQLITE_ATTACHMENT_FILE_LEFT_BEFORE_COMMIT);
+    commit();
+    if (this.attachmentFileLeft(target))
+      throw new SQLiteFileLeftError(SQLITE_ATTACHMENT_FILE_LEFT_AFTER_COMMIT);
   }
   private resolveSqliteSchema(database: string, schema: string): string {
     const available = new Map(
@@ -1696,7 +1716,12 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           throw reportedQueryErrorOf(result) ?? new Error(result.error);
         }
         try {
-          db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
+          this.commitAttachmentWrite(
+            statements.some(isSQLiteDmlStatement)
+              ? operationContext?.sqliteAttachmentTarget
+              : undefined,
+            () => db.exec("RELEASE SAVEPOINT rapidb_query_deadline"),
+          );
         } catch (error) {
           if (
             reportSavepointRollback &&
@@ -2651,8 +2676,10 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         context,
       );
       throwIfTransactionCancelled(context);
-      commitAttempted = true;
-      db.exec("COMMIT");
+      this.commitAttachmentWrite(scope?.sqliteAttachmentTarget, () => {
+        commitAttempted = true;
+        db.exec("COMMIT");
+      });
     } catch (error) {
       let inTransaction: boolean;
       try {

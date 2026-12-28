@@ -2,6 +2,10 @@ export const SQLITE_ATTACHMENT_CHANGED =
   "The SQLite attachment target changed or was detached. Close and reopen the Table Viewer to work with the current attachment. Pending edits were not transferred.";
 export const SQLITE_ATTACHMENT_FILE_LEFT =
   "The file of this attached SQLite database was replaced, deleted or moved while it was attached. Nothing was sent. DETACH the database, ATTACH the current file, then close and reopen the Table Viewer.";
+export const SQLITE_ATTACHMENT_FILE_LEFT_BEFORE_COMMIT =
+  "The file of this attached SQLite database was replaced, deleted or moved during this edit, so the edit was rolled back. Nothing was changed. DETACH the database, ATTACH the current file, then close and reopen the Table Viewer.";
+export const SQLITE_ATTACHMENT_FILE_LEFT_AFTER_COMMIT =
+  "The file of this attached SQLite database was replaced, deleted or moved while this ran. Any change went to the old file, not to the one now at this path. DETACH the database, ATTACH the current file, then close and reopen the Table Viewer.";
 
 export interface SQLiteAttachmentTarget {
   schema: string;

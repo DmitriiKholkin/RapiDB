@@ -56,10 +56,10 @@ export function sqliteFileChange(
 export class SQLiteFileLeftError extends Error {
   readonly executionState = "unknown" as const;
 
-  constructor() {
-    super(
-      "[RapiDB] The SQLite file was replaced, deleted or moved while this ran. Any change went to the old file, not to the one now at this path. Disconnect and connect again to see the current file.",
-    );
+  constructor(
+    message = "The SQLite file was replaced, deleted or moved while this ran. Any change went to the old file, not to the one now at this path. Disconnect and connect again to see the current file.",
+  ) {
+    super(`[RapiDB] ${message}`);
     this.name = "SQLiteFileLeftError";
   }
 }
