@@ -1579,6 +1579,50 @@ describe("TableView", () => {
     expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
   });
   it.each([
+    "rename",
+    "drop",
+  ])("takes over a %s of a column when only undo steps are left", async (change) => {
+    await initializeCommittedTableData({ totalCount: 60 });
+    fireEvent.doubleClick(getBodyCell("name"));
+    fireEvent.change(screen.getByLabelText("Cell data"), {
+      target: { value: "Changed" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const nextColumns =
+      change === "drop"
+        ? [columns[0]]
+        : [columns[0], { ...columns[1], name: "renamed" }];
+    clearPostedMessages();
+    await act(async () =>
+      dispatchIncomingMessage("tableInit", {
+        intent: "metadataRefresh",
+        columns: nextColumns,
+        primaryKeyColumns: ["id"],
+      }),
+    );
+    // A real draft keeps its rows and the message.
+    expect(screen.getByText(/Schema conflict/)).toBeTruthy();
+    expect(getBodyCell("name").textContent).toBe("Changed");
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
+    await act(async () =>
+      dispatchIncomingMessage("tableData", {
+        fetchId: lastFetchPayload().fetchId,
+        rows: [{ id: 1, renamed: "New" }],
+        totalCount: 60,
+      }),
+    );
+    expect(screen.queryByText(/Schema conflict/)).toBeNull();
+    expect(screen.queryByRole("columnheader", { name: /^name/ })).toBeNull();
+    // Its step belongs to columns that are gone.
+    expect(screen.queryByRole("button", { name: "Redo" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Add Row" }).hasAttribute("disabled"),
+    ).toBe(false);
+  });
+  it.each([
     true,
   ])("reconciles a failed apply only when changes are possible (unknown=%s)", async (outcomeUnknown) => {
     const user = userEvent.setup({ delay: null });

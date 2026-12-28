@@ -566,7 +566,8 @@ export function useTableDataController({
   const retryMetadataRefresh = useCallback(() => {
     if (connectionInvalidatedRef.current) return;
     const metadata = queuedMetadataRef.current;
-    const { busy, hasWork } = metadataStateRef.current();
+    const { busy, hasDrafts, ...state } = metadataStateRef.current();
+    let { hasWork } = state;
     if (!metadata) {
       if (
         metadataNeedsReadRef.current &&
@@ -616,7 +617,7 @@ export function useTableDataController({
           ]);
         return writeShape(column) !== writeShape(next);
       });
-    if (busy || (hasWork && incompatible)) {
+    if (busy || (hasDrafts && incompatible)) {
       metadataBlockedRef.current = true;
       setSchemaWarningAction(null);
       setSchemaWarning(
@@ -627,6 +628,11 @@ export function useTableDataController({
       return;
     }
 
+    if (incompatible && hasWork) {
+      // Only undo steps are left. They belong to the old columns.
+      onRowsDroppedRef.current();
+      hasWork = false;
+    }
     pasteStructureEpochRef.current++;
     queuedMetadataRef.current = null;
     metadataBlockedRef.current = false;
