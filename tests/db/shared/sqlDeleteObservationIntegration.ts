@@ -149,6 +149,28 @@ export function registerSqlDeleteObservationIntegration(
     });
   });
 
+  it("refuses a guarded delete when a second client adds a column after preview", async () => {
+    await withTable(contents, async ({ read, prepare, execute, sql }) => {
+      await sql("INSERT INTO <table> (tenant,id,note) VALUES (1,1,'same')");
+      const plan = await prepare(await read(), [0]);
+      if (!plan) throw new Error("Missing guarded delete preview");
+      const type = engine === "oracle" ? "varchar2(9)" : "varchar(9)";
+      await sql(
+        `ALTER TABLE <table> ADD extra ${type} DEFAULT 'unseen' NOT NULL`,
+      );
+      await expect(execute(plan)).rejects.toMatchObject({
+        deleteResult: {
+          affectedRows: 0,
+          changesPossible: false,
+          error: expect.stringContaining("a column was added to the table"),
+        },
+      });
+      expect((await sql("SELECT extra FROM <table>")).rows).toEqual([
+        { __col_0: "unseen" },
+      ]);
+    });
+  });
+
   if (engine === "postgres" || engine === "mssql") {
     it("uses the stored row version to distinguish an identical reinsertion", async () => {
       await withTable(

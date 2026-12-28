@@ -8,6 +8,7 @@ import {
   resolveBetterSqlite3LoadTargets,
   sqliteDevelopmentRuntimeAllowed,
 } from "../../src/extension/dbDrivers/sqliteRuntime";
+import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { TableReadService } from "../../src/extension/table/tableReadService";
 import {
   configureSQLiteInstaller,
@@ -628,6 +629,61 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     await other.query("ALTER TABLE items RENAME COLUMN label TO title");
     expect((await driver.query("SELECT * FROM items")).columns).toContain(
       "title",
+    );
+  });
+  it.each([
+    "main",
+    "other db",
+  ])("refuses a delete in %s after another program added a column", async (schema) => {
+    const { driver, filePath } = await createDriver();
+    await driver.connect();
+    await driver.query(`ATTACH '${filePath}.attached' AS "other db"`);
+    const table = `"${schema}"."it's"`;
+    await driver.query(
+      `CREATE TABLE ${table} (id INTEGER PRIMARY KEY, label TEXT, twice AS (id * 2))`,
+    );
+    await driver.query(`INSERT INTO ${table} VALUES (1, 'one'), (2, 'two')`);
+    const manager = createFakeConnectionManager({
+      getConnection: () => ({ id: "sqlite", type: "sqlite" }),
+      getDriver: () => driver,
+    });
+    const reads = new TableReadService(manager);
+    const mutations = new TableMutationService(manager, reads);
+    const scope = ["sqlite", schema, schema, "it's"] as const;
+    const page = await reads.getPage(...scope, 1, 5, [], null, {
+      observeSqlDelete: true,
+    });
+    const [first, second] = await Promise.all(
+      [0, 1].map((row) =>
+        mutations.prepareDeleteRowsPlan(
+          ...scope,
+          [page.sqliteRowIdentities?.[row] ?? {}],
+          [page.sqlDeleteObservations?.[row] ?? null],
+        ),
+      ),
+    );
+    if (!first || !second) throw new Error("Expected delete plans");
+    await mutations.executePreparedDeletePlan(first);
+    const other = (await createDriver()).driver;
+    await other.connect();
+    await other.query(
+      `ATTACH '${filePath}${schema === "main" ? "" : ".attached"}' AS target`,
+    );
+    await other.query(
+      `ALTER TABLE target."it's" ADD COLUMN extra TEXT DEFAULT 'unseen'`,
+    );
+
+    await expect(
+      mutations.executePreparedDeletePlan(second),
+    ).rejects.toMatchObject({
+      deleteResult: {
+        affectedRows: 0,
+        changesPossible: false,
+        error: expect.stringContaining("a column was added to the table"),
+      },
+    });
+    expect((await driver.query(`SELECT id, extra FROM ${table}`)).rows).toEqual(
+      [{ __col_0: 2, __col_1: "unseen" }],
     );
   });
   it("applies one row hard cap across all retained script rowsets", async () => {

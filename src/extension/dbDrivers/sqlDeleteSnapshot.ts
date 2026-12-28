@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ConnectionType } from "../../shared/connectionTypes";
 import type { SqlDeleteObservation } from "../../shared/sqlDeleteObservation";
 import { mssqlSqlVariantPrimaryKeyExpression } from "./mssqlSqlVariantIdentity";
+import { sqliteTableSchema } from "./sqliteAttachmentTarget";
 import type { ColumnTypeMeta, SqlDriver } from "./types";
 
 interface SqlDeleteSnapshot {
@@ -247,11 +248,58 @@ export function sqlDeleteSnapshotComparison(
 ): string {
   if (backend === "mysql")
     return `CAST((${expression}) AS BINARY) = CAST(? AS BINARY)`;
-  const param =
-    backend === "pg"
-      ? `$${paramIndex}`
-      : backend === "oracle"
-        ? `:${paramIndex}`
-        : "?";
-  return `(${expression}) = ${param}`;
+  return `(${expression}) = ${placeholder(backend, paramIndex)}`;
+}
+
+function placeholder(
+  backend: ConnectionType | undefined,
+  paramIndex: number,
+): string {
+  return backend === "pg"
+    ? `$${paramIndex}`
+    : backend === "oracle"
+      ? `:${paramIndex}`
+      : "?";
+}
+
+/**
+ * True while the table has as many columns as the snapshot was built from. The
+ * DELETE holds the table's lock when it reads the catalog, so no column can
+ * appear in between; a dropped or renamed one fails the snapshot expressions.
+ * Count what the driver's describeColumns lists, or every delete is refused.
+ */
+export function sqlDeleteColumnGuard(
+  backend: ConnectionType | undefined,
+  driver: Pick<SqlDriver, "quoteIdentifier" | "qualifiedTableName">,
+  target: { database: string; schema: string; table: string },
+  columnCount: number,
+  params: unknown[],
+): string {
+  const { database, schema, table } = target;
+  const bind = (value: string) => {
+    params.push(value);
+    return placeholder(backend, params.length);
+  };
+  const qualified = () =>
+    bind(driver.qualifiedTableName(database, schema, table));
+  let from: string;
+  switch (backend) {
+    case "pg":
+      from = `pg_catalog.pg_attribute WHERE attrelid = ${qualified()}::pg_catalog.regclass AND attnum > 0 AND NOT attisdropped`;
+      break;
+    case "mysql":
+      from = `information_schema.COLUMNS WHERE TABLE_SCHEMA = ${bind(database)} AND TABLE_NAME = ${bind(table)}`;
+      break;
+    case "mssql": {
+      const sys = database ? `${driver.quoteIdentifier(database)}.sys` : "sys";
+      from = `${sys}.columns c JOIN ${sys}.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(${qualified()})`;
+      break;
+    }
+    case "oracle":
+      from = `SYS.ALL_TAB_COLS WHERE OWNER = ${bind(schema)} AND TABLE_NAME = ${bind(table)} AND HIDDEN_COLUMN = 'NO'`;
+      break;
+    default:
+      from = `pragma_table_xinfo(${bind(table)}, ${bind(sqliteTableSchema(database, schema))}) WHERE hidden <> 1`;
+  }
+  return `(SELECT COUNT(*) FROM ${from}) = ${columnCount}`;
 }

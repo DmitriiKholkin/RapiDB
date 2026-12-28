@@ -25,6 +25,7 @@ import {
 } from "../dbDrivers/queryErrorOutcome";
 import {
   buildSqlDeleteSnapshot,
+  sqlDeleteColumnGuard,
   sqlDeleteSnapshotComparison,
 } from "../dbDrivers/sqlDeleteSnapshot";
 import type { SQLiteAttachmentTarget } from "../dbDrivers/sqliteAttachmentTarget";
@@ -674,8 +675,8 @@ export class TableMutationService {
             columnMetaByName,
             coercedPrimaryKeys,
             snapshot && observations
-              ? (index, parameters) =>
-                  snapshot.expressions.map((expression, i) => {
+              ? (index, parameters) => [
+                  ...snapshot.expressions.map((expression, i) => {
                     const value = observations[uniqueIndexes[index]]?.values[i];
                     if (value === undefined)
                       throw new Error(MISSING_DELETE_OBSERVATION);
@@ -685,7 +686,15 @@ export class TableMutationService {
                       expression,
                       parameters.length,
                     );
-                  })
+                  }),
+                  sqlDeleteColumnGuard(
+                    backend,
+                    driver,
+                    { database, schema, table },
+                    columns.length,
+                    parameters,
+                  ),
+                ]
               : undefined,
             snapshot?.oracleLobLock,
           );
