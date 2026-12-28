@@ -1403,6 +1403,14 @@ export function useTableDataController({
             requestedPageRef.current !== committedSnapshot.page;
           const restorePageSize =
             requestedPageSizeRef.current !== committedSnapshot.pageSize;
+          if (
+            restoreSort &&
+            (readyFilterDraftsRef.current || filterDraftsToDebounceRef.current)
+          ) {
+            // The read of the waiting filter would clear the error at once.
+            setReadError(null);
+            setFilterNotice(`The sort was not applied: ${nextError}`);
+          }
           if (restoreSort || restorePage || restorePageSize) {
             skipNextFetchRef.current = true;
             requestedSortRef.current = committedSnapshot.sort;

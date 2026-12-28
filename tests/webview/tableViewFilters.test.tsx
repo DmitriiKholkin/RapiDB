@@ -506,6 +506,29 @@ describe("TableView", () => {
       expect(mismatch()).toBeTruthy();
     });
 
+    it("keeps the reason of a refused sort when a filter waited for it", async () => {
+      await startFilteredLoad();
+      answer(lastFetchPayload().fetchId, "note rows");
+      fireEvent.click(getHeaderCell("id"));
+      typeText("2");
+      settleFilter();
+      act(() =>
+        dispatchIncomingMessage("tableError", {
+          fetchId: lastFetchPayload().fetchId,
+          error: "Sorting exceeded the 10000-row safety limit.",
+          refused: true,
+        }),
+      );
+      expect(lastFetchPayload()).toMatchObject({
+        filters: like("note2"),
+        sort: null,
+      });
+      answer(lastFetchPayload().fetchId, "new rows");
+      expect(
+        screen.getAllByText(/sort was not applied.*10000-row/),
+      ).toHaveLength(1);
+    });
+
     it("does not reconnect for a waiting filter, but applies it in the new session", async () => {
       await startFilteredLoad();
       typeText(" 22");
