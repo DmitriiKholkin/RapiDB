@@ -110,7 +110,12 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Oracle: a `CREATE` that Oracle saves with a compile error is shown in the query editor as a finished run with its error, without the "Previous query outcome is unknown" banner. In a script, the summary says that the `CREATE` ran, so Oracle committed any earlier changes. MCP still reports it as unknown.
 - Oracle: `BINARY_DOUBLE` and `BINARY_FLOAT` cells accept `NaN`, `Infinity` and `-Infinity`, and `BINARY_DOUBLE` accepts any value that is exactly a double, such as `0.30000000000000004`.
 - PostgreSQL: valid `inet`, `cidr`, `macaddr`, `tsvector` and `tsquery` edits that the server rewrites into its own spelling, such as `10.0.0.1/32`, are saved. They were rolled back as failed verification before.
-- PostgreSQL: edits of `money` and `interval` values and of columns with a domain type are checked after saving, like other types. A value that a trigger or the type itself changed is rolled back and reported.
+- PostgreSQL: edits of `money` and `interval` values and of columns with a domain type are checked after saving, like other types. A value that a trigger or the type itself changed, such as `12.345` rounded in a `money` column, is rolled back and reported.
+- PostgreSQL: a new row in a table without a primary key is checked before it is saved, and more column types can be added there.
+- PostgreSQL: valid values in arrays such as `inet[]` are no longer refused because the server spells them differently.
+- PostgreSQL: an interval typed as JSON, such as `{"milliseconds":250}`, keeps milliseconds and microseconds. Unknown parts are refused.
+- PostgreSQL, SQL Server and Oracle: editing a primary key no longer reports success when a trigger kept the old key.
+- Oracle: editing a `CHAR` primary key no longer fails with a verification error.
 - PostgreSQL: a `tsvector` value with word positions that the server would cut is refused.
 - SQL Server: **Show DDL** keeps the names of user-named `DEFAULT` constraints.
 - SQL Server: **Show DDL** writes the schema of user-defined types, and keeps `SPARSE`, column sets, `ROWGUIDCOL`, the nullability of such columns and of persisted computed columns, and `DESC` in primary keys. The script of a table type with text columns now runs.
