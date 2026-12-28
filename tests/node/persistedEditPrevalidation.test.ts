@@ -719,12 +719,32 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     const { driver } = setup();
     const target = column("tsvector", { category: "text" });
     const check = (value: string) => driver.checkPersistedEdit(target, value);
-    const positions = (count: number) =>
-      `a:${Array.from({ length: count }, (_, index) => index + 1).join(",")}`;
-    for (const value of ["b:1 'it''s':21001", "a:1,16384A", positions(256)])
+    const positions = (count: number, from = 1) =>
+      Array.from({ length: count }, (_, index) => from + index).join(",");
+    for (const value of [
+      "b:1 'it''s':21001",
+      "a:1,16384a",
+      "'a\\\nb' z:19000",
+      "'x'y:20000",
+      "a:2b7",
+      `a:${positions(257)}`,
+      // The server puts both spellings of one word together.
+      `a:${positions(130)} 'a':${positions(130, 131)}`,
+    ])
       expect(check(value)).toMatchObject({ ok: false });
-    for (const value of ["'a:21001':3", "a\\:99999 b:16383", positions(255)])
+    for (const value of [
+      "'a:21001':3",
+      "a\\:99999 :20000 b:16383",
+      `a:${positions(256)}`,
+      `a:${positions(256)} \\a:1,2`,
+    ])
       expect(check(value)).toMatchObject({ ok: true, keyOptional: true });
+    expect(
+      driver.checkPersistedEdit(
+        column("tsvector[]", { category: "array" }),
+        '["b:1","a:20000"]',
+      ),
+    ).toMatchObject({ ok: false });
   });
 
   it("adds a row with an array or binary domain to a table without a primary key", () => {

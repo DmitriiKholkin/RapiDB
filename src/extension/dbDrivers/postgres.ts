@@ -864,16 +864,44 @@ const POSTGRES_INTEGER_CATALOG_NAMES = new Map([
 ]);
 /** The server lowers a higher position and drops further ones, both silently. */
 const POSTGRES_TSVECTOR_MAX_POSITION = 16383;
-const POSTGRES_TSVECTOR_MAX_POSITIONS = 255;
+const POSTGRES_TSVECTOR_MAX_POSITIONS = 256;
+/** The spaces of `iswspace`, which has no no-break space. */
+const POSTGRES_TSVECTOR_SPACE = /[^\S\u00a0\u2007\u202f\ufeff]/;
 
+/** Reads the text as gettoken_tsvector does; false for what the server refuses. */
 function cutsPostgresTsvector(text: string): boolean {
-  const word =
-    /\s*('(?:[^'\\]|''|\\.)*'|(?:[^\s:\\]|\\.)+)(?::([\d,ABCD*]*))?(?=\s|$)/giy;
   const positions = new Map<string, Set<number>>();
-  for (let match = word.exec(text); match; match = word.exec(text)) {
-    const seen = positions.get(match[1]) ?? new Set<number>();
-    positions.set(match[1], seen);
-    for (const digits of match[2]?.match(/\d+/g) ?? []) {
+  const at = /:(\d+[*a-d]?\d*(?:,\d+[*a-d]?\d*)*)/iy;
+  const isSpace = (char: string) => POSTGRES_TSVECTOR_SPACE.test(char);
+  for (let index = 0; index < text.length; ) {
+    if (isSpace(text[index])) {
+      index++;
+      continue;
+    }
+    const quoted = text[index] === "'";
+    if (quoted) index++;
+    let word = "";
+    const start = index;
+    for (; index < text.length; index++) {
+      const char = text[index];
+      if (char === "\\") index++;
+      else if (quoted && char === "'") {
+        index++;
+        if (text[index] !== "'") break;
+      } else if (!quoted && index > start && (char === ":" || isSpace(char)))
+        break; // A colon that starts a word belongs to it.
+      word += text[index] ?? "";
+    }
+    if (text[index] !== ":") continue;
+    at.lastIndex = index;
+    const list = at.exec(text);
+    if (!list) return false;
+    index = at.lastIndex;
+    // The server skips digits behind a weight: 2b7 is 2B.
+    if (/[*a-d]\d/i.test(list[1])) return true;
+    const seen = positions.get(word) ?? new Set<number>();
+    positions.set(word, seen);
+    for (const digits of list[1].match(/\d+/g) ?? []) {
       const position = Number(digits);
       if (position > POSTGRES_TSVECTOR_MAX_POSITION) return true;
       seen.add(position);
@@ -4856,6 +4884,23 @@ export class PostgresDriver extends BaseDBDriver {
       ? { ...check, keyOptional: true }
       : check;
   }
+  /** The value itself, or the elements of an array the server will accept. */
+  private postgresElementTexts(
+    column: ColumnTypeMeta,
+    value: unknown,
+  ): string[] {
+    const text = this.coerceInputValue(value, column);
+    if (typeof text !== "string") return [];
+    if (column.category !== "array") return [text];
+    try {
+      const elements = parsePostgresArrayLiteral(text);
+      return (Array.isArray(elements) ? elements : [])
+        .flat(Number.POSITIVE_INFINITY)
+        .filter((element) => typeof element === "string");
+    } catch {
+      return [];
+    }
+  }
   private checkStoredValue(
     column: ColumnTypeMeta,
     expectedValue: unknown,
@@ -4864,9 +4909,10 @@ export class PostgresDriver extends BaseDBDriver {
     const normalizedType = postgresServerNormalizedType(column);
     if (normalizedType) {
       if (
-        normalizedType === "tsvector" &&
-        typeof expectedValue === "string" &&
-        cutsPostgresTsvector(expectedValue)
+        /^tsvector(?:\[\])?$/.test(normalizedType) &&
+        this.postgresElementTexts(column, expectedValue).some(
+          cutsPostgresTsvector,
+        )
       ) {
         return {
           ok: false,
