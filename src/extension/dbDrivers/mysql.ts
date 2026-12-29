@@ -838,8 +838,14 @@ function looksLikeMysqlDateInput(value: string): boolean {
 function looksLikeMysqlDatetimeInput(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}[ T]/.test(value.trim());
 }
+/** A typed time may leave out the seconds. */
+function withMysqlSeconds(value: string): string {
+  return value
+    .trim()
+    .replace(/^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})(?=Z?$|[+-])/, "$1:00");
+}
 function normalizeMysqlDateInput(value: string): string | null {
-  const trimmed = value.trim();
+  const trimmed = withMysqlSeconds(value);
   const dateOnly = parseMysqlDateParts(trimmed);
   if (dateOnly) {
     return formatMysqlDateParts(dateOnly);
@@ -857,9 +863,7 @@ function normalizeMysqlDateInput(value: string): string | null {
   return formatMysqlDatetimeUtc(parsed)?.slice(0, 10) ?? null;
 }
 function normalizeMysqlDatetimeInput(value: string): string | null {
-  const trimmed = value
-    .trim()
-    .replace(/^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})(?=Z?$|[+-])/, "$1:00");
+  const trimmed = withMysqlSeconds(value);
   if (!ISO_DATETIME_RE.test(trimmed) && !DATETIME_SQL_RE.test(trimmed)) {
     return null;
   }

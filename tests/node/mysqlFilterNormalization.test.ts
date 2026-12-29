@@ -208,6 +208,9 @@ describe("mysql filter normalization", () => {
   ])("takes the DATETIME input %s without seconds", (typed, stored) => {
     const datetime = buildColumn("created_at", "datetime", "datetime");
     expect(driver.coerceInputValue(typed, datetime)).toBe(stored);
+    expect(
+      driver.coerceInputValue(typed, buildColumn("born_on", "date", "date")),
+    ).toBe(stored.slice(0, 10));
     expect(() => driver.coerceInputValue("2025-01-02 10", datetime)).toThrow(
       /valid DATETIME/,
     );
