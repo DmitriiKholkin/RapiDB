@@ -244,6 +244,8 @@ export type TablePanelMessage =
         filters?: unknown[];
         limitToPage?: { page: number; pageSize: number };
         columnOrder?: string[];
+        /** Columns of the grid that the user has hidden. */
+        hiddenColumns?: string[];
       }
     >
   | WebviewMessageEnvelope<
@@ -253,6 +255,8 @@ export type TablePanelMessage =
         filters?: unknown[];
         limitToPage?: { page: number; pageSize: number };
         columnOrder?: string[];
+        /** Columns of the grid that the user has hidden. */
+        hiddenColumns?: string[];
       }
     >
   | WebviewMessageEnvelope<
@@ -525,11 +529,14 @@ export function parseTablePanelMessage(
       if (sort === false) {
         return null;
       }
-      const columnOrder = payload.columnOrder;
+      const { columnOrder, hiddenColumns } = payload;
       if (
-        columnOrder !== undefined &&
-        (!Array.isArray(columnOrder) ||
-          !columnOrder.every((name) => typeof name === "string"))
+        [columnOrder, hiddenColumns].some(
+          (names) =>
+            names !== undefined &&
+            (!Array.isArray(names) ||
+              !names.every((name) => typeof name === "string")),
+        )
       ) {
         return null;
       }
@@ -540,6 +547,7 @@ export function parseTablePanelMessage(
           filters: payload.filters as unknown[] | undefined,
           limitToPage: readLimitToPage(payload.limitToPage),
           columnOrder: columnOrder as string[] | undefined,
+          hiddenColumns: hiddenColumns as string[] | undefined,
         },
       };
     }

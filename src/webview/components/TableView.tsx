@@ -55,7 +55,12 @@ interface ExportChoiceState {
   sort: TableSortState;
   page: number;
   pageSize: number;
+  columns: ExportColumns;
+}
+
+interface ExportColumns {
   columnOrder: string[];
+  hiddenColumns: string[];
 }
 
 // TableGrid reads this variable, so a load does not re-render its header.
@@ -185,11 +190,14 @@ export function TableView({
         conflictRefresh,
       ),
   });
-  const getExportColumnOrder = () => {
+  const getExportColumns = (): ExportColumns => {
     const columnNames = new Set(data.columns.map((column) => column.name));
-    return columnOrderRef.current.filter(
-      (id) => columnNames.has(id) && !hiddenColumnIdsRef.current.has(id),
-    );
+    const ids = columnOrderRef.current.filter((id) => columnNames.has(id));
+    const isHidden = (id: string) => hiddenColumnIdsRef.current.has(id);
+    return {
+      columnOrder: ids.filter((id) => !isHidden(id)),
+      hiddenColumns: ids.filter(isHidden),
+    };
   };
 
   const hasPrimaryKey = data.pkCols.length > 0;
@@ -522,7 +530,7 @@ export function TableView({
               sort: data.sort,
               page: data.page,
               pageSize: data.pageSize,
-              columnOrder: getExportColumnOrder(),
+              columns: getExportColumns(),
             });
             return;
           }
@@ -530,7 +538,7 @@ export function TableView({
           postMessage(resolveTableExportMessageType(format), {
             sort: data.sort,
             filters,
-            columnOrder: getExportColumnOrder(),
+            ...getExportColumns(),
           });
         }}
         onRefresh={() => {
@@ -693,7 +701,7 @@ export function TableView({
           postMessage(resolveTableExportMessageType(exportChoice.format), {
             sort: exportChoice.sort,
             filters: exportChoice.filters,
-            columnOrder: exportChoice.columnOrder,
+            ...exportChoice.columns,
           });
           setExportChoice(null);
         }}
@@ -709,7 +717,7 @@ export function TableView({
               page: exportChoice.page,
               pageSize: exportChoice.pageSize,
             },
-            columnOrder: exportChoice.columnOrder,
+            ...exportChoice.columns,
           });
           setExportChoice(null);
         }}

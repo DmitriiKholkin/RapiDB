@@ -252,6 +252,7 @@ type ExportPayload = {
   filters?: unknown[];
   limitToPage?: { page: number; pageSize: number };
   columnOrder?: string[];
+  hiddenColumns?: string[];
 };
 
 interface TableSchemaSnapshot {
@@ -2349,6 +2350,7 @@ export class TablePanel {
       filters = [],
       limitToPage,
       columnOrder,
+      hiddenColumns,
     } = payload ?? {};
     const normalizedLimitToPage = limitToPage
       ? this.normalizePageRequest(limitToPage.page, limitToPage.pageSize)
@@ -2441,6 +2443,7 @@ export class TablePanel {
           columnOrder,
           assertSession,
           observedColumns,
+          hiddenColumns,
         ),
         assertSession,
       );
@@ -2481,6 +2484,7 @@ export class TablePanel {
     columnOrder: string[] | undefined,
     assertSession: () => void,
     observedColumns: readonly ColumnTypeMeta[] = [],
+    hiddenColumns: readonly string[] = [],
   ): AsyncIterable<ChunkedExportData> {
     if (!columnOrder) {
       yield* chunks;
@@ -2515,14 +2519,10 @@ export class TablePanel {
         .filter((column) => !knownColumns.has(column.name))
         .map((column) => [column.name, column]),
     );
-    // Columns the table view has shown: leaving one of these out of
-    // columnOrder is the user's choice (hidden). Any other field in the data
-    // would vanish without anyone choosing it, so the export fails instead.
-    const shownColumnNames = new Set([
-      ...knownColumns.keys(),
-      ...this.noSqlExportColumns.keys(),
-      ...columnOrder,
-    ]);
+    // The columns the grid had when the user asked for the export. Only those
+    // hidden there are left out by choice. Any other field in the data, also
+    // one of an earlier page, would vanish without a word: the export fails.
+    const shownColumnNames = new Set([...columnOrder, ...hiddenColumns]);
     const connectionType = this.connectionType();
     const unshownColumnAdvice =
       connectionType === "mongodb" || connectionType === "dynamodb"

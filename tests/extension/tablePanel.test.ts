@@ -1963,6 +1963,7 @@ describe("TablePanel", () => {
       payload: {
         limitToPage: { page: 1, pageSize: 25 },
         columnOrder: ["_id"],
+        hiddenColumns: ["hidden"],
       },
     });
     expect(rows).toEqual([{ _id: "one" }]);
@@ -2026,6 +2027,64 @@ describe("TablePanel", () => {
           : "The Table Viewer knows only the fields in its sample and in the pages it loaded, so Refresh may not add it. Use a query or a database-native export to include it."
       }`,
     );
+  });
+
+  it.each([
+    "mongodb",
+    "dynamodb",
+  ])("exports a %s field that only an earlier page had shown, or stops", async (kind) => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    connectionManager.getConnection.mockReturnValue({
+      name: "Main",
+      type: kind,
+    });
+    const column = (name: string) => ({
+      name,
+      nativeType: "string",
+      category: "text" as const,
+    });
+    const load = async (row: Record<string, string>, fetchId: number) => {
+      getPageMock.mockResolvedValueOnce({
+        columns: Object.keys(row).map(column),
+        rows: [row],
+        totalCount: 1,
+      } as never);
+      await panel.webview.dispatchMessage({
+        type: "fetchPage",
+        payload: { fetchId, page: 1 },
+      });
+    };
+    // A filter shows "rare"; without it the page has no such field.
+    await load({ id: "1", rare: "r" }, 1);
+    await load({ id: "2" }, 2);
+    const exported = async (payload: Record<string, unknown>) => {
+      exportAllMock.mockImplementationOnce(async function* () {
+        yield { columns: [column("id")], rows: [{ id: "1", rare: "r" }] };
+      });
+      let result: unknown;
+      exportTableDataMock.mockImplementationOnce(async ({ loadChunks }) => {
+        try {
+          for await (const chunk of loadChunks(new AbortController().signal))
+            result = chunk.rows;
+        } catch (error) {
+          result = (error as Error).message;
+        }
+      });
+      vscodeMock.module.window.showWarningMessage.mockResolvedValueOnce(
+        "Export Anyway",
+      );
+      await panel.webview.dispatchMessage({ type: "exportJSON", payload });
+      return result;
+    };
+    expect(await exported({ columnOrder: ["id"] })).toMatch(
+      /^Export stopped: column "rare" is in the table data/,
+    );
+    expect(
+      await exported({ columnOrder: ["id"], hiddenColumns: ["rare"] }),
+    ).toEqual([{ id: "1" }]);
+    expect(await exported({ columnOrder: ["rare", "id"] })).toEqual([
+      { rare: "r", id: "1" },
+    ]);
   });
 
   it.each([
@@ -2233,6 +2292,7 @@ describe("TablePanel", () => {
       type,
       payload: {
         columnOrder: ["name", "id"],
+        hiddenColumns: ["hidden"],
         filters: [{ column: "id", operator: "gte", value: "1" }],
         sort: { column: "id", direction: "asc" },
       },
@@ -2286,7 +2346,7 @@ describe("TablePanel", () => {
     });
     await panel.webview.dispatchMessage({
       type: "exportCSV",
-      payload: { columnOrder: selection },
+      payload: { columnOrder: selection, hiddenColumns: ["id"] },
     });
     expect(exportTableDataMock).toHaveBeenCalledOnce();
     expect(exportError).toBeInstanceOf(Error);

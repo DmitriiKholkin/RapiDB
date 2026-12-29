@@ -870,6 +870,7 @@ describe("TableView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
     expect(postedMessagesOfType("exportJSON").at(-1)?.payload).toMatchObject({
       columnOrder: ["name", "id"],
+      hiddenColumns: ["note"],
     });
   });
   it("resets the user column layout for a different table", async () => {
@@ -1377,11 +1378,21 @@ describe("TableView", () => {
     expect(getPostedMessages()).toEqual([
       {
         type: "exportCSV",
-        payload: { sort: null, filters: [], columnOrder: ["id", "name"] },
+        payload: {
+          sort: null,
+          filters: [],
+          columnOrder: ["id", "name"],
+          hiddenColumns: [],
+        },
       },
       {
         type: "exportJSON",
-        payload: { sort: null, filters: [], columnOrder: ["id", "name"] },
+        payload: {
+          sort: null,
+          filters: [],
+          columnOrder: ["id", "name"],
+          hiddenColumns: [],
+        },
       },
     ]);
   });
@@ -1410,6 +1421,7 @@ describe("TableView", () => {
             pageSize: 25,
           },
           columnOrder: ["id", "name"],
+          hiddenColumns: [],
         },
       },
     ]);
