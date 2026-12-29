@@ -7456,15 +7456,22 @@ export class MongoDBDriver implements IDBDriver {
     const collection = this.requireDb(database).collection(table);
     const options = sdkOptions();
     const budget = new MongoTableReadBudget("schema sample");
-    for await (const { document } of iterateMongoTableCursor(
-      collection
-        .find({}, { ...options, ...MONGO_TABLE_BSON_OPTIONS })
-        .limit(limit),
-      budget.acceptBson,
-      collection.bsonOptions?.enableUtf8Validation,
-      options.signal,
-    )) {
-      yield document;
+    let sampled = 0;
+    try {
+      for await (const { document } of iterateMongoTableCursor(
+        collection
+          .find({}, { ...options, ...MONGO_TABLE_BSON_OPTIONS })
+          .limit(limit),
+        budget.acceptBson,
+        collection.bsonOptions?.enableUtf8Validation,
+        options.signal,
+      )) {
+        yield document;
+        sampled++;
+      }
+    } catch (error) {
+      // The documents before the size limit are a sample too.
+      if (sampled === 0 || !isRequestRefusal(error)) throw error;
     }
   }
 

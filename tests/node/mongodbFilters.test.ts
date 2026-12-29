@@ -1,5 +1,6 @@
 import {
   Binary,
+  BSON,
   BSONRegExp,
   BSONSymbol,
   Code,
@@ -455,6 +456,35 @@ describe("MongoDBDriver schema type inference", () => {
     await expect(driver.describeTable("test", "test", "large")).rejects.toThrow(
       "cancelled",
     );
+  });
+
+  it("samples the documents before the size limit, but not a first one above it", async () => {
+    const driver = new MongoDBDriver({
+      id: "mongodb-schema-size",
+      type: "mongodb",
+      name: "mongo-schema-size",
+    });
+    const describe = (sizes: number[]) => {
+      const cursor = {
+        limit: () => cursor,
+        async *[Symbol.asyncIterator]() {
+          for (const [index, size] of sizes.entries())
+            yield BSON.serialize({
+              _id: index,
+              [`f${index}`]: Buffer.alloc(size * 1024 * 1024),
+            });
+        },
+      };
+      Object.assign(driver, {
+        requireDb: () => ({ collection: () => ({ find: () => cursor }) }),
+        collectionType: async () => "collection",
+      });
+      return driver.describeColumns("test", "test", "large");
+    };
+
+    const columns = await describe([1.5, 1.5, 1.5, 0]);
+    expect(columns.map(({ name }) => name)).toEqual(["_id", "f0", "f1"]);
+    await expect(describe([2.5, 0])).rejects.toThrow(/schema sample.*2 MiB/);
   });
 
   it("keeps table page column types from BSON schema sampling", async () => {
