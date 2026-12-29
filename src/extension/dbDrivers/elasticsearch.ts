@@ -2918,10 +2918,9 @@ export class ElasticsearchDriver implements IDBDriver {
       if (!snapshot) {
         if (failed && reader.signal.aborted)
           void reader.close().catch(() => undefined);
-        else
-          await reader.waitForClose().catch((error: unknown) => {
-            if (!failed) throw error;
-          });
+        // Every row has been read, or the read has failed for its own reason.
+        // A snapshot that could not be closed expires within a minute.
+        else await reader.waitForClose().catch(() => undefined);
       }
     }
   }

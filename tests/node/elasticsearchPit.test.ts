@@ -476,16 +476,27 @@ describe("Elasticsearch PIT paging and full export (B11)", () => {
     await expect(chunks.next()).rejects.toMatchObject({ name: "AbortError" });
   });
 
-  it("closes on consumer return and propagates close failures on success", async () => {
+  it("closes on consumer return and keeps a finished export whose PIT could not be closed", async () => {
     const { driver, client } = createElasticsearchPitMock(9, 3);
     const chunks = driver.exportTableChunks(request);
     await chunks.next();
     await chunks.return(undefined);
     expect(client.closePointInTime).toHaveBeenCalledTimes(1);
-    client.closePointInTime.mockRejectedValueOnce(new Error("close failed"));
-    await expect(collect(driver.exportTableChunks(request))).rejects.toThrow(
-      "close failed",
-    );
+    for (const failure of ["rejects", "reports failure"]) {
+      if (failure === "rejects")
+        client.closePointInTime.mockRejectedValueOnce(
+          new Error("close failed"),
+        );
+      else
+        client.closePointInTime.mockResolvedValueOnce({
+          succeeded: false,
+          num_freed: 0,
+        });
+      await expect(
+        collect(driver.exportTableChunks(request)),
+      ).resolves.toHaveLength(9);
+    }
+    expect(client.closePointInTime).toHaveBeenCalledTimes(3);
   });
 
   it("preserves search errors when PIT cleanup also fails", async () => {
@@ -496,17 +507,6 @@ describe("Elasticsearch PIT paging and full export (B11)", () => {
       "search failed",
     );
     expect(client.closePointInTime).toHaveBeenCalledTimes(1);
-  });
-
-  it("fails the export when PIT close reports succeeded=false", async () => {
-    const { driver, client } = createElasticsearchPitMock(1);
-    client.closePointInTime.mockResolvedValueOnce({
-      succeeded: false,
-      num_freed: 0,
-    });
-    await expect(collect(driver.exportTableChunks(request))).rejects.toThrow(
-      "PIT cleanup failed",
-    );
   });
 
   it("closes every active PIT on disconnect even if one cleanup fails", async () => {
