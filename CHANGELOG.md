@@ -159,6 +159,38 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Table Viewer: after a metadata refresh failed (for example a locked SQLite file), Apply, Add Row, Delete and export retry it once instead of repeating the old error until an Explorer refresh.
 - Table Viewer: an edit that matches no row says a trigger may have skipped it, as well as another user changing the row.
 - Table Viewer: a write conflict says "no changes were written" once. A read-only cell dialog offers only **Close**. A successful delete clears an old Apply error, and **Revert All** appears only when there are unsaved changes.
+- Table Viewer: **Equals** and **Not equal** on floating-point columns compare exactly on PostgreSQL, MySQL, SQL Server, SQLite and Oracle, instead of also matching nearby numbers. `1735430000` matched more than a thousand neighbouring values before. All filter operators now agree with each other, and a number typed as the grid shows it finds its row. This applies to MCP `read_table` too.
+- Table Viewer: new rows are inserted in the order you added them, so a parent row can come before its child.
+- Table Viewer: a key value freed by one edit can be given to another row in the same **Apply**, also when it is spelled differently.
+- Table Viewer: an export of all rows no longer leaves out a MongoDB or DynamoDB field that the grid showed earlier and does not show now. It stops with a message instead.
+- Table Viewer: a page that is too large to show reports an error instead of loading for ever.
+- Table Viewer: when rows were deleted but the table could not be reloaded, RapiDB says that they were deleted. The message for a delete that removed nothing names a trigger as a possible reason.
+- Messages about a stored binary value show it as hex.
+- MySQL: rows with a `ZEROFILL`, `BIT` or `YEAR` key, and rows of tables with `FLOAT UNSIGNED` or `DOUBLE UNSIGNED` columns, can be deleted.
+- MySQL: a zero or partial date (`0000-00-00`, `2024-02-00`) can be corrected under the default strict mode.
+- MySQL: `SET` values are accepted in any order, and `ENUM` and `SET` values in any letter case where the collation ignores case. When the key of a new row comes from a `DEFAULT`, the refusal says to type the key.
+- PostgreSQL: a missing file in `COPY` or `pg_read_file` no longer blocks **Run** as an unknown outcome. `COPY ... TO STDOUT` is refused with a reason instead of reporting success without rows.
+- SQL Server: **Show DDL** keeps the XML schema collection of an `xml` column. A connection error names a database that cannot be opened. A `real` primary key can be changed to a number such as `0.7`.
+- Oracle: query results with repeated column names, `FOR UPDATE`, sequences, returned cursors or object columns keep microseconds, time zone offsets and early years. Where RapiDB cannot tell an empty LOB from NULL, or cannot read `ANYDATA` or `CURSOR` columns, the result says so.
+- Oracle: a cursor returned with `DBMS_SQL.RETURN_RESULT` shows its rows when it has a `CLOB`, `BLOB`, `JSON` or `VECTOR` column.
+- Oracle: BC dates are shown with a minus sign (`-0044-03-15`) and can be typed that way in cells and filters. They looked like AD dates before.
+- Oracle: one time zone value past year 9999 in UTC no longer makes filters on its column fail, and **In list** and **Between** on a `FLOAT` column accept numbers beyond its range.
+- Oracle: empty `CLOB` and `BLOB` cells can be edited in a table with a nested table column, and `VECTOR` values are shown as arrays.
+- SQLite: `0x...` typed into a `BINARY`, `VARBINARY`, `BYTEA` or `IMAGE` column is stored as bytes. It was stored as text before.
+- SQLite: a cell whose stored type differs from its column type can be edited, and text in a `BLOB` column is shown as it is. A `true` filter on a `BOOLEAN` column also finds the text `true`.
+- SQLite: a damaged file shows SQLite's own error, and the connection stays usable.
+- MongoDB: documents with number-like keys that are not stored in ascending order, such as `"2024"` before `"2023"`, can be edited and deleted. The stored key order is kept.
+- MongoDB: rows of a time series collection can be deleted in the Table Viewer.
+- MongoDB: **Show DDL** includes the simple collation of an index when the collection has another default.
+- MongoDB: a failed `updateMany`, `deleteMany`, `insertMany`, `$merge` or `$out` shows the server's message, not only its code.
+- MongoDB: a collection with large documents opens even if its schema sample exceeds 4 MiB, **Equals** on a binary field accepts `{"$binary": ...}`, and `db.a.b.find()` is refused with the form to use, `db.getCollection("a.b")`.
+- Elasticsearch: editing, adding or deleting rows no longer waits for an index refresh for every row. The index is refreshed once at the end: deleting 100 rows took over 100 seconds before and takes about a second now. A failed refresh no longer makes a saved change look unknown.
+- Elasticsearch: **Add Row** is refused when the index was deleted or replaced after the table was loaded, instead of creating it again with a guessed mapping.
+- Elasticsearch: a complete export is kept when its snapshot cannot be closed, a failed edit names the real cause, and **Refresh** keeps your unsaved edit after the index was rebuilt or the document was deleted.
+- DynamoDB: an edit refused for missing rights or expired credentials is reported as not written, and **Contains** with a plain number also finds that number in lists.
+- Redis: sorted set scores that are blank, not decimal or would be rounded are refused, and large scores shown in the grid can be saved back.
+- MCP: `read_table` returns the value of a SQL Server `sql_variant` instead of an internal object, an invalid `rapidb.mcp.port` is reported, and an unsupported MongoDB cursor modifier such as `.count()` is refused with the reason.
+- MCP and read-only connections: a refused query that starts with a parenthesis, `TABLE` or `VALUES` explains how to write it as a read.
 
 ## 0.1.20 (2026-12-12)
 
