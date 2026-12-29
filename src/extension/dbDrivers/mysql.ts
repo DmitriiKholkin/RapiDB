@@ -870,6 +870,35 @@ function normalizeMysqlDatetimeInput(value: string): string | null {
   }
   return formatMysqlDatetimeUtc(parsed);
 }
+const MYSQL_ZERO_DATE_RE =
+  /^(\d{4})-(?:(00)-\d{2}|(\d{2})-00)(?:[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?)?$/;
+/**
+ * Compares with a date whose month or day is zero, as text: a strict sql_mode
+ * refuses such a date as a value in an UPDATE or DELETE. Null for other dates.
+ */
+function mysqlZeroDateComparison(
+  name: string,
+  nativeType: string,
+  value: unknown,
+): (MutationSqlExpression & { before: string }) | null {
+  const type = mysqlTypeName(nativeType);
+  if (!["date", "datetime", "timestamp"].includes(type)) return null;
+  const match =
+    typeof value === "string" ? MYSQL_ZERO_DATE_RE.exec(value) : null;
+  if (!match) return null;
+  const [text, year, , month = "01", time = "00:00:00", fraction = ""] = match;
+  const date = text.slice(0, 10);
+  const digits = Number(/\((\d)\)/.exec(nativeType)?.[1] ?? 0);
+  const shown =
+    type === "date"
+      ? date
+      : `${date} ${time}${digits > 0 ? `.${fraction.padEnd(digits, "0")}` : ""}`;
+  return {
+    sql: `CAST(${name} AS CHAR) = ?`,
+    params: [shown],
+    before: `${year}-${month}-01`,
+  };
+}
 function hasMysqlTimezoneOffset(value: string): boolean {
   return parseMysqlDatetimeParts(value)?.timezoneOffsetMinutes != null;
 }
@@ -6846,8 +6875,11 @@ export class MySQLDriver extends BaseDBDriver {
     return `CAST(UNIX_TIMESTAMP(${this.quoteIdentifier(column.name)}) AS DECIMAL(20,6))`;
   }
   coercePrimaryKeyValue(value: unknown, column: ColumnTypeMeta): unknown {
-    if (!this.isTimestampKey(column))
-      return this.coerceInputValue(value, column);
+    if (!this.isTimestampKey(column)) {
+      return mysqlZeroDateComparison("", column.nativeType, value)
+        ? value
+        : this.coerceInputValue(value, column);
+    }
     if (isMySQLTimestampPrimaryKeyValue(value)) return value;
     throw this.missingTimestampKeyError(column);
   }
@@ -6855,8 +6887,17 @@ export class MySQLDriver extends BaseDBDriver {
     column: ColumnTypeMeta,
     value: unknown,
   ): MutationSqlExpression | null {
-    if (!this.isTimestampKey(column)) return null;
     const name = this.quoteIdentifier(column.name);
+    if (!this.isTimestampKey(column)) {
+      const zeroDate = mysqlZeroDateComparison(name, column.nativeType, value);
+      return (
+        zeroDate && {
+          // The first bound lets the key's index find the row.
+          sql: `${name} < ? AND ${zeroDate.sql}`,
+          params: [zeroDate.before, ...zeroDate.params],
+        }
+      );
+    }
     if (value === null) return this.timestampEpochPredicate(name, null);
     if (!isMySQLTimestampPrimaryKeyValue(value)) {
       throw this.missingTimestampKeyError(column);
@@ -6943,6 +6984,12 @@ export class MySQLDriver extends BaseDBDriver {
     column: ColumnTypeMeta,
     value: unknown,
   ): { sql: string; params: unknown[] } | null {
+    const zeroDate = mysqlZeroDateComparison(
+      this.quoteIdentifier(column.name),
+      column.nativeType,
+      value,
+    );
+    if (zeroDate) return { sql: zeroDate.sql, params: zeroDate.params };
     if (
       mysqlTypeName(column.nativeType) === "timestamp" &&
       typeof value === "string" &&

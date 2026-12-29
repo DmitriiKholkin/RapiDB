@@ -224,6 +224,36 @@ describe("mysql filter normalization", () => {
     );
   });
 
+  it.each([
+    ["date", "2024-02-00", "2024-02-00", "2024-02-01"],
+    [
+      "datetime(3)",
+      "2024-00-07 10:11:12.5",
+      "2024-00-07 10:11:12.500",
+      "2024-01-01",
+    ],
+    ["datetime", "0000-00-00 00:00:00", "0000-00-00 00:00:00", "0000-01-01"],
+  ])("compares a zero date in a %s column as text, which a strict sql_mode allows", (nativeType, shown, stored, before) => {
+    const column = buildColumn(
+      "d",
+      nativeType,
+      nativeType === "date" ? "date" : "datetime",
+    );
+    expect(
+      driver.buildOriginalValueComparisonWithParams(column, shown),
+    ).toEqual({ sql: "CAST(`d` AS CHAR) = ?", params: [stored] });
+    expect(driver.coercePrimaryKeyValue(shown, column)).toBe(shown);
+    expect(driver.buildPrimaryKeyComparison(column, shown)).toEqual({
+      sql: "`d` < ? AND CAST(`d` AS CHAR) = ?",
+      params: [before, stored],
+    });
+    const ordinary = "2024-02-03 00:00:00".slice(0, shown.length);
+    expect(
+      driver.buildOriginalValueComparisonWithParams(column, ordinary),
+    ).toBeNull();
+    expect(driver.buildPrimaryKeyComparison(column, ordinary)).toBeNull();
+  });
+
   it("leaves DATE filter operands uncast so MySQL reports invalid values", () => {
     const dateColumn = buildColumn("event_date", "date", "date");
 
