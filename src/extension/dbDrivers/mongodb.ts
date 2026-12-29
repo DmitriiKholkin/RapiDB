@@ -1816,7 +1816,7 @@ function mongoUnknownAfterServerError(
       rowCount: 0,
       executionTimeMs: Date.now() - startedAt,
       affectedRowsUnknown: true,
-      error: `The server reported an error (code ${code ?? "unknown"}).`,
+      error: `The server reported an error (code ${code ?? "unknown"}): ${errorMessage(reported ?? error)}`,
       serverReportedError: true,
       writeReport: {
         status: "unknown",
@@ -4473,7 +4473,7 @@ export class MongoDBDriver implements IDBDriver {
             rowCount: 0,
             executionTimeMs: Date.now() - startedAt,
             affectedRowsUnknown: true,
-            error: `The server reported a write error (code ${mongoErrorCode(error) ?? "unknown"}).`,
+            error: `The server reported a write error (code ${mongoErrorCode(error) ?? "unknown"}): ${errorMessage(error)}`,
             serverReportedError: true,
             writeReport: {
               status,
@@ -4620,7 +4620,7 @@ export class MongoDBDriver implements IDBDriver {
                   ...(exact
                     ? { affectedRows: confirmed }
                     : { affectedRowsUnknown: true }),
-                  error: `The server reported an error (code ${mongoReplyInteger(code) ?? "unknown"}).${inserted}`,
+                  error: `The server reported an error (code ${mongoReplyInteger(code) ?? "unknown"}): ${writeErrors[0]?.errmsg ?? errorMessage(error)}.${inserted}`,
                   serverReportedError: true,
                   writeReport: {
                     status: confirmed > 0 ? "partial" : "unknown",
@@ -4655,7 +4655,7 @@ export class MongoDBDriver implements IDBDriver {
                 startedAt,
                 inserted,
               ),
-              error: `The server reported ${writeErrors.length} write error(s) (code ${mongoReplyInteger(writeErrors[0]?.code) ?? "unknown"}). It inserted ${inserted ?? "an unknown number of"} document(s).`,
+              error: `The server reported ${writeErrors.length} write error(s) (code ${mongoReplyInteger(writeErrors[0]?.code) ?? "unknown"}): ${writeErrors[0]?.errmsg ?? errorMessage(error)}. It inserted ${inserted ?? "an unknown number of"} document(s).`,
               serverReportedError: true,
               writeReport: mongoWriteReport(
                 writeErrors,

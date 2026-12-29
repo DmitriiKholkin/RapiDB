@@ -279,6 +279,7 @@ describe("MongoDB script totals after a partially applied write", () => {
     const result = await driver.query(
       "db.items.insertOne({_id: 1}); db.items.updateMany({}, {$set: {_id: 2}})",
     );
+    expect(result.error).toContain("(code 11000): duplicate key");
     expect(result.writeReport?.status).toBe("partial");
     expect(result.writeReport?.statements).toEqual([
       expect.objectContaining({ statement: 1, status: "applied" }),
