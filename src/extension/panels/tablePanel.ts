@@ -19,6 +19,7 @@ import {
   buildDeleteResult,
   unattemptedDeleteResult,
 } from "../dbDrivers/deleteOutcomes";
+import { MutationConflictError } from "../dbDrivers/mutationExecutionState";
 import { sameTableColumns } from "../dbDrivers/mysqlColumnFingerprint";
 import {
   redisKeyspaceDisplayName,
@@ -2140,37 +2141,36 @@ export class TablePanel {
       }
       const previewBuilder =
         driver?.buildMutationPreviewStatements?.bind(driver);
+      const conflicts = new Map<number, string>();
       const applyPlan =
         prepared.executable && previewBuilder
           ? {
               ...prepared.plan,
               previewStatements: (
                 await Promise.all(
-                  prepared.plan.updates
-                    .filter(
-                      (_update, rowIndex) =>
-                        !prepared.plan.skippedRows.includes(rowIndex),
-                    )
-                    .map(
-                      ({
-                        primaryKeys,
-                        changes,
-                        originalValues,
-                        originalTypes,
-                      }) =>
-                        previewBuilder(
-                          "update",
-                          this.database,
-                          this.schema,
-                          this.table,
-                          {
-                            primaryKeys,
-                            changes,
-                            originalValues,
-                            originalTypes,
-                          },
-                        ),
-                    ),
+                  prepared.plan.updates.map(async (update, rowIndex) => {
+                    if (prepared.plan.skippedRows.includes(rowIndex)) return [];
+                    const {
+                      primaryKeys,
+                      changes,
+                      originalValues,
+                      originalTypes,
+                    } = update;
+                    try {
+                      return await previewBuilder(
+                        "update",
+                        this.database,
+                        this.schema,
+                        this.table,
+                        { primaryKeys, changes, originalValues, originalTypes },
+                      );
+                    } catch (error) {
+                      if (!(error instanceof MutationConflictError))
+                        throw error;
+                      conflicts.set(rowIndex, error.message);
+                      return [];
+                    }
+                  }),
                 )
               ).flat(),
             }
@@ -2179,6 +2179,39 @@ export class TablePanel {
             : null;
 
       this.assertMutationSession(connectionGeneration);
+      if (applyPlan && conflicts.size > 0) {
+        const message = [...new Set(conflicts.values())].join(" ");
+        const isSkipped = (rowIndex: number) =>
+          applyPlan.skippedRows.includes(rowIndex);
+        const rows = applyPlan.updates.map((_update, rowIndex) => rowIndex);
+        await this.postMessage("applyResult", {
+          ...redactMutationDiagnostics(
+            {
+              success: false,
+              error: message,
+              changesPossible: false,
+              outcomeUnknown: false,
+              failedRows: rows.filter((rowIndex) => !isSkipped(rowIndex)),
+              conflictRows: [...conflicts.keys()].sort((a, b) => a - b),
+              rowOutcomes: rows.map((rowIndex) =>
+                isSkipped(rowIndex)
+                  ? { rowIndex, success: true, status: "skipped" as const }
+                  : {
+                      rowIndex,
+                      success: false,
+                      status: "not_applied" as const,
+                      message:
+                        conflicts.get(rowIndex) ??
+                        "Not applied because another row changed.",
+                    },
+              ),
+            },
+            secretContext,
+          ),
+          operationId,
+        });
+        return;
+      }
       const insertPlans =
         insertValues !== undefined && insertValues.length > 0
           ? await Promise.all(

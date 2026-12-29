@@ -45,6 +45,7 @@ import {
 } from "./elasticsearchSerializer";
 import { getMetadataContext } from "./metadataCancellation";
 import {
+  MutationConflictError,
   MutationNotExecutedError,
   prepareWrite,
   writeNeverSent,
@@ -563,9 +564,6 @@ function rowIdentityKey(config: ConnectionConfig): Buffer {
     )
     .digest();
 }
-
-/** The rows on screen are of another index: a conflict, resolved by Refresh. */
-class IndexGenerationChangedError extends MutationNotExecutedError {}
 
 export class ElasticsearchDriver implements IDBDriver {
   private client: Client | null = null;
@@ -3303,7 +3301,7 @@ export class ElasticsearchDriver implements IDBDriver {
         if (
           (writeMayHaveApplied &&
             (versionConflict || this.isDocumentMissing(error))) ||
-          error instanceof IndexGenerationChangedError
+          error instanceof MutationConflictError
         ) {
           updateRowOutcomes.push({
             rowIndex,
@@ -3489,7 +3487,7 @@ export class ElasticsearchDriver implements IDBDriver {
         ))
     )
       throw refuse(
-        `${JSON.stringify(table)} was deleted or replaced after this table was loaded, so its fields may be different now. Refresh the table and add the row again.`,
+        `${JSON.stringify(table)} was deleted or replaced after this table was loaded, so its fields may be different now. Disconnect and reconnect to load its current fields; the new row is kept. Then apply it again.`,
       );
     return (
       !isIndex &&
@@ -4339,7 +4337,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       Object.keys(metadata).length !== 1 ||
       sourceIndexUuid(entry) !== indexUuid
     )
-      throw new IndexGenerationChangedError(
+      throw new MutationConflictError(
         "Elasticsearch concrete index generation changed or could not be verified. Refresh the table before editing.",
       );
     if (!hasCompleteStoredSource(entry))

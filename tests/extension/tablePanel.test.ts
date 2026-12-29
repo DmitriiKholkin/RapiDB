@@ -2,6 +2,7 @@ import { BSON, BSONRegExp, Long } from "mongodb";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { MutationConflictError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { REDIS_ALL_KEYS_TABLE } from "../../src/extension/dbDrivers/redisKeyspace";
 import {
   markRequestRefusal,
@@ -1587,6 +1588,48 @@ describe("TablePanel", () => {
     expect((delivered[0] as typeof result).payload).toBe(result.payload);
     expect(confirmMutationPreviewMock).toHaveBeenCalledOnce();
     expect(vscodeMock.module.window.showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it("reports a conflict found while the preview is built as rows that Refresh can review", async () => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    const updates = [1, 2].map((id) => ({
+      primaryKeys: { id },
+      changes: { name: "Edit" },
+    }));
+    connectionManager.getDriver.mockReturnValue({
+      buildMutationPreviewStatements: vi.fn(
+        async (_operation, _database, _schema, _table, { primaryKeys }) => {
+          if (primaryKeys.id === 2)
+            throw new MutationConflictError("The index was replaced.");
+          return ["POST /users"];
+        },
+      ),
+    } as never);
+    prepareApplyChangesPlanMock.mockReturnValue({
+      executable: true,
+      plan: { updates, skippedRows: [] },
+    });
+
+    await panel.webview.dispatchMessage({
+      type: "applyChanges",
+      payload: { operationId: "op-1", updates },
+    });
+
+    expect(createApplyChangesPreviewMock).not.toHaveBeenCalled();
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "applyResult",
+      payload: expect.objectContaining({
+        success: false,
+        error: "The index was replaced.",
+        changesPossible: false,
+        outcomeUnknown: false,
+        failedRows: [0, 1],
+        conflictRows: [1],
+        rowOutcomes: [0, 1].map((rowIndex) =>
+          expect.objectContaining({ rowIndex, status: "not_applied" }),
+        ),
+      }),
+    });
   });
 
   it.each([

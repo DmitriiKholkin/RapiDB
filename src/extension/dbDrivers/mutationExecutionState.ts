@@ -33,6 +33,9 @@ export class MutationNotExecutedError extends Error {
   }
 }
 
+/** The rows on screen are not the stored ones any more: resolved by Refresh, which keeps the draft. */
+export class MutationConflictError extends MutationNotExecutedError {}
+
 /** For the part of a write before its first write request: a failure there wrote nothing. */
 export async function prepareWrite<T>(
   notSent: string,

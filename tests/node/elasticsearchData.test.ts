@@ -1817,7 +1817,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       async () => ({
         users: { settings: { index: { uuid: "w2MS3cbPTM6-pYMgj5ds-A" } } },
       }),
-      /deleted or replaced after this table was loaded/,
+      /deleted or replaced after this table was loaded.*reconnect.*new row is kept/,
     ],
     [
       "behind a failing proxy",

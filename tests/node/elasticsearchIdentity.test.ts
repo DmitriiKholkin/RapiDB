@@ -7,6 +7,7 @@ import {
 } from "../../src/extension/dbDrivers/deleteOutcomes";
 import { ElasticsearchDriver } from "../../src/extension/dbDrivers/elasticsearch";
 import { ElasticsearchSerializer } from "../../src/extension/dbDrivers/elasticsearchSerializer";
+import { MutationConflictError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import type { DriverTablePageRequest } from "../../src/extension/dbDrivers/types";
 import { prepareApplyChangesPlan } from "../../src/extension/table/tableMutationExecution";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
@@ -216,6 +217,15 @@ describe("Elasticsearch read-to-mutation identity", () => {
     await expect(
       driver.updateRows({ ...request, updates: [update] }),
     ).rejects.toThrow(/generation changed/);
+    await expect(
+      driver.buildMutationPreviewStatements(
+        "update",
+        "default",
+        "indices",
+        "current",
+        update,
+      ),
+    ).rejects.toBeInstanceOf(MutationConflictError);
     expect(client.update).toHaveBeenCalledOnce();
   });
 
