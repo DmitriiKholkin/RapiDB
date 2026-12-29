@@ -92,6 +92,9 @@ function harness(
   };
 }
 
+const entriesOf = (value: unknown): Array<[string, unknown]> =>
+  value instanceof Map ? [...value] : Object.entries(value as Document);
+
 function mongoMatch(doc: Document, filter: Document): boolean {
   if (
     !Buffer.from(BSON.serialize({ id: doc._id })).equals(
@@ -173,10 +176,7 @@ function mongoMatch(doc: Document, filter: Document): boolean {
       case "$cond":
         return run(run(args[0]) ? args[1] : args[2]);
       case "$objectToArray":
-        return Object.entries(run(args) as Document).map(([k, v]) => ({
-          k,
-          v,
-        }));
+        return entriesOf(run(args)).map(([k, v]) => ({ k, v }));
       case "$let":
         return evaluate(args.in, {
           ...vars,
@@ -292,6 +292,35 @@ describe("MongoDB observed grid delete", () => {
       h.preview([mongoKeys()], page.noSqlDeleteObservations ?? []),
     ).rejects.toThrow(/exact BSON/);
     expect(h.remove).not.toHaveBeenCalled();
+  });
+
+  const byYear = (...years: string[]) => ({
+    _id: new ObjectId(idHex),
+    years: new Map(years.map((year) => [year, new Int32(1)])),
+  });
+
+  it.each([
+    [byYear("2024", "2023"), byYear("2023", "2024")],
+  ])("deletes the exact row, but not a changed one: %#", async (row, changed) => {
+    for (const next of [row, changed]) {
+      const h = mongoHarness(row);
+      const page = await h.read();
+      const plan = await h.preview(
+        [mongoKeys()],
+        page.noSqlDeleteObservations ?? [],
+      );
+      if (!plan) throw new Error("Expected an observed delete plan");
+      h.replaceRow(next);
+      const outcome = await h.mutations
+        .executePreparedDeletePlan(plan)
+        .catch((error: unknown) => error);
+      expect(h.remove).toHaveBeenCalledOnce();
+      expect(h.current()).toBe(next === row ? undefined : changed);
+      if (next !== row)
+        expect(outcome).toMatchObject({
+          deleteResult: { rowOutcomes: [{ status: "notfound" }] },
+        });
+    }
   });
 
   it("ends with an unknown outcome when the server never answers", async () => {

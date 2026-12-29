@@ -1,3 +1,4 @@
+import { BSON, type Document } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
@@ -55,6 +56,115 @@ function setup() {
   };
   return { manager, updateOne, columns: [idColumn, sampledBinaryColumn] };
 }
+
+describe("Mongo edits of objects with number-like keys", () => {
+  const ordered = (...entries: Array<[string, unknown]>) => new Map(entries);
+  const bytes = (value: unknown) =>
+    Buffer.from(BSON.serialize({ value })).toString("hex");
+
+  /** Applies `payload` over the JSON of `shown`, with `stored` on the server. */
+  async function edit(stored: unknown, shown: unknown, payload: unknown) {
+    const s = setup();
+    const row = BSON.serialize({ _id: "row-1", payload: stored });
+    let saved: string | undefined;
+    s.updateOne.mockImplementation(
+      async (filter: Document, { $set }: Document) => {
+        const matched = bytes(filter.payload.$eq) === bytes(stored);
+        if (matched) saved = bytes($set.payload);
+        return { acknowledged: true, matchedCount: matched ? 1 : 0 };
+      },
+    );
+    const cursor = {
+      limit: () => cursor,
+      async *[Symbol.asyncIterator]() {
+        yield row;
+      },
+    };
+    const find = vi.fn(() => cursor);
+    Object.assign(s.manager.getDriver(), {
+      client: mockStandaloneMongoClient({ updateOne: s.updateOne, find }),
+    });
+    const result = await applyChangesTransactional(
+      s.manager as never,
+      "mongo-row-hints",
+      "db",
+      "",
+      "items",
+      [
+        {
+          primaryKeys,
+          changes: { payload: JSON.stringify(payload) },
+          originalValues: { payload: JSON.stringify(shown) },
+          originalTypes: {
+            payload: { category: "json" as const, nativeType: "object" },
+          },
+        },
+      ],
+      [
+        idColumn,
+        { ...sampledBinaryColumn, nativeType: "object", category: "json" },
+      ],
+    );
+    return { result, saved, find };
+  }
+
+  it.each([
+    [
+      "an edited, a removed and an added key",
+      ordered(["b", 1], ["2024", ordered(["9", 1], ["1", 2])], ["2023", 2]),
+      { 2023: 2, 2024: { 1: 2, 9: 1 }, b: 1 },
+      { 2023: 5, 2024: { 1: 2, 9: 1 }, c: 3 },
+      ordered(["2024", ordered(["9", 1], ["1", 2])], ["2023", 5], ["c", 3]),
+    ],
+    [
+      "a removed array element",
+      [ordered(["9", 1], ["1", 2]), ordered(["9", 3], ["1", 4])],
+      [
+        { 1: 2, 9: 1 },
+        { 1: 4, 9: 3 },
+      ],
+      [{ 1: 4, 9: 3 }],
+      [ordered(["9", 3], ["1", 4])],
+    ],
+  ])("keeps the stored key order: %s", async (_name, stored, shown, edited, expected) => {
+    const { result, saved } = await edit(stored, shown, edited);
+    expect(result).toMatchObject({ success: true });
+    expect(saved).toBe(bytes(expected));
+  });
+
+  it("still reports a changed value or a changed order of visible keys", async () => {
+    for (const stored of [
+      ordered(["2024", 1], ["2023", 3], ["a", 1], ["b", 1]),
+      ordered(["2024", 1], ["2023", 2], ["b", 1], ["a", 1]),
+    ]) {
+      const shown = { 2023: 2, 2024: 1, a: 1, b: 1 };
+      const { result, saved } = await edit(stored, shown, { ...shown, a: 5 });
+      expect(result).toMatchObject({ success: false, conflictRows: [0] });
+      expect(saved).toBeUndefined();
+    }
+  });
+
+  it("refuses an edit after which the order cannot be told, and reads nothing extra for ordinary objects", async () => {
+    const unclear = await edit(
+      [ordered(["9", 1], ["1", 2]), { 1: 3, 9: 4 }],
+      [
+        { 1: 2, 9: 1 },
+        { 1: 3, 9: 4 },
+      ],
+      [{ 1: 8, 9: 4 }],
+    );
+    expect(unclear.result).toMatchObject({
+      success: false,
+      changesPossible: false,
+      error: expect.stringMatching(/cannot tell which order/),
+    });
+    expect(unclear.saved).toBeUndefined();
+
+    const ordinary = await edit({ b: 1, a: 3 }, { b: 1, a: 2 }, { b: 2, a: 2 });
+    expect(ordinary.result).toMatchObject({ conflictRows: [0] });
+    expect(ordinary.find).not.toHaveBeenCalled();
+  });
+});
 
 describe("AUD-028 Mongo per-row type hints during prevalidation", () => {
   it("accepts a non-hex string for a row whose field is a plain string", async () => {

@@ -10,6 +10,7 @@ import {
   ObjectId,
   Timestamp,
 } from "./clients/mongodb";
+import { withStoredKeyOrder } from "./mongodbKeyOrder";
 
 type ExactBson =
   | { type: "object"; fields: Array<[string, ExactBson]> }
@@ -42,6 +43,8 @@ export function observeMongoDeleteState(
     return undefined;
   }
 
+  const sameBytes = (value: unknown) =>
+    Buffer.from(wire).equals(BSON.serialize(value as Document));
   const maxNodes = limits.nodes;
   let remaining = maxNodes;
   const read = (value: unknown, depth: number): ExactBson => {
@@ -51,6 +54,12 @@ export function observeMongoDeleteState(
       return {
         type: "array",
         elements: value.map((entry) => read(entry, depth + 1)),
+      };
+    }
+    if (value instanceof Map) {
+      return {
+        type: "object",
+        fields: [...value].map(([key, entry]) => [key, read(entry, depth + 1)]),
       };
     }
     if (
@@ -113,8 +122,12 @@ export function observeMongoDeleteState(
   };
 
   try {
-    const snapshot = read(document, 0);
-    if (!Buffer.from(wire).equals(BSON.serialize(document))) return undefined;
+    let stored: unknown = document;
+    if (!sameBytes(document)) {
+      stored = withStoredKeyOrder(document, wire);
+      if (!sameBytes(stored)) return undefined;
+    }
+    const snapshot = read(stored, 0);
     return {
       id: document._id,
       document: snapshot,

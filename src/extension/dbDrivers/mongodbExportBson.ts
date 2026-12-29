@@ -101,7 +101,7 @@ const BSON_FIXED_SIZES = new Map([
   [0xff, 0],
 ]);
 
-function forEachBsonElement(
+export function forEachBsonElement(
   bytes: Uint8Array,
   visit: (type: number, name: string, offset: number, size: number) => void,
 ): void {

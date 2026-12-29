@@ -91,6 +91,12 @@ import {
   readMongoExportCursor,
 } from "./mongodbExportBson";
 import {
+  canLoseKeyOrder,
+  editInStoredOrder,
+  originalInStoredOrder,
+  withStoredKeyOrder,
+} from "./mongodbKeyOrder";
+import {
   MONGO_TABLE_COLUMN_LIMIT,
   MongoTableReadBudget,
   throwMongoTableColumnLimit,
@@ -6118,19 +6124,36 @@ export class MongoDBDriver implements IDBDriver {
         ) {
           throw new Error("MongoDB does not support updating the _id field.");
         }
-        const criteria = buildMongoTableUpdateCriteria(update);
-        writeMayHaveApplied = true;
-        const result = await this.sendWrite("The update was not sent.", () =>
-          collection.updateOne(
-            criteria,
-            { $set: update.changes },
-            {
-              ...this.getMutationTimeoutOptions(context),
-              collation: MONGO_EXACT_COLLATION,
-            },
-          ),
-        );
-        writeMayHaveApplied = false;
+        const send = async (
+          sent: Pick<typeof update, "changes" | "originalValues">,
+        ) => {
+          const criteria = buildMongoTableUpdateCriteria({
+            ...update,
+            ...sent,
+          });
+          writeMayHaveApplied = true;
+          const result = await this.sendWrite("The update was not sent.", () =>
+            collection.updateOne(
+              criteria,
+              { $set: sent.changes },
+              {
+                ...this.getMutationTimeoutOptions(context),
+                collation: MONGO_EXACT_COLLATION,
+              },
+            ),
+          );
+          writeMayHaveApplied = false;
+          return result;
+        };
+        let result = await send(update);
+        if (result.acknowledged !== false && result.matchedCount === 0) {
+          const ordered = await this.inStoredKeyOrder(
+            collection,
+            update,
+            context,
+          );
+          if (ordered) result = await send(ordered);
+        }
         const knownMatchCount =
           result.acknowledged !== false &&
           Number.isInteger(result.matchedCount) &&
@@ -6158,6 +6181,68 @@ export class MongoDBDriver implements IDBDriver {
       }
     }
     return completeDriverUpdateRowsResult(affectedRows, updateRowOutcomes);
+  }
+
+  /**
+   * JavaScript lists number-like keys such as "2024" first and ascending, so the
+   * grid cannot show their stored order, but MongoDB compares it. Returns the
+   * update with that order, or undefined if it makes no difference. The write
+   * still matches only the exact values the grid showed.
+   */
+  private async inStoredKeyOrder(
+    collection: Collection,
+    update: DriverUpdateRowsRequest["updates"][number],
+    context?: DriverOperationContext,
+  ): Promise<
+    | {
+        changes: Record<string, unknown>;
+        originalValues: Record<string, unknown>;
+      }
+    | undefined
+  > {
+    const fields = Object.entries(update.originalValues ?? {}).filter(
+      ([, value]) => canLoseKeyOrder(value),
+    );
+    if (fields.length === 0) return undefined;
+    context?.signal.throwIfAborted();
+    const changes = { ...update.changes };
+    const originalValues = { ...update.originalValues };
+    let reordered = false;
+    for await (const { document, wire } of iterateMongoTableCursor(
+      collection
+        .find({ _id: { $eq: update.primaryKeys._id } } as Document, {
+          ...MONGO_TABLE_BSON_OPTIONS,
+          ...this.getMutationTimeoutOptions(context),
+          projection: Object.fromEntries(fields.map(([name]) => [name, 1])),
+          collation: MONGO_EXACT_COLLATION,
+          readPreference: "primary",
+        })
+        .limit(1),
+      () => undefined,
+      collection.bsonOptions?.enableUtf8Validation,
+      context?.signal,
+    )) {
+      const stored = wire && withStoredKeyOrder(document, wire);
+      for (const [name, original] of fields) {
+        const value =
+          stored instanceof Map
+            ? stored.get(name)
+            : (stored as Record<string, unknown> | undefined)?.[name];
+        const ordered = originalInStoredOrder(original, value);
+        if (
+          Buffer.from(BSON.serialize({ value: ordered })).equals(
+            BSON.serialize({ value: original }),
+          )
+        )
+          continue;
+        reordered = true;
+        originalValues[name] = ordered;
+        if (Object.hasOwn(changes, name)) {
+          changes[name] = editInStoredOrder(changes[name], original, value);
+        }
+      }
+    }
+    return reordered ? { changes, originalValues } : undefined;
   }
 
   async insertRow(
