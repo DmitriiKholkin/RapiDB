@@ -665,6 +665,29 @@ describe("MongoDBDriver schema type inference", () => {
     ]);
   });
 
+  it("keeps the subtype that a binary filter names", () => {
+    const driver = new MongoDBDriver({
+      id: "mongodb-binary-subtype",
+      type: "mongodb",
+      name: "mongo-binary-subtype",
+    });
+    const column = {
+      name: "b",
+      type: "binData",
+      nativeType: "binData",
+      category: "binary",
+    } as never;
+    const normalize = (value: string) =>
+      driver.normalizeFilterValue(column, "eq", value);
+    const other = 'BinData(128, "yv4=")';
+    expect(normalize('{"$binary":{"base64":"yv4=","subType":"80"}}')).toBe(
+      other,
+    );
+    expect(normalize('BinData(128,"yv4=")')).toBe(other);
+    expect(normalize(other)).toBe(other);
+    expect(normalize('BinData(0,"yv4=")')).toBe("0xcafe");
+  });
+
   it("prefers non-null samples for nullable MongoDB fields", async () => {
     const driver = new MongoDBDriver({
       id: "mongodb-nullable-sample-types",

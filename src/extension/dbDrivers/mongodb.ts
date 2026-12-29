@@ -7736,6 +7736,14 @@ export class MongoDBDriver implements IDBDriver {
         if (column.category !== "binary") throw error;
         return trimmed;
       }
+      if (
+        column.category === "binary" &&
+        coerced instanceof Binary &&
+        coerced.sub_type !== binarySubtypeFromColumn(column)
+      ) {
+        // 0x text stands for the column's subtype only.
+        return `BinData(${coerced.sub_type}, ${JSON.stringify(coerced.toString("base64"))})`;
+      }
       const formatted = this.formatOutputValue(coerced, column);
       return typeof formatted === "string" ? formatted : String(formatted);
     }
