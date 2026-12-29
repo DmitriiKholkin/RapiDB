@@ -38,6 +38,7 @@ import {
   DATETIME_FILTER_FORMAT,
   formatDatetimeForDisplay,
   invalidTypedFilterValueError,
+  isComparisonFilterOperator,
   isHexLike,
   isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
@@ -497,11 +498,38 @@ function normalizeOracleFloatValue(value: unknown): string | null {
   }
   return value.toString();
 }
-function oracleFloatFilterTolerance(nativeType?: string): number {
-  const precision = oracleFloatPrecision(nativeType);
-  if (precision === 7) return 1e-6;
-  if (precision === 15) return 1e-12;
-  return 1e-9;
+/**
+ * A filter number as the column would store it, so that every operator agrees
+ * with the value shown. FLOAT(p) is a decimal NUMBER that Oracle rounds to p
+ * binary digits; a number beyond NUMBER's range is compared as a double.
+ */
+function oracleFloatFilterOperand(
+  raw: string,
+  nativeType: string,
+  paramIndex: number,
+): { sql: string; param: unknown } {
+  const number = Number(raw);
+  const type = oracleTypeName(nativeType);
+  const magnitude = Math.abs(number);
+  if (
+    type === "FLOAT" &&
+    (magnitude === 0 || (magnitude >= 1e-130 && magnitude < 1e126))
+  ) {
+    const precision = /\(\s*\d+\s*\)/.exec(nativeType)?.[0] ?? "";
+    return { sql: `CAST(:${paramIndex} AS FLOAT${precision})`, param: raw };
+  }
+  let stored = number;
+  if (type === "BINARY_FLOAT") {
+    const single = Math.fround(number);
+    // A number that BINARY_FLOAT cannot hold equals no stored value.
+    if (Number.isFinite(single) && (single !== 0 || number === 0))
+      stored = single;
+  }
+  return {
+    sql: `:${paramIndex}`,
+    // Oracle orders a negative zero below zero, so none is sent.
+    param: { type: oracledb.DB_TYPE_BINARY_DOUBLE, val: stored + 0 },
+  };
 }
 function toOracleDdlText(value: string | Buffer | null): string | null {
   if (typeof value === "string") {
@@ -7110,36 +7138,54 @@ END;`,
         };
       }
     }
+    if (column.category === "float") {
+      const operands = Array.isArray(val)
+        ? val
+        : operator === "in"
+          ? splitSqlFilterList(val)
+          : [val];
+      if (operands.every((raw) => raw.trim() && !Number.isNaN(Number(raw)))) {
+        const bound = operands.map((raw, index) =>
+          oracleFloatFilterOperand(raw, column.nativeType, paramIndex + index),
+        );
+        const params = bound.map(({ param }) => param);
+        // A program can store a negative zero, which is shown as 0.
+        const target =
+          oracleTypeName(column.nativeType) === "BINARY_DOUBLE" &&
+          operands.some((raw) => Number(raw) === 0)
+            ? `(${col} + 0d)`
+            : col;
+        if (operator === "between" && bound.length === 2)
+          return {
+            sql: `${target} BETWEEN ${bound[0].sql} AND ${bound[1].sql}`,
+            params,
+          };
+        if (operator === "in")
+          return {
+            sql: buildInSql(
+              target,
+              bound.length,
+              (index) => bound[index - paramIndex].sql,
+            ),
+            params,
+          };
+        if (isComparisonFilterOperator(operator))
+          return {
+            sql: `${target} ${this.sqlOperator(operator)} ${bound[0].sql}`,
+            params,
+          };
+      }
+    }
     if (
       this.isNumericCategory(column.category) &&
       typeof val === "string" &&
       !Number.isNaN(Number(val)) &&
       val !== ""
     ) {
-      if (
-        column.category === "float" &&
-        (operator === "eq" || operator === "neq")
-      ) {
-        const numericValue = Number(val);
-        const tolerance = oracleFloatFilterTolerance(column.nativeType);
-        const valueBind = `:${paramIndex}`;
-        const epsilonBind = `:${paramIndex + 1}`;
-        const valueRepeatBind = `:${paramIndex + 2}`;
-        const epsilonRepeatBind = `:${paramIndex + 3}`;
-        const deltaExpr = `ABS(TO_BINARY_DOUBLE(${col}) - TO_BINARY_DOUBLE(${valueBind}))`;
-        const toleranceExpr = `GREATEST(${epsilonBind}, ABS(TO_BINARY_DOUBLE(${valueRepeatBind})) * ${epsilonRepeatBind})`;
-        return {
-          sql:
-            operator === "neq"
-              ? `${deltaExpr} >= ${toleranceExpr}`
-              : `${deltaExpr} < ${toleranceExpr}`,
-          params: [numericValue, tolerance, numericValue, tolerance],
-        };
-      }
       const sqlOp = this.sqlOperator(operator);
       return {
         sql: `${col} ${sqlOp} :${paramIndex}`,
-        params: [column.category === "float" ? Number(val) : val],
+        params: [val],
       };
     }
     if (this.isDatetimeWithTime(column.nativeType)) {

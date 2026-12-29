@@ -1,3 +1,4 @@
+import oracledb from "oracledb";
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -825,27 +826,62 @@ describe("filter SQL compatibility for complex null-only types", () => {
     expect(typeof result?.params[0]).toBe("string");
   });
 
-  it("uses tolerant comparison for Oracle BINARY_FLOAT eq filters", () => {
+  it.each([
+    ["BINARY_FLOAT", "1234567.891", ":1", Math.fround(1234567.891)],
+    ["BINARY_DOUBLE", "1234567.891", ":1", 1234567.891],
+    [
+      "FLOAT(63)",
+      "9007199254740993",
+      "CAST(:1 AS FLOAT(63))",
+      "9007199254740993",
+    ],
+    ["FLOAT", "1e200", ":1", 1e200],
+  ])("compares Oracle %s exactly with %s as the column stores it", (nativeType, value, operand, stored) => {
+    const driver = new OracleDriver({
+      ...baseConfig,
+      type: "oracle",
+      serviceName: "FREEPDB1",
+    } as ConnectionConfig);
+    const column = buildFilterColumn(nativeType, "float");
+    const param =
+      typeof stored === "string"
+        ? stored
+        : { type: oracledb.DB_TYPE_BINARY_DOUBLE, val: stored };
+
+    for (const [operator, sql] of [
+      ["eq", "="],
+      ["neq", "!="],
+      ["gte", ">="],
+    ] as const)
+      expect(driver.buildFilterCondition(column, operator, value, 1)).toEqual({
+        sql: `"probe_col" ${sql} ${operand}`,
+        params: [param],
+      });
+    expect(
+      driver.buildFilterCondition(column, "between", [value, value], 1),
+    ).toEqual({
+      sql: `"probe_col" BETWEEN ${operand} AND ${operand.replace(":1", ":2")}`,
+      params: [param, param],
+    });
+  });
+
+  it("finds an Oracle negative zero, which is shown as 0", () => {
     const driver = new OracleDriver({
       ...baseConfig,
       type: "oracle",
       serviceName: "FREEPDB1",
     } as ConnectionConfig);
     const result = driver.buildFilterCondition(
-      buildFilterColumn("BINARY_FLOAT", "float"),
+      buildFilterColumn("BINARY_DOUBLE", "float"),
       "eq",
-      "3.141593",
+      "-0",
       1,
     );
 
-    expect(result?.sql).toContain("ABS(TO_BINARY_DOUBLE");
-    expect(result?.sql).toContain("GREATEST(:2");
-    expect(result?.sql).toContain("TO_BINARY_DOUBLE(:3)");
-    expect(result?.params).toHaveLength(4);
-    expect(result?.params[0]).toBe(Number.parseFloat("3.141593"));
-    expect(typeof result?.params[1]).toBe("number");
-    expect(result?.params[2]).toBe(Number.parseFloat("3.141593"));
-    expect(typeof result?.params[3]).toBe("number");
+    expect(result?.sql).toContain("+ 0d) = :1");
+    expect(result?.params).toEqual([
+      { type: oracledb.DB_TYPE_BINARY_DOUBLE, val: 0 },
+    ]);
   });
 });
 
