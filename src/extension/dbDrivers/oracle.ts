@@ -5256,8 +5256,14 @@ END;`,
       outFormat: oracledb.OUT_FORMAT_ARRAY,
       dbObjectAsPojo: true,
       fetchArraySize: sampling?.batchSize ?? 100,
+      // The first fetch of a cursor that PL/SQL returns takes this many rows
+      // when it has a LOB, JSON or VECTOR column: 0 would look like its end.
       prefetchRows:
-        operation.projection === "number" ? 2 : operation.projection ? 100 : 0,
+        operation.projection === "number"
+          ? 2
+          : operation.projection || !oracleSelectCandidateKeyword(finalSql)
+            ? 100
+            : 0,
       resultSet: true,
       autoCommit: false,
       // Oracle runs DDL when it parses it, and node-oracledb 6.10 parses a

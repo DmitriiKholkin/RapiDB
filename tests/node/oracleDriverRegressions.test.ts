@@ -1833,6 +1833,21 @@ describe("Oracle query values", () => {
     expect(execute.mock.calls[0][0]).not.toContain("JSON_OBJECT(");
   });
 
+  it("asks a returned cursor for rows in the fetch that defines its LOBs", async () => {
+    const lob = [{ name: "C", dbType: oracledb.DB_TYPE_CLOB }];
+    const block = await run("BEGIN p; END;", lob, [["x"], [null]], {
+      implicit: true,
+    });
+    expect(block.execute.mock.calls[0][2].prefetchRows).toBeGreaterThan(0);
+    expect(cells(block.result.rows)).toEqual([["x"], [null]]);
+    expect(block.result.warnings).toEqual([
+      expect.stringMatching(/^Column "C": an empty CLOB or BLOB is also shown/),
+    ]);
+    // A SELECT keeps running nothing ahead of the first read of its rows.
+    const select = await run("SELECT 1 FROM dual", [], []);
+    expect(select.execute.mock.calls[0][2].prefetchRows).toBe(0);
+  });
+
   it("closes the cursors of a CURSOR column and says that it does not read them", async () => {
     const nested = { getRows: vi.fn(), close: vi.fn(async () => undefined) };
     const { result } = await run(
