@@ -105,6 +105,23 @@ it("asks the Table Viewer and MCP for the lower Between bound first in their own
   );
 });
 
+it("orders the Between bounds of early and BC years as the calendar does", () => {
+  const between = (low: string, high: string) =>
+    buildWhere(
+      new OracleDriver({ id: "ora-bt", name: "Ora", type: "oracle" }),
+      [{ column: "value", operator: "between", value: [low, high] }],
+      [column("date", "DATE")],
+    );
+  expect(between("0044-01-01", "0150-01-01").params).toHaveLength(2);
+  expect(between("-0100-01-01", "0044-01-01").params).toHaveLength(2);
+  expect(() => between("0150-01-01", "0044-01-01")).toThrow(
+    "lower bound first",
+  );
+  expect(() => between("-0044-01-01", "-0100-01-01")).toThrow(
+    "lower bound first",
+  );
+});
+
 it("filters a SQL Server bit column by true or false and names 0 or 1 otherwise", () => {
   const driver = new MSSQLDriver({ id: "ms-bit", name: "MS", type: "mssql" });
   const bit: ColumnTypeMeta = {

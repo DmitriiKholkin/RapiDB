@@ -81,14 +81,22 @@ export function hasNumericFilterOperands(
     (operand) => operand.trim() !== "" && !Number.isNaN(Number(operand)),
   );
 }
+/** Oracle writes a BC year with a minus sign. */
+function withoutYearSign(value: string): string {
+  return value.trim().replace(/^-/, "");
+}
 function temporalBoundKey(value: string): { zoned: boolean; key: number } {
-  const match = TEMPORAL_FILTER_TEXT_RE.exec(value.trim());
+  const match = TEMPORAL_FILTER_TEXT_RE.exec(withoutYearSign(value));
   if (!match) return { zoned: false, key: Number.NaN };
   const [, year, month, day, hours, minutes, seconds, fraction, zone] = match;
-  let key = Date.UTC(
-    Number(year),
+  const date = new Date(0);
+  // Date.UTC would read the years 0 to 99 as 1900 to 1999.
+  date.setUTCFullYear(
+    value.trim().startsWith("-") ? -Number(year) : Number(year),
     Number(month) - 1,
     Number(day),
+  );
+  let key = date.setUTCHours(
     Number(hours ?? 0),
     Number(minutes ?? 0),
     Number(seconds ?? 0),
@@ -121,8 +129,8 @@ export function assertFilterBetweenOrder(
     }
   } else if (
     (column.category === "date" || column.category === "datetime") &&
-    isTemporalFilterText(low) &&
-    isTemporalFilterText(high)
+    isTemporalFilterText(withoutYearSign(low)) &&
+    isTemporalFilterText(withoutYearSign(high))
   ) {
     const left = temporalBoundKey(low);
     const right = temporalBoundKey(high);
