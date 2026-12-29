@@ -1160,7 +1160,7 @@ class SQLiteRollbackFailure extends AggregateError {
   constructor(operationError: unknown, rollbackError: unknown) {
     super(
       [operationError, rollbackError],
-      "SQLite operation and rollback both failed; the connection session is unsafe.",
+      `${operationError instanceof Error ? operationError.message : String(operationError)}. SQLite operation and rollback both failed; the connection session is unsafe.`,
     );
     this.name = "SQLiteRollbackFailure";
   }
@@ -1714,6 +1714,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           statement,
         ),
       );
+    const nested = db.inTransaction;
     if (transactional) db.exec("SAVEPOINT rapidb_query_deadline");
     this.scriptEarlierWork = "none";
     const reportSavepointRollback =
@@ -1792,8 +1793,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       if (db.inTransaction) {
         try {
           if (transactional) {
-            db.exec("ROLLBACK TO SAVEPOINT rapidb_query_deadline");
-            db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
+            try {
+              db.exec("ROLLBACK TO SAVEPOINT rapidb_query_deadline");
+              db.exec("RELEASE SAVEPOINT rapidb_query_deadline");
+            } catch (releaseError) {
+              // After it met a damaged page SQLite refuses to commit, and so
+              // to release, but it still rolls back.
+              if (nested) throw releaseError;
+              db.exec("ROLLBACK");
+            }
           } else {
             db.exec("ROLLBACK");
           }

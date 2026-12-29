@@ -1,5 +1,12 @@
 import fs, { renameSync } from "node:fs";
-import { access, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -270,6 +277,29 @@ describe("SQLite off-host execution", () => {
     await expect(driver.connect()).rejects.toThrow(
       /Create a new connection explicitly/,
     );
+  });
+
+  it("reports a damaged page by its own error and keeps the session", async () => {
+    const directory = await createProjectTempDir("sqlite-damaged");
+    const path = join(directory, "db.sqlite");
+    const driver = await createDriver(path);
+    await driver.connect();
+    await driver.query(
+      "CREATE TABLE good (id INTEGER PRIMARY KEY); INSERT INTO good VALUES (1); CREATE TABLE bad (id INTEGER PRIMARY KEY, v TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO bad SELECT i, hex(zeroblob(50)) FROM n",
+    );
+    await driver.disconnect();
+    const bytes = await readFile(path);
+    await writeFile(path, bytes.fill(0xee, 8 * 4096, 9 * 4096));
+    await driver.connect();
+    await expect(driver.query("SELECT count(*) FROM bad")).rejects.toThrow(
+      "database disk image is malformed",
+    );
+    await expect(
+      driver.query("INSERT INTO good VALUES (2); DELETE FROM bad"),
+    ).rejects.toThrow("database disk image is malformed");
+    expect((await driver.query("SELECT id FROM good")).rows).toEqual([
+      { __col_0: 1 },
+    ]);
   });
 
   it("cleans up worker startup/open errors and can reconnect after correcting them", async () => {
