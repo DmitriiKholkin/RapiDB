@@ -173,6 +173,32 @@ export function registerSqlDeleteObservationIntegration(
     });
   });
 
+  if (engine === "mysql") {
+    it.each([
+      ["INT(8) ZEROFILL", "42", "43"],
+      ["BIT(64)", "42", "43"],
+      ["YEAR", "0", "2024"],
+      ["DOUBLE UNSIGNED", "0.1", "0.2"],
+    ])("deletes unchanged rows with a %s key and refuses a changed one", async (type, first, second) => {
+      await withTable(contents, async ({ read, prepare, execute, sql }) => {
+        await sql(`ALTER TABLE <table> MODIFY id ${type} NOT NULL`);
+        await sql(
+          `INSERT INTO <table> (tenant,id,note) VALUES (1,${first},'a'),(1,${second},'b')`,
+        );
+        const stale = await prepare(await read(), [0]);
+        if (!stale) throw new Error("Missing guarded delete preview");
+        await sql("UPDATE <table> SET note = 'c' WHERE note = 'a'");
+        await expect(execute(stale)).rejects.toMatchObject({
+          deleteResult: { affectedRows: 0, changesPossible: false },
+        });
+        const plan = await prepare(await read(), [0, 1]);
+        if (!plan) throw new Error("Missing guarded delete preview");
+        await execute(plan);
+        expect((await sql("SELECT id FROM <table>")).rows).toEqual([]);
+      });
+    });
+  }
+
   if (engine === "postgres") {
     it.each([
       ["COMMIT", "repeatable read"],

@@ -136,12 +136,19 @@ function mysqlLeaf(
     bytes = `CAST(CAST(UNIX_TIMESTAMP(${name}) AS DECIMAL(20,6)) AS BINARY)`;
   } else if (column.category === "spatial") {
     bytes = `CONCAT(ST_SRID(${name}), ':', ST_AsWKB(${name}))`;
-  } else if (["float", "double", "double precision", "real"].includes(type)) {
+  } else if (
+    /^(?:float|double|double precision|real)(?: unsigned)?$/.test(type)
+  ) {
     bytes = `CAST((${name} * 1e0) AS BINARY)`;
-  } else if (["enum", "set"].includes(type)) {
+  } else if (
+    ["enum", "set", "bit", "year"].includes(type) ||
+    type.endsWith(" zerofill")
+  ) {
+    // The DELETE also says key = 42, and MySQL then hashes that 42 instead of
+    // the column. As a number both give the same text; 00000042 would not.
     bytes = `CAST((${name} + 0) AS BINARY)`;
   } else if (
-    /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|bit|year)(?: unsigned)?(?: zerofill)?$/.test(
+    /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric)(?: unsigned)?$/.test(
       type,
     ) ||
     /^(?:var)?(?:char|binary)$|^(?:tiny|medium|long)?(?:text|blob)$/.test(

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
+import { buildSqlDeleteSnapshot } from "../../src/extension/dbDrivers/sqlDeleteSnapshot";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
@@ -182,6 +183,22 @@ describe("mysql filter normalization", () => {
         1,
       ),
     ).toBe("CAST(`name` AS BINARY) = CAST(? AS BINARY)");
+  });
+
+  it.each([
+    "int(8) unsigned zerofill",
+    "bit(64)",
+    "year",
+  ])("hashes a %s key as a number for the delete check", (nativeType) => {
+    const key = {
+      ...buildColumn("k", nativeType, "integer"),
+      isPrimaryKey: true,
+    };
+    // MySQL puts the 42 of `k` = 42 into the hash, so the page has to hash the
+    // same text, not 00000042 or the bytes of a BIT.
+    expect(
+      buildSqlDeleteSnapshot("mysql", driver, [key])?.expressions[0],
+    ).toContain("SHA2(CAST((`k` + 0) AS BINARY), 256)");
   });
 
   it("passes zero and legacy temporal original values through unchanged", () => {
