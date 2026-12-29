@@ -164,10 +164,10 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Table Viewer: a key value freed by one edit can be given to another row in the same **Apply**, also when it is spelled differently.
 - Table Viewer: an export of all rows no longer leaves out a MongoDB or DynamoDB field that the grid showed earlier and does not show now. It stops with a message instead.
 - Table Viewer: a page that is too large to show reports an error instead of loading for ever.
-- Table Viewer: when rows were deleted but the table could not be reloaded, RapiDB says that they were deleted. The message for a delete that removed nothing names a trigger as a possible reason.
+- Table Viewer: when rows were deleted but the table could not be reloaded, RapiDB says that they were deleted, and the warning goes away after the next successful read. The message for a delete that removed nothing names a trigger as a possible reason.
 - Messages about a stored binary value show it as hex.
 - MySQL: rows with a `ZEROFILL`, `BIT` or `YEAR` key, and rows of tables with `FLOAT UNSIGNED` or `DOUBLE UNSIGNED` columns, can be deleted.
-- MySQL: a zero or partial date (`0000-00-00`, `2024-02-00`) can be corrected under the default strict mode.
+- MySQL: a zero or partial date (`0000-00-00`, `2024-02-00`) can be corrected under the default strict mode, and a time without seconds (`2025-01-02 10:00`) is accepted in a cell.
 - MySQL: `SET` values are accepted in any order, and `ENUM` and `SET` values in any letter case where the collation ignores case. When the key of a new row comes from a `DEFAULT`, the refusal says to type the key.
 - PostgreSQL: a missing file in `COPY` or `pg_read_file` no longer blocks **Run** as an unknown outcome. `COPY ... TO STDOUT` is refused with a reason instead of reporting success without rows.
 - SQL Server: **Show DDL** keeps the XML schema collection of an `xml` column. A connection error names a database that cannot be opened. A `real` primary key can be changed to a number such as `0.7`.
