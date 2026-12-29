@@ -4179,7 +4179,14 @@ export class MongoDBDriver implements IDBDriver {
     let operations: ReturnType<typeof parseMongoshOperations>;
     try {
       operations = parseMongoshOperations(trimmed);
-      for (const operation of operations) validateMongoshOperation(operation);
+      for (const operation of operations) {
+        try {
+          validateMongoshOperation(operation);
+        } catch (error) {
+          // Our own text about the request, so MCP may show it.
+          throw error instanceof Error ? markRequestRefusal(error) : error;
+        }
+      }
       if (readOnlyQuery && !operations.every(isReadOnlyMongoOperation)) {
         throw new Error(MONGODB_READ_ONLY_QUERY_REASON);
       }

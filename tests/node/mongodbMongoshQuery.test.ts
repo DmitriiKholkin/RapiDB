@@ -16,6 +16,7 @@ import {
 } from "mongodb";
 import { describe, expect, it, vi } from "vitest";
 import { MongoDBDriver } from "../../src/extension/dbDrivers/mongodb";
+import { isRequestRefusal } from "../../src/extension/dbDrivers/requestRefusal";
 import type { ColumnTypeMeta } from "../../src/extension/dbDrivers/types";
 import { TableMutationService } from "../../src/extension/table/tableMutationService";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
@@ -514,6 +515,18 @@ describe("MongoDBDriver — mongosh query()", () => {
     ).rejects.toThrow(/Unsupported mongosh JavaScript/);
 
     expect(mockDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it("marks an unsupported cursor modifier as a refusal, whose text MCP shows", async () => {
+    const { driver, mockFind } = createMockDriver();
+    const error = await driver
+      .query("db.items.find({}).count()")
+      .catch((reason: unknown) => reason);
+    expect(error).toMatchObject({
+      message: expect.stringContaining('modifier "count" is not supported'),
+    });
+    expect(isRequestRefusal(error)).toBe(true);
+    expect(mockFind).not.toHaveBeenCalled();
   });
 
   it("rejects writes and dynamic method selection on read-only connections", async () => {
