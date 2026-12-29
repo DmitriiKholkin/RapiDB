@@ -808,6 +808,26 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     ).toBe(ok);
   });
 
+  it("shows a stored binary value as hex when it differs from the edit", () => {
+    const driver = new MySQLDriver({
+      id: "m",
+      name: "m",
+      type: "mysql",
+      host: "h",
+      username: "u",
+    });
+    const message = (persistedValue: Buffer) =>
+      driver.checkPersistedEdit(
+        column("binary(4)", { category: "binary" }),
+        "0x0102",
+        { persistedValue },
+      )?.message;
+    expect(message(Buffer.from([1, 2, 0, 0]))).toBe(
+      'v stored 0x01020000 instead of "0x0102"',
+    );
+    expect(message(Buffer.alloc(100))).toContain("… (100 bytes) instead of");
+  });
+
   it("refuses interval parts that the server would misread or round away", () => {
     const { driver } = setup();
     const target = column("interval", { category: "interval" });

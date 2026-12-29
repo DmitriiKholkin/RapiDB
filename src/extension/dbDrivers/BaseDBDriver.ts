@@ -333,6 +333,12 @@ function formatDiagnosticValue(value: unknown): string {
   if (value === null) return "NULL";
   if (value === undefined) return "<missing>";
   if (typeof value === "string") return JSON.stringify(value);
+  const buffer = toPersistedEditBuffer(value);
+  if (buffer) {
+    return buffer.length > 64
+      ? `${hexFromBuffer(buffer.subarray(0, 64))}… (${buffer.length} bytes)`
+      : hexFromBuffer(buffer);
+  }
   if (value instanceof Date) {
     const formatted = formatDatetimeForDisplay(value) ?? value.toISOString();
     return JSON.stringify(formatted);
