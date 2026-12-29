@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
 import oracledb from "oracledb";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -1683,6 +1684,165 @@ describe("Oracle WITH FUNCTION statements", () => {
       "WITH function AS (SELECT 1 x FROM dual) SELECT x FROM function",
       "SELECT 2 FROM dual",
     ]);
+  });
+});
+
+describe("Oracle query values", () => {
+  const { BaseBuffer } = createRequire(import.meta.url)(
+    "oracledb/lib/impl/datahandlers/buffer.js",
+  ) as { BaseBuffer: new (bytes: Buffer) => { parseOracleDate: ParseDate } };
+  type ParseDate = (bytes: Buffer, useLocalTime?: boolean) => Date;
+  /** A value as node-oracledb makes it from the bytes of the server. */
+  const received = (bytes: number[], useLocalTime: boolean) =>
+    new BaseBuffer(Buffer.alloc(1)).parseOracleDate(
+      Buffer.from(bytes),
+      useLocalTime,
+    );
+  const timestamp = () =>
+    received([120, 126, 5, 4, 11, 7, 15, 52, 186, 154, 208], true);
+  const zoned = (...zone: number[]) =>
+    received([120, 126, 5, 4, 21, 31, 1, 7, 91, 202, 0, ...zone], false);
+
+  type Column = { name: string; dbType?: unknown; dbTypeName?: string };
+  const run = async (
+    sql: string,
+    metaData: Column[],
+    rows: unknown[][],
+    { implicit = false, describe = vi.fn(async () => ({})) } = {},
+  ) => {
+    const oracle = driver();
+    const cursor = {
+      metaData,
+      getRows: vi.fn(async () => rows.splice(0)),
+      close: vi.fn(async () => undefined),
+    };
+    const execute = vi.fn(
+      async (
+        _sql: string,
+        _binds: unknown,
+        options: oracledb.ExecuteOptions,
+      ) => {
+        for (const column of metaData)
+          options.fetchTypeHandler?.(column as oracledb.Metadata<unknown>);
+        return implicit ? { implicitResults: [cursor] } : { resultSet: cursor };
+      },
+    );
+    vi.spyOn(
+      oracle as unknown as { getConnection(): Promise<unknown> },
+      "getConnection",
+    ).mockResolvedValue({
+      execute,
+      getStatementInfo: describe,
+      commit: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    });
+    return { result: await oracle.query(sql), execute };
+  };
+  const cells = (rows: Record<string, unknown>[]) =>
+    rows.map((row) => Object.values(row));
+
+  it("are exact when the SQL has to run as written", async () => {
+    const { result } = await run(
+      "SELECT t.*, s.NEXTVAL FROM t",
+      [
+        { name: "TS", dbType: oracledb.DB_TYPE_TIMESTAMP },
+        { name: "TZ", dbType: oracledb.DB_TYPE_TIMESTAMP_TZ },
+        { name: "REGION", dbType: oracledb.DB_TYPE_TIMESTAMP_TZ },
+        { name: "LTZ", dbType: oracledb.DB_TYPE_TIMESTAMP_LTZ },
+        { name: "AD", dbType: oracledb.DB_TYPE_DATE },
+        { name: "BC", dbType: oracledb.DB_TYPE_DATE },
+        { name: "OBJ", dbType: oracledb.DB_TYPE_OBJECT },
+        { name: "VEC", dbType: oracledb.DB_TYPE_VECTOR },
+      ],
+      [
+        [
+          timestamp(),
+          zoned(12, 30),
+          zoned(129, 144),
+          zoned(),
+          received([100, 144, 3, 15, 1, 1, 1], true),
+          received([100, 56, 3, 15, 1, 1, 1], true),
+          { AT: timestamp(), LIST: [zoned(28, 60)] },
+          new Float32Array([1, 2.5]),
+        ],
+      ],
+    );
+    expect(cells(result.rows)).toEqual([
+      [
+        "2026-05-04 10:06:14.884644560",
+        "2026-05-04 12:00:00.123456000 -08:30",
+        "2026-05-04 20:30:00.123456000 +00:00",
+        "2026-05-04 20:30:00.123456000Z",
+        "0044-03-15 00:00:00",
+        "-0044-03-15 00:00:00",
+        {
+          AT: "2026-05-04T10:06:14.88464456",
+          LIST: ["2026-05-05T04:30:00.123456+08:00"],
+        },
+        [1, 2.5],
+      ],
+    ]);
+    expect(result.warnings).toBeUndefined();
+  });
+
+  it("are projected under names of their own when a name is repeated", async () => {
+    const describe = vi
+      .fn()
+      .mockResolvedValueOnce({
+        statementType: oracledb.STMT_TYPE_SELECT,
+        metaData: [
+          { name: "D", dbColumnName: "D", dbType: oracledb.DB_TYPE_DATE },
+          { name: "D_1", dbColumnName: "D", dbType: oracledb.DB_TYPE_CLOB },
+        ],
+      })
+      .mockResolvedValueOnce({
+        metaData: [0, 1, 2].map((index) => ({
+          name: `__RAPIDB_Q_COL_${index}`,
+        })),
+      });
+    const { result, execute } = await run(
+      "SELECT a.*, b.* FROM a, b -- end",
+      [0, 1, 2].map((index) => ({ name: `__RAPIDB_Q_COL_${index}` })),
+      [["0044-03-15 00:00:00", null, "1"]],
+      { describe },
+    );
+    expect(execute.mock.calls[0][0]).toMatch(
+      /^WITH "\w+" \("__RAPIDB_COL_0", "__RAPIDB_COL_1"\) AS \(SELECT a\.\*, b\.\* FROM a, b -- end\n\) SELECT .* ORDER BY /,
+    );
+    expect(result.columns).toEqual(["D", "D"]);
+    expect(cells(result.rows)).toEqual([["0044-03-15 00:00:00", ""]]);
+  });
+
+  it("are projected beside a column that JSON_OBJECT does not take", async () => {
+    const describe = vi
+      .fn()
+      .mockResolvedValueOnce({
+        statementType: oracledb.STMT_TYPE_SELECT,
+        metaData: [
+          { name: "O", dbType: oracledb.DB_TYPE_OBJECT },
+          { name: "D", dbType: oracledb.DB_TYPE_DATE },
+        ],
+      })
+      .mockRejectedValueOnce(new Error("ORA-40478"))
+      .mockResolvedValueOnce({
+        statementType: oracledb.STMT_TYPE_SELECT,
+        metaData: [0, 1].map((index) => ({ name: `__RAPIDB_Q_COL_${index}` })),
+      });
+    const { execute } = await run("SELECT o, d FROM t", [], [], { describe });
+    expect(execute.mock.calls[0][0]).toContain("TO_CHAR(");
+    expect(execute.mock.calls[0][0]).not.toContain("JSON_OBJECT(");
+  });
+
+  it("closes the cursors of a CURSOR column and says that it does not read them", async () => {
+    const nested = { getRows: vi.fn(), close: vi.fn(async () => undefined) };
+    const { result } = await run(
+      "SELECT CURSOR(SELECT 1 FROM dual) c FROM dual",
+      [{ name: "C", dbType: oracledb.DB_TYPE_CURSOR }],
+      [[nested]],
+    );
+    expect(cells(result.rows)).toEqual([["(CURSOR)"]]);
+    expect(nested.close).toHaveBeenCalledOnce();
+    expect(result.warnings).toHaveLength(1);
   });
 });
 

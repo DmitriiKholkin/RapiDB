@@ -57,6 +57,7 @@ import {
   MutationNotExecutedError,
   mutationNotSent,
 } from "./mutationExecutionState";
+import { exactOracleDateText, plainOracleValue } from "./oracleExactDates";
 import {
   oracleTemporalIdentityComparison,
   oracleTemporalIdentityKind,
@@ -452,6 +453,14 @@ function oracleQueryColumnMeta<T>(
     metadata.dbType === oracledb.DB_TYPE_BINARY_DOUBLE
   ) {
     return { category: "float" };
+  }
+  // As the projection of the same types marks them.
+  if (
+    metadata.dbType === oracledb.DB_TYPE_DATE ||
+    metadata.dbType === oracledb.DB_TYPE_TIMESTAMP ||
+    metadata.dbType === oracledb.DB_TYPE_TIMESTAMP_LTZ
+  ) {
+    return { category: "datetime" };
   }
   return { category: null };
 }
@@ -1329,11 +1338,13 @@ function oracleTemporalText(
   return `LTRIM(TO_CHAR(${value}, 'SYYYY-MM-DD HH24:MI:SS${format}'))`;
 }
 function oracleTemporalProjectionExpression(
-  column: Pick<oracledb.Metadata<unknown>, "name" | "dbType">,
-  source: string,
+  column: Pick<oracledb.Metadata<unknown>, "name" | "dbType"> & {
+    opaque?: boolean;
+  },
+  value: string,
 ): string | null {
-  const value = `${source}."${column.name.replace(/"/g, '""')}"`;
   if (column.dbType === oracledb.DB_TYPE_OBJECT) {
+    if (column.opaque) return null;
     return `CASE WHEN ${value} IS NULL THEN NULL ELSE JSON_OBJECT(${value} RETURNING CLOB) END`;
   }
   if (column.dbType === oracledb.DB_TYPE_DATE) {
@@ -1445,10 +1456,44 @@ function canonicalOracleTemporalEdit(
   if (!instant) return null;
   return `${oracleInstantText(instant)}${fraction ? `.${fraction}` : ""}Z`;
 }
+interface OracleUnreadColumn {
+  /** Says what the row does not show; may replace a value in it. */
+  read(row: unknown[]): string | undefined;
+}
+/** Columns whose values cannot be shown exactly when the SQL runs as written. */
+function oracleUnreadColumns<T>(
+  metadata: readonly oracledb.Metadata<T>[],
+  names: WeakMap<object, string>,
+): OracleUnreadColumn[] {
+  const columns: OracleUnreadColumn[] = [];
+  metadata.forEach((column, index) => {
+    const label = JSON.stringify(names.get(column) ?? column.name);
+    if (isOracleLobDbType(column.dbType)) {
+      const note = `Column ${label}: an empty CLOB or BLOB is also shown as NULL here, because this kind of statement does not let RapiDB tell them apart. Check with DBMS_LOB.GETLENGTH, which is 0 for an empty one.`;
+      columns.push({ read: (row) => (row[index] == null ? note : undefined) });
+    } else if (column.dbTypeName === "SYS.ANYDATA") {
+      const note = `Column ${label}: RapiDB cannot read ANYDATA values and shows them as {}. Read them with SYS.ANYDATA functions such as ACCESSVARCHAR2.`;
+      columns.push({ read: (row) => (row[index] == null ? undefined : note) });
+    } else if (column.dbType === oracledb.DB_TYPE_CURSOR) {
+      const note = `Column ${label}: RapiDB does not read the rows of a CURSOR column. Run its query on its own.`;
+      columns.push({
+        read: (row) => {
+          const cursor = row[index] as oracledb.ResultSet<unknown> | null;
+          if (!cursor) return undefined;
+          row[index] = "(CURSOR)";
+          void cursor.close().catch(() => undefined);
+          return note;
+        },
+      });
+    }
+  });
+  return columns;
+}
 function formatOracleQueryValue(
   value: unknown,
   meta: Pick<oracledb.Metadata<unknown>, "dbType">,
 ): unknown {
+  if (value === null || value === undefined) return value;
   if (meta.dbType === oracledb.DB_TYPE_BINARY_FLOAT) {
     return normalizeOracleFloatValue(value) ?? value;
   }
@@ -1461,9 +1506,13 @@ function formatOracleQueryValue(
   if (meta.dbType === oracledb.DB_TYPE_INTERVAL_DS) {
     return normalizeOracleIntervalDSValue(value) ?? value;
   }
-  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
-    return value;
-  }
+  if (!(value instanceof Date)) return plainOracleValue(value);
+  const exact = exactOracleDateText(
+    value,
+    meta.dbType !== oracledb.DB_TYPE_DATE,
+  );
+  if (exact !== undefined) return exact;
+  if (Number.isNaN(value.getTime())) return value;
   if (meta.dbType === oracledb.DB_TYPE_DATE) {
     return formatOracleWallClockDate(value) ?? value;
   }
@@ -1844,7 +1893,14 @@ interface OracleObjectType {
 
 interface OracleSelectDescription {
   statementType?: number;
-  metaData?: Array<Pick<oracledb.Metadata<unknown>, "name" | "dbType">>;
+  metaData?: Array<
+    Pick<oracledb.Metadata<unknown>, "name" | "dbType"> & {
+      /** node-oracledb gives repeated names a suffix; this is Oracle's own. */
+      dbColumnName?: string;
+      /** A collection, XMLTYPE or ANYDATA: JSON_OBJECT does not take it. */
+      opaque?: boolean;
+    }
+  >;
 }
 
 const ORACLE_READ_SCALAR_TYPES = new Set<oracledb.DbType>([
@@ -4281,6 +4337,7 @@ export class OracleDriver extends BaseDBDriver {
       sets: ORACLE_MAX_RETAINED_RESULT_SETS,
     };
     let resultSetsTruncated = false;
+    const warnings = new Set<string>();
     const retainedResults = (rowCountWithoutSets = 0): QueryResult => ({
       columns: resultSets[0]?.columns ?? [],
       columnMeta: resultSets[0]?.columnMeta ?? [],
@@ -4292,6 +4349,7 @@ export class OracleDriver extends BaseDBDriver {
       ...(resultSets.length ? { resultSets } : {}),
       ...(resultSets.some((set) => set.truncated) ? { truncated: true } : {}),
       ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+      ...(warnings.size ? { warnings: [...warnings] } : {}),
     });
     let totalAffected = 0;
     let dispatched = false;
@@ -4494,6 +4552,7 @@ export class OracleDriver extends BaseDBDriver {
           /^(INSERT|UPDATE|DELETE|MERGE)$/.test(head ?? "");
         totalAffected += result.affectedRows ?? 0;
         resultSetsTruncated ||= result.resultSetsTruncated === true;
+        for (const warning of result.warnings ?? []) warnings.add(warning);
         for (const set of result.resultSets ?? []) {
           resultSets.push({ ...set, id: `result-${resultSets.length + 1}` });
         }
@@ -4525,14 +4584,11 @@ export class OracleDriver extends BaseDBDriver {
         operationContext?.ownSession === true &&
         controlsTransactions &&
         pendingWork === "some";
+      if (committedOpenTransaction)
+        warnings.add(
+          "The script left a transaction open (its last changes were not followed by COMMIT or ROLLBACK). Oracle scripts are committed at the end, so RapiDB committed them.",
+        );
       return {
-        ...(committedOpenTransaction
-          ? {
-              warnings: [
-                "The script left a transaction open (its last changes were not followed by COMMIT or ROLLBACK). Oracle scripts are committed at the end, so RapiDB committed them.",
-              ],
-            }
-          : {}),
         ...retainedResults(totalAffected),
         ...((resultSets.length === 0 ||
           operationContext?.ownSession === true) &&
@@ -4943,6 +4999,7 @@ DECLARE
   descriptors SYS.DBMS_SQL.DESC_TAB3;
   entries SYS.JSON_ARRAY_T := SYS.JSON_ARRAY_T();
   entry SYS.JSON_OBJECT_T;
+  object_types INTEGER;
 BEGIN
   cursor_id := SYS.DBMS_SQL.OPEN_CURSOR;
   SYS.DBMS_SQL.PARSE(cursor_id, :sql_text, SYS.DBMS_SQL.NATIVE);
@@ -4951,6 +5008,12 @@ BEGIN
     entry := SYS.JSON_OBJECT_T();
     entry.put('name', descriptors(i).col_name);
     entry.put('type', descriptors(i).col_type);
+    IF descriptors(i).col_type = 109 THEN
+      SELECT COUNT(*) INTO object_types FROM SYS.ALL_TYPES
+       WHERE owner = descriptors(i).col_schema_name
+         AND type_name = descriptors(i).col_type_name AND typecode = 'OBJECT';
+      entry.put('opaque', object_types = 0);
+    END IF;
     entries.append(entry);
   END LOOP;
   :columns := entries.to_clob();
@@ -4970,7 +5033,11 @@ END;`,
     );
     checkCancellation?.();
     if (typeof text !== "string") return {};
-    const described = JSON.parse(text) as Array<{ name: string; type: number }>;
+    const described = JSON.parse(text) as Array<{
+      name: string;
+      type: number;
+      opaque?: boolean;
+    }>;
     const types = new Map<number, oracledb.DbType>([
       [1, oracledb.DB_TYPE_VARCHAR],
       [2, oracledb.DB_TYPE_NUMBER],
@@ -4994,9 +5061,10 @@ END;`,
     ]);
     return {
       statementType: oracledb.STMT_TYPE_SELECT,
-      metaData: described.map(({ name, type }) => ({
+      metaData: described.map(({ name, type, opaque }) => ({
         name,
         dbType: types.get(type),
+        opaque,
       })),
     };
   }
@@ -5009,13 +5077,14 @@ END;`,
     const candidateKeyword = oracleSelectCandidateKeyword(sql);
     if (!candidateKeyword) return undefined;
 
+    let columns: NonNullable<OracleSelectDescription["metaData"]>;
     try {
       const statementInfo = await this.describeSelect(
         conn,
         sql,
         checkCancellation,
       );
-      const columns = statementInfo.metaData ?? [];
+      columns = statementInfo.metaData ?? [];
       if (
         (statementInfo.statementType !== oracledb.STMT_TYPE_SELECT &&
           !(candidateKeyword === "WITH" && !statementInfo.statementType)) ||
@@ -5023,26 +5092,57 @@ END;`,
         !columns.some(
           (column) =>
             isOracleLobDbType(column.dbType) ||
-            oracleTemporalProjectionExpression(
-              column,
-              '"__RAPIDB_TEMPORAL_OUTER"',
-            ),
+            oracleTemporalProjectionExpression(column, "value"),
         )
       ) {
         return undefined;
       }
+    } catch {
+      checkCancellation?.();
+      return undefined;
+    }
+    const projection = await this._projectTemporalColumns(
+      conn,
+      sql,
+      columns,
+      checkCancellation,
+    );
+    if (
+      projection ||
+      !columns.some(
+        (column) => column.dbType === oracledb.DB_TYPE_OBJECT && !column.opaque,
+      )
+    )
+      return projection;
+    // JSON_OBJECT does not take every object: read the objects as they are.
+    return this._projectTemporalColumns(
+      conn,
+      sql,
+      columns.map((column) => ({ ...column, opaque: true })),
+      checkCancellation,
+    );
+  }
 
-      if (
-        new Set(columns.map((column) => column.name)).size !== columns.length
-      ) {
-        return undefined;
-      }
+  private async _projectTemporalColumns(
+    conn: oracledb.Connection,
+    sql: string,
+    columns: NonNullable<OracleSelectDescription["metaData"]>,
+    checkCancellation?: () => void,
+  ): Promise<OracleTemporalQueryProjection | undefined> {
+    try {
+      const names = columns.map((column) => column.dbColumnName ?? column.name);
+      // An inline view cannot be read by a repeated name, so its columns get
+      // names of their own there.
+      const repeated = new Set(names).size !== names.length;
 
       const outputNames = new Map<string, string>();
       const datetimeColumns = new Set<string>();
       const innerAlias = '"__RAPIDB_TEMPORAL_INNER"';
       const outerAlias = '"__RAPIDB_TEMPORAL_OUTER"';
-      const columnLabels = new Set(columns.map((column) => column.name));
+      const innerNames = names.map((name, index) =>
+        repeated ? `"__RAPIDB_COL_${index}"` : `"${name.replace(/"/g, '""')}"`,
+      );
+      const columnLabels = new Set(names);
       let rowOrderName = "__RAPIDB_TEMPORAL_ORDER";
       let rowOrderSuffix = 0;
       while (columnLabels.has(rowOrderName)) {
@@ -5051,10 +5151,10 @@ END;`,
       const rowOrderAlias = `"${rowOrderName}"`;
       const selectList = columns.map((column, index) => {
         const outputAlias = `"__RAPIDB_Q_COL_${index}"`;
+        const value = `${outerAlias}.${innerNames[index]}`;
         const expression =
-          oracleTemporalProjectionExpression(column, outerAlias) ??
-          `${outerAlias}."${column.name.replace(/"/g, '""')}"`;
-        outputNames.set(outputAlias.slice(1, -1), column.name);
+          oracleTemporalProjectionExpression(column, value) ?? value;
+        outputNames.set(outputAlias.slice(1, -1), names[index]);
         if (
           column.dbType === oracledb.DB_TYPE_DATE ||
           column.dbType === oracledb.DB_TYPE_TIMESTAMP ||
@@ -5070,7 +5170,7 @@ END;`,
       >();
       columns.forEach((column, index) => {
         if (!isOracleLobDbType(column.dbType)) return;
-        const value = `${outerAlias}."${column.name.replace(/"/g, '""')}"`;
+        const value = `${outerAlias}.${innerNames[index]}`;
         const flagIndex = selectList.length;
         selectList.push(
           `CASE WHEN ${value} IS NOT NULL AND SYS.DBMS_LOB.GETLENGTH(${value}) = 0 THEN 1 END AS "__RAPIDB_Q_COL_${flagIndex}"`,
@@ -5081,9 +5181,12 @@ END;`,
         });
       });
       const projectedSql =
+        (repeated
+          ? `WITH ${innerAlias} (${innerNames.join(", ")}) AS (${sql}\n) `
+          : "") +
         `SELECT ${selectList.join(", ")} ` +
         `FROM (SELECT ${innerAlias}.*, ROWNUM AS ${rowOrderAlias} ` +
-        `FROM (${sql}\n) ${innerAlias}) ${outerAlias} ` +
+        `FROM ${repeated ? "" : `(${sql}\n) `}${innerAlias}) ${outerAlias} ` +
         `ORDER BY ${outerAlias}.${rowOrderAlias}`;
 
       const projectedInfo = await this.describeSelect(
@@ -5093,7 +5196,9 @@ END;`,
       );
       const projectedColumns = projectedInfo.metaData ?? [];
       if (
-        projectedInfo.statementType !== oracledb.STMT_TYPE_SELECT ||
+        // node-oracledb gives a statement that starts with WITH no type.
+        (projectedInfo.statementType !== oracledb.STMT_TYPE_SELECT &&
+          !(repeated && !projectedInfo.statementType)) ||
         projectedColumns.length !== selectList.length ||
         projectedColumns.some(
           (column, index) => column.name !== `__RAPIDB_Q_COL_${index}`,
@@ -5161,7 +5266,11 @@ END;`,
       fetchTypeHandler: (metadata) => {
         columnNames.set(
           metadata,
-          temporalProjection?.columnNames.get(metadata.name) ?? metadata.name,
+          temporalProjection?.columnNames.get(metadata.name) ??
+            // Set again after a LOB is defined, when repeated names already
+            // have the suffix of node-oracledb.
+            (metadata as { dbColumnName?: string }).dbColumnName ??
+            metadata.name,
         );
         return this._fetchTypeHandler(metadata);
       },
@@ -5190,6 +5299,7 @@ END;`,
     register(res.implicitResults);
     Object.values(res.outBinds ?? {}).forEach(register);
     const resultSets: QueryResultSet[] = [];
+    const warnings = new Set<string>();
     let resultSetsTruncated = false;
     let closeError: unknown;
     try {
@@ -5205,6 +5315,9 @@ END;`,
           ? cursor.metaData.slice(0, lobProjection.visibleColumns)
           : cursor.metaData;
         const retain = budget.sets > 0 && metadata.length <= budget.columns;
+        const unread = lobProjection
+          ? []
+          : oracleUnreadColumns(metadata, columnNames);
         if (retain) {
           budget.sets--;
           budget.columns -= metadata.length;
@@ -5229,6 +5342,11 @@ END;`,
           checkCancellation();
           if (batch.length === 0) break;
           for (const row of batch) {
+            for (const column of unread) {
+              const note = column.read(row);
+              if (note && collected.rows.length < collected.limit)
+                warnings.add(note);
+            }
             if (collected.rows.length < collected.limit) {
               const values = lobProjection
                 ? applyOracleEmptyLobFlags(row, lobProjection)
@@ -5303,6 +5421,7 @@ END;`,
         ...(resultSets.length ? { resultSets } : {}),
         ...(resultSets.some((set) => set.truncated) ? { truncated: true } : {}),
         ...(resultSetsTruncated ? { resultSetsTruncated: true } : {}),
+        ...(warnings.size ? { warnings: [...warnings] } : {}),
         ...(res.rowsAffected !== undefined
           ? { affectedRows: res.rowsAffected }
           : {}),
