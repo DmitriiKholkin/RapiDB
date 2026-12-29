@@ -1992,8 +1992,7 @@ export class DynamoDBDriver implements IDBDriver {
         const notApplied =
           neverSent !== undefined ||
           this.isTransactionCanceled(error) ||
-          this.isValidationException(error) ||
-          this.isWriteThrottled(error);
+          this.isWriteRejected(error);
         if (!notApplied) {
           this.invalidateCursorCacheForTable(request.table);
         }
@@ -2056,10 +2055,7 @@ export class DynamoDBDriver implements IDBDriver {
             });
             continue;
           }
-          if (
-            this.isValidationException(error) ||
-            this.isWriteThrottled(error)
-          ) {
+          if (this.isWriteRejected(error)) {
             throw failedDriverUpdateRows(
               error,
               request.updates.length,
@@ -2142,7 +2138,7 @@ export class DynamoDBDriver implements IDBDriver {
           error,
         );
       }
-      if (this.isValidationException(error)) {
+      if (this.isWriteRejected(error)) {
         throw new MutationNotExecutedError(
           `Insert rejected by DynamoDB. No item was written: ${errorMessage(error)}`,
           error,
@@ -2188,6 +2184,12 @@ export class DynamoDBDriver implements IDBDriver {
               if (this.isWriteThrottled(error)) {
                 throw new MutationNotExecutedError(
                   `Delete was throttled by DynamoDB and was not applied: ${errorMessage(error)}`,
+                  error,
+                );
+              }
+              if (this.isWriteRejected(error)) {
+                throw new MutationNotExecutedError(
+                  `Delete rejected by DynamoDB. This item was not deleted: ${errorMessage(error)}`,
                   error,
                 );
               }
@@ -4821,6 +4823,15 @@ export class DynamoDBDriver implements IDBDriver {
       error !== null &&
       "name" in error &&
       error.name === "ValidationException"
+    );
+  }
+
+  /** DynamoDB answered the only attempt with a refusal, so it wrote nothing. */
+  private isWriteRejected(error: unknown): boolean {
+    return (
+      this.isValidationException(error) ||
+      this.isWriteThrottled(error) ||
+      isServerReportedQueryError(error)
     );
   }
 

@@ -8,6 +8,7 @@ import {
 import { marshall, NumberValueImpl, unmarshall } from "@aws-sdk/util-dynamodb";
 import { describe, expect, it, vi } from "vitest";
 import { DynamoDBDriver } from "../../src/extension/dbDrivers/dynamodb";
+import { isMutationNotExecutedError } from "../../src/extension/dbDrivers/mutationExecutionState";
 import { isServerReportedQueryError } from "../../src/extension/dbDrivers/queryErrorOutcome";
 import type {
   ColumnTypeMeta,
@@ -3499,5 +3500,59 @@ describe("DynamoDB driver review regressions", () => {
         "DynamoDB key schema is unavailable (DescribeTable denied); insert was not sent.",
     });
     expect(commandInputs(clientSend, "PutItemCommand")).toHaveLength(0);
+  });
+
+  it.each([
+    ["AccessDeniedException", "client", 400, false],
+    ["ExpiredTokenException", "client", 400, false],
+    ["InternalServerError", "server", 500, true],
+    ["TransactionInProgressException", "client", 400, true],
+  ] as const)("reports table edits refused with %s as not written, unless they may have been", async (name, $fault, httpStatusCode, unknown) => {
+    const { driver, clientSend } = createDriver();
+    const answer = clientSend.getMockImplementation();
+    clientSend.mockImplementation(async (command) => {
+      if (!/^(?:Put|Update|Delete|Transact)/.test(command.constructor.name))
+        return answer?.(command) ?? {};
+      throw new DynamoDBServiceException({
+        name,
+        $fault,
+        message: "refused",
+        $metadata: { httpStatusCode, attempts: 1 },
+      });
+    });
+    const target = { database: "", schema: "", table: "users" };
+    const key = { tenant_id: "t", user_id: "1" };
+    const other = { tenant_id: "t", user_id: "2" };
+    const failure = (operation: Promise<unknown>) =>
+      operation.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    const insert = await failure(driver.insertRow({ ...target, values: key }));
+    expect(isMutationNotExecutedError(insert)).toBe(!unknown);
+    const status = unknown ? "unknown" : "not_applied";
+    for (const keys of [[key], [key, other]])
+      expect(
+        await failure(
+          driver.updateRows({
+            ...target,
+            updates: keys.map((primaryKeys) => ({
+              primaryKeys,
+              changes: { email: "a" },
+            })),
+          }),
+        ),
+      ).toMatchObject({
+        result: { updateRowOutcomes: keys.map(() => ({ status })) },
+      });
+    expect(
+      await failure(
+        driver.deleteRows({ ...target, primaryKeyValuesList: [key] }),
+      ),
+    ).toMatchObject({
+      deleteResult: {
+        rowOutcomes: [{ status: unknown ? "unknown" : "failed" }],
+      },
+    });
   });
 });
