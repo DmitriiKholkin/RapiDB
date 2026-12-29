@@ -1771,8 +1771,14 @@ export class McpToolService {
               driver.describeColumns(database, schema, table),
             ),
         );
-        if (columns.length === 0)
+        if (columns.length === 0) {
           await this.assertTableExists(session, input, call);
+          const reason = await call.metadata(
+            async () =>
+              await driver.getUnreadableTableReason?.(database, schema, table),
+          );
+          if (reason) throw new McpToolError(reason);
+        }
         const manifest =
           this.connectionManager.getDriverEntityManifest(connectionId);
         const applicable = (section: DriverTableSectionKind) =>

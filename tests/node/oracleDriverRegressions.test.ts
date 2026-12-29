@@ -1830,15 +1830,27 @@ describe("Oracle query values", () => {
     const big = node(0xc8, 91, 8, 20, 93, 55, 75, 10, 94);
     const half = node(0xc0, 51);
     expect(half).toBe(0.5);
+    // node-oracledb assigns the keys to a plain object, so a "__proto__" key
+    // replaces its prototype.
+    const odd = Object.setPrototypeOf({ a: big }, { x: 2 });
+    const hidden = Object.setPrototypeOf({ a: 1 }, big);
     const { result } = await run(
       "SELECT j FROM t",
       [{ name: "J", dbType: oracledb.DB_TYPE_JSON }],
-      [[{ id: big, list: [half, big], text: "x" }], [big], [{ id: 1, half }]],
+      [
+        [{ id: big, list: [half, big], text: "x" }],
+        [big],
+        [{ id: 1, half }],
+        [odd],
+        [hidden],
+      ],
     );
     expect(cells(result.rows)).toEqual([
       ['{"id":9007199254740993,"list":[0.5,9007199254740993],"text":"x"}'],
       ["9007199254740993"],
       [{ id: 1, half: 0.5 }],
+      ['{"a":9007199254740993}'],
+      [expect.objectContaining({ a: 1 })],
     ]);
   });
 

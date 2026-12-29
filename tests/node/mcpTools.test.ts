@@ -3368,6 +3368,24 @@ describe("McpToolService", () => {
         { exactName: "users" },
       );
     });
+    it("says why a table without columns cannot be read", async () => {
+      const harness = createHarness([connection("pg")]);
+      harness.driver.describeColumns.mockResolvedValue([]);
+      harness.driver.listObjects.mockResolvedValue([
+        { schema: "public", name: "users", type: "table" },
+      ]);
+      Object.assign(harness.driver, {
+        getUnreadableTableReason: async () => 'Open "PARENT" to see them.',
+      });
+      const result = await harness.tools.describeTable({
+        connectionId: "pg-1",
+        database: "app",
+        schema: "public",
+        table: "users",
+      });
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('Open \\"PARENT\\" to see them.');
+    });
     it("returns structure sections and reports a failing section without failing the call", async () => {
       const harness = createHarness([connection("pg")]);
       harness.driver.describeColumns.mockResolvedValue([

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import oracledb from "oracledb";
 
 /**
  * node-oracledb turns every number of a JSON value into a JavaScript number,
@@ -7,7 +8,19 @@ import { createRequire } from "node:module";
  * digits is kept as its text instead.
  */
 class OracleJsonNumber {
-  constructor(readonly text: string) {}
+  readonly #text: string;
+  constructor(text: string) {
+    this.#text = text;
+  }
+  /**
+   * Not `instanceof`: a "__proto__" key in the JSON sets the prototype of the
+   * object that node-oracledb makes, so an object could pass for a number.
+   */
+  static textOf(value: unknown): string | undefined {
+    return typeof value === "object" && value !== null && #text in value
+      ? value.#text
+      : undefined;
+  }
 }
 
 interface OsonDecoderPrototype {
@@ -73,15 +86,18 @@ export function exactOracleJsonText(
 ): string | undefined {
   let exact = false;
   const mark = (entry: unknown): unknown => {
-    if (entry instanceof OracleJsonNumber) {
+    const text = OracleJsonNumber.textOf(entry);
+    if (text !== undefined) {
       exact = true;
-      return `${NUMBER_MARKER}${entry.text}`;
+      return `${NUMBER_MARKER}${text}`;
     }
     if (Array.isArray(entry)) return entry.map(mark);
     if (
       entry !== null &&
       typeof entry === "object" &&
-      Object.getPrototypeOf(entry) === Object.prototype
+      !(entry instanceof Date) &&
+      !ArrayBuffer.isView(entry) &&
+      !(entry instanceof oracledb.SparseVector)
     )
       return Object.fromEntries(
         Object.entries(entry).map(([key, item]) => [key, mark(item)]),
