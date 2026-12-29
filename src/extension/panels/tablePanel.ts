@@ -334,7 +334,7 @@ export class TablePanel {
   private webviewHasDeleteRecovery = false;
   private readonly deleteOperations = new Map<
     string,
-    "executing" | "replying" | "recovery"
+    "executing" | "replying" | "recovery" | "confirmed"
   >();
   private messageEpoch = 0;
   private webviewReady = false;
@@ -700,6 +700,14 @@ export class TablePanel {
     return this.webviewHasDeleteRecovery || this.deleteOperations.size > 0;
   }
 
+  /** A confirmed delete only waits for its rows to be read again. */
+  private hasUnsettledDelete(): boolean {
+    const operations = [...this.deleteOperations.values()];
+    return operations.length === 0
+      ? this.webviewHasDeleteRecovery
+      : operations.some((state) => state !== "confirmed");
+  }
+
   private currentSessionGeneration(): number {
     return this.connectionManager.getConnectionSessionGeneration(
       this.connectionId,
@@ -775,7 +783,7 @@ export class TablePanel {
         ? " Reconnecting cannot restore this SQLite attachment."
         : ""
     }${
-      deleteRecovery
+      this.hasUnsettledDelete()
         ? " A delete is in progress or awaiting verification; check the data after reconnecting."
         : ""
     }`;
@@ -1503,7 +1511,9 @@ export class TablePanel {
       case "deleteRecoveryResolved":
         if (
           parsed.payload &&
-          this.deleteOperations.get(parsed.payload.operationId) === "recovery"
+          ["recovery", "confirmed"].includes(
+            this.deleteOperations.get(parsed.payload.operationId) ?? "",
+          )
         ) {
           this.deleteOperations.delete(parsed.payload.operationId);
           await this.refreshHeldNotice();
@@ -2855,9 +2865,11 @@ export class TablePanel {
       this.inFlightPageRequests.clear();
       this.deleteOperations.set(
         operationId,
-        result.payload.changesPossible || result.payload.outcomeUnknown
-          ? "recovery"
-          : "replying",
+        !result.payload.changesPossible && !result.payload.outcomeUnknown
+          ? "replying"
+          : result.payload.success && !result.payload.outcomeUnknown
+            ? "confirmed"
+            : "recovery",
       );
     }
     try {

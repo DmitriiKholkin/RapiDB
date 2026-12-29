@@ -1433,6 +1433,47 @@ describe("TablePanel", () => {
     expect(panel.webview.postMessage).toHaveBeenLastCalledWith(result);
   });
 
+  it.each([
+    ["a confirmed", { success: true, outcomeUnknown: false }, false],
+    ["an unknown", { success: false, outcomeUnknown: true }, true],
+  ])("asks to check %s delete after a disconnect only when needed", async (_label, outcome, asks) => {
+    const { panel, connectionManager } = await openSchemaRefreshPath();
+    prepareDeleteRowsPlanMock.mockResolvedValue({
+      previewStatements: ["DELETE FROM users WHERE id=1"],
+    });
+    await panel.webview.dispatchMessage({
+      type: "deleteRows",
+      payload: { operationId: "op-1", primaryKeysList: [{ id: 1 }] },
+    });
+    confirmMutationPreviewMock.mockResolvedValue({
+      type: "deleteResult",
+      payload: {
+        operationId: "op-1",
+        affectedRows: 1,
+        rowOutcomes: [],
+        changesPossible: true,
+        ...outcome,
+      },
+    });
+    await panel.webview.dispatchMessage({
+      type: "confirmMutationPreview",
+      payload: { operationId: "op-1", previewToken: "preview-token" },
+    });
+    await panel.webview.dispatchMessage({
+      type: "unsavedChangesState",
+      payload: { hasUnsavedChanges: false, hasDeleteRecovery: true },
+    });
+    connectionManager.isConnected.mockReturnValue(false);
+    const { connectionNotice } = TablePanel.prototype as unknown as {
+      connectionNotice(): { message: string };
+    };
+    const [instance] = (TablePanel as unknown as { instances: Set<TablePanel> })
+      .instances;
+    expect(
+      connectionNotice.call(instance).message.includes("awaiting verification"),
+    ).toBe(asks);
+  });
+
   it("rejects an expired preview token as not executed", async () => {
     const { panel } = await openSchemaRefreshPath();
     prepareDeleteRowsPlanMock.mockResolvedValue({
