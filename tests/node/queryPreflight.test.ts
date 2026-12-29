@@ -75,6 +75,21 @@ describe("query pre-flight", () => {
       ).toBe(MYSQL_EXECUTABLE_COMMENT_MESSAGE);
     });
 
+    it.each([
+      ["COPY t TO STDOUT", /TO STDOUT.*rows would not be shown/],
+      ["SELECT 1; COPY (SELECT a FROM t) TO STDOUT CSV", /TO STDOUT/],
+      ["COPY t FROM STDIN", /FROM STDIN.*rows could not be sent/],
+      ["COPY t (a) TO '/tmp/stdout'", undefined],
+    ])("refuses a PostgreSQL COPY that streams through the client: %s", (sql, reason) => {
+      const refusal = getQueryExecutionBlockReason(
+        manager({ type: "pg" }),
+        "c",
+        sql,
+      );
+      if (reason) expect(refusal).toMatch(reason);
+      else expect(refusal).toBeUndefined();
+    });
+
     it("applies the read-only guard to a read-only connection", () => {
       const pg = manager({ type: "pg", readOnly: true });
       expect(getQueryExecutionBlockReason(pg, "c", "SELECT 1")).toBeUndefined();

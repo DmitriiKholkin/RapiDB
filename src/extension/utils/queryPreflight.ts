@@ -91,11 +91,9 @@ export function getQueryExecutionBlockReason(
   if (connection?.type === "mysql" && hasExecutableMysqlComment(queryText)) {
     return MYSQL_EXECUTABLE_COMMENT_MESSAGE;
   }
-  if (
-    connection?.type === "pg" &&
-    lazy.postgres.hasPostgresCopyFromStdin(queryText)
-  ) {
-    return lazy.postgres.POSTGRES_COPY_FROM_STDIN_MESSAGE;
+  if (connection?.type === "pg") {
+    const copyRefusal = lazy.postgres.postgresCopyStreamRefusal(queryText);
+    if (copyRefusal) return copyRefusal;
   }
   const readOnlyDecision = decideReadOnlyQueryExecution(
     connectionManager,

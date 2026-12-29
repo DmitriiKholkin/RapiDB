@@ -745,17 +745,20 @@ function postgresPreparedTransactionsNote(
   return `PREPARE TRANSACTION left prepared transaction ${names.join(", ")} (see pg_prepared_xacts): it is neither committed nor rolled back, holds its locks, and stays until COMMIT PREPARED or ROLLBACK PREPARED settles it.`;
 }
 
-export const POSTGRES_COPY_FROM_STDIN_MESSAGE =
-  "RapiDB cannot run COPY ... FROM STDIN: it does not supply a COPY input stream, so the rows could not be sent. Use INSERT ... VALUES instead.";
-
-export function hasPostgresCopyFromStdin(sql: string): boolean {
-  return (
-    postgresStatementWords(sql)?.some((words) => {
-      if (words[0] !== "copy") return false;
-      const from = words.findIndex((word) => word === "from" || word === "to");
-      return words[from] === "from" && words[from + 1] === "stdin";
-    }) ?? false
-  );
+/** Why a COPY that streams rows to or from the client cannot run, if any does. */
+export function postgresCopyStreamRefusal(sql: string): string | undefined {
+  for (const words of postgresStatementWords(sql) ?? []) {
+    if (words[0] !== "copy") continue;
+    const direction = words.findIndex(
+      (word) => word === "from" || word === "to",
+    );
+    // PostgreSQL reads STDIN and STDOUT as the same word in both directions.
+    if (!["stdin", "stdout"].includes(words[direction + 1])) continue;
+    return words[direction] === "from"
+      ? "RapiDB cannot run COPY ... FROM STDIN: it does not supply a COPY input stream, so the rows could not be sent. Use INSERT ... VALUES instead."
+      : "RapiDB cannot run COPY ... TO STDOUT: it does not read the COPY output stream, so the rows would not be shown. Run a SELECT and export its result instead.";
+  }
+  return undefined;
 }
 
 function postgresQueryColumnMeta(dataTypeID?: number): QueryColumnMeta {
@@ -2731,9 +2734,8 @@ export class PostgresDriver extends BaseDBDriver {
     const owned = <T>(work: Promise<T>) =>
       client ? this.whileOwned(client, work) : work;
     try {
-      if (hasPostgresCopyFromStdin(sql)) {
-        throw markRequestRefusal(new Error(POSTGRES_COPY_FROM_STDIN_MESSAGE));
-      }
+      const copyRefusal = postgresCopyStreamRefusal(sql);
+      if (copyRefusal) throw markRequestRefusal(new Error(copyRefusal));
       const pool = this.requirePool(operationContext?.database);
       client = await this.acquirePoolClient(operation, pool, () => {
         if (operation.cancelled) {
