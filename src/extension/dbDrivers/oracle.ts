@@ -1492,11 +1492,13 @@ interface OracleUnreadColumn {
 function oracleUnreadColumns<T>(
   metadata: readonly oracledb.Metadata<T>[],
   names: WeakMap<object, string>,
+  knowsEmptyLobs: boolean,
 ): OracleUnreadColumn[] {
   const columns: OracleUnreadColumn[] = [];
   metadata.forEach((column, index) => {
     const label = JSON.stringify(names.get(column) ?? column.name);
     if (isOracleLobDbType(column.dbType)) {
+      if (knowsEmptyLobs) return;
       const note = `Column ${label}: an empty CLOB or BLOB is also shown as NULL here, because this kind of statement does not let RapiDB tell them apart. Check with DBMS_LOB.GETLENGTH, which is 0 for an empty one.`;
       columns.push({ read: (row) => (row[index] == null ? note : undefined) });
     } else if (column.dbTypeName === "SYS.ANYDATA") {
@@ -5349,9 +5351,11 @@ END;`,
           ? cursor.metaData.slice(0, lobProjection.visibleColumns)
           : cursor.metaData;
         const retain = budget.sets > 0 && metadata.length <= budget.columns;
-        const unread = lobProjection
-          ? []
-          : oracleUnreadColumns(metadata, columnNames);
+        const unread = oracleUnreadColumns(
+          metadata,
+          columnNames,
+          lobProjection !== undefined,
+        );
         if (retain) {
           budget.sets--;
           budget.columns -= metadata.length;

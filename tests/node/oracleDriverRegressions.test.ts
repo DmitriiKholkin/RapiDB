@@ -1813,6 +1813,38 @@ describe("Oracle query values", () => {
     expect(cells(result.rows)).toEqual([["0044-03-15 00:00:00", ""]]);
   });
 
+  it("says that it cannot read ANYDATA beside a LOB", async () => {
+    const describe = vi
+      .fn()
+      .mockResolvedValueOnce({
+        statementType: oracledb.STMT_TYPE_SELECT,
+        metaData: [
+          { name: "A", dbType: oracledb.DB_TYPE_OBJECT, opaque: true },
+          { name: "C", dbType: oracledb.DB_TYPE_CLOB },
+        ],
+      })
+      .mockResolvedValueOnce({
+        statementType: oracledb.STMT_TYPE_SELECT,
+        metaData: [0, 1, 2].map((index) => ({
+          name: `__RAPIDB_Q_COL_${index}`,
+        })),
+      });
+    const { result } = await run(
+      "SELECT a, c FROM t",
+      [
+        { name: "__RAPIDB_Q_COL_0", dbTypeName: "SYS.ANYDATA" },
+        { name: "__RAPIDB_Q_COL_1", dbType: oracledb.DB_TYPE_CLOB },
+        { name: "__RAPIDB_Q_COL_2" },
+      ],
+      [[{}, null, null]],
+      { describe },
+    );
+    expect(result.columns).toEqual(["A", "C"]);
+    expect(result.warnings).toEqual([
+      expect.stringContaining('Column "A": RapiDB cannot read ANYDATA'),
+    ]);
+  });
+
   it("are projected beside a column that JSON_OBJECT does not take", async () => {
     const describe = vi
       .fn()
