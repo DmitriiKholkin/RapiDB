@@ -398,6 +398,15 @@ function wasDocumentDropped(response: {
   return response.result === "noop" && Number(response._version) < 0;
 }
 
+interface ElasticsearchInsertTargets {
+  [index: string]:
+    | {
+        aliases?: Record<string, unknown>;
+        settings?: { index?: { uuid?: unknown } };
+      }
+    | undefined;
+}
+
 function writtenDocument({
   index,
   id,
@@ -565,6 +574,11 @@ export class ElasticsearchDriver implements IDBDriver {
     ElasticsearchBrowsingSnapshot
   >();
   private readonly activeBrowsingReaders = new Set<ElasticsearchPitSession>();
+  /** The index generations behind each table when it was last read. */
+  private readonly readGenerations = new Map<
+    string,
+    ReadonlyMap<string, string>
+  >();
   private connectionEpoch = 0;
   private connectionAbortController?: AbortController;
   private readonly identityKey: Buffer;
@@ -711,6 +725,7 @@ export class ElasticsearchDriver implements IDBDriver {
     const client = this.client;
     this.client = null;
     this.connected = false;
+    this.readGenerations.clear();
     await Promise.all([
       drainElasticsearchCleanup(
         Promise.allSettled(
@@ -3060,6 +3075,7 @@ export class ElasticsearchDriver implements IDBDriver {
         indexUuids.clear();
       }
     }
+    if (checkSource) this.readGenerations.set(table, indexUuids);
     const completeSourceIndexes = new Set<string>();
     if (checkSource && indexUuids.size) {
       try {
@@ -3341,14 +3357,20 @@ export class ElasticsearchDriver implements IDBDriver {
       typeof request.values._id === "number"
         ? String(request.values._id)
         : undefined;
-    const { client, document } = await prepareWrite(
+    const { client, document, isAlias } = await prepareWrite(
       "The insert was not sent.",
-      () => {
+      async () => {
         context?.signal.throwIfAborted();
-        return {
-          client: this.requireClient(),
-          document: this.resolveDocumentForMutation(request.values),
-        };
+        const client = this.requireClient();
+        const epoch = this.connectionEpoch;
+        const document = this.resolveDocumentForMutation(request.values);
+        const isAlias = await this.checkInsertTarget(
+          client,
+          request.table,
+          context,
+        );
+        this.checkMutationDispatch(client, { epoch }, context);
+        return { client, document, isAlias };
       },
     );
     let response: { result?: unknown; _index?: string; _id?: string };
@@ -3359,6 +3381,8 @@ export class ElasticsearchDriver implements IDBDriver {
           id,
           document,
           op_type: id === undefined ? undefined : "create",
+          // Elasticsearch then refuses to create an index under this name.
+          ...(isAlias ? { require_alias: true } : {}),
         },
         context ? { signal: context.signal } : undefined,
       );
@@ -3385,6 +3409,75 @@ export class ElasticsearchDriver implements IDBDriver {
         "Elasticsearch did not confirm that the document was saved.",
       );
     return { affectedRows: 1 };
+  }
+
+  /**
+   * Elasticsearch creates a missing index, with a guessed mapping, when a
+   * document is written to its name. Only for an alias can the write itself
+   * forbid that (`require_alias`), so this returns whether the table is one.
+   */
+  private async checkInsertTarget(
+    client: Client,
+    table: string,
+    context?: DriverOperationContext,
+  ): Promise<boolean> {
+    const options = context ? { signal: context.signal } : undefined;
+    const refuse = (reason: string, error?: unknown) =>
+      new MutationNotExecutedError(
+        `The row was not added. ${reason}`,
+        explainConnectionLoss(error),
+      );
+    const missing = `There is no index, alias or data stream named ${JSON.stringify(table)} any more.`;
+    let targets: ElasticsearchInsertTargets;
+    try {
+      targets = (await client.indices.get(
+        {
+          index: table,
+          local: false,
+          filter_path: ["*.aliases", "*.settings.index.uuid"],
+        },
+        options,
+      )) as ElasticsearchInsertTargets;
+    } catch (error) {
+      if (isIndexMissing(error)) throw refuse(missing);
+      if (this.elasticsearchStatus(error) !== 403)
+        throw refuse(mutationCheckFailure(error), error);
+      // Without the right to read metadata, a search still tells whether it exists.
+      try {
+        await client.search(
+          { index: table, size: 0, query: { match_none: {} } },
+          options,
+        );
+      } catch (searchError) {
+        throw refuse(
+          isIndexMissing(searchError)
+            ? missing
+            : mutationCheckFailure(searchError),
+          searchError,
+        );
+      }
+      return false;
+    }
+    const names = Object.keys(targets);
+    if (names.length === 0) throw refuse(missing);
+    const isIndex = Object.hasOwn(targets, table);
+    const known = this.readGenerations.get(table);
+    if (
+      known?.size &&
+      (isIndex !== known.has(table) ||
+        names.some(
+          (name) =>
+            known.has(name) &&
+            known.get(name) !== targets[name]?.settings?.index?.uuid,
+        ))
+    )
+      throw refuse(
+        `${JSON.stringify(table)} was deleted or replaced after this table was loaded, so its fields may be different now. Refresh the table and add the row again.`,
+      );
+    return (
+      !isIndex &&
+      names.some((name) => Object.hasOwn(targets[name]?.aliases ?? {}, table))
+    );
   }
 
   async deleteRows(
@@ -4139,7 +4232,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
 
   private checkMutationDispatch(
     client: Client,
-    { epoch }: ElasticsearchMutationIdentity,
+    { epoch }: Pick<ElasticsearchMutationIdentity, "epoch">,
     context?: DriverOperationContext,
   ): void {
     try {

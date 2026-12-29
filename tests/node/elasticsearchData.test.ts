@@ -1703,6 +1703,15 @@ describe("ElasticsearchDriver — metadata and pages", () => {
   });
 
   const users = { database: "default", schema: "indices", table: "users" };
+  const readUsers = (driver: ElasticsearchDriver) =>
+    driver.readTablePage({
+      ...users,
+      page: 1,
+      pageSize: 10,
+      filters: [],
+      sort: null,
+      skipCount: true,
+    });
 
   it("refreshes the written index once at the end, also after a failure in the middle", async () => {
     const { driver, remove, refresh } = createDriver();
@@ -1791,6 +1800,61 @@ describe("ElasticsearchDriver — metadata and pages", () => {
     ).resolves.toMatchObject({ affectedRows: 1, warning });
     // Reading the documents refreshes their shards without that right.
     expect(mget).toHaveBeenCalledTimes(_kind === "refused" ? 2 : 0);
+  });
+
+  const missing = responseError(404, {
+    error: { type: "index_not_found_exception" },
+  });
+  it.each([
+    ["deleted", async () => Promise.reject(missing), /no index.*any more/],
+    [
+      "created again",
+      async () => ({
+        users: { settings: { index: { uuid: "w2MS3cbPTM6-pYMgj5ds-A" } } },
+      }),
+      /deleted or replaced after this table was loaded/,
+    ],
+    [
+      "behind a failing proxy",
+      async () => Promise.reject(responseError(502, "<html>Bad</html>")),
+      /HTTP 502/,
+    ],
+  ])("does not add a row to an index that is %s", async (_kind, answer, message) => {
+    const { driver, search, index, getIndex } = createDriver();
+    search.mockResolvedValue({ hits: { total: 0, hits: [] } });
+    await readUsers(driver);
+    getIndex.mockImplementation(answer);
+    await expect(
+      driver.insertRow({ ...users, values: { a: 1 } }),
+    ).rejects.toMatchObject({
+      executionState: "not-executed",
+      message: expect.stringMatching(message),
+    });
+    expect(index).not.toHaveBeenCalled();
+  });
+
+  it("adds a row to an alias or data stream that rolled over, and without the right to read metadata", async () => {
+    const { driver, search, index, getIndex, getSettings } = createDriver();
+    search.mockResolvedValue({ hits: { total: 0, hits: [] } });
+    getSettings.mockResolvedValue(elasticsearchIndexSettings("users-1"));
+    await readUsers(driver);
+    const insert = () => driver.insertRow({ ...users, values: { a: 1 } });
+    getIndex.mockResolvedValueOnce({
+      "users-2": { aliases: { users: {} } },
+    });
+    await insert();
+    expect(index.mock.lastCall?.[0]).toMatchObject({ require_alias: true });
+    getIndex.mockResolvedValueOnce({ ".ds-users-2": { aliases: {} } });
+    await insert();
+    expect(index.mock.lastCall?.[0]).not.toHaveProperty("require_alias");
+
+    const denied = responseError(403, { error: { type: "security" } });
+    getIndex.mockRejectedValue(denied);
+    await insert();
+    expect(index).toHaveBeenCalledTimes(3);
+    search.mockRejectedValueOnce(missing);
+    await expect(insert()).rejects.toThrow(/no index.*any more/);
+    expect(index).toHaveBeenCalledTimes(3);
   });
 
   it.each([

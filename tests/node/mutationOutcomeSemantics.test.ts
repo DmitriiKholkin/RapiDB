@@ -821,6 +821,7 @@ describe("writes whose connection could not be opened", () => {
       // Reads made before the write would fail first and hide the write.
       const checks = driver as unknown as Record<string, () => Promise<void>>;
       vi.spyOn(checks, "checkMutationSource").mockResolvedValue();
+      vi.spyOn(checks, "checkInsertTarget").mockResolvedValue();
       vi.spyOn(checks, "checkMutationIndexGeneration").mockResolvedValue();
     }
     if (driver instanceof DynamoDBDriver)
