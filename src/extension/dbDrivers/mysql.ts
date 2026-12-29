@@ -6211,7 +6211,7 @@ export class MySQLDriver extends BaseDBDriver {
     const tableDdl = firstRow?.["Create Table"];
     return tableDdl === undefined
       ? (firstRow?.["Create View"] ?? "")
-      : unwrapMysqlVersionComments(tableDdl);
+      : unwrapMysqlVersionComments(tableDdl, this.lastPreviewBackslashEscapes);
   }
   async getRoutineDefinition(
     database: string,

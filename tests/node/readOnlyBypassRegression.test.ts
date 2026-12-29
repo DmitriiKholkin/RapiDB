@@ -121,8 +121,16 @@ describe("readOnly bypass regressions (stage 1)", () => {
     ["CREATE TABLE `t` (`a` int) /* note */ /*!50100 TABLESPACE x */", null],
     ["CREATE TABLE `t` (`a` int) /*!50100 PARTITION BY", null],
   ])("unwraps the version comments of SHOW CREATE TABLE only when it is sure: %s", (ddl, plain) => {
-    expect(unwrapMysqlVersionComments(ddl)).toBe(plain ?? ddl);
+    expect(unwrapMysqlVersionComments(ddl, false)).toBe(plain ?? ddl);
     if (plain) expect(hasExecutableMysqlComment(plain)).toBe(false);
+  });
+
+  it("unwraps version comments beside a backslash escape if the server uses them", () => {
+    const ddl = (check: string) =>
+      `CREATE TABLE \`t\` (CONSTRAINT \`c\` CHECK ((\`b\` <> _utf8mb4'it\\'s')) ${check})`;
+    const wrapped = ddl("/*!80016 NOT ENFORCED */");
+    expect(unwrapMysqlVersionComments(wrapped, true)).toBe(ddl("NOT ENFORCED"));
+    expect(unwrapMysqlVersionComments(wrapped, false)).toBe(wrapped);
   });
 
   it("blocks executable comments when quote boundaries depend on NO_BACKSLASH_ESCAPES", () => {

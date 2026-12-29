@@ -94,11 +94,16 @@ export function hasExecutableMysqlComment(sql: string): boolean {
  * without the wrapper the statement means the same and can be run. The text
  * stays as it is if anything in it is unexpected.
  */
-export function unwrapMysqlVersionComments(ddl: string): string {
-  const [first, second] = [true, false].map((backslashEscapes) =>
-    unwrapMysqlVersionCommentsOnce(ddl, backslashEscapes),
+export function unwrapMysqlVersionComments(
+  ddl: string,
+  backslashEscapes: boolean,
+): string {
+  if (backslashEscapes) return unwrapMysqlVersionCommentsOnce(ddl, true) ?? ddl;
+  // Under NO_BACKSLASH_ESCAPES the server may still write some strings with
+  // backslashes, so both readings have to agree.
+  const [first, second] = [true, false].map((escapes) =>
+    unwrapMysqlVersionCommentsOnce(ddl, escapes),
   );
-  // NO_BACKSLASH_ESCAPES decides where a string ends, and the text does not tell.
   return first !== undefined && first === second ? first : ddl;
 }
 
