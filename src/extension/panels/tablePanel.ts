@@ -271,6 +271,24 @@ function pickTruthy<T extends object, K extends keyof T & string>(
   ) as Partial<Pick<T, K>>;
 }
 
+/** V8 cannot build the text of a message above about 500 MB. */
+function isMessageTooLarge(error: unknown): boolean {
+  return (
+    error instanceof RangeError || /invalid string length/i.test(String(error))
+  );
+}
+
+/** A result whose outcome must arrive even if its texts are far too long. */
+function shortenTexts(value: unknown): unknown {
+  if (typeof value === "string")
+    return value.length > 2000 ? `${value.slice(0, 2000)}…` : value;
+  if (Array.isArray(value)) return value.map(shortenTexts);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, shortenTexts(item)]),
+  );
+}
+
 function droppedDraftWarning(subject: string, reason: string): string {
   return `[RapiDB] ${subject} was reopened without its unsaved changes because ${reason}. The changes were discarded so they cannot be applied to a different database.`;
 }
@@ -909,7 +927,11 @@ export class TablePanel {
     return true;
   }
 
-  private async postMessage(type: string, payload: unknown): Promise<boolean> {
+  private async postMessage(
+    type: string,
+    payload: unknown,
+    onDeliveryError?: () => void,
+  ): Promise<boolean> {
     const epoch = this.messageEpoch;
     if (this.disposed) return false;
 
@@ -923,29 +945,35 @@ export class TablePanel {
 
     if (delivered || !this.isCurrentMessageEpoch(epoch)) return delivered;
 
-    const fallback = this.createUndeliveredMutationFallback(type, payload);
-    if (!fallback) {
-      if (deliveryError !== undefined) {
-        logger.error(
-          "TablePanel webview message delivery failed",
-          deliveryError,
-          this.diagnosticContext(),
-        );
-      }
-      return false;
+    if (deliveryError !== undefined) {
+      logger.error(
+        "TablePanel webview message delivery failed",
+        deliveryError,
+        this.diagnosticContext(),
+      );
+      onDeliveryError?.();
     }
+    const fallback =
+      this.createUndeliveredReadFallback(type, payload, deliveryError) ??
+      this.createUndeliveredMutationFallback(type, payload, deliveryError);
+    if (!fallback) return false;
 
     if (type === "tableMutationPreview") {
       this.discardUndeliveredPreview(payload);
     }
 
+    const isMutation = type !== "tableData" && type !== "clipboardText";
     try {
       const fallbackDelivered = await this.panel.webview.postMessage(fallback);
-      if (!fallbackDelivered && this.isCurrentMessageEpoch(epoch)) {
+      if (
+        !fallbackDelivered &&
+        isMutation &&
+        this.isCurrentMessageEpoch(epoch)
+      ) {
         this.reportUndeliveredMutationFallback();
       }
     } catch (error: unknown) {
-      if (this.isCurrentMessageEpoch(epoch)) {
+      if (isMutation && this.isCurrentMessageEpoch(epoch)) {
         this.reportUndeliveredMutationFallback(error);
       }
     }
@@ -956,9 +984,45 @@ export class TablePanel {
     return !this.disposed && epoch === this.messageEpoch;
   }
 
+  /** The webview waits for these replies: without one it would wait for ever. */
+  private createUndeliveredReadFallback(
+    type: string,
+    payload: unknown,
+    deliveryError: unknown,
+  ): { type: string; payload: unknown } | null {
+    if (deliveryError === undefined) return null;
+    if (type === "clipboardText") {
+      return { type, payload: { ...(payload as object), text: "" } };
+    }
+    if (type !== "tableData") return null;
+    const { fetchId, rows } = payload as { fetchId: number; rows: unknown[] };
+    if (!isMessageTooLarge(deliveryError)) {
+      return {
+        type: "tableError",
+        payload: {
+          fetchId,
+          error: `The rows could not be sent to the table view. Refresh to try again. ${normalizeUnknownError(deliveryError, this.diagnosticContext()).message}`,
+        },
+      };
+    }
+    return {
+      type: "tableError",
+      payload: {
+        fetchId,
+        error:
+          rows.length > 1
+            ? `This page of ${rows.length} rows is too large to show: it holds about 500 MB of data or more. Choose fewer rows per page, set a filter, or read only the columns you need in the query editor.`
+            : "This row is too large to show: it holds about 500 MB of data or more. Read only the columns you need in the query editor.",
+        refused: true,
+        pageTooLarge: true,
+      },
+    };
+  }
+
   private createUndeliveredMutationFallback(
     type: string,
     payload: unknown,
+    deliveryError: unknown,
   ): { type: string; payload: unknown } | null {
     if (payload === null || typeof payload !== "object") return null;
     const message = payload as Record<string, unknown>;
@@ -974,8 +1038,9 @@ export class TablePanel {
               ? "insertResult"
               : null;
       if (!resultType) return null;
-      const error =
-        "The mutation preview could not be delivered. No changes were applied; retry when the table panel is responsive.";
+      const error = isMessageTooLarge(deliveryError)
+        ? "The preview of these changes is too large to show. No changes were applied; apply fewer or smaller changes at a time."
+        : "The mutation preview could not be delivered. No changes were applied; retry when the table panel is responsive.";
       return {
         type: resultType,
         payload:
@@ -1001,7 +1066,12 @@ export class TablePanel {
       return null;
     }
 
-    return { type, payload };
+    return {
+      type,
+      payload: isMessageTooLarge(deliveryError)
+        ? shortenTexts(payload)
+        : payload,
+    };
   }
 
   private discardUndeliveredPreview(payload: unknown): void {
@@ -1925,6 +1995,7 @@ export class TablePanel {
           });
         }
       }
+      const deletePages = [...this.noSqlDeletePages];
       let noSqlDeleteObservationIds: Array<string | null> | undefined;
       if (result.noSqlDeleteObservations) {
         const pageObservations = new Map<string, NoSqlDeleteObservation>();
@@ -1942,7 +2013,7 @@ export class TablePanel {
           2,
         );
       }
-      this.postMessage("tableData", {
+      const tableData = {
         fetchId,
         ...(extraColumns.length > 0 ? { extraColumns } : {}),
         ...(pageScopedExtraColumns ? { pageScopedExtraColumns } : {}),
@@ -1967,6 +2038,10 @@ export class TablePanel {
           ? { totalCountIsLowerBound: true }
           : {}),
         executionTimeMs: result.executionTimeMs,
+      };
+      void this.postMessage("tableData", tableData, () => {
+        // The grid still shows the page before this one.
+        this.noSqlDeletePages.splice(0, Infinity, ...deletePages);
       });
     } catch (err: unknown) {
       if (scope) scope.failed = true;

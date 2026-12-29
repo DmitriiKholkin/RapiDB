@@ -563,6 +563,57 @@ describe("TablePanel", () => {
     expect(sent()).toEqual(["tableInit", "tableData", "tableData"]);
   });
 
+  it("answers a page and a result that are too large for one message", async () => {
+    const { panel } = await openSchemaRefreshPath("redis");
+    getPageMock.mockResolvedValueOnce({
+      columns: [{ name: "id" }],
+      rows: [{ id: 1 }, { id: 2 }],
+      totalCount: 2,
+    } as never);
+    const tooLarge = new RangeError("Invalid string length");
+    panel.webview.postMessage.mockRejectedValueOnce(tooLarge);
+    await panel.webview.dispatchMessage({
+      type: "fetchPage",
+      payload: { fetchId: 7, page: 1, pageSize: 500 },
+    });
+    await vi.waitFor(() =>
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "tableError",
+        payload: {
+          fetchId: 7,
+          error: expect.stringMatching(
+            /^This page of 2 rows is too large to show.*Choose fewer rows per page/,
+          ),
+          refused: true,
+          pageTooLarge: true,
+        },
+      }),
+    );
+
+    // The same message would fail again, and Apply would wait for ever.
+    prepareApplyChangesPlanMock.mockImplementationOnce(() => {
+      throw new Error("x".repeat(5000));
+    });
+    panel.webview.postMessage.mockRejectedValueOnce(tooLarge);
+    await panel.webview.dispatchMessage({
+      type: "applyChanges",
+      payload: {
+        operationId: "op-large",
+        updates: [{ primaryKeys: { id: 1 }, changes: { name: "Edit" } }],
+      },
+    });
+    await vi.waitFor(() =>
+      expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+        type: "applyResult",
+        payload: {
+          operationId: "op-large",
+          success: false,
+          error: `${"x".repeat(2000)}…`,
+        },
+      }),
+    );
+  });
+
   it("shows no page read with other columns when the new ones cannot be read", async () => {
     const { panel } = await openSchemaRefreshPath("mysql");
     getColumnsMock.mockRejectedValue(new Error("lost packet"));

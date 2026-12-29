@@ -1319,6 +1319,7 @@ export function useTableDataController({
         isFilterError,
         retryable,
         refused,
+        pageTooLarge,
       } = payload;
       if (
         fetchId === undefined
@@ -1339,11 +1340,12 @@ export function useTableDataController({
       }
 
       // A refused first read without a sort (Redis's 5,000-key paging
-      // limit) keeps the filter row, so a key filter can still load rows.
+      // limit) keeps the filter row, so a key filter can still load rows. A
+      // page that is too large needs the footer, to choose a smaller one.
       const keepFilterControls =
         !hasCommittedDataRef.current &&
         ((refreshRefetchRef.current && fetchHadFiltersRef.current) ||
-          (refused === true && !requestedSortRef.current));
+          (refused === true && (pageTooLarge || !requestedSortRef.current)));
       const failedSnapshot = fetchSnapshotsRef.current.get(
         fetchEpochRef.current,
       );

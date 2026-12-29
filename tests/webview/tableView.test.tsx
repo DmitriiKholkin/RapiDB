@@ -599,6 +599,52 @@ describe("TableView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(lastFetchPayload()).toMatchObject({ refreshMetadata: true });
   });
+  it.each([
+    "first",
+    "next",
+  ])("lets the user choose fewer rows when the %s page is too large to show", async (read) => {
+    const user = userEvent.setup({ delay: null });
+    const tooLarge = () =>
+      act(async () =>
+        dispatchIncomingMessage("tableError", {
+          fetchId: lastFetchPayload().fetchId,
+          error: "This page of 500 rows is too large to show.",
+          refused: true,
+          pageTooLarge: true,
+        }),
+      );
+    if (read === "first") {
+      const sort = { column: "id", direction: "asc" };
+      vi.mocked(window.__vscode?.getState)?.mockReturnValue({
+        tableView: {
+          tableKey: JSON.stringify(["conn-1", "main", "public", "users"]),
+          page: 1,
+          pageSize: 500,
+          sort,
+          filters: {},
+        },
+      });
+      renderTableView();
+      await act(async () =>
+        dispatchIncomingMessage("tableInit", {
+          columns,
+          primaryKeyColumns: ["id"],
+        }),
+      );
+      await waitFor(() =>
+        expect(lastFetchPayload()).toMatchObject({ pageSize: 500, sort }),
+      );
+    } else {
+      await initializeCommittedTableData({ totalCount: 600 });
+      await user.selectOptions(screen.getByLabelText("Rows per page"), "500");
+    }
+    await tooLarge();
+    expect(screen.getByText(/too large to show/)).toBeTruthy();
+    expect(screen.queryByText("Loading data...")).toBeNull();
+    expect(screen.queryByText("Alice") !== null).toBe(read === "next");
+    await user.selectOptions(screen.getByLabelText("Rows per page"), "100");
+    expect(lastFetchPayload()).toMatchObject({ page: 1, pageSize: 100 });
+  });
   it("drops a refused sort over loaded rows so Refresh rereads the shown view", async () => {
     const user = userEvent.setup({ delay: null });
     await initializeCommittedTableData();
