@@ -246,6 +246,7 @@ describe("TableView", () => {
     fireEvent.click(screen.getByTitle("Dismiss"));
 
     expect(screen.queryByText("Bad filter expression")).toBeNull();
+    expect(screen.queryByText("No rows found")).toBeNull();
   });
   it("does not reapply an immediate filter and clear its server error in Strict Mode", async () => {
     await initializeCommittedTableData({

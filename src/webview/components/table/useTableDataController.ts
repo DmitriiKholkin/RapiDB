@@ -380,6 +380,7 @@ export function useTableDataController({
   const [rows, setRows] = useState<Row[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [totalCountIsLowerBound, setTotalCountIsLowerBound] = useState(false);
+  const [rowsNotLoaded, setRowsNotLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const loadingRef = useRef(true);
   const [hasCommittedData, setHasCommittedData] = useState(false);
@@ -1269,6 +1270,7 @@ export function useTableDataController({
           : [];
       pasteStructureEpochRef.current++;
       setRows(nextRows);
+      setRowsNotLoaded(false);
       mongoIdTypesRef.current = nextMongoIdTypes;
       rowValueTypesRef.current = nextRowValueTypes;
       setTotalCount(nextTotalCount);
@@ -1385,6 +1387,7 @@ export function useTableDataController({
           setTotalCount(0);
           // Nothing was counted: "0 rows" would be a statement about the table.
           setTotalCountIsLowerBound(true);
+          setRowsNotLoaded(true);
           setExecutionTimeMs(undefined);
           if (requestedPageRef.current !== 1) {
             skipNextFetchRef.current = true;
@@ -1744,6 +1747,7 @@ export function useTableDataController({
     requestedPageSize,
     requestedSort,
     rows,
+    rowsNotLoaded,
     rowsPrecedeFilter,
     sort,
     totalCount,
