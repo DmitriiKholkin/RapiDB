@@ -895,7 +895,11 @@ function buildDriverApplyResult(
     (status) => status === "unknown",
   ).length;
   if (failedRows.length === 0 && error === undefined) {
-    return { success: true, rowOutcomes };
+    return {
+      success: true,
+      rowOutcomes,
+      ...(result.warning && { warning: result.warning }),
+    };
   }
 
   const conflictRows =
@@ -922,7 +926,7 @@ function buildDriverApplyResult(
             : "One or more rows changed after they were loaded. Refresh the table and retry.";
   return {
     success: false,
-    error: message,
+    error: result.warning ? `${message} ${result.warning}` : message,
     failedRows,
     changesPossible: appliedCount > 0 || unknownCount > 0,
     outcomeUnknown: unknownCount > 0,

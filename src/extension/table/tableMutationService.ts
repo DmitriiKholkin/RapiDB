@@ -350,7 +350,10 @@ export class TableMutationService {
       verification,
     };
   }
-  async executePreparedInsertPlan(plan: PreparedInsertPlan): Promise<void> {
+  /** Returns a warning about an insert that succeeded. */
+  async executePreparedInsertPlan(
+    plan: PreparedInsertPlan,
+  ): Promise<string | undefined> {
     const manager = this.connectionManager;
     let driver: IDBDriver;
     try {
@@ -375,7 +378,7 @@ export class TableMutationService {
           "Insert failed: the database reported 0 rows affected.",
         );
       }
-      return;
+      return result.warning;
     }
 
     if (plan.verification) {
@@ -728,7 +731,10 @@ export class TableMutationService {
         : {}),
     };
   }
-  async executePreparedDeletePlan(plan: PreparedDeletePlan): Promise<void> {
+  /** Returns a warning about a delete that succeeded. */
+  async executePreparedDeletePlan(
+    plan: PreparedDeletePlan,
+  ): Promise<string | undefined> {
     const manager = this.connectionManager;
     const identities = plan.rowIdentities ?? plan.verificationCriteriaList;
     const unattempted = (message: string) =>
@@ -768,7 +774,12 @@ export class TableMutationService {
           identities,
           expandUniqueDeleteEvidence(result, uniquePositions),
         );
-        if (!outcome.success) throw new DeleteExecutionError(outcome);
+        if (!outcome.success) {
+          if (outcome.error && result.warning)
+            outcome.error = `${outcome.error} ${result.warning}`;
+          throw new DeleteExecutionError(outcome);
+        }
+        return result.warning;
       } catch (error) {
         if (error instanceof DeleteExecutionError) throw error;
         if (isMutationNotExecutedError(error)) {
@@ -785,7 +796,6 @@ export class TableMutationService {
           ),
         );
       }
-      return;
     }
     if (!isSqlDriver(driver)) {
       throw unattempted("Delete is not supported by this driver.");

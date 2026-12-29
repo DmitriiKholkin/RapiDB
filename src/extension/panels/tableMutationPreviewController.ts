@@ -191,7 +191,9 @@ export class TableMutationPreviewController {
 
       for (const insertPlan of preview.plan.inserts) {
         try {
-          await this.mutations.executePreparedInsertPlan(insertPlan);
+          this.warnAfterWrite(
+            await this.mutations.executePreparedInsertPlan(insertPlan),
+          );
           succeededCount++;
           insertApplied = true;
         } catch (error: unknown) {
@@ -274,7 +276,9 @@ export class TableMutationPreviewController {
     if (preview.kind === "deleteRows") {
       onDeleteStart?.();
       try {
-        await this.mutations.executePreparedDeletePlan(preview.plan);
+        this.warnAfterWrite(
+          await this.mutations.executePreparedDeletePlan(preview.plan),
+        );
         const identities =
           preview.plan.rowIdentities ?? preview.plan.verificationCriteriaList;
         return {
@@ -311,7 +315,9 @@ export class TableMutationPreviewController {
     }
 
     try {
-      await this.mutations.executePreparedInsertPlan(preview.plan);
+      this.warnAfterWrite(
+        await this.mutations.executePreparedInsertPlan(preview.plan),
+      );
 
       return {
         type: "insertResult",
@@ -344,6 +350,10 @@ export class TableMutationPreviewController {
         },
       };
     }
+  }
+
+  private warnAfterWrite(warning: string | undefined): void {
+    if (warning) this.notifyWarning(warning);
   }
 
   cancel(previewToken: string, operationId?: string): void {

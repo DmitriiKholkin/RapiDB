@@ -82,6 +82,8 @@ function createDriver() {
   const remove = vi.fn().mockResolvedValue({ result: "deleted" });
   const get = vi.fn();
   const index = vi.fn().mockResolvedValue({ result: "created", _id: "doc-3" });
+  const mget = vi.fn().mockResolvedValue({ docs: [] });
+  const refresh = vi.fn().mockResolvedValue({ _shards: { failed: 0 } });
   const getIndex = vi.fn(
     async ({ index }: { index: string }): Promise<unknown> =>
       elasticsearchSourceMetadata(index),
@@ -97,7 +99,9 @@ function createDriver() {
         update: typeof update;
         delete: typeof remove;
         index: typeof index;
+        mget: typeof mget;
         indices: {
+          refresh: typeof refresh;
           resolveIndex: typeof resolveIndex;
           getMapping: typeof getMapping;
           getSettings: typeof getSettings;
@@ -119,7 +123,9 @@ function createDriver() {
     update,
     delete: remove,
     index,
+    mget,
     indices: {
+      refresh,
       resolveIndex,
       getMapping,
       getSettings,
@@ -144,6 +150,8 @@ function createDriver() {
     remove,
     get,
     index,
+    mget,
+    refresh,
     getIndex,
   };
 }
@@ -1277,7 +1285,6 @@ describe("ElasticsearchDriver — metadata and pages", () => {
           active: true,
         },
         op_type: "create",
-        refresh: "wait_for",
       },
       undefined,
     );
@@ -1298,7 +1305,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         )
       )[0],
     ).toBe(
-      'PUT /users/_doc/doc-3?op_type=create&refresh=wait_for\n{\n  "email": "charlie@example.com",\n  "active": true\n}',
+      'PUT /users/_doc/doc-3?op_type=create\n{\n  "email": "charlie@example.com",\n  "active": true\n}',
     );
     expect(
       (
@@ -1314,7 +1321,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         )
       )[0],
     ).toBe(
-      'POST /users/_update/doc-3?if_seq_no=3&if_primary_term=1&refresh=wait_for\n{\n  "doc": {\n    "active": false\n  }\n}',
+      'POST /users/_update/doc-3?if_seq_no=3&if_primary_term=1\n{\n  "doc": {\n    "active": false\n  }\n}',
     );
     expect(
       (
@@ -1328,9 +1335,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
           },
         )
       )[0],
-    ).toBe(
-      "DELETE /users/_doc/doc-3?if_seq_no=3&if_primary_term=1&refresh=wait_for",
-    );
+    ).toBe("DELETE /users/_doc/doc-3?if_seq_no=3&if_primary_term=1");
   });
 
   it("normalizes viewer-formatted datetime edits back to REST payload syntax", async () => {
@@ -1356,7 +1361,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         )
       )[0],
     ).toBe(
-      'POST /users/_update/doc-3?if_seq_no=3&if_primary_term=1&refresh=wait_for\n{\n  "doc": {\n    "created_at": "2026-04-01T09:00:00.123+00:00"\n  }\n}',
+      'POST /users/_update/doc-3?if_seq_no=3&if_primary_term=1\n{\n  "doc": {\n    "created_at": "2026-04-01T09:00:00.123+00:00"\n  }\n}',
     );
   });
 
@@ -1453,7 +1458,6 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         if_seq_no: 3,
         if_primary_term: 1,
         document: { active: false },
-        refresh: "wait_for",
       },
       undefined,
     );
@@ -1699,6 +1703,95 @@ describe("ElasticsearchDriver — metadata and pages", () => {
   });
 
   const users = { database: "default", schema: "indices", table: "users" };
+
+  it("refreshes the written index once at the end, also after a failure in the middle", async () => {
+    const { driver, remove, refresh } = createDriver();
+    const keys = ["doc-1", "doc-2", "doc-3"].map((id) =>
+      elasticsearchKeys(driver, id),
+    );
+    await expect(
+      driver.deleteRows({ ...users, primaryKeyValuesList: keys }),
+    ).resolves.toMatchObject({ affectedRows: 3 });
+    expect(remove.mock.calls.every(([call]) => !("refresh" in call))).toBe(
+      true,
+    );
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // The time limit that ended the operation must not stop the refresh.
+    const controller = new AbortController();
+    remove
+      .mockResolvedValueOnce({ result: "deleted" })
+      .mockImplementationOnce(async () => {
+        controller.abort();
+        throw Object.assign(new Error("read ECONNRESET"), {
+          code: "ECONNRESET",
+        });
+      });
+    refresh.mockImplementationOnce(async (_request, options) => {
+      expect(options).not.toHaveProperty("signal");
+      return { _shards: { failed: 0 } };
+    });
+    await expect(
+      driver.deleteRows(
+        { ...users, primaryKeyValuesList: keys },
+        { signal: controller.signal, deadline: Infinity },
+      ),
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(
+        /^The connection to the database server was closed unexpectedly\./,
+      ),
+      deleteResult: {
+        affectedRows: 1,
+        rowOutcomes: [
+          { status: "deleted" },
+          { status: "unknown" },
+          { status: "skipped" },
+        ],
+      },
+    });
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [
+      "refused",
+      () => Promise.reject(responseError(403, { error: { type: "security" } })),
+      /no right to refresh/,
+    ],
+    ["incomplete", async () => ({ _shards: { failed: 1 } }), /all shards/],
+    [
+      "silent",
+      () => new Promise(() => undefined),
+      /has not refreshed.*in time/,
+    ],
+  ])("keeps a write confirmed when its refresh is %s", async (_kind, answer, reason) => {
+    const { driver, refresh, mget } = createDriver();
+    refresh.mockImplementation(answer);
+    const context = () => ({
+      signal: new AbortController().signal,
+      deadline: Date.now() + 260,
+    });
+    const warning = expect.stringMatching(reason);
+    await expect(
+      driver.insertRow({ ...users, values: { _id: "doc-3", a: 1 } }, context()),
+    ).resolves.toEqual({ affectedRows: 1, warning });
+    await expect(
+      driver.updateRows(
+        {
+          ...users,
+          updates: [
+            {
+              primaryKeys: elasticsearchKeys(driver, "doc-3"),
+              changes: { a: 2 },
+            },
+          ],
+        },
+        context(),
+      ),
+    ).resolves.toMatchObject({ affectedRows: 1, warning });
+    // Reading the documents refreshes their shards without that right.
+    expect(mget).toHaveBeenCalledTimes(_kind === "refused" ? 2 : 0);
+  });
 
   it.each([
     [

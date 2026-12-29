@@ -85,6 +85,7 @@ function fixture(config: Partial<ConnectionConfig> = {}) {
         .fn()
         .mockResolvedValue(elasticsearchIndexSettings("records-1")),
       get: vi.fn().mockResolvedValue(elasticsearchSourceMetadata("records-1")),
+      refresh: vi.fn().mockResolvedValue({ _shards: { failed: 0 } }),
     },
     delete: vi.fn().mockResolvedValue({ result: "deleted" }),
     update: vi.fn().mockResolvedValue({ result: "updated" }),
@@ -697,7 +698,6 @@ describe("Elasticsearch read-to-mutation identity", () => {
         id: "new",
         document: { tenant: "new" },
         op_type: "create",
-        refresh: "wait_for",
       },
       undefined,
     );
@@ -828,7 +828,6 @@ describe("Elasticsearch read-to-mutation identity", () => {
       routing: "tenant /+?&0",
       if_seq_no: 3,
       if_primary_term: 1,
-      refresh: "wait_for",
     };
     expect(client.delete).toHaveBeenLastCalledWith(expected, undefined);
     const [preview] = await driver.buildMutationPreviewStatements(
@@ -846,7 +845,6 @@ describe("Elasticsearch read-to-mutation identity", () => {
         routing: expected.routing,
         if_seq_no: String(expected.if_seq_no),
         if_primary_term: String(expected.if_primary_term),
-        refresh: expected.refresh,
       },
     });
   });
@@ -871,7 +869,6 @@ describe("Elasticsearch read-to-mutation identity", () => {
         id: "same-id",
         if_seq_no: 0,
         if_primary_term: 1,
-        refresh: "wait_for",
       },
       undefined,
     );

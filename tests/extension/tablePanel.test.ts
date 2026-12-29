@@ -83,7 +83,7 @@ const executePreparedDeletePlanMock = vi.hoisted(() =>
   vi.fn<
     (
       plan: import("../../src/extension/table/tableDataContracts").PreparedDeletePlan,
-    ) => Promise<void>
+    ) => Promise<string | undefined>
   >(),
 );
 const createApplyChangesPreviewMock = vi.hoisted(() => vi.fn());

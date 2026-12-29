@@ -421,6 +421,8 @@ export interface DriverMutationResult {
   affectedRows: number;
   rowOutcomes?: import("../../shared/webviewContracts").DeleteRowOutcome[];
   updateRowOutcomes?: DriverUpdateRowOutcome[];
+  /** For the user, about writes whose outcome stands. */
+  warning?: string;
 }
 export interface DriverUpdateRowOutcome {
   rowIndex: number;

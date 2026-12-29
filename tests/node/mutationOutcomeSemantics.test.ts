@@ -313,7 +313,7 @@ describe("mutation outcome semantics", () => {
     let rejectInsert!: (error: Error) => void;
     const executePreparedInsertPlan = vi.fn(
       () =>
-        new Promise<void>((_resolve, reject) => {
+        new Promise<undefined>((_resolve, reject) => {
           rejectInsert = reject;
         }),
     );
@@ -670,6 +670,70 @@ describe("a write whose session is lost", () => {
     });
     await expect(insert).rejects.toSatisfy(isMutationNotExecutedError);
     await expect(insert).rejects.toThrow("connect ECONNREFUSED");
+  });
+});
+
+describe("writes that succeeded with a warning", () => {
+  it.each([
+    "insert",
+    "delete",
+    "apply",
+  ] as const)("shows the driver's warning and keeps the %s successful", async (kind) => {
+    const warning = "The table may show old values for a while.";
+    const written = async () => ({
+      affectedRows: 1,
+      rowOutcomes: [{ rowIndex: 0, status: "deleted" }],
+      warning,
+    });
+    const connectionManager = createFakeConnectionManager({
+      getConnection: () => ({
+        ...config,
+        type: "elasticsearch",
+        readOnly: false,
+      }),
+      getDriver: () => ({
+        insertRow: written,
+        deleteRows: written,
+        updateRows: written,
+      }),
+      getQueryEditorPresentation: () => undefined,
+    });
+    const notifyWarning = vi.fn();
+    const controller = new TableMutationPreviewController({
+      connectionId: config.id,
+      tableName: "items",
+      connectionManager: connectionManager as never,
+      mutations: new TableMutationService(connectionManager as never, {
+        getColumns: async () => [],
+      }),
+      notifyWarning,
+    });
+    const plan = {
+      connectionId: config.id,
+      database: "",
+      schema: "",
+      table: "items",
+      mode: "driver",
+      operations: [],
+      previewStatements: [],
+      primaryKeyValuesList: [{ _id: "1" }],
+      verificationCriteriaList: [{ _id: "1" }],
+      updates: [{ primaryKeys: { _id: "1" }, changes: { a: 1 } }],
+      skippedRows: [],
+    } as never;
+    const preview =
+      kind === "insert"
+        ? controller.createInsertPreview(kind, plan)
+        : kind === "delete"
+          ? controller.createDeleteRowsPreview(kind, plan)
+          : controller.createApplyChangesPreview(kind, {
+              apply: plan,
+              applyResultWhenEmpty: null,
+              inserts: [],
+            });
+    const result = await controller.confirm(preview.previewToken, kind);
+    expect(result?.payload.success).toBe(true);
+    expect(notifyWarning).toHaveBeenCalledExactlyOnceWith(warning);
   });
 });
 

@@ -21,7 +21,7 @@ import {
   toConnectionLossError,
   unopenedConnectionReason,
 } from "../utils/connectionLoss";
-import { errorMessage } from "../utils/errorHandling";
+import { asSentence, errorMessage } from "../utils/errorHandling";
 import { JsonNumericPrecisionError } from "../utils/jsonWriteSafety";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
 import {
@@ -398,6 +398,18 @@ function wasDocumentDropped(response: {
   return response.result === "noop" && Number(response._version) < 0;
 }
 
+function writtenDocument({
+  index,
+  id,
+  routing,
+}: ElasticsearchDocumentTarget): ElasticsearchWrittenDocument {
+  return {
+    _index: index,
+    _id: id,
+    ...(routing === undefined ? {} : { routing }),
+  };
+}
+
 function isIndexMissing(error: unknown): boolean {
   return (
     error instanceof errors.ResponseError &&
@@ -443,6 +455,21 @@ function explainConnectionLoss(error: unknown): unknown {
 
 const ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON =
   "Elasticsearch updates require a complete stored _source. Refresh the table and check the concrete index's source configuration and metadata permissions.";
+
+/** How long a finished write waits for its index to be refreshed. */
+const REFRESH_WAIT_MS = 5_000;
+/** The driver has to answer before the operation's own time limit does. */
+const REFRESH_DEADLINE_MARGIN_MS = 250;
+/** Elasticsearch refuses a request line over 4096 bytes. */
+const MAX_REFRESH_TARGET_BYTES = 3_000;
+
+interface ElasticsearchWrittenDocument {
+  _index: string;
+  _id: string;
+  routing?: string;
+  /** Absent when the answer to the write was lost. */
+  confirmed?: true;
+}
 
 const SOURCE_INDEX_SETTINGS = {
   include_defaults: true,
@@ -3144,10 +3171,21 @@ export class ElasticsearchDriver implements IDBDriver {
         );
       }
     }
+    return this.withRefresh(request.table, context, (written) =>
+      this.writeUpdates(request, written, context),
+    );
+  }
+
+  private async writeUpdates(
+    request: DriverUpdateRowsRequest,
+    written: ElasticsearchWrittenDocument[],
+    context?: DriverOperationContext,
+  ): Promise<DriverMutationResult> {
     let affectedRows = 0;
     const updateRowOutcomes: DriverUpdateRowOutcome[] = [];
     for (const [rowIndex, update] of request.updates.entries()) {
       let writeMayHaveApplied = false;
+      let document: ElasticsearchWrittenDocument | undefined;
       try {
         context?.signal.throwIfAborted();
         if (
@@ -3167,7 +3205,7 @@ export class ElasticsearchDriver implements IDBDriver {
             "Elasticsearch does not support updating the _identity field.",
           );
         }
-        const document = this.resolveDocumentForMutation(
+        const source = this.resolveDocumentForMutation(
           {
             ...update.primaryKeys,
             ...update.changes,
@@ -3180,18 +3218,18 @@ export class ElasticsearchDriver implements IDBDriver {
           "_source",
         );
         const script = conditional
-          ? this.originalSourceScript(update.originalValues, document)
+          ? this.originalSourceScript(update.originalValues, source)
           : undefined;
         const replace = Object.hasOwn(update.changes, "_source");
         await this.checkMutationSource(client, identity, context);
         this.checkMutationDispatch(client, identity, context);
+        document = writtenDocument(identity.target);
         writeMayHaveApplied = true;
         const response = conditional
           ? await client.update(
               {
                 ...identity.target,
                 script,
-                refresh: "wait_for",
               },
               context ? { signal: context.signal } : undefined,
             )
@@ -3199,20 +3237,21 @@ export class ElasticsearchDriver implements IDBDriver {
             ? await client.index(
                 {
                   ...identity.target,
-                  document,
-                  refresh: "wait_for",
+                  document: source,
                 },
                 context ? { signal: context.signal } : undefined,
               )
             : await client.update(
                 {
                   ...identity.target,
-                  doc: document,
-                  refresh: "wait_for",
+                  doc: source,
                 },
                 context ? { signal: context.signal } : undefined,
               );
         writeMayHaveApplied = false;
+        if (response.result === "updated" || response.result === "created")
+          written.push({ ...document, confirmed: true });
+        else if (response.result !== "noop") written.push(document);
         if (
           wasDocumentDropped(response) ||
           (response.result === "noop" && replace && !conditional)
@@ -3249,6 +3288,9 @@ export class ElasticsearchDriver implements IDBDriver {
             conflict: true,
           });
         }
+        const outcomeUnknown =
+          writeMayHaveApplied && !versionConflict && !serverRejected;
+        if (document && outcomeUnknown && !neverSent) written.push(document);
         throw failedDriverUpdateRows(
           serverRejected
             ? new MutationNotExecutedError(
@@ -3263,7 +3305,7 @@ export class ElasticsearchDriver implements IDBDriver {
           updateRowOutcomes,
           rowIndex,
           affectedRows,
-          writeMayHaveApplied && !versionConflict && !serverRejected,
+          outcomeUnknown,
         );
       }
     }
@@ -3284,7 +3326,21 @@ export class ElasticsearchDriver implements IDBDriver {
     request: DriverInsertRowRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    const id = request.values._id;
+    return this.withRefresh(request.table, context, (written) =>
+      this.writeInsert(request, written, context),
+    );
+  }
+
+  private async writeInsert(
+    request: DriverInsertRowRequest,
+    written: ElasticsearchWrittenDocument[],
+    context?: DriverOperationContext,
+  ): Promise<DriverMutationResult> {
+    const id =
+      typeof request.values._id === "string" ||
+      typeof request.values._id === "number"
+        ? String(request.values._id)
+        : undefined;
     const { client, document } = await prepareWrite(
       "The insert was not sent.",
       () => {
@@ -3295,33 +3351,36 @@ export class ElasticsearchDriver implements IDBDriver {
         };
       },
     );
-    let result: unknown;
+    let response: { result?: unknown; _index?: string; _id?: string };
     try {
-      ({ result } = await client.index(
+      response = await client.index(
         {
           index: request.table,
-          id:
-            typeof id === "string" || typeof id === "number"
-              ? String(id)
-              : undefined,
+          id,
           document,
-          op_type:
-            typeof id === "string" || typeof id === "number"
-              ? "create"
-              : undefined,
-          refresh: "wait_for",
+          op_type: id === undefined ? undefined : "create",
         },
         context ? { signal: context.signal } : undefined,
-      ));
+      );
     } catch (error) {
       if (isServerReportedQueryError(error)) {
         throw new MutationNotExecutedError(errorMessage(error), error);
       }
-      throw writeNeverSent("The insert was not sent.", error) ?? error;
+      const neverSent = writeNeverSent("The insert was not sent.", error);
+      if (neverSent) throw neverSent;
+      written.push({ _index: request.table, _id: id ?? "" });
+      throw error;
     }
+    const { result } = response;
     if (result === "noop")
       throw new MutationNotExecutedError(ELASTICSEARCH_DOCUMENT_DROPPED);
-    if (result !== "created" && result !== "updated")
+    const saved = result === "created" || result === "updated";
+    written.push({
+      _index: response._index ?? request.table,
+      _id: response._id ?? id ?? "",
+      ...(saved ? { confirmed: true } : {}),
+    });
+    if (!saved)
       throw new Error(
         "Elasticsearch did not confirm that the document was saved.",
       );
@@ -3332,48 +3391,158 @@ export class ElasticsearchDriver implements IDBDriver {
     request: DriverDeleteRowsRequest,
     context?: DriverOperationContext,
   ): Promise<DriverMutationResult> {
-    return deleteRowsSequentially(
-      request.primaryKeyValuesList,
-      context,
-      async (entry, index) => {
-        const identity = this.resolveMutationIdentity(request.table, entry);
-        const client = this.requireClient();
-        await this.checkMutationIndexGeneration(client, identity, context);
-        return async () => {
-          this.checkMutationDispatch(client, identity, context);
-          try {
-            const result = await client.delete(
-              {
-                ...identity.target,
-                refresh: "wait_for",
-              },
-              context ? { signal: context.signal } : undefined,
-            );
-            return result.result === "deleted"
-              ? "deleted"
-              : result.result === "not_found"
-                ? "notfound"
-                : "unknown";
-          } catch (error) {
-            const body = (error as { meta?: { body?: { result?: string } } })
-              ?.meta?.body;
-            if (body?.result === "not_found") return "notfound";
-            if (this.isVersionConflict(error)) return "conflict";
-            if (isServerReportedQueryError(error)) {
-              throw new MutationNotExecutedError(
-                `This document was not deleted. ${errorMessage(error)}`,
-                error,
+    return this.withRefresh(request.table, context, (written) =>
+      deleteRowsSequentially(
+        request.primaryKeyValuesList,
+        context,
+        async (entry, index) => {
+          const identity = this.resolveMutationIdentity(request.table, entry);
+          const client = this.requireClient();
+          await this.checkMutationIndexGeneration(client, identity, context);
+          return async () => {
+            this.checkMutationDispatch(client, identity, context);
+            const document = writtenDocument(identity.target);
+            try {
+              const result = await client.delete(
+                identity.target,
+                context ? { signal: context.signal } : undefined,
               );
+              if (result.result === "deleted") {
+                written.push({ ...document, confirmed: true });
+                return "deleted";
+              }
+              return result.result === "not_found" ? "notfound" : "unknown";
+            } catch (error) {
+              const body = (error as { meta?: { body?: { result?: string } } })
+                ?.meta?.body;
+              if (body?.result === "not_found") return "notfound";
+              if (this.isVersionConflict(error)) return "conflict";
+              if (isServerReportedQueryError(error)) {
+                throw new MutationNotExecutedError(
+                  `This document was not deleted. ${errorMessage(error)}`,
+                  error,
+                );
+              }
+              const neverSent =
+                index === 0
+                  ? writeNeverSent("The delete was not sent.", error)
+                  : undefined;
+              if (neverSent) throw neverSent;
+              written.push(document);
+              throw explainConnectionLoss(error);
             }
-            throw (
-              (index === 0 &&
-                writeNeverSent("The delete was not sent.", error)) ||
-              explainConnectionLoss(error)
-            );
-          }
-        };
-      },
+          };
+        },
+      ),
     );
+  }
+
+  /**
+   * Writes do not wait for a refresh: that takes up to the refresh interval of
+   * the index for each document, and forever when it is -1. The written indices
+   * are refreshed once instead, also after a failure in the middle.
+   */
+  private async withRefresh(
+    table: string,
+    context: DriverOperationContext | undefined,
+    write: (
+      written: ElasticsearchWrittenDocument[],
+    ) => Promise<DriverMutationResult>,
+  ): Promise<DriverMutationResult> {
+    const written: ElasticsearchWrittenDocument[] = [];
+    try {
+      const result = await write(written);
+      const warning = await this.refreshWritten(table, written, context);
+      return warning === undefined ? result : { ...result, warning };
+    } catch (error) {
+      const warning = await this.refreshWritten(table, written, context);
+      if (
+        warning !== undefined &&
+        error instanceof Error &&
+        written.some(({ confirmed }) => confirmed)
+      )
+        error.message = `${asSentence(error.message)} ${warning}`;
+      throw error;
+    }
+  }
+
+  /** Never rejects, because the writes before it stand. Returns what to tell the user. */
+  private async refreshWritten(
+    table: string,
+    written: readonly ElasticsearchWrittenDocument[],
+    context?: DriverOperationContext,
+  ): Promise<string | undefined> {
+    if (written.length === 0) return undefined;
+    const waitMs = Math.max(
+      0,
+      Math.min(
+        REFRESH_WAIT_MS,
+        (context?.deadline ?? Infinity) -
+          Date.now() -
+          REFRESH_DEADLINE_MARGIN_MS,
+      ),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reason = await Promise.race([
+      this.refreshIndices(table, written).catch(
+        (error: unknown) =>
+          connectionLossSummary(error) ?? asSentence(responseReason(error)),
+      ),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(
+          () => resolve("Elasticsearch has not refreshed the index in time."),
+          waitMs,
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+    return reason === undefined
+      ? undefined
+      : `The table may show old values for a while, although the confirmed changes are saved. ${reason} Refresh the table later.`;
+  }
+
+  private async refreshIndices(
+    table: string,
+    written: readonly ElasticsearchWrittenDocument[],
+  ): Promise<string | undefined> {
+    const client = this.requireClient();
+    // Not the signal of the operation: a write that ran into its time limit
+    // still has to become visible.
+    const options = { requestTimeout: 2 * REFRESH_WAIT_MS };
+    const names = [...new Set(written.map(({ _index }) => _index))].join(",");
+    try {
+      const { _shards } = await client.indices.refresh(
+        {
+          index:
+            encodeURIComponent(names).length > MAX_REFRESH_TARGET_BYTES
+              ? table
+              : names,
+          ignore_unavailable: true,
+        },
+        options,
+      );
+      return _shards?.failed
+        ? "Elasticsearch could not refresh all shards of the index."
+        : undefined;
+    } catch (error) {
+      if (this.elasticsearchStatus(error) !== 403) throw error;
+      // Reading a document this way refreshes its shard and needs only the
+      // right to read, but it reaches one copy of a replicated shard.
+      await client
+        .mget(
+          {
+            docs: written
+              .filter(({ _id }) => _id)
+              .map(({ _index, _id, routing }) => ({ _index, _id, routing })),
+            _source: false,
+            realtime: false,
+            refresh: true,
+          },
+          options,
+        )
+        .catch(() => undefined);
+      return "This user has no right to refresh the index.";
+    }
   }
 
   async buildMutationPreviewStatements(
@@ -3413,10 +3582,7 @@ export class ElasticsearchDriver implements IDBDriver {
       id !== undefined ? "PUT" : "POST",
       `/${encodeURIComponent(table)}/_doc${
         id !== undefined ? `/${encodeURIComponent(String(id))}` : ""
-      }?${new URLSearchParams({
-        ...(id !== undefined ? { op_type: "create" } : {}),
-        refresh: "wait_for",
-      }).toString()}`,
+      }${id !== undefined ? "?op_type=create" : ""}`,
       this.resolveDocumentForMutation(values),
     );
   }
@@ -4080,7 +4246,6 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       ...(identity.routing === undefined ? {} : { routing: identity.routing }),
       if_seq_no: String(identity.if_seq_no),
       if_primary_term: String(identity.if_primary_term),
-      refresh: "wait_for",
     });
     return `/${encodeURIComponent(identity.index)}/${endpoint}/${encodeURIComponent(identity.id)}?${params}`;
   }
