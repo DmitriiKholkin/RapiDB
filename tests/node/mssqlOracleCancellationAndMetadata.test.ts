@@ -1,4 +1,5 @@
-import type mssql from "mssql";
+import { EventEmitter } from "node:events";
+import mssql from "mssql";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MssqlQuerySession } from "../../src/extension/dbDrivers/mssqlQuerySession";
@@ -519,5 +520,40 @@ describe("Oracle query AbortSignal", () => {
     expect(connection.rollback).toHaveBeenCalledOnce();
     expect(connection.commit).not.toHaveBeenCalled();
     expect(connection.close).toHaveBeenCalledOnce();
+  });
+});
+
+describe("MSSQL connect", () => {
+  it("names the database the server cannot open, not only the failed login", async () => {
+    const connect = vi
+      .spyOn(mssql.ConnectionPool.prototype, "connect")
+      .mockImplementation(async function (this: mssql.ConnectionPool) {
+        const connection = new EventEmitter();
+        const { config } = this as unknown as { config: mssql.config };
+        config.beforeConnect?.(connection as unknown as mssql.Connection);
+        connection.emit("errorMessage", {
+          number: 4060,
+          message: 'Cannot open database "nope" requested by the login.',
+        });
+        connection.emit("errorMessage", { number: 18456, message: "Login" });
+        throw new mssql.ConnectionError("Login failed for user 'u'.", "ELOGIN");
+      });
+    try {
+      const driver = new MSSQLDriver({
+        id: "m",
+        name: "m",
+        type: "mssql",
+        host: "h",
+        username: "u",
+        database: "nope",
+      });
+      await expect(driver.connect()).rejects.toMatchObject({
+        code: "ELOGIN",
+        message:
+          "Cannot open database \"nope\" requested by the login. Login failed for user 'u'.",
+      });
+    } finally {
+      connect.mockRestore();
+    }
   });
 });

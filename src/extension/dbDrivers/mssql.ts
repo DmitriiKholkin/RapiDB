@@ -2404,10 +2404,16 @@ export class MSSQLDriver extends BaseDBDriver {
     }
     this.assertConnectionEpoch(epoch);
     const connections = new Set<mssql.Connection>();
+    // The server names the database first (4060), then says the login failed;
+    // the client reports only the last error.
+    let databaseRefusal: string | undefined;
     const pool = new mssql.ConnectionPool({
       ...this.poolConfig(),
       beforeConnect: (connection) => {
         connections.add(connection);
+        connection.on("errorMessage", (error) => {
+          if (error.number === 4060) databaseRefusal = error.message;
+        });
         connection.once("end", () => connections.delete(connection));
       },
     });
@@ -2422,6 +2428,9 @@ export class MSSQLDriver extends BaseDBDriver {
       this.pool = pool;
     } catch (error) {
       await this.closePool(pool).catch(() => undefined);
+      if (databaseRefusal && error instanceof mssql.ConnectionError) {
+        error.message = `${databaseRefusal} ${error.message}`;
+      }
       throw error;
     }
   }
