@@ -221,3 +221,74 @@ describe("Redis empty collection value with a rename", () => {
     });
   });
 });
+
+describe("Redis sorted set scores", () => {
+  const save = async (value: string) => {
+    const { driver, client } = fixture();
+    client.type.mockResolvedValue("zset");
+    Object.assign(client, { zCard: vi.fn().mockResolvedValue(1) });
+    const saved = await driver
+      .updateRows({
+        database: "db0",
+        schema: "",
+        table: "audit",
+        updates: [{ primaryKeys: { key: "audit:zset" }, changes: { value } }],
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      );
+    return {
+      error: saved?.message,
+      sent: client.sendCommand.mock.calls[0]?.[0].at(9),
+    };
+  };
+  const entry = (score: string) => `[{"value":"m","score":${score}}]`;
+
+  it("accepts ordinary decimals and every score the grid shows", async () => {
+    const shown = [
+      0.1,
+      1.5,
+      -2,
+      5e-324,
+      1.7976931348623157e308,
+      1e21,
+      1e23,
+      2 ** 53,
+      12345678901234567000,
+      3.3333333333333335,
+    ].map((score) => [JSON.stringify(score), score]);
+    for (const [text, stored] of [
+      ...shown,
+      ...shown.map(([text, score]) => [`"${text}"`, score]),
+      ['"1e3"', 1000],
+      ['" +.50 "', 0.5],
+      ['"1."', 1],
+      ['"0.10000000000000001"', 0.1],
+      ['"+inf"', "+inf"],
+      ['"-inf"', "-inf"],
+    ] as const) {
+      const { error, sent } = await save(entry(String(text)));
+      expect(error, String(text)).toBeUndefined();
+      expect(JSON.parse(String(sent))).toEqual([{ value: "m", score: stored }]);
+    }
+  });
+
+  it.each([
+    ['""', /decimal numbers/],
+    ['"  "', /decimal numbers/],
+    ['"0x10"', /decimal numbers/],
+    ['"1e400"', /decimal numbers/],
+    ['"9007199254740993"', /would become 9007199254740992\. Enter a score/],
+    ["9007199254740993", /with or without quotes.*9007199254740992/],
+  ])("refuses the score %s before anything is sent", async (score, message) => {
+    const { error, sent } = await save(entry(score));
+    expect(error).toMatch(message);
+    expect(sent).toBeUndefined();
+  });
+
+  it("still tells to quote a number that is a member", async () => {
+    const { error } = await save('[{"value":9007199254740993,"score":1}]');
+    expect(error).toMatch(/Use a string/);
+  });
+});

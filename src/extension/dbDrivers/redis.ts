@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { noSqlDeleteObservationError } from "../../shared/noSqlDeleteObservation";
+import { compareNumericTokens } from "../../shared/numericNormalization";
 import {
   isRedisBinaryCollectionValueSnapshot,
   isRedisBinaryValueSnapshot,
@@ -603,6 +604,52 @@ function formatRedisSortedSetScore(score: unknown): number | string {
     : parsed === Number.NEGATIVE_INFINITY
       ? "-inf"
       : parsed;
+}
+
+const REDIS_SCORE_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const REDIS_SCORE_KEY_BEFORE = /(?<!\\)"score"\s*:\s*$/;
+
+/**
+ * Redis keeps a score as a double. The decimal must be the shortest text of
+ * its double, as the grid shows it, or that double to the same number of
+ * digits (`0.10000000000000001`, as some Redis clients print 0.1).
+ */
+function parseRedisScore(text: string): number {
+  const score = REDIS_SCORE_TEXT.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isFinite(score)) {
+    throw new Error(
+      `Redis sorted set scores must be decimal numbers in the range of a 64-bit floating-point number, "+inf", or "-inf"; received ${JSON.stringify(text.slice(0, 100))}.`,
+    );
+  }
+  const digits = text
+    .replace(/e.*$/i, "")
+    .replace(/\D/g, "")
+    .replace(/^0+/, "").length;
+  if (
+    compareNumericTokens(text, String(score)) !== 0 &&
+    !(
+      digits >= 1 &&
+      digits <= 17 &&
+      compareNumericTokens(text, score.toPrecision(digits)) === 0
+    )
+  ) {
+    throw new Error(
+      `Redis stores sorted set scores as 64-bit floating-point numbers, with or without quotes, so ${text.slice(0, 100)} would become ${score}. Enter a score Redis can store, such as ${score}, and keep an exact number in the member instead.`,
+    );
+  }
+  return score;
+}
+
+/** For the JSON text of a sorted set, whose scores follow the rule above. */
+function isWritableRedisSortedSetToken(
+  token: string,
+  text: string,
+  index: number,
+): boolean {
+  if (!REDIS_SCORE_KEY_BEFORE.test(text.slice(Math.max(0, index - 64), index)))
+    return isRoundTripJsonNumberToken(token);
+  parseRedisScore(token);
+  return true;
 }
 
 class RedisCollectionDecoder {
@@ -4925,6 +4972,7 @@ export class RedisDriver implements IDBDriver {
         value,
         `${redisType} value`,
         validatePrecision,
+        redisType === "zset" ? isWritableRedisSortedSetToken : undefined,
       );
     }
     const encoded =
@@ -4966,7 +5014,12 @@ export class RedisDriver implements IDBDriver {
   }
 
   private parseRedisSortedSetEntries(value: unknown): RedisSortedSetEntry[] {
-    const parsed = this.parseRedisJsonValue(value, "sorted set value");
+    const parsed = this.parseRedisJsonValue(
+      value,
+      "sorted set value",
+      true,
+      isWritableRedisSortedSetToken,
+    );
     if (!Array.isArray(parsed)) {
       throw new Error(
         "Redis sorted set values must be edited as a JSON array of { value, score } objects.",
@@ -4985,7 +5038,7 @@ export class RedisDriver implements IDBDriver {
           : typeof rawScore === "string"
             ? /^[+-]?inf$/i.test(rawScore.trim())
               ? formatRedisSortedSetScore(rawScore)
-              : Number(rawScore)
+              : parseRedisScore(rawScore.trim())
             : Number.NaN;
       if (typeof score === "number" && !Number.isFinite(score)) {
         throw new Error(
@@ -5010,13 +5063,16 @@ export class RedisDriver implements IDBDriver {
     value: unknown,
     label: string,
     validatePrecision = true,
+    isSafeToken: Parameters<
+      typeof parseJsonForWrite
+    >[1] = isRoundTripJsonNumberToken,
   ): unknown {
     if (typeof value !== "string") {
       return value;
     }
     try {
       return validatePrecision
-        ? parseJsonForWrite(value, isRoundTripJsonNumberToken)
+        ? parseJsonForWrite(value, isSafeToken)
         : JSON.parse(value);
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;

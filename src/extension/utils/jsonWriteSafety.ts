@@ -34,14 +34,18 @@ export function isRoundTripJsonNumberToken(token: string): boolean {
 
 export function parseJsonForWrite(
   text: string,
-  isSafeToken: (token: string) => boolean = isLosslessJsonNumberToken,
+  isSafeToken: (
+    token: string,
+    text: string,
+    index: number,
+  ) => boolean = isLosslessJsonNumberToken,
 ): unknown {
   const parsed: unknown = JSON.parse(text);
   const tokens = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   for (const match of text.matchAll(tokens)) {
     const token = match[0];
     if (token.startsWith('"')) continue;
-    if (!isSafeToken(token)) {
+    if (!isSafeToken(token, text, match.index)) {
       throw new JsonNumericPrecisionError(token);
     }
   }
