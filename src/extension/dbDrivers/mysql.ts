@@ -29,6 +29,7 @@ import {
   MYSQL_EXECUTABLE_COMMENT_SCAN_MESSAGE,
   type SqlCapToken,
   scanSqlForCap,
+  unwrapMysqlVersionComments,
 } from "../utils/sqlStatementScan";
 import {
   BaseDBDriver,
@@ -6207,7 +6208,10 @@ export class MySQLDriver extends BaseDBDriver {
       `SHOW CREATE TABLE \`${database.replace(/`/g, "``")}\`.\`${table.replace(/`/g, "``")}\``,
     );
     const firstRow = rows[0];
-    return firstRow?.["Create Table"] ?? firstRow?.["Create View"] ?? "";
+    const tableDdl = firstRow?.["Create Table"];
+    return tableDdl === undefined
+      ? (firstRow?.["Create View"] ?? "")
+      : unwrapMysqlVersionComments(tableDdl);
   }
   async getRoutineDefinition(
     database: string,

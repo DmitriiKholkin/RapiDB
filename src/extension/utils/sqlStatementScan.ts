@@ -88,6 +88,63 @@ export function hasExecutableMysqlComment(sql: string): boolean {
   );
 }
 
+/**
+ * SHOW CREATE TABLE puts newer clauses, such as PARTITION BY, into comments
+ * that only a server of that version executes. The same server wrote them, so
+ * without the wrapper the statement means the same and can be run. The text
+ * stays as it is if anything in it is unexpected.
+ */
+export function unwrapMysqlVersionComments(ddl: string): string {
+  const [first, second] = [true, false].map((backslashEscapes) =>
+    unwrapMysqlVersionCommentsOnce(ddl, backslashEscapes),
+  );
+  // NO_BACKSLASH_ESCAPES decides where a string ends, and the text does not tell.
+  return first !== undefined && first === second ? first : ddl;
+}
+
+function unwrapMysqlVersionCommentsOnce(
+  ddl: string,
+  backslashEscapes: boolean,
+): string | undefined {
+  let result = "";
+  let index = 0;
+  let inComment = false;
+  while (index < ddl.length) {
+    const char = ddl[index];
+    if (char === "'" || char === '"' || char === "`") {
+      const start = index++;
+      while (index < ddl.length) {
+        if (backslashEscapes && char !== "`" && ddl[index] === "\\") index += 2;
+        else if (ddl[index] !== char) index++;
+        else if (ddl[index + 1] === char) index += 2;
+        else break;
+      }
+      if (index >= ddl.length) return undefined;
+      result += ddl.slice(start, ++index);
+      continue;
+    }
+    if (inComment && ddl.startsWith("*/", index)) {
+      inComment = false;
+      index += 2;
+      result = result.trimEnd();
+      if (/^\w/.test(ddl.slice(index))) result += " ";
+      continue;
+    }
+    if (ddl.startsWith("/*", index)) {
+      const opening = /^\/\*M?!\d{5,6}\s*/.exec(ddl.slice(index, index + 40));
+      if (!opening || inComment) return undefined;
+      inComment = true;
+      index += opening[0].length;
+      if (/\w$/.test(result)) result += " ";
+      continue;
+    }
+    if (char === "#" || ddl.startsWith("--", index)) return undefined;
+    result += char;
+    index++;
+  }
+  return inComment ? undefined : result;
+}
+
 function scanForExecutableMysqlComment(
   sql: string,
   backslashEscapesSingleQuotes: boolean,

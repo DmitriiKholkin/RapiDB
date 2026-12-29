@@ -13,6 +13,7 @@ import {
 import {
   hasExecutableMysqlComment,
   scanSqlForCap,
+  unwrapMysqlVersionComments,
 } from "../../src/extension/utils/sqlStatementScan";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
@@ -108,6 +109,20 @@ describe("readOnly bypass regressions (stage 1)", () => {
     ["SELECT 1 -- /*!50000 , 2 */\r\n", false],
   ])("finds executable comments whether or not a lone CR ends a MySQL line comment: %j", (sql, expected) => {
     expect(hasExecutableMysqlComment(sql)).toBe(expected);
+  });
+
+  it.each([
+    [
+      "CREATE TABLE `t` (\n  `a` int /*!80023 INVISIBLE */,\n  `b` text /*M!100301 COMPRESSED*/ COMMENT '/*!50100 kept */'\n) ENGINE=InnoDB\n/*!50100 PARTITION BY LIST (`a`)\n(PARTITION p0 VALUES IN (1) COMMENT = '*/') */",
+      "CREATE TABLE `t` (\n  `a` int INVISIBLE,\n  `b` text COMPRESSED COMMENT '/*!50100 kept */'\n) ENGINE=InnoDB\nPARTITION BY LIST (`a`)\n(PARTITION p0 VALUES IN (1) COMMENT = '*/')",
+    ],
+    // Where this string ends depends on NO_BACKSLASH_ESCAPES.
+    ["CREATE TABLE `t` (`a` int COMMENT 'x\\' /*!80023 INVISIBLE */)", null],
+    ["CREATE TABLE `t` (`a` int) /* note */ /*!50100 TABLESPACE x */", null],
+    ["CREATE TABLE `t` (`a` int) /*!50100 PARTITION BY", null],
+  ])("unwraps the version comments of SHOW CREATE TABLE only when it is sure: %s", (ddl, plain) => {
+    expect(unwrapMysqlVersionComments(ddl)).toBe(plain ?? ddl);
+    if (plain) expect(hasExecutableMysqlComment(plain)).toBe(false);
   });
 
   it("blocks executable comments when quote boundaries depend on NO_BACKSLASH_ESCAPES", () => {
