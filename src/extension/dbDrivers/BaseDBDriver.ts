@@ -106,7 +106,7 @@ export function formatDatetimeForDisplay(val: unknown): string | null {
   }
   if (typeof val === "string") {
     const m =
-      /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}(?::?\d{2})?|Z)?$/.exec(
+      /^(-?\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}(?::?\d{2})?|Z)?$/.exec(
         val,
       );
     if (m) {

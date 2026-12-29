@@ -1685,3 +1685,31 @@ describe("Oracle WITH FUNCTION statements", () => {
     ]);
   });
 });
+
+describe("Oracle BC dates", () => {
+  it.each([
+    ["DATE", "-0044-03-15 01:02:03", "-0044-03-15 01:02:03"],
+    ["TIMESTAMP(9)", "-0044-03-15 01:02:03.5", "-0044-03-15 01:02:03.5"],
+    [
+      "TIMESTAMP(6) WITH TIME ZONE",
+      "-0044-03-15 01:02:03.5 -08:00",
+      "-0044-03-15 01:02:03.5 -08:00",
+    ],
+  ])("are shown, written and verified with their sign as %s", (type, text, bound) => {
+    const oracle = driver();
+    const column = oracle.column("D", type);
+    expect(oracle.buildTableDataProjection([column])).toContain(
+      'LTRIM(TO_CHAR("D", \'SYYYY-MM-DD',
+    );
+    expect(oracle.formatOutputValue(text, column)).toBe(text);
+    expect(oracle.coerceInputValue(text, column)).toBe(bound);
+    expect(oracle.buildInsertValueExpr(column, 1)).toContain("'SYYYY-MM-DD");
+    expect(
+      oracle.checkPersistedEdit(column, text, { persistedValue: text })?.ok,
+    ).toBe(true);
+    expect(
+      oracle.checkPersistedEdit(column, text, { persistedValue: text.slice(1) })
+        ?.ok,
+    ).toBe(false);
+  });
+});

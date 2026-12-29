@@ -38,7 +38,6 @@ import {
   DATETIME_FILTER_FORMAT,
   formatDatetimeForDisplay,
   invalidTypedFilterValueError,
-  isComparisonFilterOperator,
   isHexLike,
   isTemporalCategory,
   normalizeSqlDatetimeOffsetSpacing,
@@ -1126,6 +1125,29 @@ function isTimezoneAwareOracleTemporal(nativeType: string): boolean {
     typeName === "TIMESTAMP WITH LOCAL TIME ZONE"
   );
 }
+/** A date as YYYY-MM-DD, with a minus sign before a BC year (-4712 to -0001). */
+function isOracleDateOnly(value: string): boolean {
+  // Oracle has no year 0.
+  if (!value.startsWith("-"))
+    return isValidDateOnly(value) && !value.startsWith("0000");
+  const [year, month, day] = value.slice(1).split("-").map(Number);
+  return (
+    /^-\d{4}-\d{2}-\d{2}$/.test(value) &&
+    year >= 1 &&
+    year <= 4712 &&
+    // Every fourth BC year has a February 29th that JavaScript may not have.
+    isValidDateOnly(
+      `${month === 2 && day === 29 && year % 4 === 0 ? "2000" : "2001"}${value.slice(5)}`,
+    )
+  );
+}
+/** ISO text to the second, with the year as Oracle spells it. */
+function oracleInstantText(value: Date): string {
+  return value
+    .toISOString()
+    .replace(/^-00/, "-")
+    .replace(/\.\d{3}Z$/, "");
+}
 function parseOracleTemporalInput(
   value: string,
   options: {
@@ -1134,12 +1156,12 @@ function parseOracleTemporalInput(
 ): Date | null {
   const trimmed = normalizeSqlDatetimeOffsetSpacing(value.trim());
   const match =
-    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?: ?(Z|[+-]\d{2}(?::\d{2})?))?$/i.exec(
+    /^(-?\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(?: ?(Z|[+-]\d{2}(?::\d{2})?))?$/i.exec(
       trimmed,
     );
   if (!match) return null;
   const [, date, time, rawTz] = match;
-  if (!isValidDateOnly(date) || !isValidTimeValue(time)) {
+  if (!isOracleDateOnly(date) || !isValidTimeValue(time)) {
     return null;
   }
   const tz = !rawTz
@@ -1151,7 +1173,7 @@ function parseOracleTemporalInput(
       : rawTz.includes(":")
         ? rawTz
         : `${rawTz}:00`;
-  const parsed = new Date(`${date}T${time}${tz}`);
+  const parsed = new Date(`${date.replace(/^-/, "-00")}T${time}${tz}`);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 function normalizeOracleTemporalText(value: string): {
@@ -1161,7 +1183,7 @@ function normalizeOracleTemporalText(value: string): {
 } | null {
   const trimmed = normalizeSqlDatetimeOffsetSpacing(value.trim());
   const match =
-    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?(?: ?(Z|[+-]\d{2}(?::\d{2})?))?$/i.exec(
+    /^(-?\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?(?: ?(Z|[+-]\d{2}(?::\d{2})?))?$/i.exec(
       trimmed,
     );
   if (!match) return null;
@@ -1239,7 +1261,7 @@ function normalizeOracleTemporalValue(
         `${date} ${seconds} ${normalizedText.timezone}`,
       );
       if (instant) {
-        return `${instant.toISOString().slice(0, 19).replace("T", " ")}${fraction ? `.${fraction}` : ""}`;
+        return `${oracleInstantText(instant).replace("T", " ")}${fraction ? `.${fraction}` : ""}`;
       }
     }
     const parsed = parseOracleTemporalInput(value);
@@ -1296,6 +1318,16 @@ function oracleSelectCandidateKeyword(sql: string): "SELECT" | "WITH" | null {
       ?.toUpperCase();
   return keyword === "SELECT" || keyword === "WITH" ? keyword : null;
 }
+/**
+ * TO_CHAR text of a temporal value. SYYYY gives a BC year its minus sign and
+ * every other year a leading space, which LTRIM takes away.
+ */
+function oracleTemporalText(
+  value: string,
+  format: "" | ".FF9" | ".FF9 TZH:TZM",
+): string {
+  return `LTRIM(TO_CHAR(${value}, 'SYYYY-MM-DD HH24:MI:SS${format}'))`;
+}
 function oracleTemporalProjectionExpression(
   column: Pick<oracledb.Metadata<unknown>, "name" | "dbType">,
   source: string,
@@ -1305,29 +1337,46 @@ function oracleTemporalProjectionExpression(
     return `CASE WHEN ${value} IS NULL THEN NULL ELSE JSON_OBJECT(${value} RETURNING CLOB) END`;
   }
   if (column.dbType === oracledb.DB_TYPE_DATE) {
-    return `TO_CHAR(${value}, 'YYYY-MM-DD HH24:MI:SS')`;
+    return oracleTemporalText(value, "");
   }
   if (column.dbType === oracledb.DB_TYPE_TIMESTAMP) {
-    return `TO_CHAR(${value}, 'YYYY-MM-DD HH24:MI:SS.FF9')`;
+    return oracleTemporalText(value, ".FF9");
   }
   if (column.dbType === oracledb.DB_TYPE_TIMESTAMP_TZ) {
-    return `TO_CHAR(${value}, 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')`;
+    return oracleTemporalText(value, ".FF9 TZH:TZM");
   }
   if (column.dbType === oracledb.DB_TYPE_TIMESTAMP_LTZ) {
-    return `CASE WHEN ${value} IS NULL THEN NULL ELSE TO_CHAR(${value} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.FF9') || 'Z' END`;
+    return `CASE WHEN ${value} IS NULL THEN NULL ELSE ${oracleTemporalText(`${value} AT TIME ZONE 'UTC'`, ".FF9")} || 'Z' END`;
   }
   return null;
 }
+/** The text that Contains searches; zoned values are searched in UTC. */
 function oracleTemporalFilterExpr(column: ColumnTypeMeta): string {
-  const typeName = oracleTypeName(column.nativeType);
   const col = `"${column.name.replace(/"/g, '""')}"`;
-  if (typeName === "DATE") {
-    return `TO_CHAR(${col}, 'YYYY-MM-DD HH24:MI:SS')`;
+  if (oracleTypeName(column.nativeType) === "DATE") {
+    return oracleTemporalText(col, "");
   }
-  if (isTimezoneAwareOracleTemporal(column.nativeType)) {
-    return `RTRIM(RTRIM(TO_CHAR(SYS_EXTRACT_UTC(CAST(${col} AS TIMESTAMP(9) WITH TIME ZONE)), 'YYYY-MM-DD HH24:MI:SS.FF9'), '0'), '.')`;
-  }
-  return `RTRIM(RTRIM(TO_CHAR(${col}, 'YYYY-MM-DD HH24:MI:SS.FF9'), '0'), '.')`;
+  const trimmed = (value: string) =>
+    `RTRIM(RTRIM(${oracleTemporalText(value, ".FF9")}, '0'), '.')`;
+  if (!isTimezoneAwareOracleTemporal(column.nativeType)) return trimmed(col);
+  // SYS_EXTRACT_UTC fails (ORA-01877) for the last hours of year 9999 with a
+  // negative offset, and one such value would fail the read of every row.
+  return (
+    `CASE WHEN ${col} <= TIMESTAMP '9999-12-31 23:59:59.999999999 +00:00' ` +
+    `THEN ${trimmed(`SYS_EXTRACT_UTC(CAST(${col} AS TIMESTAMP(9) WITH TIME ZONE))`)} ` +
+    `ELSE ${trimmed(col)} END`
+  );
+}
+/** Compares with a bound text of oracleTemporalSqlBindText in the column's own order. */
+function oracleTemporalBindExpr(
+  column: ColumnTypeMeta,
+  paramIndex: number,
+): string {
+  if (oracleTypeName(column.nativeType) === "DATE")
+    return `TO_DATE(:${paramIndex}, 'SYYYY-MM-DD HH24:MI:SS')`;
+  return isTimezoneAwareOracleTemporal(column.nativeType)
+    ? `TO_TIMESTAMP_TZ(:${paramIndex}, 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM')`
+    : `TO_TIMESTAMP(:${paramIndex}, 'SYYYY-MM-DD HH24:MI:SS.FF')`;
 }
 
 function oracleTemporalBindText(
@@ -1341,7 +1390,7 @@ function oracleTemporalBindText(
       : value instanceof Date && !Number.isNaN(value.getTime())
         ? `${oracleTimestampPreviewText(value, timezoneAware)}${timezoneAware ? " +00:00" : ""}`
         : "";
-  if (isValidDateOnly(text)) text += " 00:00:00";
+  if (isOracleDateOnly(text)) text += " 00:00:00";
   const normalized = normalizeOracleTemporalText(text);
   if (!normalized || !parseOracleTemporalInput(text)) return null;
   if (!timezoneAware) return normalized.text;
@@ -1368,7 +1417,7 @@ function normalizeOracleTemporalFilterValue(
   column: ColumnTypeMeta,
 ): string {
   const normalized = oracleTemporalBindText(value, column);
-  if (normalized === null) {
+  if (normalized === null || /\.\d{10}/.test(normalized)) {
     throw markRequestRefusal(
       new TypeError(
         `[RapiDB Filter] Column ${column.name} expects a valid Oracle temporal value, ${DATETIME_FILTER_FORMAT}; ${JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value)} is not one.`,
@@ -1390,9 +1439,11 @@ function canonicalOracleTemporalEdit(
   if (!isTimezoneAwareOracleTemporal(column.nativeType)) return normalized.text;
   const [date, time] = normalized.text.split(" ");
   const [seconds, fraction = ""] = time.split(".");
-  const instant = new Date(`${date}T${seconds}${normalized.timezone}`);
-  if (Number.isNaN(instant.getTime())) return null;
-  return `${instant.toISOString().slice(0, 19)}${fraction ? `.${fraction}` : ""}Z`;
+  const instant = parseOracleTemporalInput(
+    `${date} ${seconds} ${normalized.timezone}`,
+  );
+  if (!instant) return null;
+  return `${oracleInstantText(instant)}${fraction ? `.${fraction}` : ""}Z`;
 }
 function formatOracleQueryValue(
   value: unknown,
@@ -5802,19 +5853,17 @@ END;`,
       return `CASE WHEN ${identifier} IS NULL THEN NULL ELSE JSON_OBJECT(${identifier} RETURNING CLOB) END`;
     }
     const typeName = oracleTypeName(column.nativeType);
-    const format =
-      typeName === "DATE"
-        ? "YYYY-MM-DD HH24:MI:SS"
-        : typeName.startsWith("TIMESTAMP") &&
-            typeName !== "TIMESTAMP WITH LOCAL TIME ZONE"
-          ? isTimezoneAwareOracleTemporal(column.nativeType)
-            ? "YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM"
-            : "YYYY-MM-DD HH24:MI:SS.FF9"
-          : null;
+    if (typeName === "DATE") return oracleTemporalText(identifier, "");
     if (typeName === "TIMESTAMP WITH LOCAL TIME ZONE") {
-      return `CASE WHEN ${identifier} IS NULL THEN NULL ELSE TO_CHAR(${identifier} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.FF9') || 'Z' END`;
+      return `CASE WHEN ${identifier} IS NULL THEN NULL ELSE ${oracleTemporalText(`${identifier} AT TIME ZONE 'UTC'`, ".FF9")} || 'Z' END`;
     }
-    return format ? `TO_CHAR(${identifier}, '${format}')` : identifier;
+    if (!typeName.startsWith("TIMESTAMP")) return identifier;
+    return oracleTemporalText(
+      identifier,
+      isTimezoneAwareOracleTemporal(column.nativeType)
+        ? ".FF9 TZH:TZM"
+        : ".FF9",
+    );
   }
   override qualifiedTableName(
     _database: string,
@@ -5852,13 +5901,8 @@ END;`,
     column: ColumnTypeMeta,
     paramIndex: number,
   ): string {
-    if (oracleTypeName(column.nativeType) === "DATE")
-      return `TO_DATE(:${paramIndex}, 'YYYY-MM-DD HH24:MI:SS')`;
-    if (this.isDatetimeWithTime(column.nativeType)) {
-      return isTimezoneAwareOracleTemporal(column.nativeType)
-        ? `TO_TIMESTAMP_TZ(:${paramIndex}, 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')`
-        : `TO_TIMESTAMP(:${paramIndex}, 'YYYY-MM-DD HH24:MI:SS.FF')`;
-    }
+    if (this.isDatetimeWithTime(column.nativeType))
+      return oracleTemporalBindExpr(column, paramIndex);
     return `:${paramIndex}`;
   }
   buildMutationValueExpr(
@@ -6392,10 +6436,11 @@ END;`,
     if (typeof value === "bigint") return value.toString();
     if (oracleTypeName(column.nativeType) === "DATE") {
       if (typeof value === "string") {
-        const match = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?$/.exec(
-          value.trim(),
-        );
-        if (match?.[1] && isValidDateOnly(match[1])) {
+        const match =
+          /^(-?\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}:\d{2}))?$/.exec(
+            value.trim(),
+          );
+        if (match?.[1] && isOracleDateOnly(match[1])) {
           return match[2] ? `${match[1]} ${match[2]}` : match[1];
         }
       }
@@ -6698,7 +6743,10 @@ END;`,
                 canonical:
                   value === null || value === ""
                     ? input
-                    : ` ${input.replace("T", " ").replace(/Z$/, "")}`,
+                    : input
+                        .replace("T", " ")
+                        .replace(/Z$/, "")
+                        .replace(/^(?!-)/, " "),
               };
             }
             return null;
@@ -6748,13 +6796,17 @@ END;`,
     val: string | [string, string],
     paramIndex: number,
   ): FilterConditionResult | null {
-    const buildInSql = (expression: string, count: number): string => {
+    const buildInSql = (
+      expression: string,
+      count: number,
+      placeholder = (index: number) => `:${index}`,
+    ): string => {
       const groups: string[] = [];
       const groupSize = 1000;
       for (let offset = 0; offset < count; offset += groupSize) {
         const placeholders = Array.from(
           { length: Math.min(groupSize, count - offset) },
-          (_, index) => `:${paramIndex + offset + index}`,
+          (_, index) => placeholder(paramIndex + offset + index),
         );
         groups.push(`${expression} IN (${placeholders.join(", ")})`);
       }
@@ -6974,57 +7026,32 @@ END;`,
           params: [literalContainsPattern(v.trim())],
         };
       }
-      const normalizeComparable = (rawValue: string) => {
-        const normalized =
-          normalizeOracleTemporalValue(rawValue, {
-            preserveExplicitTimezoneText: !isTimezoneAwareOracleTemporal(
-              column.nativeType,
-            ),
-          }) ?? rawValue.trim();
+      // Compared as dates, not as text: BC years would sort backwards.
+      const bind = (rawValue: string) => {
+        normalizeOracleTemporalFilterValue(rawValue, column);
+        const text = oracleTemporalSqlBindText(rawValue, column);
         return oracleTypeName(column.nativeType) === "DATE"
-          ? normalized.replace(/\.\d+$/, "")
-          : normalized;
+          ? text?.replace(/\.\d+$/, "")
+          : text;
       };
       if (operator === "between" && Array.isArray(val)) {
-        normalizeOracleTemporalFilterValue(val[0], column);
-        normalizeOracleTemporalFilterValue(val[1], column);
         return {
-          sql: `${temporalExpr} BETWEEN :${paramIndex} AND :${paramIndex + 1}`,
-          params: [normalizeComparable(val[0]), normalizeComparable(val[1])],
+          sql: `${col} BETWEEN ${oracleTemporalBindExpr(column, paramIndex)} AND ${oracleTemporalBindExpr(column, paramIndex + 1)}`,
+          params: [bind(val[0]), bind(val[1])],
         };
       }
       if (operator === "in") {
-        const inputParts = splitSqlFilterList(v);
-        inputParts.forEach((part) => {
-          normalizeOracleTemporalFilterValue(part, column);
-        });
-        const parts = inputParts.map(normalizeComparable);
+        const parts = splitSqlFilterList(v);
         return {
-          sql: buildInSql(temporalExpr, parts.length),
-          params: parts,
-        };
-      }
-      normalizeOracleTemporalFilterValue(v, column);
-      const normalized =
-        normalizeOracleTemporalValue(v, {
-          preserveExplicitTimezoneText: !isTimezoneAwareOracleTemporal(
-            column.nativeType,
+          sql: buildInSql(col, parts.length, (index) =>
+            oracleTemporalBindExpr(column, index),
           ),
-        }) ?? v.trim();
-      const comparable =
-        oracleTypeName(column.nativeType) === "DATE"
-          ? normalized.replace(/\.\d+$/, "")
-          : normalized;
-      if (isComparisonFilterOperator(operator)) {
-        const sqlOp = operator === "neq" ? "<>" : this.sqlOperator(operator);
-        return {
-          sql: `${temporalExpr} ${sqlOp} :${paramIndex}`,
-          params: [comparable],
+          params: parts.map(bind),
         };
       }
       return {
-        sql: `${temporalExpr} LIKE :${paramIndex}`,
-        params: [`%${comparable}%`],
+        sql: `${col} ${operator === "neq" ? "<>" : this.sqlOperator(operator)} ${oracleTemporalBindExpr(column, paramIndex)}`,
+        params: [bind(v)],
       };
     }
     const textBind = (text: string): unknown =>

@@ -713,12 +713,12 @@ describe("temporal filter operator coverage", () => {
     );
 
     expect(gtCondition).toEqual({
-      sql: `RTRIM(RTRIM(TO_CHAR(SYS_EXTRACT_UTC(CAST("event_at" AS TIMESTAMP(9) WITH TIME ZONE)), 'YYYY-MM-DD HH24:MI:SS.FF9'), '0'), '.') > :1`,
-      params: ["2026-04-23 12:34:56"],
+      sql: `"event_at" > TO_TIMESTAMP_TZ(:1, 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM')`,
+      params: ["2026-04-23 12:34:56.0 +00:00"],
     });
     expect(inCondition).toEqual({
-      sql: `RTRIM(RTRIM(TO_CHAR(SYS_EXTRACT_UTC(CAST("event_at" AS TIMESTAMP(9) WITH TIME ZONE)), 'YYYY-MM-DD HH24:MI:SS.FF9'), '0'), '.') IN (:1, :2)`,
-      params: ["2026-04-23 12:34:56", "2026-04-24 08:00:00"],
+      sql: `"event_at" IN (TO_TIMESTAMP_TZ(:1, 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'), TO_TIMESTAMP_TZ(:2, 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'))`,
+      params: ["2026-04-23 12:34:56.0 +00:00", "2026-04-24 08:00:00.0 +00:00"],
     });
   });
 
@@ -822,8 +822,11 @@ describe("temporal filter operator coverage", () => {
               3,
             ),
           ).toEqual(direct);
+          // SYS_EXTRACT_UTC fails for a value that is past year 9999 in UTC.
           if (nativeType.includes("TIME ZONE"))
-            expect(direct?.sql).toContain("SYS_EXTRACT_UTC");
+            expect(direct?.sql).toMatch(
+              /^CASE WHEN "event_at" <= TIMESTAMP '9999-12-31 .* THEN .*SYS_EXTRACT_UTC/,
+            );
         }
       }
     }
@@ -873,12 +876,20 @@ describe("temporal filter operator coverage", () => {
     expect(
       driver.buildFilterCondition(dateColumn, "eq", normalizedDate, 1),
     ).toEqual({
-      sql: `TO_CHAR("event_date", 'YYYY-MM-DD HH24:MI:SS') = :1`,
+      sql: `"event_date" = TO_DATE(:1, 'SYYYY-MM-DD HH24:MI:SS')`,
       params: ["2024-02-29 00:00:00"],
     });
     expect(
       driver.normalizeFilterValue(dateColumn, "eq", "2024-02-29 12:34:56"),
     ).toBe("2024-02-29 12:34:56");
     expect(driver.getCapabilities().isTableFilterError?.(message)).toBe(true);
+    // A BC year has a minus sign; there is no year 0.
+    expect(
+      driver.buildFilterCondition(dateColumn, "lt", "-0044-03-15", 1)?.params,
+    ).toEqual(["-0044-03-15 00:00:00"]);
+    for (const invalid of ["0000-01-01", "-0044-02-30", "-0005-02-29"])
+      expect(() =>
+        driver.buildFilterCondition(dateColumn, "eq", invalid, 1),
+      ).toThrow(message);
   });
 });

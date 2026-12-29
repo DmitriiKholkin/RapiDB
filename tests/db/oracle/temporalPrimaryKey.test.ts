@@ -81,7 +81,7 @@ async function withTable(
 }
 
 describe("Oracle exact temporal primary keys (live)", () => {
-  it("keeps DATE display unchanged and targets, verifies and pages by era", async () => {
+  it("shows a BC DATE with its sign and targets, verifies and pages by era", async () => {
     await withTable(
       'ID DATE PRIMARY KEY, AMOUNT NUMBER(10), "__rapidb_oracle_temporal_key_0" NUMBER(10) DEFAULT 4',
       async ({ driver, service, mutations, scope, table, apply }) => {
@@ -98,11 +98,11 @@ describe("Oracle exact temporal primary keys (live)", () => {
           ).rows.map(({ __col_0, __col_1 }) => [__col_0, __col_1]);
         const page = await service.getPage(...scope, 1, 10, []);
         expect(page.rows).toEqual(
-          Array(2).fill({
-            ID: sameDisplay,
+          [`-${sameDisplay}`, sameDisplay].map((ID) => ({
+            ID,
             AMOUNT: 1,
             __rapidb_oracle_temporal_key_0: 4,
-          }),
+          })),
         );
         const keys = page.oracleTemporalRowIdentities;
         expect(keys).toEqual([
@@ -148,12 +148,12 @@ describe("Oracle exact temporal primary keys (live)", () => {
           expect(exported.map((row) => [row.ID, row.AMOUNT])).toEqual(
             direction === "asc"
               ? [
-                  [sameDisplay, 2],
+                  [`-${sameDisplay}`, 2],
                   [sameDisplay, 1],
                 ]
               : [
                   [sameDisplay, 1],
-                  [sameDisplay, 2],
+                  [`-${sameDisplay}`, 2],
                 ],
           );
           expect(exported.every((row) => Object.keys(row).length === 3)).toBe(
@@ -227,7 +227,7 @@ describe("Oracle exact temporal primary keys (live)", () => {
         );
         await insertTableRow(mutations, ...scope, { AMOUNT: 9 });
         expect((await service.getPage(...scope, 1, 10, [])).rows).toEqual([
-          { ID: sameDisplay, AMOUNT: 9 },
+          { ID: `-${sameDisplay}`, AMOUNT: 9 },
           { ID: sameDisplay, AMOUNT: 1 },
         ]);
       },
@@ -283,7 +283,10 @@ describe("Oracle exact temporal primary keys (live)", () => {
           await driver.query(`INSERT INTO ${table} VALUES (1, ${literal}, 1)`);
         }
         const page = await service.getPage(...scope, 1, 10, []);
-        expect(page.rows[0]).toEqual(page.rows[1]);
+        expect(page.rows[0]).toEqual({
+          ...page.rows[1],
+          ID: `-${page.rows[1].ID}`,
+        });
         const keys = page.oracleTemporalRowIdentities;
         expect(keys).toEqual([
           { ID: { $rapidbOracleTemporalKey: `-${ts}` } },

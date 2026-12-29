@@ -198,7 +198,7 @@ describe("Oracle preview SQL literals", () => {
         column,
       ]),
     ).toBe(
-      `INSERT INTO "APP"."T" ("TS") VALUES (TO_TIMESTAMP_TZ('${bound}', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'))`,
+      `INSERT INTO "APP"."T" ("TS") VALUES (TO_TIMESTAMP_TZ('${bound}', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'))`,
     );
   });
 

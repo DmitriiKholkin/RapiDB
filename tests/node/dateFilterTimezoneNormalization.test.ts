@@ -224,7 +224,7 @@ describe("date filter timezone normalization", () => {
           `2024-03-10T00:30:00${suffix}`,
           1,
         )?.params,
-      ).toEqual(["2024-03-10 00:30:00"]);
+      ).toEqual(["2024-03-10 00:30:00.0 +00:00"]);
     }
     for (const [nativeType, category] of [
       ["DATE", "date"],
@@ -305,7 +305,7 @@ describe("date filter timezone normalization", () => {
         "2024-03-10T00:30:00.123456789+1400",
         1,
       )?.params,
-    ).toEqual(["2024-03-09 10:30:00.123456789"]);
+    ).toEqual(["2024-03-10 00:30:00.123456789 +14:00"]);
     expect(
       oracleDriver.buildFilterCondition(
         datetimeColumn,
@@ -313,7 +313,7 @@ describe("date filter timezone normalization", () => {
         "2024-03-10T00:30:00.123456789-0330",
         1,
       )?.params,
-    ).toEqual(["2024-03-10 04:00:00.123456789"]);
+    ).toEqual(["2024-03-10 00:30:00.123456789 -03:30"]);
   });
 
   it("builds PostgreSQL LIKE filter for date from copied datetime+timezone", () => {

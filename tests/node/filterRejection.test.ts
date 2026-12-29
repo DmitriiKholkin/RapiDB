@@ -150,10 +150,14 @@ it.each([
     entries.map((_, index) => `:${index + 3}`),
   );
   const expression = firstGroup?.sql.split(" IN (")[0];
+  const member =
+    category === "datetime"
+      ? "TO_TIMESTAMP(:1003, 'SYYYY-MM-DD HH24:MI:SS.FF')"
+      : ":1003";
   expect(
     driver.buildFilterCondition(meta, "in", `${limit},${last}`, 3),
   ).toEqual({
-    sql: `(${firstGroup?.sql} OR ${expression} IN (:1003))`,
+    sql: `(${firstGroup?.sql} OR ${expression} IN (${member}))`,
     params: [...(firstGroup?.params ?? []), ...(lastGroup?.params ?? [])],
   });
 });
