@@ -179,6 +179,8 @@ export interface TableGridLayout {
 }
 
 interface TableGridProps {
+  /** An error replaced the rows, so their absence says nothing about the table. */
+  rowsNotLoaded?: boolean;
   getRowMutationBlockReason?: (rowIdx: number) => string | null;
   getRowUpdateBlockReason?: (rowIdx: number) => string | null;
   canEditRows: boolean;
@@ -287,6 +289,7 @@ function TableDataGrid({
   getPasteBlockReason,
   canSelectAndDeleteRows,
   rowSelectionDisabled = false,
+  rowsNotLoaded = false,
   colSizes: defaultColSizes,
   columns,
   editCell,
@@ -1757,7 +1760,9 @@ function TableDataGrid({
           }}
         >
           <Icon name="inbox" size={28} style={{ opacity: 0.4 }} />
-          <div style={{ fontSize: 13, marginTop: 8 }}>No rows found</div>
+          <div style={{ fontSize: 13, marginTop: 8 }}>
+            {rowsNotLoaded ? "Rows were not loaded" : "No rows found"}
+          </div>
         </div>
       )}
 

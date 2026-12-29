@@ -233,8 +233,10 @@ describe("TableView", () => {
     });
 
     expect(screen.getByText(/Bad filter expression/)).toBeTruthy();
-    expect(screen.getByText("0 rows total")).toBeTruthy();
-    expect(screen.getByText("Page 1 of 1")).toBeTruthy();
+    // The table may well have rows; they were only not read.
+    expect(screen.getByText("Total unavailable")).toBeTruthy();
+    expect(screen.getByText("Rows were not loaded")).toBeTruthy();
+    expect(screen.queryByText("No rows found")).toBeNull();
     expect(screen.queryByText("Alice")).toBeNull();
     expect(postedMessagesOfType("fetchPage")).toHaveLength(1);
     expect(

@@ -631,6 +631,11 @@ export function TableView({
           unresolvedPendingCount === 0
         }
         rowSelectionDisabled={mutationBusy}
+        rowsNotLoaded={
+          data.totalCountIsLowerBound &&
+          data.totalCount === 0 &&
+          (data.readError ?? data.filterError) !== null
+        }
         colSizes={data.colSizes}
         columns={data.columns}
         nonSortableColumnNames={data.pageScopedColumnNames}

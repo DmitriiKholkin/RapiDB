@@ -1383,7 +1383,8 @@ export function useTableDataController({
           pasteStructureEpochRef.current++;
           setRows([]);
           setTotalCount(0);
-          setTotalCountIsLowerBound(false);
+          // Nothing was counted: "0 rows" would be a statement about the table.
+          setTotalCountIsLowerBound(true);
           setExecutionTimeMs(undefined);
           if (requestedPageRef.current !== 1) {
             skipNextFetchRef.current = true;
