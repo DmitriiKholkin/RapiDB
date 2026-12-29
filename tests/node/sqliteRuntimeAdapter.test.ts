@@ -695,7 +695,7 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
   it.each([
     "main",
     "other db",
-  ])("refuses a delete in %s after another program added a column", async (schema) => {
+  ])("refuses a delete in %s that a trigger skipped or after another program added a column", async (schema) => {
     const { driver, filePath } = await createDriver();
     await driver.connect();
     await driver.query(`ATTACH '${filePath}.attached' AS "other db"`);
@@ -725,6 +725,18 @@ describe("SQLite better-sqlite3 runtime adapter", () => {
     );
     if (!first || !second) throw new Error("Expected delete plans");
     await mutations.executePreparedDeletePlan(first);
+    await driver.query(
+      `CREATE TRIGGER "${schema}".keep BEFORE DELETE ON "it's" BEGIN SELECT RAISE(IGNORE); END`,
+    );
+    await expect(
+      mutations.executePreparedDeletePlan(second),
+    ).rejects.toMatchObject({
+      deleteResult: {
+        affectedRows: 0,
+        error: expect.stringContaining("a trigger skipped the delete"),
+      },
+    });
+    await driver.query(`DROP TRIGGER "${schema}".keep`);
     const other = (await createDriver()).driver;
     await other.connect();
     await other.query(

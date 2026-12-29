@@ -900,7 +900,7 @@ export interface TransactionOperation {
 export class GuardedDeleteConflictError extends Error {
   constructor() {
     super(
-      "A selected row changed, was replaced, or was deleted since it was loaded, or a column was added to the table. The delete could not match it. Refresh the table and review the rows before retrying.",
+      "A selected row changed, was replaced, or was deleted since it was loaded, a column was added to the table, or a trigger skipped the delete. The delete did not affect that row. Refresh the table and review the rows before retrying.",
     );
   }
 }
