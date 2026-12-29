@@ -191,6 +191,12 @@ Times were measured on local test databases. Over a slow network, fewer requests
 - Redis: sorted set scores that are blank, not decimal or would be rounded are refused, and large scores shown in the grid can be saved back.
 - MCP: `read_table` returns the value of a SQL Server `sql_variant` instead of an internal object, an invalid `rapidb.mcp.port` is reported, and an unsupported MongoDB cursor modifier such as `.count()` is refused with the reason.
 - MCP and read-only connections: a refused query that starts with a parenthesis, `TABLE` or `VALUES` explains how to write it as a read.
+- Oracle: the query editor shows numbers inside `JSON` columns exactly. A number of more than about 16 digits was rounded before.
+- Oracle: opening the storage table of a nested table column says that Oracle does not allow it and names the table to open, instead of showing an empty page.
+- MySQL: **Show DDL** of a table with partitions, invisible columns or indexes and similar clauses gives a statement that **Run** accepts. These clauses were inside executable comments before.
+- MongoDB: **Between** on a date field with the bounds in the wrong order is refused with the right order, and `{"$binary": ...}` with an invalid subtype is refused instead of being read as subtype 0.
+- Table Viewer: when a filter or a page that is too large replaces the rows with an error, the table says that the rows were not loaded, not "0 rows total".
+- Table Viewer: after a disconnect, a confirmed delete is no longer described as still in progress.
 
 ## 0.1.20 (2026-12-12)
 
