@@ -323,6 +323,15 @@ function getDriverDisplaySnapshotValue(
     return undefined;
   }
 
+  return mssqlSnapshotDisplay(value, nativeType);
+}
+
+/** The value a SQL Server snapshot stands for; undefined for anything else. */
+export function mssqlSnapshotDisplay(
+  value: unknown,
+  nativeType?: string,
+): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
   const snapshot = value as {
     __rapidbSqlVariant?: unknown;
     __rapidbSpatial?: unknown;

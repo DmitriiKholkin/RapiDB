@@ -2709,6 +2709,32 @@ describe("McpToolService", () => {
       expect(args[7]).toEqual({ column: "name", direction: "desc" });
     });
 
+    it("returns the value of a SQL Server sql_variant, not its snapshot", async () => {
+      const harness = createHarness([connection("mssql")]);
+      const variant = {
+        name: "v",
+        type: "sql_variant",
+        nativeType: "sql_variant",
+      };
+      harness.reader.getColumns.mockResolvedValue([variant]);
+      harness.reader.getPage.mockResolvedValue({
+        columns: [variant],
+        rows: [
+          { v: { __rapidbSqlVariant: 1, displayValue: "1.50" } },
+          { v: null },
+        ],
+        totalCount: 2,
+      });
+      const data = parse(
+        await harness.tools.readTable({
+          ...target,
+          connectionId: "mssql-1",
+          schema: "dbo",
+        }),
+      );
+      expect(data.rows).toEqual([["1.50"], [null]]);
+    });
+
     it("refuses an unknown name before reading, listing the table's columns", async () => {
       const harness = withUsers();
 

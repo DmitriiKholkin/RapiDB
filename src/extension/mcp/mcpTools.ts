@@ -69,6 +69,7 @@ import {
 } from "../utils/connectionLoss";
 import { redactDiagnosticText } from "../utils/diagnosticRedaction";
 import { normalizeUnknownError } from "../utils/errorHandling";
+import { mssqlSnapshotDisplay } from "../utils/exportValueFormat";
 import { logger } from "../utils/logger";
 import { splitMySQLScript } from "../utils/mysqlScriptSplit";
 import { oracleReadHasReferences } from "../utils/oracleReadBinding";
@@ -2314,6 +2315,8 @@ export class McpToolService {
           if (oracleNumbers?.[index] !== undefined) {
             return oracleNumberCell(cell, oracleNumbers[index]);
           }
+          if (session.connection.type === "mssql")
+            return mssqlSnapshotDisplay(cell, typeOf.get(names[index])) ?? cell;
           return isRedis ? redisBinaryAsText(cell) : cell;
         }),
       );
