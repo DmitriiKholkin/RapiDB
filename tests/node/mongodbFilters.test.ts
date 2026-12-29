@@ -686,6 +686,30 @@ describe("MongoDBDriver schema type inference", () => {
     expect(normalize('BinData(128,"yv4=")')).toBe(other);
     expect(normalize(other)).toBe(other);
     expect(normalize('BinData(0,"yv4=")')).toBe("0xcafe");
+    expect(() =>
+      normalize('{"$binary":{"base64":"yv4=","subType":"zz"}}'),
+    ).toThrow(/Invalid MongoDB binary filter value.*subType/);
+  });
+
+  it("refuses the reversed bounds of a date range", async () => {
+    const driver = new MongoDBDriver({
+      id: "mongodb-date-range",
+      type: "mongodb",
+      name: "mongo-date-range",
+    });
+    const normalize = (value: [string, string]) =>
+      (
+        driver as unknown as {
+          normalizeInlineFilters(filters: unknown, columns: unknown): unknown;
+        }
+      ).normalizeInlineFilters(
+        [{ column: "at", operator: "between", value }],
+        [{ name: "at", nativeType: "date", category: "datetime" }],
+      );
+    expect(() => normalize(["2025-02-01", "2025-01-31 23:59"])).toThrow(
+      '"2025-02-01" is greater than "2025-01-31 23:59"',
+    );
+    expect(normalize(["2025-01-31 23:59", "2025-02-01"])).toHaveLength(1);
   });
 
   it("prefers non-null samples for nullable MongoDB fields", async () => {

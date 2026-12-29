@@ -2225,11 +2225,21 @@ function parseMongoDisplayBinData(value: string): Binary | null {
 function parseExtendedJsonBinary(value: string): Binary | undefined {
   if (!/^\{\s*"\$binary"/.test(value)) return undefined;
   try {
-    const parsed: unknown = BSON.EJSON.parse(value);
-    return parsed instanceof Binary ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
+    const { $binary: binary } = JSON.parse(value) as {
+      $binary: { base64: unknown; subType: unknown };
+    };
+    // EJSON.parse would read any other subtype as 0.
+    if (/^[0-9a-f]{1,2}$/i.test(String(binary.subType)))
+      return createMongoBinData(
+        Number.parseInt(String(binary.subType), 16),
+        binary.base64,
+      );
+  } catch {}
+  throw markRequestRefusal(
+    new Error(
+      `Invalid MongoDB binary filter value ${JSON.stringify(value)}. Use {"$binary":{"base64":"<canonical base64>","subType":"<hex 00 to ff>"}}, BinData(subtype, "<base64>") or 0x hex.`,
+    ),
+  );
 }
 
 function coerceMongoBinaryValue(
@@ -7695,6 +7705,17 @@ export class MongoDBDriver implements IDBDriver {
       if (normalized === undefined) {
         return filter;
       }
+      if (
+        filter.operator === "between" &&
+        column.nativeType === "date" &&
+        Array.isArray(normalized)
+      ) {
+        assertFilterBetweenOrder(
+          { name: column.name, category: "datetime" },
+          normalized,
+          filter.value,
+        );
+      }
 
       return {
         ...filter,
@@ -7727,11 +7748,13 @@ export class MongoDBDriver implements IDBDriver {
       column.category === "datetime" ||
       column.nativeType === "objectId"
     ) {
+      const binary =
+        column.category === "binary"
+          ? parseExtendedJsonBinary(trimmed)
+          : undefined;
       let coerced: unknown;
       try {
-        coerced =
-          (column.category === "binary" && parseExtendedJsonBinary(trimmed)) ||
-          this.coerceInputValue(trimmed, column);
+        coerced = binary ?? this.coerceInputValue(trimmed, column);
       } catch (error) {
         if (column.category !== "binary") throw error;
         return trimmed;
