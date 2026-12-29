@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
@@ -826,6 +827,26 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
       'v stored 0x01020000 instead of "0x0102"',
     );
     expect(message(Buffer.alloc(100))).toContain("… (100 bytes) instead of");
+  });
+
+  it("finds a SQL Server real key by the value the column stores", () => {
+    const driver = new MSSQLDriver({
+      id: "s",
+      name: "s",
+      type: "mssql",
+      host: "h",
+      username: "u",
+    });
+    const key = (nativeType: string) =>
+      driver.buildPrimaryKeyComparison(
+        column(nativeType, { category: "float" }),
+        "0.7",
+      );
+    expect(key("real")).toEqual({
+      sql: "[v] = CAST(? AS real)",
+      params: ["0.7"],
+    });
+    expect(key("float")).toBeNull();
   });
 
   it("refuses interval parts that the server would misread or round away", () => {

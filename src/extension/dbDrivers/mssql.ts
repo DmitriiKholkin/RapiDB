@@ -5441,7 +5441,17 @@ export class MSSQLDriver extends BaseDBDriver {
     value: unknown,
   ): MutationSqlExpression | null {
     const expression = this.buildTablePrimaryKeyExpr(column);
-    if (!expression) return null;
+    if (!expression) {
+      // A real holds 0.7 rounded, which no longer equals the 0.7 of a parameter.
+      const single =
+        value !== null && mssqlSinglePrecisionFilterType(column.nativeType);
+      return single
+        ? {
+            sql: `${this.quoteIdentifier(column.name)} = CAST(? AS ${single})`,
+            params: [value],
+          }
+        : null;
+    }
     if (!isMssqlSqlVariantPrimaryKeyValue(value)) {
       throw new TypeError(
         `Missing exact stored identity for SQL Server sql_variant primary key "${column.name}". Refresh the table and try again.`,
