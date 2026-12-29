@@ -632,6 +632,11 @@ describe("McpService", () => {
     expect(host.state.errors).toEqual([
       expect.stringMatching(/^rapidb\.mcp\.port is set to 99999, .*free port/),
     ]);
+    // The server already listens on a free port, so nothing restarts.
+    host.state.settings.port = 88888;
+    fireConfigurationChange("rapidb.mcp.port");
+    await vi.waitFor(() => expect(host.state.errors).toHaveLength(2));
+    expect(host.state.errors[1]).toContain("is set to 88888");
   });
 
   it("says nothing about ports when the configured one is free or random", async () => {

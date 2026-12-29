@@ -317,6 +317,12 @@ export class McpService {
       this.portOutcome = undefined;
       return;
     }
+    // Also while a server runs: an invalid port counts as 0, so nothing restarts.
+    if (settings.invalidPort !== undefined)
+      this.warnAboutPort(
+        `invalid:${settings.invalidPort}`,
+        `rapidb.mcp.port is set to ${settings.invalidPort}, which is not a whole number from 0 to 65535. The RapiDB MCP server uses a free port instead, and it changes on every start.`,
+      );
     if (this.server) {
       if (this.resetPendingFrom !== undefined) await this.adoptStoredToken();
       return;
@@ -365,11 +371,6 @@ export class McpService {
     this.server = server;
     this.configuredPort = settings.port;
     logger.info(`RapiDB MCP server listening on ${server.url}`);
-    if (settings.invalidPort !== undefined)
-      this.warnAboutPort(
-        `invalid:${settings.invalidPort}`,
-        `rapidb.mcp.port is set to ${settings.invalidPort}, which is not a whole number from 0 to 65535. The RapiDB MCP server uses a free port instead, and it changes on every start.`,
-      );
     this.definitionsChanged.fire();
   }
 
