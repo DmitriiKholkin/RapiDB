@@ -625,6 +625,15 @@ describe("McpService", () => {
     expect(host.state.warnings).toEqual([host.state.errors[0]]);
   });
 
+  it("says that an invalid port setting is not used", async () => {
+    host.state.settings = { enabled: true, port: 99999 };
+    const service = await createService();
+    expect(service.getStatus().state).toBe("running");
+    expect(host.state.errors).toEqual([
+      expect.stringMatching(/^rapidb\.mcp\.port is set to 99999, .*free port/),
+    ]);
+  });
+
   it("says nothing about ports when the configured one is free or random", async () => {
     host.state.settings.enabled = true;
     const service = await createService();

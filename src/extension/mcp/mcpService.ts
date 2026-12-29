@@ -47,18 +47,22 @@ export function isMcpServed(
 
 const PORT_RETRY_MS = 5_000;
 
-function readSettings(): { enabled: boolean; port: number } {
+function readSettings(): {
+  enabled: boolean;
+  port: number;
+  invalidPort?: string;
+} {
   const configuration = vscode.workspace.getConfiguration("rapidb");
-  const port = configuration.get<number>("mcp.port", 0);
+  const port = configuration.get<unknown>("mcp.port", 0);
+  const valid =
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port >= 0 &&
+    port <= 65535;
   return {
     enabled: configuration.get<boolean>("mcp.enabled", false) === true,
-    port:
-      typeof port === "number" &&
-      Number.isInteger(port) &&
-      port >= 0 &&
-      port <= 65535
-        ? port
-        : 0,
+    port: valid ? port : 0,
+    ...(valid ? {} : { invalidPort: JSON.stringify(port) }),
   };
 }
 
@@ -361,6 +365,11 @@ export class McpService {
     this.server = server;
     this.configuredPort = settings.port;
     logger.info(`RapiDB MCP server listening on ${server.url}`);
+    if (settings.invalidPort !== undefined)
+      this.warnAboutPort(
+        `invalid:${settings.invalidPort}`,
+        `rapidb.mcp.port is set to ${settings.invalidPort}, which is not a whole number from 0 to 65535. The RapiDB MCP server uses a free port instead, and it changes on every start.`,
+      );
     this.definitionsChanged.fire();
   }
 
@@ -395,12 +404,18 @@ export class McpService {
   }
 
   private warnAboutPortProblem(problem: McpPortProblem): void {
-    const key = `${problem.state}:${problem.port}`;
+    this.warnAboutPort(
+      `${problem.state}:${problem.port}`,
+      mcpStatusMessage(problem),
+    );
+  }
+
+  private warnAboutPort(key: string, message: string): void {
     if (this.warnedPortProblems.has(key)) return;
     this.warnedPortProblems.add(key);
     const openSettings = "Open Settings";
     void Promise.resolve(
-      vscode.window.showErrorMessage(mcpStatusMessage(problem), openSettings),
+      vscode.window.showErrorMessage(message, openSettings),
     ).then((choice) =>
       choice === openSettings
         ? vscode.commands.executeCommand(
