@@ -870,11 +870,17 @@ export class TableReadService {
                 }),
               }
             : {};
+    const rowValueTypes = driver.tableRowValueTypes?.(
+      columns,
+      rows,
+      dataResult,
+    );
     const executionTimeMs = Math.round(performance.now() - startTime);
 
     return {
       columns,
       rows,
+      ...(rowValueTypes ? { rowValueTypes } : {}),
       ...identities,
       ...(hasPostgresIntervalIdentities
         ? {

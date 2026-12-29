@@ -26,7 +26,15 @@ export function applyRowTypeHints(
   originalTypes: Record<string, MongoValueTypeHint> | undefined,
 ): Map<string, ColumnTypeMeta> {
   const rowColumnMap = new Map(columnMap);
-  if (isSqlDriver(driver)) return rowColumnMap;
+  if (isSqlDriver(driver)) {
+    if (!driver.storedValueColumn) return rowColumnMap;
+    for (const [name, hint] of Object.entries(originalTypes ?? {})) {
+      const column = rowColumnMap.get(name);
+      if (column)
+        rowColumnMap.set(name, driver.storedValueColumn(column, hint));
+    }
+    return rowColumnMap;
+  }
   for (const [name, hint] of Object.entries(originalTypes ?? {})) {
     if (
       hint.nativeType === "null" ||

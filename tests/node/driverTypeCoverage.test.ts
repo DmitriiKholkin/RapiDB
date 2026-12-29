@@ -567,8 +567,8 @@ describe("filter SQL compatibility for complex null-only types", () => {
     );
 
     expect(result).toEqual({
-      sql: '"probe_col" != ?',
-      params: [Buffer.from([0x0a, 0x0b])],
+      sql: '"probe_col" NOT IN (?, ?)',
+      params: [Buffer.from([0x0a, 0x0b]), "0x0a0b"],
     });
   });
 

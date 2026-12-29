@@ -427,8 +427,9 @@ export function prepareApplyChangesPlan(
     keyColumns.some((column) => driver.buildTablePrimaryKeyExpr?.(column));
   for (const [
     rowIndex,
-    { primaryKeys, changes, originalValues },
+    { primaryKeys, changes, originalValues, originalTypes },
   ] of updates.entries()) {
+    const rowColumnMap = applyRowTypeHints(driver, columnMap, originalTypes);
     const verificationValues: VerificationTarget["values"] = [];
     const verificationPrimaryKeys = { ...primaryKeys };
     const uncheckedKeys = new Set<ColumnTypeMeta>();
@@ -436,7 +437,7 @@ export function prepareApplyChangesPlan(
     for (const [columnName, nextValue] of Object.entries(
       filterWritableRecord(changes, columnMap),
     )) {
-      const column = columnMap.get(columnName);
+      const column = rowColumnMap.get(columnName);
       if (!column) {
         continue;
       }
@@ -465,7 +466,9 @@ export function prepareApplyChangesPlan(
       table,
       primaryKeys,
       changes,
-      columns,
+      originalTypes
+        ? columns.map((column) => rowColumnMap.get(column.name) ?? column)
+        : columns,
       originalValues,
       (columns) => {
         previewColumns = columns;

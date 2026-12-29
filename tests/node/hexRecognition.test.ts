@@ -109,8 +109,12 @@ describe("binary result formatting", () => {
     vi.spyOn(driver, "describeColumns").mockResolvedValue([binaryColumn]);
     vi.spyOn(driver, "query").mockResolvedValue({
       columns: ["payload"],
-      rows: [{ __col_0: value }, { __col_0: "\\xABCD" }],
-      rowCount: 2,
+      rows: [
+        { __col_0: value },
+        { __col_0: "abcd" },
+        { __col_0: Buffer.from([0xab, 0xcd]) },
+      ],
+      rowCount: 3,
       executionTimeMs: 1,
     });
     const service = new TableReadService({
@@ -129,7 +133,11 @@ describe("binary result formatting", () => {
       null,
       { skipCount: true },
     );
-    expect(page.rows).toEqual([{ payload: value }, { payload: "0xabcd" }]);
+    expect(page.rows).toEqual([
+      { payload: value },
+      { payload: "abcd" },
+      { payload: "0xabcd" },
+    ]);
   });
 
   it.each([

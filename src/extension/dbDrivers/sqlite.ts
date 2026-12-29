@@ -14,12 +14,13 @@ import {
   type DriverTimeoutSettingsProvider,
   isGeneratedTableSelect,
 } from "./timeout";
-import type {
-  QueryExecutionOptions,
-  QueryResult,
-  TransactionContext,
-  TransactionOperation,
-  TransactionOptions,
+import {
+  type QueryExecutionOptions,
+  type QueryResult,
+  TABLE_PROJECTION,
+  type TransactionContext,
+  type TransactionOperation,
+  type TransactionOptions,
 } from "./types";
 
 const SQLITE_PROCESS_STOPPED =
@@ -194,7 +195,19 @@ export class SQLiteDriver extends SQLiteCoreDriver {
     const { signal, ...workerContext } = context ?? {};
     return this.worker.call(
       "query",
-      [sql, params, context ? workerContext : undefined],
+      [
+        sql,
+        params,
+        // Symbols do not cross the worker boundary.
+        context
+          ? {
+              ...workerContext,
+              ...(context[TABLE_PROJECTION] === "page"
+                ? { sqliteStorage: true }
+                : {}),
+            }
+          : undefined,
+      ],
       this.getDbOperationTimeoutMs(),
       context?.requestToken,
       signal,

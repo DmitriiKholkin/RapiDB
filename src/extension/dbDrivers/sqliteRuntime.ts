@@ -55,7 +55,7 @@ interface BetterSqlite3Database {
   function(
     name: string,
     options: { deterministic?: boolean },
-    fn: (value: unknown) => unknown,
+    fn: (...values: unknown[]) => unknown,
   ): void;
   pragma(source: string, options?: { simple?: boolean }): unknown;
   prepare(sql: string): BetterSqlite3Statement;
@@ -77,6 +77,8 @@ interface SQLiteQueryRows {
   columnMeta: QueryColumnMeta[];
   rows: unknown[][];
   exactIntegerRows?: ([columnIndex: number, value: bigint][] | undefined)[];
+  /** Per row, one letter for each value; see `QueryResult.sqliteStorage`. */
+  storage?: string[];
 }
 
 export interface SQLiteDatabase {
@@ -85,7 +87,11 @@ export interface SQLiteDatabase {
   close(): void;
   exec(sql: string): void;
   all(sql: string, params?: readonly unknown[]): unknown[];
-  allRaw(sql: string, params?: readonly unknown[]): SQLiteQueryRows;
+  allRaw(
+    sql: string,
+    params?: readonly unknown[],
+    withStorage?: boolean,
+  ): SQLiteQueryRows;
   queryBounded(
     sql: string,
     params: readonly unknown[],
@@ -509,6 +515,19 @@ function inferSqliteQueryColumnMeta(
   });
 }
 
+function sqliteStorageLetter(value: unknown): string {
+  switch (typeof value) {
+    case "bigint":
+      return "i";
+    case "number":
+      return "r";
+    case "string":
+      return "t";
+    default:
+      return value === null ? "n" : "b";
+  }
+}
+
 function formatSqliteQueryRows(
   columns: string[],
   rawRows: unknown[][],
@@ -565,7 +584,11 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
     );
   }
 
-  allRaw(sql: string, params: readonly unknown[] = []): SQLiteQueryRows {
+  allRaw(
+    sql: string,
+    params: readonly unknown[] = [],
+    withStorage = false,
+  ): SQLiteQueryRows {
     const statement = this.database.prepare(sql);
     if (!statement.reader)
       throw new TypeError(
@@ -578,7 +601,16 @@ class BetterSqlite3DatabaseAdapter implements SQLiteDatabase {
     // Only now: the first step recompiles a statement whose table another
     // connection altered, and `*` then has other columns.
     const columns = statement.columns().map((column) => column.name);
-    return formatSqliteQueryRows(columns, rawRows);
+    return {
+      ...formatSqliteQueryRows(columns, rawRows),
+      ...(withStorage
+        ? {
+            storage: rawRows.map((row) =>
+              row.map(sqliteStorageLetter).join(""),
+            ),
+          }
+        : {}),
+    };
   }
 
   queryBounded(
@@ -726,6 +758,19 @@ export async function openSQLiteDatabase(
       "RAPIDB_TIME_KEY",
       { deterministic: true },
       sqliteTimeSortKey,
+    );
+    // The driver hands out text that is not valid UTF-8 with replacement
+    // characters. When only they make it equal to the text the grid showed, the
+    // stored bytes cannot be compared, and the edit says so.
+    database.function(
+      "RAPIDB_UNREADABLE_TEXT",
+      { deterministic: true },
+      (stored, shown, column) => {
+        if (stored !== shown) return 0;
+        throw new Error(
+          `The text stored in column ${String(column)} is not valid UTF-8, so RapiDB cannot check that it is still the text you saw. Change it in the query editor.`,
+        );
+      },
     );
     database.function("RAPIDB_REAL_KEY", { deterministic: true }, (value) =>
       typeof value === "number" ? String(value) : null,

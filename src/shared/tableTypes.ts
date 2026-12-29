@@ -318,6 +318,11 @@ export interface ColumnTypeMeta extends ColumnMeta {
   bsonSubtype?: number;
   sqliteRowidAlias?: true;
   sqliteUntyped?: true;
+  /**
+   * How SQLite stored the edited cell's value when the page was read. "shown":
+   * as the shown value and the column suggest.
+   */
+  sqliteStoredAs?: "integer" | "real" | "text" | "blob" | "shown";
   redisValue?: true;
   exactText?: true;
   mongoMixedNumericText?: true;

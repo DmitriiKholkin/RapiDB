@@ -109,6 +109,11 @@ export interface QueryResult
   exportRows?: (Record<string, unknown> | undefined)[];
   serializeJsonExportRow?: (entries: readonly [string, unknown][]) => string;
   responseMetadata?: Record<string, unknown>[];
+  /**
+   * For a SQLite table page: per row, one letter for the storage type of each
+   * value (`i`nteger, `r`eal, `t`ext, `b`lob, `n`ull).
+   */
+  sqliteStorage?: string[];
   missingCells?: QueryMissingCell[];
   statementRows?: number[];
   statementTruncated?: boolean[];
@@ -203,6 +208,8 @@ export interface QueryExecutionOptions extends DatabaseExecutionScope {
   ownSession?: boolean;
   nativeWriteIntent?: boolean;
   onInterruptedWrite?: (report: () => QueryWriteReport | undefined) => void;
+  /** Asks for `QueryResult.sqliteStorage`. */
+  sqliteStorage?: boolean;
 }
 const STATEMENT_RESULT_SETS = Symbol("rapidb.statementResultSets");
 export function withStatementResultSets<T extends QueryResult>(
@@ -754,6 +761,17 @@ export interface IDBDriver {
     paramIndex: number,
   ): MutationSqlExpression | null;
   coerceOriginalValue?(value: unknown, column: ColumnTypeMeta): unknown;
+  /** Per row, how a value is stored where its column does not tell. */
+  tableRowValueTypes?(
+    columns: readonly ColumnTypeMeta[],
+    rows: readonly Record<string, unknown>[],
+    result: QueryResult,
+  ): Array<Record<string, MongoValueTypeHint>> | undefined;
+  /** The column of one cell whose stored type the page read as `hint`. */
+  storedValueColumn?(
+    column: ColumnTypeMeta,
+    hint: MongoValueTypeHint,
+  ): ColumnTypeMeta;
   buildOriginalValueComparison?(
     column: ColumnTypeMeta,
     paramIndex: number,

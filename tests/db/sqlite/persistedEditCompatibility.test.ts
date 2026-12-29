@@ -222,6 +222,146 @@ describe("stage 4 review real SQLite affinity and binary persisted edits", () =>
     expect(back.error).toBeUndefined();
   });
 
+  /** Opens a table like the panel; `edit` sends what its webview sends. */
+  async function openTable(
+    s: Awaited<ReturnType<typeof setup>>,
+    table: string,
+    filter?: { operator: "eq" | "neq" | "like"; value: string },
+  ) {
+    const args = [s.config.id, "", "main", table] as const;
+    const page = await s.service.getPage(
+      ...args,
+      1,
+      50,
+      filter ? coerceFilterExpressions([{ column: "v", ...filter }]) : [],
+    );
+    return {
+      page,
+      shown: page.rows.map((row) => row.v),
+      edit: (rowIndex: number, value: unknown) =>
+        applyChangesTransactional(
+          s.manager as never,
+          ...args,
+          [
+            {
+              primaryKeys: { ...page.sqliteRowIdentities?.[rowIndex] },
+              changes: { v: value },
+              originalValues: { v: page.rows[rowIndex].v },
+              originalTypes: {
+                v: page.rowValueTypes?.[rowIndex].v ?? {
+                  category: "other",
+                  nativeType: "missing",
+                },
+              },
+            },
+          ],
+          page.columns,
+        ),
+    };
+  }
+  const stored = async (driver: SQLiteDriver, table: string) =>
+    (
+      await driver.query(`SELECT typeof(v), quote(v) FROM ${table} ORDER BY id`)
+    ).rows.map((row) => `${row.__col_0} ${row.__col_1}`);
+
+  it.each([
+    "BINARY(16)",
+    "BYTEA",
+    "GEOMETRY",
+  ])("stores 0x input in a %s column as bytes and keeps its text as text", async (type) => {
+    const s = await setup();
+    await s.driver.query(
+      `CREATE TABLE qa_bytes (id INTEGER PRIMARY KEY, v ${type}); INSERT INTO qa_bytes VALUES (1, NULL), (2, 'cafe'), (3, '0x0011'), (4, x'0012')`,
+    );
+    const { page, shown, edit } = await openTable(s, "qa_bytes");
+    expect(shown).toEqual([null, "cafe", "0x0011", "0x0012"]);
+    expect(page.rowValueTypes).toEqual([
+      {},
+      {},
+      { v: { category: "other", nativeType: "text" } },
+      {},
+    ]);
+    expect(await edit(0, "0x0011")).toMatchObject({ success: true });
+    expect(await edit(1, "cafes")).toMatchObject({ success: true });
+    expect(await edit(3, "0x001")).toMatchObject({
+      success: false,
+      error: expect.stringContaining("expects a hex value"),
+    });
+    await insertTableRow(s.mutations, s.config.id, "", "main", "qa_bytes", {
+      id: 5,
+      v: "\\x0011",
+    });
+    expect(await stored(s.driver, "qa_bytes")).toEqual([
+      "blob X'0011'",
+      "text 'cafes'",
+      "text '0x0011'",
+      "blob X'0012'",
+      "blob X'0011'",
+    ]);
+    const ids = async (operator: "eq" | "neq" | "like", value: string) =>
+      (await openTable(s, "qa_bytes", { operator, value })).page.rows.map(
+        ({ id }) => id,
+      );
+    expect(await ids("eq", "0x0011")).toEqual([1, 3, 5]);
+    expect(await ids("neq", "0x0011")).toEqual([2, 4]);
+    expect(await ids("eq", "cafes")).toEqual([2]);
+    expect(await ids("like", "0x00")).toEqual([1, 3, 4, 5]);
+    // A 0x text saved by an earlier version becomes the bytes it stands for.
+    const text = await openTable(s, "qa_bytes");
+    expect(await text.edit(2, "0x0013")).toMatchObject({ success: true });
+    expect((await stored(s.driver, "qa_bytes"))[2]).toBe("blob X'0013'");
+  });
+
+  it.each([
+    ["BOOLEAN", "'true'", "x'74727565'", "false", "integer 0"],
+    ["BLOB", "'[1,2,3]'", "x'5b312c322c335d'", "[1,2,4]", "text '[1,2,4]'"],
+    ["TEXT", "x'ff00'", "'0xff00'", "0xff01", "blob X'FF01'"],
+    ["DECIMAL(9,2)", "9e999", "'Infinity'", "2.5", "real 2.5"],
+  ])("edits a %s cell that holds %s by its stored type", async (type, value, sameLook, next, expected) => {
+    const s = await setup();
+    await s.driver.query(
+      `CREATE TABLE qa_kinds (id INTEGER PRIMARY KEY, v ${type}); INSERT INTO qa_kinds VALUES (1, ${value})`,
+    );
+    const { edit } = await openTable(s, "qa_kinds");
+    await s.driver.query(`UPDATE qa_kinds SET v = ${sameLook}`);
+    const changed = await stored(s.driver, "qa_kinds");
+    expect(await edit(0, next)).toMatchObject({
+      success: false,
+      error: expect.stringContaining("Row not found"),
+    });
+    expect(await stored(s.driver, "qa_kinds")).toEqual(changed);
+    await s.driver.query(`UPDATE qa_kinds SET v = ${value}`);
+    expect(await edit(0, next)).toMatchObject({ success: true });
+    expect(await stored(s.driver, "qa_kinds")).toEqual([expected]);
+  });
+
+  it("gives the real reason when stored text is not valid UTF-8", async () => {
+    const s = await setup();
+    await s.driver.query(
+      "CREATE TABLE qa_utf (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO qa_utf VALUES (1, CAST(x'ff41' AS TEXT)), (2, char(65533))",
+    );
+    const { edit } = await openTable(s, "qa_utf");
+    expect(await edit(0, "x")).toMatchObject({
+      success: false,
+      changesPossible: false,
+      error: expect.stringContaining("is not valid UTF-8"),
+    });
+    expect(await edit(1, "x")).toMatchObject({ success: true });
+  });
+
+  it("finds the text true in a BOOLEAN column", async () => {
+    const s = await setup();
+    await s.driver.query(
+      "CREATE TABLE qa_flags (id INTEGER PRIMARY KEY, v BOOLEAN); INSERT INTO qa_flags VALUES (1, 1), (2, 'True'), (3, 0), (4, 'x'), (5, NULL)",
+    );
+    const ids = async (operator: "eq" | "neq") =>
+      (
+        await openTable(s, "qa_flags", { operator, value: "true" })
+      ).page.rows.map(({ id }) => id);
+    expect(await ids("eq")).toEqual([1, 2]);
+    expect(await ids("neq")).toEqual([3, 4]);
+  });
+
   it("leaves STRICT integer enforcement to the actual SQLite table", async () => {
     const s = await setup(true);
     const meta = s.columns.find((column) => column.name === "amount");

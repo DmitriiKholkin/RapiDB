@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DdlOnlyDbObjectKind } from "../../shared/dbObjectKinds";
 import { normalizeNumericToken } from "../../shared/numericNormalization";
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
+import type { MongoValueTypeHint } from "../../shared/tableTypes";
 import { splitSQLiteScript } from "../utils/sqliteScriptSplit";
 import {
   type SqlCapToken,
@@ -13,6 +14,7 @@ import {
   isComparisonFilterOperator,
   isTemporalCategory,
   looksLikeDateInput,
+  parseHexToBuffer,
 } from "./BaseDBDriver";
 import { queryCollectionLimit } from "./boundedQueryRows";
 import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
@@ -65,6 +67,7 @@ import type {
   FilterConditionResult,
   FilterOperator,
   GeneratedKind,
+  MutationSqlExpression,
   PersistedEditCheckOptions,
   PersistedEditCheckResult,
   QueryExecutionOptions,
@@ -75,7 +78,12 @@ import type {
   TypeCategory,
   ValueSemantics,
 } from "./types";
-import { assertTransactionAffectedRows, colKey } from "./types";
+import {
+  assertTransactionAffectedRows,
+  colKey,
+  composeFilterOperators,
+  TABLE_PROJECTION,
+} from "./types";
 
 export { splitSQLiteScript };
 
@@ -102,13 +110,19 @@ function mapSqliteQueryRows({
   columnMeta,
   rows,
   exactIntegerRows,
+  storage,
 }: ReturnType<SQLiteDatabase["allRaw"]>): Pick<
   QueryResult,
-  "columns" | "columnMeta" | "rows" | "jsonExportCellOverrides"
+  | "columns"
+  | "columnMeta"
+  | "rows"
+  | "jsonExportCellOverrides"
+  | "sqliteStorage"
 > {
   return {
     columns,
     columnMeta,
+    ...(storage ? { sqliteStorage: storage } : {}),
     rows: rows.map((row) =>
       Object.fromEntries(row.map((value, index) => [colKey(index), value])),
     ),
@@ -376,6 +390,60 @@ function extractSqliteCheckConstraints(
 
 function sqliteDeclaredTypeBase(typeName: string): string {
   return typeName.toUpperCase().trim().split("(")[0].trim();
+}
+/**
+ * Types that hold bytes in other databases. SQLite gives them NUMERIC affinity,
+ * and such a column can also hold text and numbers, so only input written as
+ * 0x… becomes bytes. GUID and UNIQUEIDENTIFIER are left out: they often hold
+ * text.
+ */
+const SQLITE_BYTE_TYPES = new Set([
+  "BINARY",
+  "BINARY VARYING",
+  "BYTEA",
+  "BYTES",
+  "GEOGRAPHY",
+  "GEOMETRY",
+  "IMAGE",
+  "LONG RAW",
+  "RAW",
+  "VARBINARY",
+]);
+function isSqliteByteType(typeName: string): boolean {
+  return SQLITE_BYTE_TYPES.has(sqliteDeclaredTypeBase(typeName));
+}
+const SQLITE_HEX_INPUT = /^(?:0x|\\x)[0-9a-f]*$/i;
+function parseSqliteHexInput(value: string): Uint8Array | null {
+  return SQLITE_HEX_INPUT.test(value) && value.length % 2 === 0
+    ? parseHexToBuffer(value)
+    : null;
+}
+type SqliteStorage = "integer" | "real" | "text" | "blob";
+const SQLITE_STORAGE: Record<string, SqliteStorage | undefined> = {
+  i: "integer",
+  r: "real",
+  t: "text",
+  b: "blob",
+};
+/** The storage type a shown value has unless the page says otherwise. */
+function sqliteExpectedStorage(
+  column: ColumnTypeMeta,
+  shown: unknown,
+): SqliteStorage {
+  const float = column.category === "float" && !column.sqliteUntyped;
+  if (typeof shown === "boolean") return "integer";
+  if (typeof shown === "number") {
+    return !float && Number.isSafeInteger(shown) ? "integer" : "real";
+  }
+  if (typeof shown !== "string") return "text";
+  if (column.category === "binary" || isSqliteByteType(column.nativeType)) {
+    return /^0x(?:[0-9a-f]{2})*$/.test(shown) ? "blob" : "text";
+  }
+  if (float) return /^-?Infinity$/.test(shown) ? "real" : "text";
+  return (column.category === "integer" || column.category === "decimal") &&
+    /^-?\d{16,19}$/.test(shown)
+    ? "integer"
+    : "text";
 }
 function classifySql(sql: string): SqlStatementKind {
   const start = skipSqlTrivia(sql, 0);
@@ -1845,8 +1913,18 @@ export class SQLiteCoreDriver extends BaseDBDriver {
   ): Promise<QueryResult> {
     const hardCap = queryCollectionLimit(operationContext?.hardCap);
     const start = Date.now();
+    const storage =
+      operationContext?.sqliteStorage === true ||
+      operationContext?.[TABLE_PROJECTION] === "page";
     if (params && params.length > 0) {
-      return this._executeSingle(sql, params, start, hardCap);
+      return this._executeSingle(
+        sql,
+        params,
+        start,
+        hardCap,
+        undefined,
+        storage,
+      );
     }
     if (stmts.length === 0) {
       return { columns: [], rows: [], rowCount: 0, executionTimeMs: 0 };
@@ -1858,6 +1936,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         start,
         hardCap,
         operationContext?.allowShortRead,
+        storage,
       );
     }
     return this._executeScript(
@@ -1877,9 +1956,17 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     start: number,
     hardCap?: number,
     allowShortRead?: boolean,
+    storage?: boolean,
   ): QueryResult {
     return this.trackAttachmentChanges(sql, () =>
-      this.executeSingleStatement(sql, params, start, hardCap, allowShortRead),
+      this.executeSingleStatement(
+        sql,
+        params,
+        start,
+        hardCap,
+        allowShortRead,
+        storage,
+      ),
     );
   }
   private executeSingleStatement(
@@ -1888,6 +1975,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     start: number,
     hardCap?: number,
     allowShortRead?: boolean,
+    storage?: boolean,
   ): QueryResult {
     const kind = classifySql(sql);
     const isDml = isSQLiteDmlStatement(sql);
@@ -1915,7 +2003,7 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
     if (kind === "select") {
       try {
-        const result = db.allRaw(sql, params);
+        const result = db.allRaw(sql, params, storage);
         return {
           ...mapSqliteQueryRows(result),
           rowCount: result.rows.length,
@@ -2892,7 +2980,36 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     const base = sqliteDeclaredTypeBase(nativeType);
     return base === "DATETIME" || base === "TIMESTAMP";
   }
+  protected override enrichColumn(column: ColumnMeta): ColumnTypeMeta {
+    const enriched = super.enrichColumn(column);
+    return enriched.category === "other" && isSqliteByteType(column.type)
+      ? {
+          ...enriched,
+          filterOperators: composeFilterOperators(
+            ["like", "eq", "neq"],
+            column.nullable,
+          ),
+        }
+      : enriched;
+  }
+  /** Whether input written as 0x… is bytes in this cell. */
+  private takesHexInput(column: ColumnTypeMeta): boolean {
+    return (
+      column.category === "binary" ||
+      column.sqliteStoredAs === "blob" ||
+      isSqliteByteType(column.nativeType)
+    );
+  }
   override coerceInputValue(value: unknown, column: ColumnTypeMeta): unknown {
+    if (typeof value === "string") {
+      const bytes = this.takesHexInput(column)
+        ? parseSqliteHexInput(value)
+        : null;
+      if (bytes) return bytes;
+      // Text stays text: a BLOB column can hold JSON such as [1,2,3].
+      if (column.category === "binary" && column.sqliteStoredAs === "text")
+        return value;
+    }
     if (
       typeof value === "boolean" &&
       (this.hasBooleanSemantics(column) ||
@@ -2925,8 +3042,56 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     }
     return super.coerceInputValue(value, column);
   }
+  tableRowValueTypes(
+    columns: readonly ColumnTypeMeta[],
+    rows: readonly Record<string, unknown>[],
+    result: QueryResult,
+  ): Array<Record<string, MongoValueTypeHint>> | undefined {
+    const { sqliteStorage } = result;
+    if (!sqliteStorage) return undefined;
+    const indexed = columns.map((column) => ({
+      column,
+      index: result.columns.indexOf(column.name),
+    }));
+    return rows.map((row, rowIndex) => {
+      const hints: Array<[string, MongoValueTypeHint]> = [];
+      for (const { column, index } of indexed) {
+        const nativeType = SQLITE_STORAGE[sqliteStorage[rowIndex]?.[index]];
+        if (!nativeType) continue;
+        // The cell editor must not treat text in a BLOB column as bytes.
+        const textInBlob =
+          nativeType === "text" && column.category === "binary";
+        if (
+          !textInBlob &&
+          nativeType === sqliteExpectedStorage(column, row[column.name])
+        )
+          continue;
+        const category =
+          nativeType === "blob"
+            ? "binary"
+            : textInBlob
+              ? "text"
+              : column.category;
+        hints.push([column.name, { category, nativeType }]);
+      }
+      return Object.fromEntries(hints);
+    });
+  }
+  storedValueColumn(
+    column: ColumnTypeMeta,
+    { nativeType }: MongoValueTypeHint,
+  ): ColumnTypeMeta {
+    return {
+      ...column,
+      sqliteStoredAs:
+        Object.values(SQLITE_STORAGE).find((type) => type === nativeType) ??
+        "shown",
+    };
+  }
   /** The grid already sends a stored number as a number; text stays text. */
   coerceOriginalValue(value: unknown, column: ColumnTypeMeta): unknown {
+    // Compared as it is stored, not as new input for the column.
+    if (column.sqliteStoredAs) return value;
     return this.coerceInputValue(
       value,
       column.sqliteUntyped ? { ...column, sqliteUntyped: undefined } : column,
@@ -3021,6 +3186,40 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       params: [value],
     };
   }
+  /** Matches the value only while it has the storage type the page read. */
+  buildOriginalValueComparisonWithParams(
+    column: ColumnTypeMeta,
+    value: unknown,
+  ): MutationSqlExpression | null {
+    if (!column.sqliteStoredAs) return null;
+    const storage =
+      column.sqliteStoredAs === "shown"
+        ? sqliteExpectedStorage(column, value)
+        : column.sqliteStoredAs;
+    const name = this.quoteIdentifier(column.name);
+    const typed = (sql: string, params: unknown[]) => ({
+      sql: `(${sql} AND typeof(${name}) = '${storage}')`,
+      params,
+    });
+    if (storage === "integer") {
+      return typed(`${name} = ?`, [BigInt(value as string | number | boolean)]);
+    }
+    if (storage === "real") return typed(`${name} = ?`, [Number(value)]);
+    if (storage === "blob") {
+      return typed(`${name} = ?`, [parseHexToBuffer(String(value))]);
+    }
+    // A BOOLEAN column shows the text 1 and 0 as true and false.
+    const text =
+      typeof value === "boolean" ? (value ? "1" : "0") : String(value);
+    // A NOCASE or RTRIM column collation would accept a changed value.
+    const equal = `${name} = ? COLLATE BINARY`;
+    return text.includes("\uFFFD")
+      ? typed(
+          `CASE WHEN ${equal} THEN 1 ELSE RAPIDB_UNREADABLE_TEXT(${name}, ?, ?) END`,
+          [text, text, column.name],
+        )
+      : typed(equal, [text]);
+  }
   override buildOriginalValueComparison(
     column: ColumnTypeMeta,
     paramIndex: number,
@@ -3033,6 +3232,8 @@ export class SQLiteCoreDriver extends BaseDBDriver {
       if (value === 1 || value === "1") return true;
       if (value === 0 || value === "0") return false;
     }
+    // Text in a BLOB column is not bytes, even if it looks like hex.
+    if (typeof value === "string" && column.category === "binary") return value;
     return super.formatOutputValue(value, column);
   }
   formatTableDataValue(
@@ -3055,6 +3256,23 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     expectedValue: unknown,
     options?: PersistedEditCheckOptions,
   ): PersistedEditCheckResult | null {
+    if (
+      typeof expectedValue === "string" &&
+      SQLITE_HEX_INPUT.test(expectedValue) &&
+      this.takesHexInput(column)
+    ) {
+      return this.checkBinaryPersistedEdit(
+        column,
+        expectedValue,
+        // Text that reads like the same bytes is not the bytes.
+        typeof options?.persistedValue === "string"
+          ? { ...options, persistedValue: null }
+          : options,
+      );
+    }
+    if (column.category === "binary" && column.sqliteStoredAs === "text") {
+      return this.checkTextPersistedEdit(column, expectedValue, options);
+    }
     if (column.category === "integer") {
       return this.checkExactNumericPersistedEdit(
         column,
@@ -3284,15 +3502,31 @@ export class SQLiteCoreDriver extends BaseDBDriver {
         params: [literalContainsPattern(arrayValue)],
       };
     }
+    const byteType = isSqliteByteType(column.nativeType);
     if (
-      column.category === "binary" &&
+      (column.category === "binary" || byteType) &&
       typeof val === "string" &&
       (operator === "eq" || operator === "neq")
     ) {
-      const sqlOp = operator === "neq" ? "!=" : "=";
+      const bound = this.coerceInputValue(val, column);
+      // Text that reads like these bytes is shown the same way.
+      return bound === val
+        ? { sql: `${col} ${operator === "neq" ? "!=" : "="} ?`, params: [val] }
+        : {
+            sql: `${col} ${operator === "neq" ? "NOT IN" : "IN"} (?, ?)`,
+            params: [bound, val],
+          };
+    }
+    if (
+      byteType &&
+      typeof val === "string" &&
+      (operator === "like" || operator === "ilike") &&
+      /^0x[0-9a-f]*$/i.test(val)
+    ) {
+      const pattern = literalContainsPattern(val);
       return {
-        sql: `${col} ${sqlOp} ?`,
-        params: [this.coerceInputValue(val, column)],
+        sql: `(${col} LIKE ? ESCAPE '!' OR (typeof(${col}) = 'blob' AND '0x' || hex(${col}) LIKE ? ESCAPE '!'))`,
+        params: [pattern, pattern],
       };
     }
     if (
@@ -3339,9 +3573,11 @@ export class SQLiteCoreDriver extends BaseDBDriver {
     ) {
       const strVal = (typeof val === "string" ? val : val[0]).toLowerCase();
       if (strVal === "true" || strVal === "false") {
-        const boolVal = strVal === "true" ? 1 : 0;
-        const op = operator === "neq" ? "!=" : "=";
-        return { sql: `${col} ${op} ?`, params: [boolVal] };
+        // The column can also hold the text true, which the grid shows alike.
+        return {
+          sql: `${col} COLLATE NOCASE ${operator === "neq" ? "NOT IN" : "IN"} (?, ?)`,
+          params: [strVal === "true" ? 1 : 0, strVal],
+        };
       }
     }
     if (column.category === "integer" && !this.hasBooleanSemantics(column)) {
