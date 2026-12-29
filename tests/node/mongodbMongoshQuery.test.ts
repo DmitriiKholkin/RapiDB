@@ -517,6 +517,14 @@ describe("MongoDBDriver — mongosh query()", () => {
     expect(mockDeleteMany).not.toHaveBeenCalled();
   });
 
+  it("names getCollection for a collection name with dots", async () => {
+    const { driver, mockFind } = createMockDriver();
+    await expect(driver.query("db.fs.files.find({}).limit(1)")).rejects.toThrow(
+      'use db.getCollection("fs.files").find(...)',
+    );
+    expect(mockFind).not.toHaveBeenCalled();
+  });
+
   it("marks an unsupported cursor modifier as a refusal, whose text MCP shows", async () => {
     const { driver, mockFind } = createMockDriver();
     const error = await driver

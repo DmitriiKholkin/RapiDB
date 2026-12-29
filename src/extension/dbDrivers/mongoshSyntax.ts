@@ -217,6 +217,20 @@ export function assertMongoshSupportedSyntax(text: string): void {
     }
     unsupported(`${describeSyntax(node)} is not literal data`);
   };
+  /** ["a", "b", "find"] for db.a.b.find. */
+  const propertyPath = (node: ts.Expression): string[] | undefined => {
+    const names: string[] = [];
+    let owner = node;
+    while (
+      ts.isPropertyAccessExpression(owner) &&
+      ts.isIdentifier(owner.name) &&
+      !owner.questionDotToken
+    ) {
+      names.unshift(owner.name.text);
+      owner = owner.expression;
+    }
+    return ts.isIdentifier(owner) && owner.text === "db" ? names : undefined;
+  };
   const handle = (node: ts.Expression, depth = 0): Handle => {
     checkDepth(depth);
     if (ts.isParenthesizedExpression(node))
@@ -248,6 +262,13 @@ export function assertMongoshSupportedSyntax(text: string): void {
     if (ts.isCallExpression(node)) {
       if (node.questionDotToken || node.typeArguments?.length) {
         unsupported("optional or typed operation calls");
+      }
+      const names = propertyPath(node.expression);
+      if (names && names.length > 2) {
+        const method = names.pop();
+        unsupported(
+          `method references are not values; for a collection name with dots use db.getCollection(${JSON.stringify(names.join("."))}).${method}(...)`,
+        );
       }
       const method = handle(node.expression, depth + 1);
       if (typeof method === "string")
