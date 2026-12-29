@@ -1,5 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
+import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import { SQLiteCoreDriver } from "../../src/extension/dbDrivers/sqliteCore";
@@ -35,97 +37,111 @@ const floatColumn: ColumnTypeMeta = {
   valueSemantics: "plain",
 };
 
-describe("float filter tolerance", () => {
-  const floatFilterValue = "2.71828";
-  const floatFilterNumber = Number.parseFloat(floatFilterValue);
-
-  it("uses tolerant equality for PostgreSQL float filters", () => {
-    const driver = new PostgresDriver({
-      id: "float-filter-pg",
-      name: "Float Filter PG",
-      type: "pg",
-      host: "127.0.0.1",
-      port: 5432,
-      database: "postgres",
-      username: "postgres",
-      password: "postgres",
-    } as ConnectionConfig);
-
-    const condition = driver.buildFilterCondition(
-      floatColumn,
-      "eq",
-      floatFilterValue,
-      1,
-    );
-
-    expect(condition?.sql).toContain(
-      'ABS(("col_real")::double precision - $1::double precision)',
-    );
-    expect(condition?.sql).toContain(
-      "GREATEST($2::double precision, ABS($3::double precision) * $4::double precision)",
-    );
-    expect(condition?.params).toEqual([
-      floatFilterNumber,
-      1e-7,
-      floatFilterNumber,
-      1e-7,
-    ]);
-  });
-
-  it("compares MSSQL real filters after rounding the operand to real", () => {
-    const driver = new MSSQLDriver({
-      id: "float-filter-mssql",
-      name: "Float Filter MSSQL",
+describe("float filters", () => {
+  const connection = { id: "f", name: "f", host: "h", username: "u" };
+  const drivers = {
+    pg: new PostgresDriver({ ...connection, type: "pg" } as ConnectionConfig),
+    mysql: new MySQLDriver({
+      ...connection,
+      type: "mysql",
+    } as ConnectionConfig),
+    mssql: new MSSQLDriver({
+      ...connection,
       type: "mssql",
-      host: "127.0.0.1",
-      port: 1433,
-      database: "master",
-      username: "sa",
-      password: "secret",
-    } as ConnectionConfig);
+    } as ConnectionConfig),
+  };
+  const singleTypes = { pg: "real", mysql: "float", mssql: "real" };
+  const doubleTypes = {
+    pg: "double precision",
+    mysql: "double",
+    mssql: "float",
+  };
+  const engines = ["pg", "mysql", "mssql"] as const;
 
-    const condition = driver.buildFilterCondition(
-      floatColumn,
-      "eq",
-      floatFilterValue,
+  function matching(
+    engine: (typeof engines)[number],
+    nativeType: string,
+    stored: readonly number[],
+    operator: FilterOperator,
+    value: string | [string, string],
+  ): number[] {
+    const condition = drivers[engine].buildFilterCondition(
+      { ...floatColumn, name: "v", type: nativeType, nativeType },
+      operator,
+      value,
       1,
     );
+    if (!condition) throw new Error("no filter");
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.function("single", (operand) => Math.fround(Number(operand)));
+      database.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v REAL)");
+      const insert = database.prepare("INSERT INTO t (v) VALUES (?)");
+      for (const entry of stored) insert.run(entry);
+      return database
+        .prepare(
+          `SELECT v FROM t WHERE ${condition.sql
+            .replaceAll("::double precision", "")
+            .replaceAll("CAST(? AS real)", "single(?)")
+            .replace(/\$\d+/g, "?")} ORDER BY id`,
+        )
+        .all(...(condition.params as number[]))
+        .map((row) => row.v as number);
+    } finally {
+      database.close();
+    }
+  }
 
-    expect(condition).toEqual({
-      sql: "[col_real] = CAST(? AS real)",
-      params: [floatFilterNumber],
-    });
-    expect(
-      driver.buildFilterCondition(floatColumn, "neq", floatFilterValue, 1),
-    ).toEqual({
-      sql: "[col_real] <> CAST(? AS real)",
-      params: [floatFilterNumber],
-    });
+  it.each(engines)("compares %s doubles exactly", (engine) => {
+    const stored = [1735430000, 1735430001, 0.3, 0.1 + 0.2, 1e-7, -0];
+    const match = (operator: FilterOperator, value: string) =>
+      matching(engine, doubleTypes[engine], stored, operator, value);
+
+    expect(match("eq", "1735430000")).toEqual([1735430000]);
+    expect(match("eq", "0.3")).toEqual([0.3]);
+    expect(match("eq", "3e-1")).toEqual([0.3]);
+    expect(match("eq", "0")).toEqual([-0]);
+    expect(match("neq", "1735430000")).toEqual(stored.slice(1));
   });
 
-  it("uses tolerant equality for SQLite REAL filters", () => {
-    const driver = new SQLiteDriver({
-      id: "float-filter-sqlite",
-      name: "Float Filter SQLite",
-      type: "sqlite",
-      filePath: ":memory:",
-    } as ConnectionConfig);
+  it.each(
+    engines,
+  )("compares a %s single-precision column in single precision with every operator", (engine) => {
+    const shown = Math.fround(19.99);
+    const stored = [Math.fround(19.98), shown, Math.fround(20)];
+    const match = (
+      operator: FilterOperator,
+      value: string | [string, string] = "19.99",
+    ) => matching(engine, singleTypes[engine], stored, operator, value);
 
-    const condition = driver.buildFilterCondition(
-      floatColumn,
-      "eq",
-      floatFilterValue,
-      1,
-    );
+    expect(match("eq")).toEqual([shown]);
+    expect(match("in", "19.99, 5")).toEqual([shown]);
+    expect(match("between", ["19.99", "19.99"])).toEqual([shown]);
+    expect(match("neq")).toEqual([stored[0], stored[2]]);
+    expect(match("gt")).toEqual([stored[2]]);
+    expect(match("gte")).toEqual([shown, stored[2]]);
+    expect(match("lt")).toEqual([stored[0]]);
+    expect(match("lte")).toEqual([stored[0], shown]);
+    expect(match("lt", "1e39")).toEqual(stored);
+  });
 
-    expect(condition?.sql).toContain('ABS(CAST("col_real" AS REAL) - ?)');
-    expect(condition?.sql).toContain("MAX(?, ABS(?) * ?)");
-    expect(condition?.params).toEqual([
-      floatFilterNumber,
-      1e-7,
-      floatFilterNumber,
-      1e-7,
-    ]);
+  it("finds a MySQL FLOAT by the six digits the server shows", () => {
+    // Shown as 1234560, 1234570, 1234570 and 1234580: a tie rounds to even.
+    const stored = [1234565, 1234567.75, 1234574, 1234575];
+    const match = (
+      operator: FilterOperator,
+      value: string,
+      nativeType = "float",
+    ) => matching("mysql", nativeType, stored, operator, value);
+
+    expect(match("eq", "1234570")).toEqual([1234567.75, 1234574]);
+    expect(match("in", "1234560, 1234580")).toEqual([1234565, 1234575]);
+    expect(match("neq", "1234570")).toEqual([1234565, 1234575]);
+    expect(match("gt", "1234570")).toEqual([1234575]);
+    expect(match("lt", "1234570")).toEqual([1234565]);
+    expect(match("eq", "1234567.75")).toEqual([1234567.75]);
+    // FLOAT(M,D) shows its decimals, so nothing is rounded away.
+    expect(match("eq", "1234570", "float(9,2)")).toEqual([]);
   });
 
   it("matches SQLite REAL eq and neq only against values stored as numbers", async () => {
@@ -140,7 +156,7 @@ describe("float filter tolerance", () => {
     try {
       await driver.query("CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL)");
       await driver.query(
-        "INSERT INTO t VALUES (1, 0), (2, 'abc'), (3, '1.5abc'), (4, x'3130'), (5, 1.5), (6, 10), (7, NULL), (8, 0.1 + 0.2)",
+        "INSERT INTO t VALUES (1, 0), (2, 'abc'), (3, '1.5abc'), (4, x'3130'), (5, 1.5), (6, 10), (7, NULL), (8, 0.1 + 0.2), (9, 0.3)",
       );
       const service = new TableReadService({
         getConnection: () => config,
@@ -163,8 +179,8 @@ describe("float filter tolerance", () => {
       expect(await ids("eq", "0")).toEqual([1]);
       expect(await ids("eq", "1.5")).toEqual([5]);
       expect(await ids("eq", "10")).toEqual([6]);
-      expect(await ids("eq", "0.3")).toEqual([8]);
-      expect(await ids("neq", "0")).toEqual([2, 3, 4, 5, 6, 8]);
+      expect(await ids("eq", "0.3")).toEqual([9]);
+      expect(await ids("neq", "0")).toEqual([2, 3, 4, 5, 6, 8, 9]);
     } finally {
       await driver.disconnect();
     }

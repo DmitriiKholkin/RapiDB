@@ -24,7 +24,6 @@ import {
 } from "../utils/singleReadOnlySelect";
 import { scanSqlForCap } from "../utils/sqlStatementScan";
 import {
-  approximateNumericFilterTolerance,
   BaseDBDriver,
   baseTypeName,
   formatDatetimeForDisplay,
@@ -39,6 +38,10 @@ import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
+import {
+  hasNumericFilterOperands,
+  singlePrecisionFilterNumber,
+} from "./filterOperands";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -6085,6 +6088,21 @@ export class MSSQLDriver extends BaseDBDriver {
         params: [wkt],
       };
     }
+    if (
+      column.category === "float" &&
+      hasNumericFilterOperands(operator, val)
+    ) {
+      const single = mssqlSinglePrecisionFilterType(column.nativeType);
+      const filter = this.buildOperandFilter(col, operator, val, (raw) => {
+        const value = Number(raw);
+        const stored = singlePrecisionFilterNumber(value);
+        // A number no real can hold would overflow the cast.
+        return single && Math.fround(stored) === stored
+          ? { sql: `CAST(? AS ${single})`, value }
+          : { sql: "?", value };
+      });
+      if (filter) return filter;
+    }
     if (isNumeric && Array.isArray(val)) {
       return {
         sql: `${col} BETWEEN ${mssqlNumericParamExpr(column, val[0])} AND ${mssqlNumericParamExpr(column, val[1])}`,
@@ -6106,41 +6124,6 @@ export class MSSQLDriver extends BaseDBDriver {
         };
       }
       if (!Number.isNaN(Number(val)) && val !== "") {
-        if (
-          column.category === "float" &&
-          (operator === "eq" || operator === "neq")
-        ) {
-          const singlePrecisionType = mssqlSinglePrecisionFilterType(
-            column.nativeType,
-          );
-          if (singlePrecisionType) {
-            const sqlOp = operator === "neq" ? "<>" : "=";
-            return {
-              sql: `${col} ${sqlOp} CAST(? AS ${singlePrecisionType})`,
-              params: [mssqlNumericFilterParam(column, val)],
-            };
-          }
-          const numericValue = Number(val);
-          const tolerance = approximateNumericFilterTolerance(val);
-          const toleranceExpr =
-            "CASE WHEN ABS(?) * ? > ? THEN ABS(?) * ? ELSE ? END";
-          const deltaExpr = `ABS(CAST(${col} AS float) - ?)`;
-          return {
-            sql:
-              operator === "neq"
-                ? `${deltaExpr} >= ${toleranceExpr}`
-                : `${deltaExpr} < ${toleranceExpr}`,
-            params: [
-              numericValue,
-              numericValue,
-              tolerance,
-              tolerance,
-              numericValue,
-              tolerance,
-              tolerance,
-            ],
-          };
-        }
         const sqlOp = this.sqlOperator(operator);
         return {
           sql: `${col} ${sqlOp} ${mssqlNumericParamExpr(column, val)}`,

@@ -5,6 +5,7 @@ import {
 import type { TypeCategory } from "../../shared/tableTypes";
 import { isValidDateOnly } from "../utils/dateUtils";
 import { markRequestRefusal } from "./requestRefusal";
+import { splitSqlFilterList } from "./sqlFilterPrelude";
 
 export function invalidTypedFilterValueError(
   columnName: string,
@@ -57,10 +58,28 @@ export function isTemporalCategory(
 ): category is "date" | "time" | "datetime" {
   return category === "date" || category === "time" || category === "datetime";
 }
-export function approximateNumericFilterTolerance(rawValue: string): number {
-  const fraction = /\.(\d+)/.exec(rawValue)?.[1].length ?? 0;
-  const precision = Math.min(Math.max(fraction + 2, 6), 12);
-  return 10 ** -precision;
+/**
+ * What a single-precision column stores for a number. A number it cannot hold
+ * (too large, or too close to zero) stays as it is and equals no stored value.
+ */
+export function singlePrecisionFilterNumber(value: number): number {
+  const single = Math.fround(value);
+  return Number.isFinite(single) && (single !== 0 || value === 0)
+    ? single
+    : value;
+}
+export function hasNumericFilterOperands(
+  operator: string,
+  value: string | [string, string],
+): boolean {
+  const operands = Array.isArray(value)
+    ? value
+    : operator === "in"
+      ? splitSqlFilterList(value)
+      : [value];
+  return operands.every(
+    (operand) => operand.trim() !== "" && !Number.isNaN(Number(operand)),
+  );
 }
 function temporalBoundKey(value: string): { zoned: boolean; key: number } {
   const match = TEMPORAL_FILTER_TEXT_RE.exec(value.trim());

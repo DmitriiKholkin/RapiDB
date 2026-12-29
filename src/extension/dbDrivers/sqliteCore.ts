@@ -9,7 +9,6 @@ import {
   sqliteNameOf,
 } from "../utils/sqlStatementScan";
 import {
-  approximateNumericFilterTolerance,
   BaseDBDriver,
   isComparisonFilterOperator,
   isTemporalCategory,
@@ -3384,17 +3383,15 @@ export class SQLiteCoreDriver extends BaseDBDriver {
           const sqlOp = operator === "neq" ? "!=" : this.sqlOperator(operator);
           return { sql: `${col} ${sqlOp} ?`, params: [numericValue] };
         }
-        const tolerance = approximateNumericFilterTolerance(val);
-        const toleranceExpr = "MAX(?, ABS(?) * ?)";
-        const deltaExpr = `ABS(CAST(${col} AS REAL) - ?)`;
         // Text and blobs a column that is not STRICT keeps never equal a number
-        // under SQLite's =, so only numbers take part in the tolerance.
+        // under SQLite's =. The cast finds a stored integer beyond 2^53 by the
+        // double shown for it.
         return {
           sql:
             operator === "neq"
-              ? `(typeof(${col}) IN ('text', 'blob') OR ${deltaExpr} >= ${toleranceExpr})`
-              : `(typeof(${col}) IN ('integer', 'real') AND ${deltaExpr} < ${toleranceExpr})`,
-          params: [numericValue, tolerance, numericValue, tolerance],
+              ? `(typeof(${col}) IN ('text', 'blob') OR CAST(${col} AS REAL) != ?)`
+              : `(typeof(${col}) IN ('integer', 'real') AND CAST(${col} AS REAL) = ?)`,
+          params: [numericValue],
         };
       }
       const sqlOp = this.sqlOperator(operator);

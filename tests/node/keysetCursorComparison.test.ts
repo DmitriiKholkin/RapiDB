@@ -139,9 +139,7 @@ describe("exact driver cursor predicates", () => {
     ).toThrow(/Missing exact Oracle temporal export cursor/);
   });
 
-  it.each(
-    operators,
-  )("float cursor %s is exact, despite approximate user filter equality", (operator, sqlOperator) => {
+  it.each(operators)("float cursor %s is exact", (operator, sqlOperator) => {
     for (const driver of [
       new PostgresDriver(TEST_CONNECTION_SEEDS.postgres.connection),
       new MSSQLDriver(TEST_CONNECTION_SEEDS.mssql.connection),
@@ -162,9 +160,6 @@ describe("exact driver cursor predicates", () => {
         sql: `${driver.quoteIdentifier("f")} ${sqlOperator} ${placeholder}`,
         params: [raw],
       });
-      expect(
-        driver.buildFilterCondition(meta, "eq", String(raw), 3)?.sql,
-      ).toMatch(/ABS/i);
     }
   });
 });

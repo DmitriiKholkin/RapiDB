@@ -37,7 +37,6 @@ import {
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import {
-  approximateNumericFilterTolerance,
   BaseDBDriver,
   baseTypeName,
   canonicalizeApproximateNumericPersistedEditValue,
@@ -51,6 +50,10 @@ import { queryCollectionLimit } from "./boundedQueryRows";
 import { DatabaseError, Pool, types as pgTypes } from "./clients/pg";
 import { createTimeoutRecycler } from "./driverCleanup";
 import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
+import {
+  hasNumericFilterOperands,
+  singlePrecisionFilterNumber,
+} from "./filterOperands";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -5406,6 +5409,20 @@ export class PostgresDriver extends BaseDBDriver {
       return null;
     }
     if (
+      column.category === "float" &&
+      hasNumericFilterOperands(operator, val)
+    ) {
+      const single = ["real", "float4"].includes(
+        baseTypeName(column.nativeType),
+      );
+      let index = paramIndex;
+      const filter = this.buildOperandFilter(col, operator, val, (raw) => ({
+        sql: `$${index++}::double precision`,
+        value: single ? singlePrecisionFilterNumber(Number(raw)) : Number(raw),
+      }));
+      if (filter) return filter;
+    }
+    if (
       this.isNumericCategory(column.category) &&
       operator !== "in" &&
       typeof val === "string" &&
@@ -5416,24 +5433,6 @@ export class PostgresDriver extends BaseDBDriver {
       const sqlOp = this.sqlOperator(operator);
       if (column.category === "decimal") {
         return { sql: `${col} ${sqlOp} $${paramIndex}`, params: [val] };
-      }
-      if (
-        column.category === "float" &&
-        (operator === "eq" || operator === "neq")
-      ) {
-        const numericValue = Number(val);
-        const tolerance = approximateNumericFilterTolerance(val);
-        const deltaExpr = `ABS((${col})::double precision - $${paramIndex}::double precision)`;
-        const toleranceExpr =
-          `GREATEST($${paramIndex + 1}::double precision, ` +
-          `ABS($${paramIndex + 2}::double precision) * $${paramIndex + 3}::double precision)`;
-        return {
-          sql:
-            operator === "neq"
-              ? `${deltaExpr} >= ${toleranceExpr}`
-              : `${deltaExpr} < ${toleranceExpr}`,
-          params: [numericValue, tolerance, numericValue, tolerance],
-        };
       }
       if (ct === "bigint" && /^[+-]?\d+$/.test(val)) {
         return { sql: `${col} ${sqlOp} $${paramIndex}`, params: [BigInt(val)] };

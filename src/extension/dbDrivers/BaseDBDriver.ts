@@ -282,7 +282,6 @@ function normalizeDateFilterValue(value: string): string | null {
 }
 
 export {
-  approximateNumericFilterTolerance,
   assertFilterBetweenOrder,
   DATE_FILTER_FORMAT,
   DATETIME_FILTER_FORMAT,

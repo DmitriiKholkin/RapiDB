@@ -31,7 +31,6 @@ import {
   scanSqlForCap,
 } from "../utils/sqlStatementScan";
 import {
-  approximateNumericFilterTolerance,
   BaseDBDriver,
   formatDatetimeForDisplay,
   isComparisonFilterOperator,
@@ -41,6 +40,10 @@ import { queryCollectionLimit, sampledResult } from "./boundedQueryRows";
 import { closeDriverResource, createTimeoutRecycler } from "./driverCleanup";
 import { type ErdRelationRow, groupErdRelations } from "./erdRelations";
 import { exactNumericFilterLiteral } from "./exactNumericFilter";
+import {
+  hasNumericFilterOperands,
+  singlePrecisionFilterNumber,
+} from "./filterOperands";
 import {
   interruptedAfterCommitFields,
   interruptedAfterCommitReport,
@@ -936,6 +939,105 @@ function toMysqlIntegerFilterParam(val: string): number | string {
     }
   }
   return Number(val);
+}
+function nextSingle(value: number, step: 1 | -1): number {
+  const single = new Float32Array([value]);
+  new Int32Array(single.buffer)[0] += step;
+  return single[0];
+}
+/**
+ * The first and last stored FLOAT that a filter value stands for. MySQL shows a
+ * FLOAT rounded to six digits (ties to even), so 16777200 stands for every
+ * value shown as 16777200 and a longer number for the one FLOAT nearest to it.
+ */
+export function mysqlFloatFilterRange(
+  nativeType: string,
+  value: number,
+): [number, number] {
+  if (mysqlTypeName(nativeType) !== "float") return [value, value];
+  const stored = singlePrecisionFilterNumber(value);
+  const shown = Math.abs(value);
+  const showsFixedDecimals = /\(\s*\d+\s*,/.test(nativeType);
+  if (
+    showsFixedDecimals ||
+    shown === 0 ||
+    Number(shown.toPrecision(6)) !== shown
+  ) {
+    return [stored, stored];
+  }
+  const [mantissa, exponent] = shown.toExponential(5).split("e");
+  const digits = Number(mantissa.replace(".", ""));
+  const unit = Number(exponent) - 5;
+  const lowTie = Number(
+    digits === 100_000
+      ? `9999995e${unit - 2}`
+      : `${digits * 10 - 5}e${unit - 1}`,
+  );
+  const highTie = Number(`${digits * 10 + 5}e${unit - 1}`);
+  const tieRoundsHere = digits % 2 === 0;
+  let low = Math.fround(lowTie);
+  if (low < lowTie || (low === lowTie && !tieRoundsHere)) {
+    low = nextSingle(low, 1);
+  }
+  let high = Math.fround(highTie);
+  if (high > highTie || (high === highTie && !tieRoundsHere)) {
+    high = nextSingle(high, -1);
+  }
+  if (low > high) return [stored, stored];
+  low = Math.min(low, Math.abs(stored));
+  high = Math.max(high, Math.abs(stored));
+  return value < 0 ? [-high, -low] : [low, high];
+}
+function buildMysqlFloatFilter(
+  nativeType: string,
+  col: string,
+  operator: FilterOperator,
+  val: string | [string, string],
+): FilterConditionResult | null {
+  const range = (raw: string) => mysqlFloatFilterRange(nativeType, Number(raw));
+  if (Array.isArray(val)) {
+    if (operator !== "between") return null;
+    return {
+      sql: `${col} BETWEEN ? AND ?`,
+      params: [range(val[0])[0], range(val[1])[1]],
+    };
+  }
+  if (operator === "in") {
+    const ranges = splitSqlFilterList(val).map(range);
+    if (ranges.every(([low, high]) => low === high)) {
+      return {
+        sql: `${col} IN (${ranges.map(() => "?").join(", ")})`,
+        params: ranges.map(([low]) => low),
+      };
+    }
+    return {
+      sql: `(${ranges.map(() => `${col} BETWEEN ? AND ?`).join(" OR ")})`,
+      params: ranges.flat(),
+    };
+  }
+  const [low, high] = range(val);
+  switch (operator) {
+    case "eq":
+    case "neq": {
+      const not = operator === "neq";
+      return low === high
+        ? { sql: `${col} ${not ? "!=" : "="} ?`, params: [low] }
+        : {
+            sql: `${col} ${not ? "NOT " : ""}BETWEEN ? AND ?`,
+            params: [low, high],
+          };
+    }
+    case "gt":
+      return { sql: `${col} > ?`, params: [high] };
+    case "gte":
+      return { sql: `${col} >= ?`, params: [low] };
+    case "lt":
+      return { sql: `${col} < ?`, params: [low] };
+    case "lte":
+      return { sql: `${col} <= ?`, params: [high] };
+    default:
+      return null;
+  }
 }
 function mysqlFilterCollation(
   characterSet: string,
@@ -7360,26 +7462,16 @@ export class MySQLDriver extends BaseDBDriver {
       }
     }
     if (
-      this.isNumericCategory(column.category) &&
       this.isApproximateNumericType(column.nativeType) &&
-      typeof val === "string" &&
-      Number.isFinite(Number(val)) &&
-      val !== "" &&
-      (operator === "eq" || operator === "neq")
+      hasNumericFilterOperands(operator, val)
     ) {
-      const numericValue = Number(val);
-      const tolerance = approximateNumericFilterTolerance(val);
-      const comparisonTolerance = `GREATEST(?, ABS(?) * ?)`;
-      if (operator === "neq") {
-        return {
-          sql: `ABS(${col} - ?) >= ${comparisonTolerance}`,
-          params: [numericValue, tolerance, numericValue, tolerance],
-        };
-      }
-      return {
-        sql: `ABS(${col} - ?) < ${comparisonTolerance}`,
-        params: [numericValue, tolerance, numericValue, tolerance],
-      };
+      const filter = buildMysqlFloatFilter(
+        column.nativeType,
+        col,
+        operator,
+        val,
+      );
+      if (filter) return filter;
     }
     if (
       this.isNumericCategory(column.category) &&
