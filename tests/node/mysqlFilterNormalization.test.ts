@@ -201,6 +201,18 @@ describe("mysql filter normalization", () => {
     ).toContain("SHA2(CAST((`k` + 0) AS BINARY), 256)");
   });
 
+  it.each([
+    ["2025-01-02 10:00", "2025-01-02 10:00:00"],
+    ["2025-01-06T10:00", "2025-01-06 10:00:00"],
+    ["2025-01-02 10:00+02:00", "2025-01-02 08:00:00"],
+  ])("takes the DATETIME input %s without seconds", (typed, stored) => {
+    const datetime = buildColumn("created_at", "datetime", "datetime");
+    expect(driver.coerceInputValue(typed, datetime)).toBe(stored);
+    expect(() => driver.coerceInputValue("2025-01-02 10", datetime)).toThrow(
+      /valid DATETIME/,
+    );
+  });
+
   it("passes zero and legacy temporal original values through unchanged", () => {
     const datetime = buildColumn("created_at", "datetime", "datetime");
     const date = buildColumn("born_on", "date", "date");

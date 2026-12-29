@@ -857,7 +857,9 @@ function normalizeMysqlDateInput(value: string): string | null {
   return formatMysqlDatetimeUtc(parsed)?.slice(0, 10) ?? null;
 }
 function normalizeMysqlDatetimeInput(value: string): string | null {
-  const trimmed = value.trim();
+  const trimmed = value
+    .trim()
+    .replace(/^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})(?=Z?$|[+-])/, "$1:00");
   if (!ISO_DATETIME_RE.test(trimmed) && !DATETIME_SQL_RE.test(trimmed)) {
     return null;
   }
