@@ -956,6 +956,34 @@ describe("TableView", () => {
       await answerRows();
       expect(savedNotice()).toBeNull();
     });
+    it("says that rows were deleted when the reload fails", async () => {
+      const user = userEvent.setup({ delay: null });
+      await initializeCommittedTableData();
+      await user.click(screen.getByLabelText("Select row 1"));
+      await user.click(screen.getByRole("button", { name: "Delete (1)" }));
+      await answer("deleteResult", {
+        success: true,
+        affectedRows: 1,
+        changesPossible: true,
+        outcomeUnknown: false,
+        rowOutcomes: [
+          {
+            rowIndex: 0,
+            primaryKeys: { id: 1 },
+            status: "deleted",
+            success: true,
+          },
+        ],
+      });
+      expect(savedNotice()).toBeNull();
+      await answer("tableError", { error: "connect ETIMEDOUT" });
+      expect(savedNotice()?.textContent).toContain(
+        "1 row was deleted, but the table could not be reloaded, so it is still shown.",
+      );
+      await user.click(screen.getByRole("button", { name: "Refresh" }));
+      await answerRows();
+      expect(savedNotice()).toBeNull();
+    });
     it("keeps the saved notice through a reconnect until a read succeeds", async () => {
       const user = userEvent.setup({ delay: null });
       await initializeCommittedTableData();

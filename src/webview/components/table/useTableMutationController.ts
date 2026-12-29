@@ -121,11 +121,12 @@ interface ReconciliationState {
   conflictView?: PersistedTableViewState;
 }
 
-/** Changes of successful Applies that no read has brought to the grid yet. */
+/** Successful writes that no read has brought to the grid yet. */
 interface UnloadedSave {
   updatedRows: ReadonlySet<number>;
   insertedRows: number;
-  /** The read after the Apply ended without rows. */
+  deletedRows: number;
+  /** The read after the write ended without rows. */
   readFailed: boolean;
 }
 
@@ -135,15 +136,20 @@ function countRows(count: number, noun: string): string {
 
 function unloadedSaveMessage(save: UnloadedSave | null): string | null {
   if (!save?.readFailed) return null;
+  const { updatedRows, insertedRows, deletedRows } = save;
+  const deleted =
+    deletedRows > 0
+      ? `${countRows(deletedRows, "row")} ${deletedRows === 1 ? "was" : "were"} deleted, but the table could not be reloaded, so ${deletedRows === 1 ? "it is" : "they are"} still shown. Reload the table to see its current rows.`
+      : null;
+  if (updatedRows.size === 0 && insertedRows === 0) return deleted;
   const saved = [
-    ...(save.updatedRows.size > 0
-      ? [`the changes to ${countRows(save.updatedRows.size, "row")}`]
+    ...(updatedRows.size > 0
+      ? [`the changes to ${countRows(updatedRows.size, "row")}`]
       : []),
-    ...(save.insertedRows > 0 ? [countRows(save.insertedRows, "new row")] : []),
+    ...(insertedRows > 0 ? [countRows(insertedRows, "new row")] : []),
   ].join(" and ");
-  const verb =
-    save.updatedRows.size === 0 && save.insertedRows === 1 ? "was" : "were";
-  return `${saved.charAt(0).toUpperCase()}${saved.slice(1)} ${verb} saved, but the table could not be reloaded, so the saved data is not shown yet. Do not enter it again; reload the table to see it.`;
+  const verb = updatedRows.size === 0 && insertedRows === 1 ? "was" : "were";
+  return `${deleted ? `${deleted} ` : ""}${saved.charAt(0).toUpperCase()}${saved.slice(1)} ${verb} saved, but the table could not be reloaded, so the saved data is not shown yet. Do not enter it again; reload the table to see it.`;
 }
 
 /** The status says what an earlier Apply did; only a Refresh can settle that. */
@@ -1151,6 +1157,7 @@ export function useTableMutationController({
               ...updatedRows,
             ]),
             insertedRows: (previous?.insertedRows ?? 0) + insertedRows,
+            deletedRows: previous?.deletedRows ?? 0,
             readFailed: false,
           }));
         setNewRows([]);
@@ -1314,6 +1321,13 @@ export function useTableMutationController({
       }
       // A successful write replaces an earlier Apply error, as a successful Apply does.
       if (success) setApplyStatus(null);
+      if (success && affectedRows > 0)
+        setUnloadedSave((previous) => ({
+          updatedRows: previous?.updatedRows ?? new Set(),
+          insertedRows: previous?.insertedRows ?? 0,
+          deletedRows: (previous?.deletedRows ?? 0) + affectedRows,
+          readFailed: false,
+        }));
       setMutationError(
         success
           ? null
