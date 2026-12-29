@@ -339,7 +339,7 @@ describe("Elasticsearch read-to-mutation identity", () => {
     await expect(
       driver.deleteRows({ ...request, primaryKeyValuesList: [keys] }),
     ).rejects.toMatchObject({
-      message: expect.stringContaining("generation"),
+      message: expect.stringMatching(/generation|missing index/),
       ...failedDelete,
     });
     expect(client.delete).not.toHaveBeenCalled();

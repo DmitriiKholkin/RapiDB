@@ -16,7 +16,11 @@ import {
 } from "../driverRuntimeConfig";
 import { resolveConnectionTlsSettings } from "../services/connectionTls";
 import { createOwnedSshConnectionAgentFactory } from "../services/sshConnectionAgent";
-import { unopenedConnectionReason } from "../utils/connectionLoss";
+import {
+  connectionLossSummary,
+  toConnectionLossError,
+  unopenedConnectionReason,
+} from "../utils/connectionLoss";
 import { errorMessage } from "../utils/errorHandling";
 import { JsonNumericPrecisionError } from "../utils/jsonWriteSafety";
 import { allowReadOnlyQuery, denyReadOnlyQuery } from "../utils/readOnlyGuards";
@@ -392,6 +396,49 @@ function wasDocumentDropped(response: {
   _version?: unknown;
 }): boolean {
   return response.result === "noop" && Number(response._version) < 0;
+}
+
+function isIndexMissing(error: unknown): boolean {
+  return (
+    error instanceof errors.ResponseError &&
+    error.statusCode === 404 &&
+    elasticsearchErrorType(error) === "index_not_found_exception"
+  );
+}
+
+function elasticsearchErrorType(error: errors.ResponseError): unknown {
+  return (error.body as { error?: { type?: unknown } } | undefined)?.error
+    ?.type;
+}
+
+/** Missing rights, as opposed to a cluster or proxy that could not answer. */
+function isMetadataRefusal(error: unknown): boolean {
+  return (
+    error instanceof errors.ResponseError &&
+    error.statusCode === 403 &&
+    elasticsearchErrorType(error) !== undefined
+  );
+}
+
+/** The client puts the whole body of a proxy's error page into the message. */
+function responseReason(error: unknown): string {
+  if (!(error instanceof errors.ResponseError)) return errorMessage(error);
+  return elasticsearchErrorType(error) !== undefined
+    ? `Elasticsearch answered with HTTP ${error.statusCode}: ${error.message}`
+    : `The server answered with HTTP ${error.statusCode}, not with an Elasticsearch reply. A proxy in front of it may be the cause.`;
+}
+
+function mutationCheckFailure(error: unknown): string {
+  if (isIndexMissing(error)) return "The index no longer exists.";
+  return (
+    unopenedConnectionReason(error) ??
+    connectionLossSummary(error) ??
+    responseReason(error)
+  );
+}
+
+function explainConnectionLoss(error: unknown): unknown {
+  return toConnectionLossError(error, errorMessage(error)) ?? error;
 }
 
 const ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON =
@@ -3211,7 +3258,7 @@ export class ElasticsearchDriver implements IDBDriver {
                   : errorMessage(error),
                 error,
               )
-            : (neverSent ?? error),
+            : (neverSent ?? explainConnectionLoss(error)),
           request.updates.length,
           updateRowOutcomes,
           rowIndex,
@@ -3321,7 +3368,7 @@ export class ElasticsearchDriver implements IDBDriver {
             throw (
               (index === 0 &&
                 writeNeverSent("The delete was not sent.", error)) ||
-              error
+              explainConnectionLoss(error)
             );
           }
         };
@@ -3963,9 +4010,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       throw new MutationNotExecutedError(
         context?.signal.aborted
           ? "Elasticsearch mutation cancelled before sending the document request."
-          : error instanceof errors.ResponseError
+          : isMetadataRefusal(error)
             ? "Elasticsearch could not verify the concrete index generation. Refresh the table and check index metadata permissions."
-            : `The write was not sent. ${unopenedConnectionReason(error) ?? errorMessage(error)}`,
+            : `The write was not sent. ${mutationCheckFailure(error)}`,
         error,
       );
     }
@@ -4004,9 +4051,9 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       throw new MutationNotExecutedError(
         context?.signal.aborted
           ? "Elasticsearch mutation cancelled before sending the document request."
-          : error instanceof errors.ResponseError
+          : isMetadataRefusal(error)
             ? ELASTICSEARCH_SOURCE_UPDATE_BLOCK_REASON
-            : `The update was not sent. ${unopenedConnectionReason(error) ?? errorMessage(error)}`,
+            : `The update was not sent. ${mutationCheckFailure(error)}`,
         error,
       );
     }

@@ -34,9 +34,15 @@ const elasticDatetimeColumn: ColumnTypeMeta = {
 };
 
 function rejectedUpdate() {
+  return responseError(404, {
+    error: { type: "document_missing_exception", reason: "missing" },
+  });
+}
+
+function responseError(statusCode: number, body: unknown) {
   return new errors.ResponseError({
-    body: { error: { type: "document_missing_exception", reason: "missing" } },
-    statusCode: 404,
+    body,
+    statusCode,
     headers: {},
     warnings: null,
     meta: {
@@ -76,6 +82,10 @@ function createDriver() {
   const remove = vi.fn().mockResolvedValue({ result: "deleted" });
   const get = vi.fn();
   const index = vi.fn().mockResolvedValue({ result: "created", _id: "doc-3" });
+  const getIndex = vi.fn(
+    async ({ index }: { index: string }): Promise<unknown> =>
+      elasticsearchSourceMetadata(index),
+  );
 
   (
     driver as unknown as {
@@ -92,7 +102,7 @@ function createDriver() {
           getMapping: typeof getMapping;
           getSettings: typeof getSettings;
           create: typeof createIndex;
-          get: typeof get;
+          get: typeof getIndex;
           delete: ReturnType<typeof vi.fn>;
           putMapping: ReturnType<typeof vi.fn>;
           putSettings: ReturnType<typeof vi.fn>;
@@ -114,9 +124,7 @@ function createDriver() {
       getMapping,
       getSettings,
       create: createIndex,
-      get: vi.fn(async ({ index }: { index: string }) =>
-        elasticsearchSourceMetadata(index),
-      ),
+      get: getIndex,
       delete: vi.fn().mockResolvedValue({ acknowledged: true }),
       putMapping: vi.fn().mockResolvedValue({ acknowledged: true }),
       putSettings: vi.fn().mockResolvedValue({ acknowledged: true }),
@@ -136,6 +144,7 @@ function createDriver() {
     remove,
     get,
     index,
+    getIndex,
   };
 }
 
@@ -1687,5 +1696,41 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         ],
       },
     });
+  });
+
+  const users = { database: "default", schema: "indices", table: "users" };
+
+  it.each([
+    [
+      responseError(503, { error: { type: "unavailable_shards_exception" } }),
+      /HTTP 503: unavailable_shards_exception/,
+    ],
+    [responseError(502, "<html>Bad Gateway</html>"), /HTTP 502, not with/],
+    [
+      Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+      /not sent\. The connection to the database server was closed/,
+    ],
+    [
+      responseError(403, { error: { type: "security_exception" } }),
+      /complete stored _source/,
+    ],
+  ])("gives the real reason when the check before an update fails: %s", async (error, message) => {
+    const { driver, getIndex, update } = createDriver();
+    getIndex.mockRejectedValue(error);
+    await expect(
+      driver.updateRows({
+        ...users,
+        updates: [
+          {
+            primaryKeys: elasticsearchKeys(driver, "doc-3"),
+            changes: { a: 2 },
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(message),
+      result: { updateRowOutcomes: [{ status: "not_applied" }] },
+    });
+    expect(update).not.toHaveBeenCalled();
   });
 });
