@@ -1621,6 +1621,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       },
       "not_applied",
     ],
+    [rejectedUpdate(), "not_applied"],
     [
       {
         meta: { statusCode: 409, body: { error: { type: "other_exception" } } },
@@ -1636,7 +1637,7 @@ describe("ElasticsearchDriver — metadata and pages", () => {
       },
       "unknown",
     ],
-  ])("classifies only a confirmed version conflict as not applied", async (error, status) => {
+  ])("classifies only a changed or missing document as a conflict", async (error, status) => {
     const { driver, update } = createDriver();
     update
       .mockResolvedValueOnce({ result: "updated" })
@@ -1656,7 +1657,11 @@ describe("ElasticsearchDriver — metadata and pages", () => {
         affectedRows: 1,
         updateRowOutcomes: [
           { rowIndex: 0, status: "applied" },
-          { rowIndex: 1, status },
+          {
+            rowIndex: 1,
+            status,
+            ...(status === "not_applied" ? { conflict: true } : {}),
+          },
           { rowIndex: 2, status: "not_applied" },
         ],
       },

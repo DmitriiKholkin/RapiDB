@@ -150,7 +150,15 @@ describe("Elasticsearch read-to-mutation identity", () => {
           });
     await expect(mutate(stale)).rejects.toMatchObject({
       message: expect.stringContaining("generation changed"),
-      ...(operation === "delete" ? failedDelete : failedUpdate),
+      // A conflict lets the user Refresh with the draft kept.
+      ...(operation === "delete"
+        ? failedDelete
+        : {
+            result: {
+              affectedRows: 0,
+              updateRowOutcomes: [{ status: "not_applied", conflict: true }],
+            },
+          }),
     });
     expect(client.delete).not.toHaveBeenCalled();
     expect(client.update).not.toHaveBeenCalled();

@@ -564,6 +564,9 @@ function rowIdentityKey(config: ConnectionConfig): Buffer {
     .digest();
 }
 
+/** The rows on screen are of another index: a conflict, resolved by Refresh. */
+class IndexGenerationChangedError extends MutationNotExecutedError {}
+
 export class ElasticsearchDriver implements IDBDriver {
   private client: Client | null = null;
   private connected = false;
@@ -3297,7 +3300,11 @@ export class ElasticsearchDriver implements IDBDriver {
           writeMayHaveApplied && rowIndex === 0
             ? writeNeverSent("The update was not sent.", error)
             : undefined;
-        if (writeMayHaveApplied && versionConflict) {
+        if (
+          (writeMayHaveApplied &&
+            (versionConflict || this.isDocumentMissing(error))) ||
+          error instanceof IndexGenerationChangedError
+        ) {
           updateRowOutcomes.push({
             rowIndex,
             status: "not_applied",
@@ -3329,13 +3336,23 @@ export class ElasticsearchDriver implements IDBDriver {
   }
 
   private isVersionConflict(error: unknown): boolean {
-    const body = (
-      error as { meta?: { body?: { error?: { type?: unknown } } } } | null
-    )?.meta?.body;
     return (
       this.elasticsearchStatus(error) === 409 &&
-      body?.error?.type === "version_conflict_engine_exception"
+      this.elasticsearchErrorType(error) === "version_conflict_engine_exception"
     );
+  }
+
+  private isDocumentMissing(error: unknown): boolean {
+    return (
+      this.elasticsearchStatus(error) === 404 &&
+      this.elasticsearchErrorType(error) === "document_missing_exception"
+    );
+  }
+
+  private elasticsearchErrorType(error: unknown): unknown {
+    return (
+      error as { meta?: { body?: { error?: { type?: unknown } } } } | null
+    )?.meta?.body?.error?.type;
   }
 
   async insertRow(
@@ -4322,7 +4339,7 @@ if (!same(ctx._source, params.original, new int[] {2000000})) { ctx.op = 'none' 
       Object.keys(metadata).length !== 1 ||
       sourceIndexUuid(entry) !== indexUuid
     )
-      throw new MutationNotExecutedError(
+      throw new IndexGenerationChangedError(
         "Elasticsearch concrete index generation changed or could not be verified. Refresh the table before editing.",
       );
     if (!hasCompleteStoredSource(entry))
