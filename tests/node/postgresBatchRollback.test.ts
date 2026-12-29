@@ -1,6 +1,7 @@
 import { DatabaseError } from "pg";
 import { describe, expect, it } from "vitest";
 import { wasPostgresBatchRolledBack } from "../../src/extension/dbDrivers/postgres";
+import { isServerReportedQueryError } from "../../src/extension/dbDrivers/queryErrorOutcome";
 
 const serverError = Object.assign(
   new DatabaseError("duplicate key", 13, "error"),
@@ -93,5 +94,18 @@ describe("wasPostgresBatchRolledBack", () => {
         error,
       ),
     ).toBe(false);
+  });
+
+  it.each([
+    ["58P01", "ERROR", true],
+    ["58P02", "ERROR", true],
+    ["58P01", "PANIC", false],
+    ["58030", "ERROR", false],
+  ])("treats %s with severity %s as an answered statement: %s", (code, severity, known) => {
+    const error = Object.assign(
+      new DatabaseError('could not open file "/missing.csv"', 34, "error"),
+      { code, severity },
+    );
+    expect(isServerReportedQueryError(error)).toBe(known);
   });
 });

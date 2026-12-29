@@ -36,6 +36,12 @@ export function firstScriptRequestFailure(
 function pgOutcomeKnown(error: DatabaseError): boolean {
   const code = typeof error.code === "string" ? error.code.toUpperCase() : "";
   if (!/^[0-9A-Z]{5}$/.test(code)) return false;
+  // A missing or existing file, or a name too long for one, fails the statement
+  // alone. The same code as PANIC can come from writing the log at COMMIT, and
+  // 58000 and 58030 are failures of the server's own system.
+  if (["58P01", "58P02", "58P03"].includes(code)) {
+    return error.severity === "ERROR";
+  }
   return !(
     code.startsWith("08") ||
     code.startsWith("57") ||
