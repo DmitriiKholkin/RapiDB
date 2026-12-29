@@ -65,6 +65,7 @@ import {
   getRetainedPendingEdits,
   INSERT_DEFAULT_SENTINEL,
   MAX_DRAFT_ROWS,
+  orderPastedRows,
   type PendingRestoreEntry,
   type PendingRestoreState,
   type PersistedTableDraft,
@@ -77,6 +78,7 @@ import {
   rowMutationBlockReason,
   rowMutationPrimaryKeys,
   rowPrimaryKeySignature,
+  rowsInInsertOrder,
   serializeTableDraft,
   type TableApplyStatus,
   type TableFetchOptions,
@@ -1485,7 +1487,7 @@ export function useTableMutationController({
     activeOperationRef.current = { id: operationId, kind: "apply" };
 
     const updates = buildPendingUpdatesPayload(currentPending);
-    const insertValues = currentRows.map(buildInsertValues);
+    const insertValues = rowsInInsertOrder(currentRows).map(buildInsertValues);
     onWriteStartRef.current?.();
     persistUnknownMutation("apply", operationId);
     postMessage("applyChanges", {
@@ -1769,7 +1771,7 @@ export function useTableMutationController({
 
       if (draftEditsByRow.size > 0) {
         setNewRows((prev) =>
-          prev.map((draft, i) => {
+          orderPastedRows(prev, draftEditsByRow.keys()).map((draft, i) => {
             const rowEdits = draftEditsByRow.get(i);
             if (!rowEdits) return draft;
             const next = { ...draft };

@@ -19,13 +19,14 @@ import {
   NULL_SENTINEL,
 } from "../../../shared/tableTypes";
 import type { ApplyResultPayload } from "../../../shared/webviewContracts";
-import type {
-  PendingRestoreEntry as BasePendingRestoreEntry,
-  EditTarget,
-  InsertDraftRow,
-  MutationSnapshot,
-  PendingEdits,
-  Row,
+import {
+  type PendingRestoreEntry as BasePendingRestoreEntry,
+  type EditTarget,
+  INSERT_ORDER,
+  type InsertDraftRow,
+  type MutationSnapshot,
+  type PendingEdits,
+  type Row,
 } from "../../types";
 import { buildButtonStyle } from "../../utils/buttonStyles";
 import { TOOLBAR_H } from "../../utils/layout";
@@ -123,6 +124,8 @@ interface SerializedTableDraft {
     }>;
   };
   newRows: Array<Record<string, { value: unknown } | { valueUndefined: true }>>;
+  /** Only when it differs from the order in which the rows are shown. */
+  insertOrder?: number[];
   mutation?: PersistedTableMutation;
 }
 
@@ -179,6 +182,9 @@ export function serializeTableDraft(
         ]),
       ),
     ),
+    ...(newRows.some((row) => row[INSERT_ORDER] !== undefined)
+      ? { insertOrder: insertOrder(newRows) }
+      : {}),
     ...(mutation ? { mutation: { ...mutation } } : {}),
   };
 }
@@ -331,6 +337,16 @@ export function parsePersistedTableDraft(
     }
     parsedRows.push(Object.fromEntries(cells));
   }
+  const order = value.insertOrder;
+  if (
+    Array.isArray(order) &&
+    new Set(order).size === parsedRows.length &&
+    order.length === parsedRows.length &&
+    order.every(Number.isInteger)
+  )
+    parsedRows.forEach((row, index) => {
+      row[INSERT_ORDER] = order[index];
+    });
 
   let mutation: PersistedTableMutation | undefined;
   if (value.mutation !== undefined) {
@@ -575,6 +591,43 @@ export function getFilterDraftValidationError(
   }
 
   return null;
+}
+
+// New rows are shown newest on top and only ever added there, so a row's
+// distance from the bottom is the order in which it was added.
+function insertOrder(rows: readonly InsertDraftRow[]): number[] {
+  return rows.map((row, index) => row[INSERT_ORDER] ?? rows.length - index);
+}
+
+/** The rows as they are inserted: a parent added before its child comes first. */
+export function rowsInInsertOrder(
+  rows: readonly InsertDraftRow[],
+): InsertDraftRow[] {
+  const order = insertOrder(rows);
+  return rows
+    .map((row, index) => ({ row, order: order[index] }))
+    .sort((left, right) => left.order - right.order)
+    .map(({ row }) => row);
+}
+
+/** Lines pasted into empty new rows are inserted as they were copied. */
+export function orderPastedRows(
+  rows: readonly InsertDraftRow[],
+  pastedIndexes: Iterable<number>,
+): InsertDraftRow[] {
+  const empty = [...pastedIndexes]
+    .filter((index) => Object.keys(buildInsertValues(rows[index])).length === 0)
+    .sort((left, right) => left - right);
+  if (empty.length < 2) return [...rows];
+  const order = insertOrder(rows);
+  const freed = empty
+    .map((index) => order[index])
+    .sort((left, right) => left - right);
+  const next = [...rows];
+  empty.forEach((index, position) => {
+    next[index] = { ...rows[index], [INSERT_ORDER]: freed[position] };
+  });
+  return next;
 }
 
 export function buildInsertValues(

@@ -8,7 +8,11 @@ export interface PendingRestoreEntry {
 export interface InsertDraftCell {
   value: unknown;
 }
-export type InsertDraftRow = Record<string, InsertDraftCell>;
+/** Set on rows filled by one paste; see `rowsInInsertOrder`. */
+export const INSERT_ORDER: unique symbol = Symbol("insertOrder");
+export type InsertDraftRow = Record<string, InsertDraftCell> & {
+  [INSERT_ORDER]?: number;
+};
 export type EditTarget =
   | {
       kind: "persisted";

@@ -9,6 +9,11 @@ import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 import { TableGrid } from "../../src/webview/components/table/TableGrid";
+import {
+  parsePersistedTableDraft,
+  rowsInInsertOrder,
+  serializeTableDraft,
+} from "../../src/webview/components/table/tableViewHelpers";
 import { useTableMutationController } from "../../src/webview/components/table/useTableMutationController";
 import {
   clearPostedMessages,
@@ -186,5 +191,54 @@ describe("queued table edits", () => {
     act(() => result.current.undoAction());
     expect(result.current.newRows[0].value.value).toBe("B");
     expect(result.current.pendingEdits.get(0)?.get("value")).toBe("B");
+  });
+
+  it("inserts new rows as they were added, and pasted lines as they were copied", () => {
+    const { result } = setup();
+    const { current: table } = result;
+    const shown = () =>
+      result.current.newRows.map(({ value }) => String(value.value));
+    act(() => table.startInsertRow());
+    act(() => result.current.commitDraftCellEdit(0, column, "parent"));
+    act(() => result.current.startInsertRow());
+    act(() => result.current.commitDraftCellEdit(0, column, "child"));
+    act(() => result.current.startInsertRow());
+    act(() => result.current.startInsertRow());
+    act(() => {
+      result.current.commitMixedBatchEdits(
+        ["line 1", "line 2"].map((newVal, rowIdx) => ({
+          rowIdx,
+          column,
+          newVal,
+        })),
+        [],
+      );
+    });
+    act(() => result.current.startInsertRow());
+    act(() => result.current.commitDraftCellEdit(0, column, "last"));
+    act(() => result.current.undoAction());
+    act(() => result.current.redoAction());
+    expect(shown()).toEqual(["last", "line 1", "line 2", "child", "parent"]);
+
+    const saved = serializeTableDraft(
+      "table",
+      { entries: [] },
+      result.current.newRows,
+    );
+    const restored = parsePersistedTableDraft(
+      JSON.parse(JSON.stringify(saved)),
+      "table",
+    );
+    clearPostedMessages();
+    act(() => result.current.applyChanges());
+    const inserted = ["parent", "child", "line 1", "line 2", "last"];
+    expect(getLastPostedMessage()).toMatchObject({
+      payload: { insertValues: inserted.map((value) => ({ value })) },
+    });
+    expect(
+      rowsInInsertOrder(restored?.newRows ?? []).map(
+        ({ value }) => value.value,
+      ),
+    ).toEqual(inserted);
   });
 });
