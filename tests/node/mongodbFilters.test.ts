@@ -631,16 +631,24 @@ describe("MongoDBDriver schema type inference", () => {
       }
     ).readRows = readRowsMock;
 
-    const eqPage = await driver.readTablePage({
-      database: "test",
-      schema: "test",
-      table: "bson_types",
-      page: 1,
-      pageSize: 50,
-      filters: [{ column: "t_binary", operator: "eq", value: "0x010203" }],
-      sort: null,
-      skipCount: false,
-    });
+    for (const value of [
+      "0x010203",
+      '{"$binary":{"base64":"AQID","subType":"00"}}',
+    ]) {
+      const eqPage = await driver.readTablePage({
+        database: "test",
+        schema: "test",
+        table: "bson_types",
+        page: 1,
+        pageSize: 50,
+        filters: [{ column: "t_binary", operator: "eq", value }],
+        sort: null,
+        skipCount: false,
+      });
+      expect(eqPage.rows.map((row) => row._id)).toEqual([
+        "64a1b2c3d4e5f67890abcdef",
+      ]);
+    }
     const neqPage = await driver.readTablePage({
       database: "test",
       schema: "test",
@@ -652,9 +660,6 @@ describe("MongoDBDriver schema type inference", () => {
       skipCount: false,
     });
 
-    expect(eqPage.rows.map((row) => row._id)).toEqual([
-      "64a1b2c3d4e5f67890abcdef",
-    ]);
     expect(neqPage.rows.map((row) => row._id)).toEqual([
       "64a1b2c3d4e5f67890abcdee",
     ]);

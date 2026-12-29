@@ -2221,6 +2221,17 @@ function parseMongoDisplayBinData(value: string): Binary | null {
   return createMongoBinData(Number.parseInt(match[1], 10), match[3]);
 }
 
+/** The form in which MCP returns binary values. */
+function parseExtendedJsonBinary(value: string): Binary | undefined {
+  if (!/^\{\s*"\$binary"/.test(value)) return undefined;
+  try {
+    const parsed: unknown = BSON.EJSON.parse(value);
+    return parsed instanceof Binary ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function coerceMongoBinaryValue(
   value: string,
   column: ColumnTypeMeta,
@@ -7711,7 +7722,9 @@ export class MongoDBDriver implements IDBDriver {
     ) {
       let coerced: unknown;
       try {
-        coerced = this.coerceInputValue(trimmed, column);
+        coerced =
+          (column.category === "binary" && parseExtendedJsonBinary(trimmed)) ||
+          this.coerceInputValue(trimmed, column);
       } catch (error) {
         if (column.category !== "binary") throw error;
         return trimmed;
