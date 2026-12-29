@@ -927,6 +927,20 @@ describe("McpToolService", () => {
       }
     });
 
+    it("does not call a parenthesised SELECT a write without saying how to send it", async () => {
+      const harness = createHarness([connection("mysql")]);
+      harness.manager.isConnectionWritableByMcp = vi.fn(() => true);
+      const refusal = async (query: string) =>
+        (await harness.tools.runQuery({ connectionId: "mysql-1", query })).text;
+      const hint =
+        "If this statement only reads, start it with SELECT or WITH.";
+      const read = await refusal("(SELECT 1 a) UNION ALL (SELECT 2)");
+      expect(read).toContain("use execute_write for writes");
+      expect(read).toContain(hint);
+      expect(await refusal("DELETE FROM t")).not.toContain(hint);
+      expect(harness.driver.query).not.toHaveBeenCalled();
+    });
+
     it("decides again after connecting and refuses when the engine changed", async () => {
       const config = connection("pg");
       const harness = createHarness([config]);

@@ -82,6 +82,7 @@ import {
   describeUnclassifiableSql,
   mayControlTransactions,
   mayRunSchemaChangingCode,
+  UNRECOGNIZED_READ_HINT,
 } from "../utils/readOnlyGuards";
 import { singleReadOnlySelect } from "../utils/singleReadOnlySelect";
 import { sqliteRuntimeInstallNeedsConsent } from "../utils/sqliteInstaller";
@@ -694,12 +695,15 @@ function withSortValuesAsJson<
 }
 
 function describeRunQueryRefusal(reason: string): string {
+  const hint = reason.endsWith(UNRECOGNIZED_READ_HINT)
+    ? UNRECOGNIZED_READ_HINT
+    : "";
   const match =
     /^\[RapiDB\] Read-only (.+?) connections allow only (.+?)\.?$/s.exec(
-      reason,
+      reason.slice(0, reason.length - hint.length),
     );
   if (!match) return reason;
-  return `[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only ${match[2]}${match[1] === "SQL" ? "" : ` on ${match[1]}`}.`;
+  return `[RapiDB] run_query accepts only reads; use execute_write for writes. It allows only ${match[2]}${match[1] === "SQL" ? "" : ` on ${match[1]}`}.${hint}`;
 }
 
 function separateSelectCount(

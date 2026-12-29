@@ -26,6 +26,10 @@ const ALLOWED_READ_ONLY_QUERY: ReadOnlyQueryDecision = { allowed: true };
 const SQL_READ_ONLY_QUERY_REASON =
   "[RapiDB] Read-only SQL connections allow only read-only queries.";
 
+/** The guard cannot prove every read that does not start with SELECT or WITH. */
+export const UNRECOGNIZED_READ_HINT =
+  " RapiDB does not recognize every read that starts with a parenthesis, TABLE or VALUES. If this statement only reads, start it with SELECT or WITH.";
+
 const EXECUTABLE_MYSQL_COMMENT_SENTINEL =
   "\u0000__rapidb-executable-comment__\u0000";
 const AMBIGUOUS_SQL_SYNTAX_SENTINEL = "\u0000__rapidb-ambiguous-syntax__\u0000";
@@ -448,7 +452,9 @@ export function sqlReadOnlyQueryGuard(
       dialect === "transactsql" ? "mssql" : "oracle",
     );
     return "reason" in result
-      ? denyReadOnlyQuery(result.reason)
+      ? denyReadOnlyQuery(
+          `${result.reason}${unrecognizedReadHint(queryText, dialect)}`,
+        )
       : allowReadOnlyQuery();
   }
   const statements = readOnlyClassifiedStatements(queryText, dialect);
@@ -457,9 +463,24 @@ export function sqlReadOnlyQueryGuard(
     (dialect === "mysql" &&
       !matchesMysqlDriverStatements(queryText, statements.length))
   ) {
-    return denyReadOnlyQuery(SQL_READ_ONLY_QUERY_REASON);
+    return denyReadOnlyQuery(
+      `${SQL_READ_ONLY_QUERY_REASON}${unrecognizedReadHint(queryText, dialect)}`,
+    );
   }
   return allowReadOnlyQuery();
+}
+
+function unrecognizedReadHint(
+  queryText: string,
+  dialect: QueryEditorSqlDialect,
+): string {
+  const sanitized = sanitizeSqlForReadOnlyClassification(queryText, dialect);
+  return !isUnclassifiable(sanitized) &&
+    sanitized
+      .split(";")
+      .some((statement) => /^\s*(?:\(|(?:table|values)\b)/i.test(statement))
+    ? UNRECOGNIZED_READ_HINT
+    : "";
 }
 
 function readOnlyClassifiedStatements(

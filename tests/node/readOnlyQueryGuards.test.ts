@@ -9,7 +9,10 @@ import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import { RedisDriver } from "../../src/extension/dbDrivers/redis";
 import { SQLiteDriver } from "../../src/extension/dbDrivers/sqlite";
 import type { ReadOnlyQueryGuard } from "../../src/extension/dbDrivers/types";
-import { mayChangeDatabaseSchema } from "../../src/extension/utils/readOnlyGuards";
+import {
+  mayChangeDatabaseSchema,
+  UNRECOGNIZED_READ_HINT,
+} from "../../src/extension/utils/readOnlyGuards";
 import type { ConnectionConfig } from "../../src/shared/connectionConfig";
 
 function requireReadOnlyQueryGuard(guard: ReadOnlyQueryGuard | undefined) {
@@ -112,6 +115,11 @@ describe("readonly query guards", () => {
     ).toBe(false);
     expect(guard("values (1), (2)")).toEqual({ allowed: true });
     expect(guard("explain select * from users")).toEqual({ allowed: true });
+    for (const sql of ["(select 1) union all (select 2)", "table a for share"])
+      expect(guard(sql)).toEqual({
+        allowed: false,
+        reason: `[RapiDB] Read-only SQL connections allow only read-only queries.${UNRECOGNIZED_READ_HINT}`,
+      });
     expect(guard("explain analyze select * from users")).toEqual({
       allowed: false,
       reason:
