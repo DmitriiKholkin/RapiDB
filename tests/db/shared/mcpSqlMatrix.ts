@@ -352,7 +352,7 @@ export async function buildProfile(
           nativeSchemas:
             "SELECT username AS name FROM all_users WHERE username = sys_context('USERENV','SESSION_USER') OR oracle_maintained = 'N' ORDER BY username",
           nativeObjects:
-            "SELECT table_name AS name, 'table' AS kind FROM user_tables UNION ALL SELECT view_name, 'view' FROM user_views",
+            "SELECT table_name AS name, 'table' AS kind FROM user_all_tables UNION ALL SELECT view_name, 'view' FROM user_views",
           nativeIndexes:
             "SELECT index_name AS name FROM user_indexes WHERE table_name = 'CHILD_RECORDS'",
           nativeColumns:
