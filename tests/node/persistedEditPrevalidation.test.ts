@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
 import { OracleDriver } from "../../src/extension/dbDrivers/oracle";
 import { PostgresDriver } from "../../src/extension/dbDrivers/postgres";
 import {
@@ -786,6 +787,25 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
       column("public.d", { postgresDomainBase: "interval" }),
     ])
       expect(driver.coerceInputValue(value, target)).toBe(written);
+  });
+
+  it.each([
+    ["set('x','y')", "utf8mb4_0900_ai_ci", "y,X,y", "x,y", true],
+    ["set('x','y')", "utf8mb4_0900_ai_ci", "y,x", "y", false],
+    ["enum('Red','2')", "utf8mb4_general_ci", "RED", "Red", true],
+    ["enum('a','A')", "utf8mb4_bin", "A", "a", false],
+  ])("compares a MySQL %s value under %s with the member it stores", (nativeType, collation, value, persistedValue, ok) => {
+    const driver = new MySQLDriver({
+      id: "m",
+      name: "m",
+      type: "mysql",
+      host: "h",
+      username: "u",
+    });
+    const member = { ...column(nativeType, { category: "enum" }), collation };
+    expect(
+      driver.checkPersistedEdit(member, value, { persistedValue })?.ok,
+    ).toBe(ok);
   });
 
   it("refuses interval parts that the server would misread or round away", () => {

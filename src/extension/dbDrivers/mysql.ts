@@ -969,6 +969,27 @@ function toMysqlIntegerFilterParam(val: string): number | string {
   }
   return Number(val);
 }
+/**
+ * MySQL stores the declared spelling of an ENUM or SET member, which it finds
+ * by the column's collation, and SET members once each in the declared order.
+ */
+function canonicalizeMysqlMembers(
+  value: unknown,
+  column: ColumnTypeMeta,
+): { canonical: string | null } | null {
+  if (value === null) return { canonical: null };
+  if (value === undefined || typeof value === "object") return null;
+  const shown = String(value);
+  const text = /_ci$/i.test(column.collation ?? "")
+    ? shown.toLowerCase()
+    : shown;
+  return {
+    canonical:
+      mysqlTypeName(column.nativeType) === "set"
+        ? [...new Set(text.split(","))].sort().join(",")
+        : text,
+  };
+}
 function nextSingle(value: number, step: 1 | -1): number {
   const single = new Float32Array([value]);
   new Int32Array(single.buffer)[0] += step;
@@ -7306,6 +7327,15 @@ export class MySQLDriver extends BaseDBDriver {
     }
     if (column.category === "binary") {
       return this.checkBinaryPersistedEdit(column, expectedValue, options);
+    }
+    if (baseType === "enum" || baseType === "set") {
+      return this.checkNormalizedPersistedEdit(
+        column,
+        expectedValue,
+        options,
+        (value) => canonicalizeMysqlMembers(value, column),
+        `Column "${column.name}" expects a text value.`,
+      );
     }
     if (column.category === "enum" || column.category === "text") {
       if (baseType === "char") {
