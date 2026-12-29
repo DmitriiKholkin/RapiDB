@@ -3555,4 +3555,72 @@ describe("DynamoDB driver review regressions", () => {
       },
     });
   });
+
+  it.each([
+    ["like", "3", ["string", "number"]],
+    ["like", "N(3)", ["number"]],
+    ["like", "1".repeat(39), []],
+  ] as const)("finds a plain number in a list as text and as a number (%s %s)", async (operator, value, expected) => {
+    const listColumn = {
+      ...createColumns()[2],
+      nativeType: "list",
+      category: "array" as const,
+    };
+    const { driver, queueResponses } = createDriver({
+      columns: [...createColumns().slice(0, 2), listColumn],
+    });
+    queueResponses({
+      Items: [
+        { user_id: "string", email: ["3"] },
+        { user_id: "number", email: [3] },
+        { user_id: "other", email: ["33", 33, "a3"] },
+      ].map((item) => marshall({ tenant_id: "t", ...item })),
+    });
+    const page = await driver.readTablePage({
+      database: "",
+      schema: "",
+      table: "users",
+      page: 1,
+      pageSize: 25,
+      sort: null,
+      skipCount: false,
+      filters: [{ column: "email", operator, value }],
+    });
+    expect(page.rows.map((row) => row.user_id)).toEqual(expected);
+    expect(page.totalCount).toBe(expected.length);
+  });
+
+  it("asks DynamoDB for a plain number too when the column was not sampled as a list", async () => {
+    const sent = async (value: string, nativeType: string) => {
+      const { driver, clientSend } = createDriver({
+        columns: [
+          ...createColumns().slice(0, 2),
+          { ...createColumns()[2], nativeType },
+        ],
+      });
+      await driver.readTablePage({
+        database: "",
+        schema: "",
+        table: "users",
+        page: 1,
+        pageSize: 25,
+        sort: null,
+        skipCount: true,
+        filters: [{ column: "email", operator: "like", value }],
+      });
+      return commandInputs(clientSend, "ScanCommand")[0];
+    };
+    expect(await sent("3", "other")).toMatchObject({
+      FilterExpression: "(contains(#n0, :v0) OR contains(#n0, :v1))",
+      ExpressionAttributeValues: { ":v0": { S: "3" }, ":v1": { N: "3" } },
+    });
+    for (const [value, nativeType] of [
+      ["3", "string"],
+      ["abc", "other"],
+      ["1".repeat(39), "other"],
+    ])
+      expect((await sent(value, nativeType)).FilterExpression).toBe(
+        "contains(#n0, :v0)",
+      );
+  });
 });

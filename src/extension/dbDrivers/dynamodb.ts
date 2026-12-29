@@ -548,6 +548,26 @@ function parseDynamoContainsNeedle(
   return { kind: "string", value };
 }
 
+/**
+ * The number that Contains also looks for as a member of a list or set. One
+ * that DynamoDB cannot store matches nothing and would make it refuse the request.
+ */
+function containsMemberNumber(
+  needle: string,
+  nativeType?: string,
+): string | undefined {
+  if (nativeType === "string") return undefined;
+  const text = needle.trim();
+  const parts = /^-?(\d+)(?:e(-?\d+))?$/.exec(
+    canonicalDynamoNumber(text) ?? "",
+  );
+  if (!parts) return undefined;
+  const magnitude = parts[1].length - 1 + Number(parts[2] ?? 0);
+  return parts[1].length <= 38 && magnitude >= -130 && magnitude <= 125
+    ? text
+    : undefined;
+}
+
 function decodeDynamoCellInput(value: string, binaryContext = false) {
   if (
     DYNAMODB_ESCAPED_EMPTY_BINARY_TEXT_PATTERN.test(value) ||
@@ -3170,11 +3190,15 @@ export class DynamoDBDriver implements IDBDriver {
         if (!("value" in filter) || typeof filter.value !== "string") {
           return null;
         }
-        const value = this.addValuePlaceholder(
-          state,
-          decodeDynamoCellInput(filter.value),
+        const needle = decodeDynamoCellInput(filter.value);
+        const value = this.addValuePlaceholder(state, needle);
+        const number = containsMemberNumber(
+          String(needle),
+          column?.nativeType.toLowerCase(),
         );
-        return `contains(${name}, ${value})`;
+        return number === undefined
+          ? `contains(${name}, ${value})`
+          : `(contains(${name}, ${value}) OR contains(${name}, ${this.addValuePlaceholder(state, NumberValueImpl.from(number))}))`;
       }
       case "eq":
       case "neq":
@@ -5602,11 +5626,12 @@ export class DynamoDBDriver implements IDBDriver {
           );
           const needle = String(decodeDynamoCellInput(values[0]));
           if (rawValue instanceof Set || Array.isArray(rawValue)) {
-            const parsedNeedle = parseDynamoContainsNeedle(
-              needle,
-              column?.nativeType.toLowerCase(),
-            );
-            const typedNeedle = parsedNeedle;
+            const nativeType = column?.nativeType.toLowerCase();
+            const typedNeedle = parseDynamoContainsNeedle(needle, nativeType);
+            const memberNumber =
+              typedNeedle.kind === "number"
+                ? typedNeedle.value
+                : containsMemberNumber(needle, nativeType);
             return [...rawValue].some((member) => {
               if (typeof member === "string") {
                 return (
@@ -5621,25 +5646,22 @@ export class DynamoDBDriver implements IDBDriver {
                   typedNeedle.kind === "boolean" && member === typedNeedle.value
                 );
               }
-              if (filter.operator !== "like" || typedNeedle.kind !== "number") {
-                if (
-                  filter.operator === "like" &&
-                  typedNeedle.kind === "binary" &&
-                  this.isBinaryValue(member)
-                ) {
-                  const actual = this.toBinaryBuffer(member);
-                  const expected = this.parseBinaryInput(typedNeedle.value);
-                  return (
-                    actual !== null &&
-                    expected !== null &&
-                    actual.equals(expected)
-                  );
-                }
-                return false;
+              if (filter.operator !== "like") return false;
+              if (typedNeedle.kind === "binary" && this.isBinaryValue(member)) {
+                const actual = this.toBinaryBuffer(member);
+                const expected = this.parseBinaryInput(typedNeedle.value);
+                return (
+                  actual !== null &&
+                  expected !== null &&
+                  actual.equals(expected)
+                );
               }
+              if (memberNumber === undefined) return false;
               const actualNumber = canonicalDynamoNumber(member);
-              const expectedNumber = canonicalDynamoNumber(typedNeedle.value);
-              return actualNumber !== null && actualNumber === expectedNumber;
+              return (
+                actualNumber !== null &&
+                actualNumber === canonicalDynamoNumber(memberNumber)
+              );
             });
           }
           const text =

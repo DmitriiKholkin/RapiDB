@@ -666,7 +666,7 @@ describe("manual review: IN value boundaries", () => {
 });
 
 describe("manual review: DynamoDB collection Contains types", () => {
-  it("preserves literal string needles and requires explicit mixed-list numeric/binary needles", () => {
+  it("preserves literal string needles, matches a plain number both ways and requires explicit binary needles", () => {
     const driver = new DynamoDBDriver({
       id: "contains-types",
       name: "QA",
@@ -696,7 +696,8 @@ describe("manual review: DynamoDB collection Contains types", () => {
         )
         .map((row) => row.ID);
     expect(matches("0xdead")).toEqual(["string"]);
-    expect(matches("123")).toEqual(["string"]);
+    expect(matches("123")).toEqual(["string", "list"]);
+    expect(matches('"123"')).toEqual(["string"]);
     expect(matches("0x (empty binary)")).toEqual(["string"]);
     expect(matches("B(0xdead)")).toEqual(["list"]);
     expect(matches("N(123)")).toEqual(["list"]);
