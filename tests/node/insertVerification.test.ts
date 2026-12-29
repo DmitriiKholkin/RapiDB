@@ -639,7 +639,9 @@ describe("INSERT verification contracts (B02)", () => {
         composite,
         operation,
       ),
-    ).toThrow(/cannot capture/);
+    ).toThrow(
+      /primary key "id", "other".*no data was written\. Type a value for the key/,
+    );
   });
 
   it.each([

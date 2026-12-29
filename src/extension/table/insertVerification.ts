@@ -122,8 +122,12 @@ export function prepareInsertVerification(
       );
     } else if (backend === "mysql") {
       if (!mysqlAutoKey) {
+        const generatedKeys = keys
+          .filter((_, index) => keyValues[index] === null)
+          .map(({ name }) => JSON.stringify(name))
+          .join(", ");
         throw new Error(
-          "INSERT verification cannot capture this generated MySQL primary key; no data was written.",
+          `MySQL does not tell RapiDB which value a DEFAULT gave the primary key ${generatedKeys}, so the new row could not be checked; no data was written. Type a value for the key instead, for example one from SELECT UUID().`,
         );
       }
       operation.captureIdentity = {
