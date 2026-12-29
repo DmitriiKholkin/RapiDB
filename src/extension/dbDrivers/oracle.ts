@@ -59,6 +59,7 @@ import {
   mutationNotSent,
 } from "./mutationExecutionState";
 import { exactOracleDateText, plainOracleValue } from "./oracleExactDates";
+import { exactOracleJsonText } from "./oracleExactJson";
 import {
   oracleTemporalIdentityComparison,
   oracleTemporalIdentityKind,
@@ -1536,7 +1537,13 @@ function formatOracleQueryValue(
   if (meta.dbType === oracledb.DB_TYPE_INTERVAL_DS) {
     return normalizeOracleIntervalDSValue(value) ?? value;
   }
-  if (!(value instanceof Date)) return plainOracleValue(value);
+  if (!(value instanceof Date))
+    return (
+      (meta.dbType === oracledb.DB_TYPE_JSON ||
+      meta.dbType === oracledb.DB_TYPE_OBJECT
+        ? exactOracleJsonText(value, plainOracleValue)
+        : undefined) ?? plainOracleValue(value)
+    );
   const exact = exactOracleDateText(
     value,
     meta.dbType !== oracledb.DB_TYPE_DATE,
@@ -3093,6 +3100,28 @@ export class OracleDriver extends BaseDBDriver {
         );
       }
       return result;
+    });
+  }
+  /** Oracle hides the columns of such a table and refuses every read of it. */
+  async getUnreadableTableReason(
+    _database: string,
+    schema: string,
+    table: string,
+  ): Promise<string | undefined> {
+    return this.withConnection(async (conn) => {
+      const { rows } = await conn.execute<{
+        PARENT_TABLE_NAME: string;
+        PARENT_TABLE_COLUMN: string;
+      }>(
+        `SELECT parent_table_name, parent_table_column
+         FROM SYS.ALL_NESTED_TABLES WHERE owner = :1 AND table_name = :2`,
+        [schema, table],
+        { outFormat: oracledb.OUT_FORMAT_OBJECT },
+      );
+      const parent = rows?.[0];
+      return parent
+        ? `Oracle does not allow reading ${JSON.stringify(table)} directly: it stores the rows of the nested table column ${JSON.stringify(parent.PARENT_TABLE_COLUMN)} of ${JSON.stringify(parent.PARENT_TABLE_NAME)}. Open ${JSON.stringify(parent.PARENT_TABLE_NAME)} to see them.`
+        : undefined;
     });
   }
   async describeTable(

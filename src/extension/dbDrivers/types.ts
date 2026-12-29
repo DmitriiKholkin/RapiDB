@@ -599,6 +599,12 @@ export interface IDBDriver {
     schema: string,
     table: string,
   ): Promise<string>;
+  /** Asked only for a table that shows no columns. */
+  getUnreadableTableReason?(
+    database: string,
+    schema: string,
+    table: string,
+  ): Promise<string | undefined>;
   getObjectDefinition(
     database: string,
     schema: string,

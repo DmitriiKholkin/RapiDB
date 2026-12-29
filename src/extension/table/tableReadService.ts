@@ -6,6 +6,7 @@ import { isPostgresIntervalPrimaryKeyValue } from "../../shared/postgresInterval
 import { isSQLitePrimaryKeyValue } from "../../shared/sqliteRowIdentity";
 import type { ConnectionManager } from "../connectionManager";
 import { isServerReportedQueryError } from "../dbDrivers/queryErrorOutcome";
+import { markRequestRefusal } from "../dbDrivers/requestRefusal";
 import {
   buildSqlDeleteSnapshot,
   readSqlDeleteObservations,
@@ -582,6 +583,14 @@ export class TableReadService {
     const columns =
       knownColumns ??
       (await this.getColumns(connectionId, database, schema, table));
+    if (columns.length === 0) {
+      const reason = await driver.getUnreadableTableReason?.(
+        database,
+        schema,
+        table,
+      );
+      if (reason) throw markRequestRefusal(new Error(reason));
+    }
     assertExportSession?.();
     signal?.throwIfAborted();
     const { clause: whereClause, params: whereParams } = buildWhere(

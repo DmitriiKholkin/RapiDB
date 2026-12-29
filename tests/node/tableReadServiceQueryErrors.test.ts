@@ -12,6 +12,33 @@ import {
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 
 describe("TableReadService query errors", () => {
+  it("names the parent of an Oracle nested table's storage table instead of an empty page", async () => {
+    const driver = new OracleDriver({ id: "o", type: "oracle", name: "o" });
+    vi.spyOn(driver, "describeColumns").mockResolvedValue([]);
+    const query = vi.spyOn(driver, "query");
+    const connection = {
+      execute: vi.fn(async () => ({
+        rows: [{ PARENT_TABLE_NAME: "ORDERS", PARENT_TABLE_COLUMN: "LINES" }],
+      })),
+    };
+    vi.spyOn(
+      driver as unknown as {
+        withConnection(run: (conn: unknown) => unknown): Promise<unknown>;
+      },
+      "withConnection",
+    ).mockImplementation(async (run) => run(connection));
+    const service = new TableReadService(
+      createFakeConnectionManager({
+        getConnection: () => ({ id: "o", type: "oracle" }),
+        getDriver: () => driver,
+      }),
+    );
+    await expect(
+      service.getPage("o", "", "APP", "LINES_ST", 1, 25, []),
+    ).rejects.toThrow(/"LINES_ST" directly.*"LINES" of "ORDERS"/);
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it("shares MySQL page metadata with schema reads until invalidation", async () => {
     const driver = new MySQLDriver({
       id: "mysql",

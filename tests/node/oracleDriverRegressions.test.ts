@@ -1813,6 +1813,35 @@ describe("Oracle query values", () => {
     expect(cells(result.rows)).toEqual([["0044-03-15 00:00:00", ""]]);
   });
 
+  it("keep the numbers of a JSON value that JavaScript would round", async () => {
+    const { BaseBuffer: Base } = createRequire(import.meta.url)(
+      "oracledb/lib/impl/datahandlers/buffer.js",
+    );
+    const { OsonDecoder } = createRequire(import.meta.url)(
+      "oracledb/lib/impl/datahandlers/oson.js",
+    );
+    // Oracle's own number format: sign and exponent, then base-100 digits.
+    const node = (...bytes: number[]) =>
+      Object.assign(Object.create(OsonDecoder.prototype), new Base(1), {
+        buf: Buffer.from([0x20 + bytes.length - 1, ...bytes]),
+        size: bytes.length + 1,
+        pos: 0,
+      })._decodeNode();
+    const big = node(0xc8, 91, 8, 20, 93, 55, 75, 10, 94);
+    const half = node(0xc0, 51);
+    expect(half).toBe(0.5);
+    const { result } = await run(
+      "SELECT j FROM t",
+      [{ name: "J", dbType: oracledb.DB_TYPE_JSON }],
+      [[{ id: big, list: [half, big], text: "x" }], [big], [{ id: 1, half }]],
+    );
+    expect(cells(result.rows)).toEqual([
+      ['{"id":9007199254740993,"list":[0.5,9007199254740993],"text":"x"}'],
+      ["9007199254740993"],
+      [{ id: 1, half: 0.5 }],
+    ]);
+  });
+
   it("says that it cannot read ANYDATA beside a LOB", async () => {
     const describe = vi
       .fn()

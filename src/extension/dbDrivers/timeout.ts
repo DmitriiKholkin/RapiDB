@@ -145,6 +145,7 @@ const DB_OPERATION_METHODS = new Set([
   "describeColumns",
   "describeColumnsWithoutSamples",
   "describeFilterColumns",
+  "getUnreadableTableReason",
   "getIndexes",
   "getForeignKeys",
   "getConstraints",
