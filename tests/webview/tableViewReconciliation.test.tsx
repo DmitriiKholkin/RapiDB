@@ -556,6 +556,24 @@ describe("TableView", () => {
       expect(settled()).toBe(true);
     });
 
+    it("drops the failed reload of a confirmed delete once the rows are read", async () => {
+      await initializeCommittedTableData();
+      fireEvent.click(screen.getByLabelText("Select row 1"));
+      click("Delete (1)");
+      await answer("deleteResult", {
+        success: true,
+        affectedRows: 1,
+        changesPossible: true,
+        outcomeUnknown: false,
+        rowOutcomes: [{ rowIndex: 0, success: true, status: "deleted" }],
+      });
+      await fail();
+      expect(screen.queryByText(/delete refresh failed/)).not.toBeNull();
+      click("Refresh");
+      await load();
+      expect(screen.queryByText(/delete refresh failed/)).toBeNull();
+    });
+
     const filter = (value: string) => {
       const input = screen.getByLabelText<HTMLInputElement>("id filter value");
       fireEvent.change(input, { target: { value } });

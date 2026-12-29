@@ -2380,7 +2380,13 @@ export function useTableMutationController({
       setMutationError((current) =>
         current?.message.endsWith(failure)
           ? current
-          : { message: `${current?.message ?? ""} ${failure}`.trim() },
+          : {
+              message: `${current?.message ?? ""} ${failure}`.trim(),
+              // An unknown outcome waits for the user; a known one only for the rows.
+              untilRowsCommit:
+                !recovery.unknown &&
+                (current === null || current.untilRowsCommit === true),
+            },
       );
     },
     canAcknowledgeDeleteRecovery:
