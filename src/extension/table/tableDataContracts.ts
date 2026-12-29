@@ -96,6 +96,7 @@ export interface PreparedDeletePlan extends PreparedMutationPlan {
 export interface VerificationTarget {
   rowIndex: number;
   primaryKeys: Record<string, unknown>;
+  keyEdited?: true;
   writtenKeyComparisons?: Record<string, MutationSqlExpression>;
   capturedIdentity?: {
     columns: ColumnTypeMeta[];

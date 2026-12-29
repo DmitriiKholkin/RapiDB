@@ -563,6 +563,7 @@ export function prepareApplyChangesPlan(
     verificationTargets.push({
       rowIndex,
       primaryKeys: hasSQLiteKey ? primaryKeys : verificationPrimaryKeys,
+      ...(keyEdited ? { keyEdited: true as const } : {}),
       ...(captureColumns || captureSQLiteRowid
         ? {
             capturedIdentity: {
@@ -632,18 +633,24 @@ function oracleKeyIdentity(
   }
 }
 
-/** Another edited row may take over a key, which is then not a leftover. */
+/**
+ * Another edited row may take over a key, which is then not a leftover. Only
+ * keys that are certainly equal are matched here: the server compares the other
+ * spellings, and only when a leftover seems to exist (`reusedKeyReads`).
+ */
 function dropReusedKeys(
   targets: readonly VerificationTarget[],
   keyColumns: readonly ColumnTypeMeta[],
 ): void {
   const text = (key: Record<string, unknown>) =>
     JSON.stringify(
-      keyColumns.map(({ name }) => {
+      keyColumns.map(({ name, category }) => {
         const value = key[name];
         return (
-          canonicalizeExactNumeric(value, null)?.canonical ??
-          String(value).trim().toLowerCase()
+          (category === "integer" || category === "decimal"
+            ? canonicalizeExactNumeric(value, null)?.canonical
+            : undefined) ??
+          (typeof value === "object" ? JSON.stringify(value) : String(value))
         );
       }),
     );
@@ -1121,62 +1128,84 @@ function buildTransactionOptions(
     ) {
       continue;
     }
-    const parameters: unknown[] = [];
-    const whereParts = buildVerificationKeyWhereParts(
-      driver,
-      columnMetaByName,
-      captured
-        ? Object.fromEntries(
-            (captured.writtenColumns ?? []).map((name) => [
-              name,
-              target.primaryKeys[name],
-            ]),
-          )
-        : target.primaryKeys,
-      parameters,
-      target.writtenKeyComparisons,
-    );
-    const capturedFrom = parameters.length;
-    if (captured && !captured.sqlite) {
-      captured.columns.forEach((column) => {
-        if (captured.oracle) {
-          whereParts.push(
-            oracleCapturedIdentityComparison(
-              column,
-              driver.quoteIdentifier(column.name),
-              parameters.length + 1,
-            ),
-          );
-          parameters.push(null);
-          return;
-        }
-        whereParts.push(
-          appendPrimaryKeyComparison(driver, column, null, parameters),
-        );
-      });
-    }
     const from = tableDataReference(driver, database, schema, table, columns);
-    if (target.replacedKey) {
-      const [replaced, written] = [target.replacedKey, target.primaryKeys].map(
-        (key) =>
-          buildVerificationKeyWhereParts(
-            driver,
-            columnMetaByName,
-            key,
-            parameters,
-          ).join(" AND "),
+    const keyWhereParts = (
+      { primaryKeys, writtenKeyComparisons }: VerificationTarget,
+      params: unknown[],
+    ) =>
+      buildVerificationKeyWhereParts(
+        driver,
+        columnMetaByName,
+        captured
+          ? Object.fromEntries(
+              (captured.writtenColumns ?? []).map((name) => [
+                name,
+                primaryKeys[name],
+              ]),
+            )
+          : primaryKeys,
+        params,
+        writtenKeyComparisons,
       );
-      whereParts.push(
-        `NOT EXISTS (SELECT 1 FROM ${from} WHERE ${replaced} AND NOT (${written}))`,
-      );
-    }
-    const keyBinds = parameters.length;
-    const projection = verificationProjection(
-      driver,
-      target.values,
-      parameters,
-    );
-    const sql = `SELECT ${projection || "1"} FROM ${from}${captured?.sqlite ? "" : ` WHERE ${whereParts.join(" AND ")}`}`;
+    const readKey = (heirs: readonly VerificationTarget[]) => {
+      const params: unknown[] = [];
+      const whereParts = keyWhereParts(target, params);
+      const capturedFrom = params.length;
+      if (captured && !captured.sqlite) {
+        captured.columns.forEach((column) => {
+          if (captured.oracle) {
+            whereParts.push(
+              oracleCapturedIdentityComparison(
+                column,
+                driver.quoteIdentifier(column.name),
+                params.length + 1,
+              ),
+            );
+            params.push(null);
+            return;
+          }
+          whereParts.push(
+            appendPrimaryKeyComparison(driver, column, null, params),
+          );
+        });
+      }
+      if (target.replacedKey) {
+        const replaced = buildVerificationKeyWhereParts(
+          driver,
+          columnMetaByName,
+          target.replacedKey,
+          params,
+        ).join(" AND ");
+        const written = [target, ...heirs].map(
+          (row) => `NOT (${keyWhereParts(row, params).join(" AND ")})`,
+        );
+        whereParts.push(
+          `NOT EXISTS (SELECT 1 FROM ${from} WHERE ${[replaced, ...written].join(" AND ")})`,
+        );
+      }
+      const keyBinds = params.length;
+      const projection = verificationProjection(driver, target.values, params);
+      return {
+        sql: `SELECT ${projection || "1"} FROM ${from}${captured?.sqlite ? "" : ` WHERE ${whereParts.join(" AND ")}`}`,
+        params,
+        projection,
+        keyBinds,
+        capturedFrom,
+      };
+    };
+    const {
+      sql,
+      params: parameters,
+      projection,
+      keyBinds,
+      capturedFrom,
+    } = readKey([]);
+    const heirs = target.replacedKey
+      ? targets.filter(
+          (other) =>
+            other !== target && other.keyEdited && !other.capturedIdentity,
+        )
+      : [];
     const parameterIndexes = sqliteNullKeyColumns
       ? [0]
       : (captured?.columns.map((_, index) => capturedFrom + index) ?? []);
@@ -1186,6 +1215,9 @@ function buildTransactionOptions(
       sql,
       params: captured?.sqlite ? parameterIndexes.map(() => null) : parameters,
       values: target.values,
+      ...(heirs.length
+        ? { reusedKeyReads: () => reusedKeyReads(readKey, heirs) }
+        : {}),
       ...(captured
         ? {
             ...(sqliteNullKeyColumns
@@ -1265,6 +1297,32 @@ function buildTransactionOptions(
       : {}),
     ...(verifications.length ? { verifications } : {}),
   };
+}
+
+/**
+ * The same read, in which a row under the replaced key is no leftover when it
+ * has the key another edited row was given. There is at most one such row, so
+ * the first read that finds the edited row proves it.
+ */
+function reusedKeyReads(
+  readKey: (heirs: readonly VerificationTarget[]) => {
+    sql: string;
+    params: unknown[];
+  },
+  heirs: readonly VerificationTarget[],
+): Array<{ sql: string; params: unknown[] }> {
+  const { params } = readKey([]);
+  const heirBinds = readKey(heirs.slice(0, 1)).params.length - params.length;
+  const size = Math.max(
+    1,
+    Math.floor((900 - params.length) / Math.max(1, heirBinds)),
+  );
+  return Array.from({ length: Math.ceil(heirs.length / size) }, (_, index) => {
+    const { sql, params } = readKey(
+      heirs.slice(index * size, (index + 1) * size),
+    );
+    return { sql, params };
+  });
 }
 
 function buildVerificationKeyWhereParts(

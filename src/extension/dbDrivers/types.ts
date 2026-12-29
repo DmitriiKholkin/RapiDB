@@ -851,6 +851,11 @@ export interface TransactionVerification {
     onlyRequested?: true;
   };
   returnedRows?: Record<string, unknown>[];
+  /**
+   * Reads for when `sql` finds no row: another edited row may have been given
+   * the replaced key in a different spelling. One that finds the row is enough.
+   */
+  reusedKeyReads?: () => Array<{ sql: string; params: unknown[] }>;
 }
 
 export interface TransactionOptions extends DatabaseExecutionScope {

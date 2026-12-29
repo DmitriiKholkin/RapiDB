@@ -102,6 +102,13 @@ export async function verifyTransaction(
     );
     try {
       rows = verification.returnedRows ?? (await read(verification));
+      if (!rows.length) {
+        for (const reused of verification.reusedKeyReads?.() ?? []) {
+          throwIfTransactionCancelled(context);
+          rows = await read({ ...verification, ...reused });
+          if (rows.length) break;
+        }
+      }
       if (byPosition) {
         for (const row of rows) {
           const tag = row[`__col_${verification.values.length}`];

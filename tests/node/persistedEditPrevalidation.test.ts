@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { MSSQLDriver } from "../../src/extension/dbDrivers/mssql";
 import { MySQLDriver } from "../../src/extension/dbDrivers/mysql";
@@ -18,6 +19,7 @@ import { buildUpdateRowSql } from "../../src/extension/table/updateSql";
 import type { ColumnTypeMeta } from "../../src/shared/tableTypes";
 import { createFakeConnectionManager } from "../support/fakeConnectionManager";
 import { mockPostgresTableScope } from "../support/mockPostgresTableScope";
+import { runGeneratedRead } from "../support/runGeneratedRead";
 import {
   applyChangesTransactional,
   insertTableRow,
@@ -682,6 +684,46 @@ describe("PostgreSQL values that an assignment refuses and a cast changes", () =
     expect(
       prepared.plan.verificationTargets.map((target) => target.replacedKey),
     ).toEqual([undefined, { id: 2 }]);
+  });
+
+  it.each([
+    ["given to another row in another spelling", ["y", "A"], true],
+    ["kept by a trigger", ["y", "c"], false],
+  ])("lets the server decide whether a key was %s", async (_, keys, ok) => {
+    const s = setup();
+    const id = column("varchar(9)", { name: "id", category: "text" });
+    const cols = [{ ...id, isPrimaryKey: true }, columns[1]];
+    const prepared = prepareApplyChangesPlan(
+      s.manager as never,
+      "prevalidation",
+      "db",
+      "public",
+      "items",
+      ["a", "b"].map((old, index) => ({
+        primaryKeys: { id: old },
+        changes: { id: keys[index] },
+      })),
+      cols,
+    );
+    if (!prepared.executable) throw new Error("Expected an UPDATE plan");
+    await executePreparedApplyPlan(s.manager as never, prepared.plan);
+    // The table after the edits: a trigger that kept "a" copied the row to "y".
+    const db = new DatabaseSync(":memory:");
+    db.exec(
+      `ATTACH ':memory:' AS public; CREATE TABLE public.items (id TEXT COLLATE NOCASE PRIMARY KEY);
+       INSERT INTO public.items VALUES ${[...keys, ...(ok ? [] : ["a"])].map((key) => `('${key}')`).join(", ")}`,
+    );
+    const read = vi.fn(async (check: { sql: string; params: unknown[] }) =>
+      runGeneratedRead(db, check.sql, check.params),
+    );
+    const checked = verifyTransaction(
+      s.driver,
+      s.transaction.mock.calls[0][2]?.verifications,
+      read as never,
+    );
+    if (ok) await checked;
+    else await expect(checked).rejects.toThrow("read back uniquely");
+    db.close();
   });
 
   it("captures an Oracle key that a trigger can keep, and still uses the index", async () => {
