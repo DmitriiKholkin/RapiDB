@@ -689,9 +689,7 @@ describe("MongoDBDriver schema type inference", () => {
       }
     ).readSchemaDocuments = readSchemaDocumentsMock;
 
-    (driver as unknown as { isView: () => Promise<boolean> }).isView = vi
-      .fn()
-      .mockResolvedValue(true);
+    Object.assign(driver, { collectionType: async () => "view" });
 
     const columns = await driver.describeColumns(
       "test",
@@ -732,9 +730,7 @@ describe("MongoDBDriver schema type inference", () => {
       }
     ).readSchemaDocuments = readSchemaDocumentsMock;
 
-    (driver as unknown as { isView: () => Promise<boolean> }).isView = vi
-      .fn()
-      .mockResolvedValue(false);
+    Object.assign(driver, { collectionType: async () => "collection" });
 
     const columns = await driver.describeColumns("test", "test", "events");
     expect(columns.map((column) => column.name)).toEqual([

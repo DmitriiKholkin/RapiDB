@@ -50,7 +50,7 @@ async function exportedDocument(
   };
   Object.assign(driver, {
     requireDb: () => ({ collection: () => ({ find }) }),
-    isView: async () => false,
+    collectionType: async () => "collection",
   });
   const manager = {
     getConnection: () => ({ type: "mongodb" }),

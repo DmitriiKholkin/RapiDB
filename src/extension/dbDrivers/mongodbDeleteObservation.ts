@@ -28,12 +28,14 @@ export const MONGO_DELETE_OBSERVATION_LIMITS = Object.freeze({
 export interface MongoDeleteState {
   id: ObjectId | string;
   document: ExactBson;
+  timeSeries?: boolean;
   retainedBytes: number;
 }
 
 export function observeMongoDeleteState(
   document: Document,
   wire: Uint8Array,
+  timeSeries = false,
 ): MongoDeleteState | undefined {
   const limits = MONGO_DELETE_OBSERVATION_LIMITS;
   if (
@@ -128,9 +130,16 @@ export function observeMongoDeleteState(
       if (!sameBytes(stored)) return undefined;
     }
     const snapshot = read(stored, 0);
+    // No field path can name such a field (see buildMongoObservedDeleteFilter).
+    if (
+      timeSeries &&
+      Object.keys(document).some((key) => /^$|^\$|\./.test(key))
+    )
+      return undefined;
     return {
       id: document._id,
       document: snapshot,
+      ...(timeSeries ? { timeSeries } : {}),
       retainedBytes: wire.byteLength + (maxNodes - remaining) * 256,
     };
   } catch {
@@ -220,8 +229,27 @@ export function buildMongoObservedDeleteFilter(
     }
     return { $and: [sameType, equal] };
   };
+  const { document } = observation;
+  if (observation.timeSeries && "fields" in document) {
+    // In a time series delete $$ROOT is the internal bucket, not the
+    // measurement, but field paths and $jsonSchema see the measurement. The
+    // server does not keep the order of a measurement's own fields.
+    return {
+      _id: { $eq: observation.id },
+      $jsonSchema: {
+        required: document.fields.map(([key]) => key),
+        properties: Object.fromEntries(
+          document.fields.map(([key]) => [key, {}]),
+        ),
+        additionalProperties: false,
+      },
+      $expr: {
+        $and: document.fields.map(([key, child]) => match(`$${key}`, child)),
+      },
+    };
+  }
   return {
     _id: { $eq: observation.id },
-    $expr: match("$$ROOT", observation.document),
+    $expr: match("$$ROOT", document),
   };
 }

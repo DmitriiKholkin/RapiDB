@@ -5163,7 +5163,13 @@ export class MongoDBDriver implements IDBDriver {
           const document = this.tableRowRawDocuments.get(row);
           const wire = document && deleteWires.get(document);
           const state =
-            document && wire && observeMongoDeleteState(document, wire);
+            document &&
+            wire &&
+            observeMongoDeleteState(
+              document,
+              wire,
+              collectionType === "timeseries",
+            );
           if (!state || state.retainedBytes > remaining) return null;
           remaining -= state.retainedBytes;
           const observation = { backend: "mongodb" } as const;
@@ -5177,6 +5183,7 @@ export class MongoDBDriver implements IDBDriver {
         }),
       };
     };
+    let collectionType: string | undefined;
     const schemaSampleLimit = Math.max(
       100,
       Math.min(500, request.pageSize * 2),
@@ -5187,6 +5194,9 @@ export class MongoDBDriver implements IDBDriver {
       schemaSampleLimit,
       () => this.tablePageSdkOptions(request),
       MONGODB_SCHEMA_SAMPLE_LIMIT,
+      (type) => {
+        collectionType = type;
+      },
     );
     const sampledColumns = schemaColumns.filter(
       (column) => !this.mongoExtendedSampleColumns.has(column),
@@ -7140,6 +7150,7 @@ export class MongoDBDriver implements IDBDriver {
     limit: number,
     sdkOptions: () => MongoSdkOptions = getMetadataSdkOptions,
     writableSampleLimit = limit,
+    onCollectionType?: (type: string | undefined) => void,
   ): Promise<ColumnTypeMeta[]> {
     const pointersByName = new Set<string>();
     const unknownPointers: Document[] = [];
@@ -7204,7 +7215,9 @@ export class MongoDBDriver implements IDBDriver {
       if (unknown) unknownPointers.push(document);
       index++;
     }
-    const isView = await this.isView(database, table, sdkOptions);
+    const type = await this.collectionType(database, table, sdkOptions);
+    onCollectionType?.(type);
+    const isView = type === "view";
     if (unknownPointers.length) {
       const pointers = await this.findDbPointerFields(
         database,
@@ -7305,11 +7318,12 @@ export class MongoDBDriver implements IDBDriver {
     });
   }
 
-  private async isView(
+  /** Undefined when it cannot be read. */
+  private async collectionType(
     database: string,
     table: string,
     sdkOptions: () => MongoSdkOptions = getMetadataSdkOptions,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const options = sdkOptions();
     try {
       const collections = await this.requireDb(database)
@@ -7318,12 +7332,10 @@ export class MongoDBDriver implements IDBDriver {
           { ...MONGO_AUTHORIZED_COLLECTION_NAMES, ...options },
         )
         .toArray();
-      return collections.some(
-        (collection) => collection.name === table && collection.type === "view",
-      );
+      return collections.find(({ name }) => name === table)?.type;
     } catch (error) {
       if (isMongoInterruption(error, options.signal)) throw error;
-      return false;
+      return undefined;
     }
   }
 

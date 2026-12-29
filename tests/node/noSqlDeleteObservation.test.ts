@@ -95,7 +95,11 @@ function harness(
 const entriesOf = (value: unknown): Array<[string, unknown]> =>
   value instanceof Map ? [...value] : Object.entries(value as Document);
 
-function mongoMatch(doc: Document, filter: Document): boolean {
+function mongoMatch(
+  doc: Document,
+  filter: Document,
+  timeSeries: boolean,
+): boolean {
   if (
     !Buffer.from(BSON.serialize({ id: doc._id })).equals(
       BSON.serialize({ id: filter._id.$eq }),
@@ -135,11 +139,21 @@ function mongoMatch(doc: Document, filter: Document): boolean {
     }
     return undefined;
   };
+  const schema = filter.$jsonSchema;
+  if (
+    schema &&
+    (schema.additionalProperties !== false ||
+      schema.required.some((key: string) => !Object.hasOwn(doc, key)) ||
+      Object.keys(doc).some((key) => !Object.hasOwn(schema.properties, key)))
+  )
+    return false;
   const evaluate = (expr: unknown, vars: Document): unknown => {
     if (typeof expr === "string" && expr.startsWith("$$")) {
       const [name, property] = expr.slice(2).split(".");
       return property ? vars[name]?.[property] : vars[name];
     }
+    if (typeof expr === "string" && expr.startsWith("$"))
+      return doc[expr.slice(1)];
     if (expr === null || typeof expr !== "object") return expr;
     const [[op, args]] = Object.entries(expr);
     const run = (value: unknown) => evaluate(value, vars);
@@ -196,10 +210,12 @@ function mongoMatch(doc: Document, filter: Document): boolean {
         throw new Error(`Unexpected expression ${op}`);
     }
   };
-  return evaluate(filter.$expr, { ROOT: doc }) === true;
+  // In a time series delete $$ROOT is the internal bucket.
+  const ROOT = timeSeries ? { control: {}, meta: {}, data: {} } : doc;
+  return evaluate(filter.$expr, { ROOT }) === true;
 }
 
-function mongoHarness(doc: Document, raw = true) {
+function mongoHarness(doc: Document, raw = true, type = "collection") {
   const driver = new MongoDBDriver({
     id: "mongodb",
     name: "Mongo",
@@ -217,7 +233,8 @@ function mongoHarness(doc: Document, raw = true) {
   };
   const find = vi.fn(() => cursor);
   const remove = vi.fn(async (filter: Document, _options: unknown) => {
-    const deletedCount = current && mongoMatch(current, filter) ? 1 : 0;
+    const deletedCount =
+      current && mongoMatch(current, filter, type === "timeseries") ? 1 : 0;
     if (deletedCount) current = undefined;
     return { acknowledged: true, deletedCount };
   });
@@ -225,7 +242,10 @@ function mongoHarness(doc: Document, raw = true) {
   Object.assign(driver, {
     connected: true,
     client,
-    describeSchemaColumns: async () => h.columns,
+    describeSchemaColumns: async (...args: unknown[]) => {
+      (args[5] as (type: string) => void)(type);
+      return h.columns;
+    },
   });
   return {
     ...h,
@@ -300,10 +320,16 @@ describe("MongoDB observed grid delete", () => {
   });
 
   it.each([
-    [byYear("2024", "2023"), byYear("2023", "2024")],
-  ])("deletes the exact row, but not a changed one: %#", async (row, changed) => {
+    [byYear("2024", "2023"), byYear("2023", "2024"), "collection"],
+    [doc(), { ...doc(), extra: new Int32(1) }, "timeseries"],
+    [
+      { ...doc(), value: new Int32(1) },
+      { ...doc(), value: new Double(1) },
+      "timeseries",
+    ],
+  ])("deletes the exact row, but not a changed one: %#", async (row, changed, type) => {
     for (const next of [row, changed]) {
-      const h = mongoHarness(row);
+      const h = mongoHarness(row, true, type);
       const page = await h.read();
       const plan = await h.preview(
         [mongoKeys()],
