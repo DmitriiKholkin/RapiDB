@@ -4006,21 +4006,29 @@ export class MongoDBDriver implements IDBDriver {
     table: string,
     indexName: string,
   ): Promise<string> {
-    const index = (
-      await this.requireDb(database)
+    const [indexes, definition] = await Promise.all([
+      this.requireDb(database)
         .collection(table)
-        .indexes(getMetadataSdkOptions())
-    ).find((entry) => entry.name === indexName);
+        .indexes(getMetadataSdkOptions()),
+      this.getCollectionDefinition(database, table).catch(() => undefined),
+    ]);
+    const index = indexes.find((entry) => entry.name === indexName);
     if (!index) {
       throw new Error(`Index "${indexName}" not found`);
     }
-    return this.formatIndexDDL(database, table, index);
+    return this.formatIndexDDL(
+      database,
+      table,
+      index,
+      definition?.options.collation !== undefined,
+    );
   }
 
   private formatIndexDDL(
     database: string,
     table: string,
     index: Document,
+    collectionHasCollation: boolean,
   ): string {
     const rawKey =
       index.key && typeof index.key === "object" && !Array.isArray(index.key)
@@ -4055,6 +4063,15 @@ export class MongoDBDriver implements IDBDriver {
         },
       ),
     );
+    // The server lists no collation for a simple one, but a new index without
+    // one takes the collection's.
+    if (
+      collectionHasCollation &&
+      options.collation === undefined &&
+      index.clustered !== true
+    ) {
+      options.collation = { locale: "simple" };
+    }
     const collectionRef = `${this.buildDbRef(database)}.getCollection(${JSON.stringify(table)})`;
 
     return `${collectionRef}.createIndex(\n  ${this.serializeMongosh(key)},\n  ${this.serializeMongosh(options)}\n);`;
@@ -4107,7 +4124,14 @@ export class MongoDBDriver implements IDBDriver {
         create,
         ...indexes
           .filter(({ name }) => name !== "_id_")
-          .map((index) => this.formatIndexDDL(database, table, index)),
+          .map((index) =>
+            this.formatIndexDDL(
+              database,
+              table,
+              index,
+              collection.options.collation !== undefined,
+            ),
+          ),
       ].join("\n\n");
     } catch (error) {
       if (!(error instanceof MongoServerError) || mongoErrorCode(error) !== 13)

@@ -395,6 +395,35 @@ describe("MongoDB default scopes with real SDK database and collection objects",
     ).toBe(true);
   });
 
+  it("states the simple collation of an index where the collection has another one", async () => {
+    const driver = await connect();
+    const list = <T>(rows: T[]) => ({ toArray: async () => rows });
+    const ddl = async (options: object) => {
+      Object.assign(driver, {
+        requireDb: () => ({
+          listCollections: () =>
+            list([{ name: "items", type: "collection", options }]),
+          collection: () => ({
+            indexes: async () => [
+              { v: 2, key: { _id: 1 }, name: "_id_" },
+              { v: 2, key: { a: 1 }, name: "plain", unique: true },
+              { v: 2, key: { b: 1 }, name: "own", collation: { locale: "en" } },
+            ],
+          }),
+        }),
+      });
+      return [
+        await driver.getCreateTableDDL("", "", "items"),
+        await driver.getIndexDDL("", "", "items", "plain"),
+      ].join("\n");
+    };
+    const simple = '"unique": true, "collation": { "locale": "simple" }';
+    const collated = await ddl({ collation: { locale: "en" } });
+    expect(collated.split(simple)).toHaveLength(3);
+    expect(collated).toContain('"name": "own", "collation": { "locale": "en"');
+    expect(await ddl({})).not.toContain('"simple"');
+  });
+
   it.each([
     false,
     true,
