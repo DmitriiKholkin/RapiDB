@@ -637,6 +637,12 @@ describe("McpService", () => {
     fireConfigurationChange("rapidb.mcp.port");
     await vi.waitFor(() => expect(host.state.errors).toHaveLength(2));
     expect(host.state.errors[1]).toContain("is set to 88888");
+    host.state.settings.port = 0;
+    fireConfigurationChange("rapidb.mcp.port");
+    await service.refresh();
+    host.state.settings.port = 88888;
+    fireConfigurationChange("rapidb.mcp.port");
+    await vi.waitFor(() => expect(host.state.errors).toHaveLength(3));
   });
 
   it("says nothing about ports when the configured one is free or random", async () => {

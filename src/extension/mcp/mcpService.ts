@@ -113,6 +113,7 @@ export class McpService {
   private tokenRead?: Promise<"valid" | "missing" | "unavailable">;
   private portOutcome: McpPortProblem | McpServedElsewhere | undefined;
   private readonly warnedPortProblems = new Set<string>();
+  private warnedInvalidPort: string | undefined;
   private readonly portRetryMs: number;
   private portRetry: ReturnType<typeof setTimeout> | undefined;
 
@@ -318,11 +319,13 @@ export class McpService {
       return;
     }
     // Also while a server runs: an invalid port counts as 0, so nothing restarts.
-    if (settings.invalidPort !== undefined)
-      this.warnAboutPort(
-        `invalid:${settings.invalidPort}`,
+    if (settings.invalidPort === undefined) this.warnedInvalidPort = undefined;
+    else if (this.warnedInvalidPort !== String(settings.invalidPort)) {
+      this.warnedInvalidPort = String(settings.invalidPort);
+      this.showPortError(
         `rapidb.mcp.port is set to ${settings.invalidPort}, which is not a whole number from 0 to 65535. The RapiDB MCP server uses a free port instead, and it changes on every start.`,
       );
+    }
     if (this.server) {
       if (this.resetPendingFrom !== undefined) await this.adoptStoredToken();
       return;
@@ -414,6 +417,10 @@ export class McpService {
   private warnAboutPort(key: string, message: string): void {
     if (this.warnedPortProblems.has(key)) return;
     this.warnedPortProblems.add(key);
+    this.showPortError(message);
+  }
+
+  private showPortError(message: string): void {
     const openSettings = "Open Settings";
     void Promise.resolve(
       vscode.window.showErrorMessage(message, openSettings),
