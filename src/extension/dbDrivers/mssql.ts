@@ -777,6 +777,10 @@ interface DdlColumnRow {
   USER_TYPE_SCHEMA?: string | null;
   is_sparse?: boolean | number;
   is_column_set?: boolean | number;
+  xml_collection_id?: number;
+  XML_COLLECTION_SCHEMA?: string | null;
+  XML_COLLECTION_NAME?: string | null;
+  is_xml_document?: boolean | number;
   is_rowguidcol?: boolean | number;
   max_length: number;
   precision: number;
@@ -4212,6 +4216,10 @@ export class MSSQLDriver extends BaseDBDriver {
            CASE WHEN t.is_user_defined = 1 THEN ts.name END AS USER_TYPE_SCHEMA,
            c.is_sparse,
            c.is_column_set,
+           c.xml_collection_id,
+           xss.name                            AS XML_COLLECTION_SCHEMA,
+           xsc.name                            AS XML_COLLECTION_NAME,
+           c.is_xml_document,
            c.is_rowguidcol,
            c.max_length,
            c.precision,
@@ -4234,6 +4242,9 @@ export class MSSQLDriver extends BaseDBDriver {
          FROM [${escapeMssqlId(database)}].sys.columns c
          JOIN [${escapeMssqlId(database)}].sys.types    t ON t.user_type_id = c.user_type_id
          LEFT JOIN [${escapeMssqlId(database)}].sys.schemas ts ON ts.schema_id = t.schema_id
+         LEFT JOIN [${escapeMssqlId(database)}].sys.xml_schema_collections xsc
+           ON xsc.xml_collection_id = NULLIF(c.xml_collection_id, 0)
+         LEFT JOIN [${escapeMssqlId(database)}].sys.schemas xss ON xss.schema_id = xsc.schema_id
          JOIN [${escapeMssqlId(database)}].sys.objects  o ON o.object_id = c.object_id
          JOIN [${escapeMssqlId(database)}].sys.schemas  s ON s.schema_id  = o.schema_id
          LEFT JOIN [${escapeMssqlId(database)}].sys.computed_columns cc
@@ -4278,12 +4289,16 @@ export class MSSQLDriver extends BaseDBDriver {
       }
       const typ = row.USER_TYPE_SCHEMA
         ? `${this.quoteIdentifier(row.USER_TYPE_SCHEMA)}.${this.quoteIdentifier(row.DATA_TYPE)}`
-        : mssqlFullType(
-            row.DATA_TYPE,
-            row.max_length,
-            row.precision,
-            row.scale,
-          );
+        : row.XML_COLLECTION_SCHEMA && row.XML_COLLECTION_NAME
+          ? `xml(${isSetFlag(row.is_xml_document) ? "DOCUMENT" : "CONTENT"} ${this.quoteIdentifier(row.XML_COLLECTION_SCHEMA)}.${this.quoteIdentifier(row.XML_COLLECTION_NAME)})`
+          : Number(row.xml_collection_id ?? 0) > 0
+            ? "xml /* its XML schema collection is not visible to this login */"
+            : mssqlFullType(
+                row.DATA_TYPE,
+                row.max_length,
+                row.precision,
+                row.scale,
+              );
       // SQL Server allows no COLLATE on a user-defined type.
       const collation =
         !row.USER_TYPE_SCHEMA &&

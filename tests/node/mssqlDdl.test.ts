@@ -221,7 +221,7 @@ describe("MSSQL DDL generation", () => {
     );
   });
 
-  it("names the schema of user-defined types and keeps SPARSE and NULL", async () => {
+  it("names the schema of user-defined types and keeps SPARSE, NULL and an XML schema collection", async () => {
     const driver = makeDriver();
     const column = {
       max_length: 60,
@@ -259,6 +259,15 @@ describe("MSSQL DDL generation", () => {
               },
               {
                 ...column,
+                COLUMN_NAME: "typed",
+                DATA_TYPE: "xml",
+                xml_collection_id: 65536,
+                XML_COLLECTION_SCHEMA: "dbo",
+                XML_COLLECTION_NAME: "or]der",
+                is_xml_document: true,
+              },
+              {
+                ...column,
                 COLUMN_NAME: "guid",
                 DATA_TYPE: "uniqueidentifier",
                 IS_NULLABLE: 0,
@@ -283,6 +292,7 @@ describe("MSSQL DDL generation", () => {
         "  [owner] sysname NULL,\n" +
         "  [note] nvarchar(30) SPARSE,\n" +
         "  [extra] xml COLUMN_SET FOR ALL_SPARSE_COLUMNS,\n" +
+        "  [typed] xml(DOCUMENT [dbo].[or]]der]),\n" +
         "  [guid] uniqueidentifier ROWGUIDCOL NOT NULL,\n" +
         "  [twice] AS (isnull([a],(0))*(2)) PERSISTED NOT NULL\n" +
         ");",
