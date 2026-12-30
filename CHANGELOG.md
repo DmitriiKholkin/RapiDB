@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.21 (2026-12-30)
 
 RapiDB starts and loads tables much faster, and many problems with editing data, lost connections and unclear messages are fixed.
 
